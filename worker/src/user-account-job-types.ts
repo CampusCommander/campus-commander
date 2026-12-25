@@ -11,7 +11,6 @@ import type {
   UserAccountWriteBody,
 } from '@campus/google-connection';
 import { z } from 'zod';
-import { partFailureCode } from './device-update';
 import type { JobItem, JobItemScope, JobTypeDefinition } from './job-types';
 import {
   changedUsers,
@@ -210,11 +209,6 @@ export function userAccountJobTypes(
           });
       return refused;
     },
-    // A 2xx answer that names no readable user is no refusal of Google.
-    partFailure: (failed) =>
-      failed.kind === 'invalid-response'
-        ? 'invalid-response'
-        : partFailureCode(failed),
     // A user who already chose a new password no longer carries the flag, so a later read proves
     // less than the answer. The other actions of this set need the read-back.
     answerProves: ({ action }) => action === 'require-password-change',
@@ -344,6 +338,7 @@ export function userAccountJobTypes(
       dataKey: 'users',
       itemActions: accountItemActions,
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
+      pollStep: 'verifyApiData',
       resultStep: 'verifyApiData',
       recordedOutcomeStep: 'updateApiData',
       userWrite: true,
@@ -356,8 +351,8 @@ export function userAccountJobTypes(
         },
         verifyApiData: {
           input: 'updateApiData',
-          verify: (input, data, context) =>
-            stepsOf(context.options).verifyApiData.verify(input, data, context),
+          poll: (state, context) =>
+            stepsOf(context.options).verifyApiData.poll(state, context),
         },
         updateEntityCache: {
           input: 'verifyApiData',

@@ -14,7 +14,7 @@ import {
   userObservation,
   userValueWriteBodySchema,
 } from './users.ts';
-import { fakeGoogle } from './batch-fake.mjs';
+import { fakeGoogle, testClock } from './batch-fake.mjs';
 
 const { privateKey } = generateKeyPairSync('rsa', {
   modulusLength: 2048,
@@ -1423,6 +1423,35 @@ test('a value write keeps its repeats after a 503', async (t) => {
   );
   assert.equal(google.sent.length, 3);
   assert.deepEqual([...result.succeeded.keys()], ['u1']);
+});
+
+test('S4-W5: a quota answer that stays ends each user write after 40 seconds', async (t) => {
+  const { google } = stubBatch(t, () => ({
+    status: 429,
+    headers: { 'Retry-After': '10' },
+    body: { error: { code: 429, errors: [{ reason: 'rateLimitExceeded' }] } },
+  }));
+  const writes = {
+    writeValues: [valueWrite('u1', { StudentInfo: { Homeroom: 'B12' } })],
+    writeAccounts: [{ userId: 'u1', body: { suspended: true } }],
+    signOutUsers: ['u1'],
+  };
+  for (const [name, users] of Object.entries(writes)) {
+    const { now, sleep, random, ...clock } = testClock(() => 0);
+    const batch = new GoogleBatchService({ now, sleep, random });
+    const before = google.sent.length;
+    const { failed } = await new GoogleUserWriter({ batch })[name](
+      credential,
+      users,
+      signal(),
+    );
+    // The answers arrive at seconds 0, 10, 20, 30, and 40, and no repeat leaves after the limit.
+    assert.deepEqual(clock.waits, Array(4).fill(10_000), name);
+    assert.equal(google.sent.length - before, 5, name);
+    const { kind, status, attempts } = failed.get('u1');
+    assert.deepEqual([kind, status], ['quota', 0], name);
+    assert.deepEqual(attempts, { quota: 4, transient: 0 }, name);
+  }
 });
 
 test('a masked account read leaves as one GET part for each user with the read scope', async (t) => {

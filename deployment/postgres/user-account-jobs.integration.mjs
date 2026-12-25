@@ -2141,9 +2141,8 @@ export async function qualifyUserAccountJobs({
             userIds.map(() => (written ? 'unknown' : 'succeeded')),
             action,
           );
-          await run.step('verifyApiData');
-          assert.deepEqual(await rows(), before, 'only the last step writes');
-          await run.step('updateEntityCache');
+          assert.deepEqual(await rows(), before, 'the send step writes no row');
+          await run.readBack();
           assert.deepEqual(
             await run.finalize(),
             { status: 'completed', successCount: 2, failureCount: 0 },

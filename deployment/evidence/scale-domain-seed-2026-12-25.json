@@ -1,0 +1,186 @@
+{
+  "schemaVersion": 1,
+  "check": "scale-domain-seed",
+  "customerId": "C0123456",
+  "subject": "admin@example.org",
+  "clientId": "123456789012345678901",
+  "scopes": [
+    "https://www.googleapis.com/auth/admin.directory.user",
+    "https://www.googleapis.com/auth/admin.directory.orgunit",
+    "https://www.googleapis.com/auth/admin.directory.userschema"
+  ],
+  "command": "node --import ./libs/application-contracts/test-register.mjs deployment/google-proof/scale-domain.mjs <seed|verify|remove> <key-file> <subject> <client-id> <domain> <root> [<users>]",
+  "limitations": [
+    "The people, the units, and the category are made up. The evidence holds counts and times only.",
+    "The script sends one request at a time. Its speed gives no limit of Google.",
+    "A read of Google can show an old copy. The last look at the outside accounts leaves 65 seconds after the last write.",
+    "A request without an answer counts in withoutAnswer. The script then reads whether Google stored the change.",
+    "The seconds until the list shows all users start at the answer of the last create. One poll leaves each 10 seconds.",
+    "The comparison leaves out the etag, the time of the last sign-in, and the photo link, because they change without an administrator."
+  ],
+  "runs": [
+    {
+      "command": "seed",
+      "status": "passed",
+      "outcome": "completed",
+      "recordedAt": "2026-12-25T13:32:00.824Z",
+      "sourceRevision": "6a19690fb30952c22ac4156505ea9228f030db80",
+      "nodeVersion": "v24.19.0",
+      "limit": 5,
+      "counts": {
+        "users": 5,
+        "units": 1,
+        "byUnit": {
+          "/CC School 1": 5
+        },
+        "byState": {
+          "active": 4,
+          "suspended": 1
+        },
+        "byCategory": {
+          "CcScale": 5
+        }
+      },
+      "outside": {
+        "users": 12,
+        "units": 209,
+        "categories": 2,
+        "comparedWith": "2026-12-25T13:32:00.824Z",
+        "differences": {
+          "users": 0,
+          "units": 0,
+          "categories": 0
+        }
+      },
+      "requests": {
+        "read": {
+          "sent": 11,
+          "accepted": 11,
+          "quotaAnswers": 0,
+          "withoutAnswer": 0
+        },
+        "create category": {
+          "sent": 1,
+          "accepted": 1,
+          "quotaAnswers": 0,
+          "withoutAnswer": 0
+        },
+        "create unit": {
+          "sent": 1,
+          "accepted": 1,
+          "quotaAnswers": 0,
+          "withoutAnswer": 0
+        },
+        "create user": {
+          "sent": 5,
+          "accepted": 5,
+          "quotaAnswers": 0,
+          "withoutAnswer": 0
+        }
+      },
+      "quotaWaitMs": 0,
+      "createUsersSeconds": 6.9,
+      "untilListShowsAllSeconds": 10.7,
+      "stoppedBy": null,
+      "durationMs": 152616
+    },
+    {
+      "command": "seed",
+      "status": "passed",
+      "outcome": "completed",
+      "recordedAt": "2026-12-25T13:54:09.870Z",
+      "sourceRevision": "2ecbc578b425cea0e7d833fd670c8799329a33c4",
+      "nodeVersion": "v24.19.0",
+      "limit": 2000,
+      "counts": {
+        "users": 2000,
+        "units": 40,
+        "byUnit": {
+          "/CC School 4/Grade 4": 58,
+          "/CC School 1/Grade 4": 58,
+          "/CC School 2/Grade 4": 58,
+          "/CC School 3/Grade 5": 58,
+          "/CC School 4/Grade 5": 58,
+          "/CC School 1/Grade 5": 58,
+          "/CC School 2/Grade 5": 58,
+          "/CC School 3/Grade 6": 58,
+          "/CC School 4/Grade 6": 58,
+          "/CC School 1/Grade 6": 57,
+          "/CC School 4/Staff": 32,
+          "/CC School 2/Grade 6": 57,
+          "/CC School 3/Grade 7": 57,
+          "/CC School 4/Grade 7": 57,
+          "/CC School 1/Grade 7": 57,
+          "/CC School 2/Grade 7": 57,
+          "/CC School 3/Kindergarten": 58,
+          "/CC School 4/Kindergarten": 58,
+          "/CC School 1/Kindergarten": 58,
+          "/CC School 2/Kindergarten": 58,
+          "/CC School 3/Grade 1": 58,
+          "/CC School 1/Staff": 33,
+          "/CC School 4/Grade 1": 58,
+          "/CC School 1/Grade 1": 58,
+          "/CC School 2/Grade 1": 58,
+          "/CC School 3/Grade 2": 58,
+          "/CC School 4/Grade 2": 58,
+          "/CC School 1/Grade 2": 58,
+          "/CC School 2/Grade 2": 58,
+          "/CC School 3/Grade 3": 58,
+          "/CC School 4/Grade 3": 58,
+          "/CC School 1/Grade 3": 58,
+          "/CC School 2/Staff": 33,
+          "/CC School 2/Grade 3": 58,
+          "/CC School 3/Grade 4": 58,
+          "/CC School 3/Staff": 32,
+          "/CC School 2": 5,
+          "/CC School 3": 5,
+          "/CC School 4": 5,
+          "/CC School 1": 5
+        },
+        "byState": {
+          "active": 1950,
+          "suspended": 50
+        },
+        "byCategory": {
+          "CcScale": 2000
+        }
+      },
+      "outside": {
+        "users": 12,
+        "units": 209,
+        "categories": 2,
+        "comparedWith": "2026-12-25T13:32:00.824Z",
+        "differences": {
+          "users": 0,
+          "units": 0,
+          "categories": 0
+        }
+      },
+      "requests": {
+        "read": {
+          "sent": 21,
+          "accepted": 21,
+          "quotaAnswers": 0,
+          "withoutAnswer": 0
+        },
+        "create unit": {
+          "sent": 39,
+          "accepted": 39,
+          "quotaAnswers": 0,
+          "withoutAnswer": 0
+        },
+        "create user": {
+          "sent": 2000,
+          "accepted": 2000,
+          "quotaAnswers": 0,
+          "withoutAnswer": 0
+        }
+      },
+      "quotaWaitMs": 0,
+      "createUsersSeconds": 2207.9,
+      "untilListShowsAllSeconds": 16.8,
+      "stoppedBy": null,
+      "durationMs": 2339525
+    }
+  ]
+}

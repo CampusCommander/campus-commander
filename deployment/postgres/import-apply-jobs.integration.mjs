@@ -2549,9 +2549,9 @@ export async function qualifyImportApplyJobs({
           NOT EXISTS(SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee=0) AS no_public_grant,
           has_function_privilege('cc-app',p.oid,'EXECUTE') AS runtime
          FROM pg_proc p WHERE p.oid IN (
-           to_regprocedure('cc.lock_import_plan(uuid,integer,text,uuid,uuid,integer,text[])'),
-           to_regprocedure('cc.execute_import_plan(uuid,integer,text,uuid,uuid,integer,text[],uuid)'),
-           to_regprocedure('cc.read_import_job(uuid,integer,text,text)')) ORDER BY p.proname`,
+           to_regprocedure('cc.lock_import_plan(uuid,integer,text,uuid,uuid,integer,text[],text)'),
+           to_regprocedure('cc.execute_import_plan(uuid,integer,text,uuid,uuid,integer,text[],uuid,text)'),
+           to_regprocedure('cc.read_import_job(uuid,integer,text,text,text)')) ORDER BY p.proname`,
       );
       assert.deepEqual(acl, [
         {
