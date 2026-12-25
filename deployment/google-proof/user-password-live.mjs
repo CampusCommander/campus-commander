@@ -58,7 +58,7 @@ const limitations = [
   'Each time starts at the answer of a reset and ends at the first read of a state that then shows for 10 seconds. The check waits one second between two reads.',
   'changedFields compares two reads of the account around the refused reset. changedAccountFields compares the first read with the last one after the restore.',
   'The unknown ID is one made-up ID in the form of Google. An ID of another domain can get another answer.',
-  'No request names the delegated subject.',
+  'No Directory request names the delegated subject. Each token acts in the name of that subject.',
 ];
 
 /** The body of a reset, with exactly the two fields that the app sends. */
