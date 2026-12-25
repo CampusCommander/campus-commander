@@ -78,9 +78,9 @@ const shortened = refused(
   'value-damaged',
   'The spreadsheet shortened this number. Write all its digits.',
 );
-const questionMarks = refused(
+const changedLetters = refused(
   'value-damaged',
-  'The spreadsheet replaced letters with question marks. Save the file as CSV UTF-8.',
+  'The spreadsheet changed letters of this value. Write them again and save the file as CSV UTF-8.',
 );
 const splitRow = refused(
   'value-damaged',
@@ -745,10 +745,10 @@ test('a cell that holds ? for a letter of the stored value is refused', () => {
   ]) {
     // An email attribute has a check that refuses each of these cells, and this rule comes first.
     for (const type of ['STRING', 'PHONE', 'EMAIL'])
-      assert.deepEqual(read(attribute(type), name, cell), questionMarks, cell);
+      assert.deepEqual(read(attribute(type), name, cell), changedLetters, cell);
     assert.deepEqual(
       read(list, ['Art', name], `Chess\n${cell}`),
-      questionMarks,
+      changedLetters,
       cell,
     );
   }
@@ -760,6 +760,42 @@ test('a cell that holds ? for a letter of the stored value is refused', () => {
     [name, 'Zo? Wa??sa'],
     [name, 'Zo? Wa??sa ?????'],
     [undefined, 'Wa??sa'],
+  ])
+    assert.deepEqual(read(text, stored, cell), assign(cell), cell);
+});
+
+test('a cell that holds a stored value in the wrong encoding is refused', () => {
+  // Excel reads a CSV file without a byte order mark as Windows-1252.
+  const cases = [
+    ['Zo\u00eb', 'Zo\u00c3\u00ab'],
+    ['O\u2019Brien', 'O\u00e2\u20ac\u2122Brien'],
+    ['Wa\u0142\u0119sa', 'Wa\u00c5\u201a\u00c4\u2122sa'],
+    ['\u{1F916}', '\u00f0\u0178\u00a4\u2013'],
+  ];
+  for (const [stored, cell] of cases) {
+    // An email attribute has a check that refuses each of these cells, and this rule comes first.
+    for (const type of ['STRING', 'PHONE', 'EMAIL'])
+      assert.deepEqual(
+        read(attribute(type), stored, cell),
+        changedLetters,
+        cell,
+      );
+    assert.deepEqual(
+      read(list, ['Art', stored], `Chess\n${cell}`),
+      changedLetters,
+      cell,
+    );
+  }
+  // A text without such a letter has the same bytes in both encodings, so it is no damage.
+  assert.deepEqual(
+    read(list, ['Art', 'Chess'], 'Art\nMusic'),
+    assign('Art', 'Music'),
+  );
+  // Another text, a part of the text, and a user without a value pass.
+  for (const [stored, cell] of [
+    ['Zoe', 'Zo\u00c3\u00ab'],
+    ['Zo\u00eb', 'Zo\u00c3'],
+    [undefined, 'Zo\u00c3\u00ab'],
   ])
     assert.deepEqual(read(text, stored, cell), assign(cell), cell);
 });
@@ -1270,6 +1306,7 @@ const userFiles = [
   'line-feed-at-end/libreoffice.csv',
   'lost-letters/source.csv',
   'lost-letters/excel-comma.csv',
+  'lost-letters/excel-no-mark.csv',
   'lost-letters/libreoffice-windows-1252.csv',
   'signs-below-header/source.csv',
   'signs-below-header/excel-utf8.csv',
@@ -1587,7 +1624,7 @@ test('Excel reads the guard tab of an .ods file as a space, and the unedited fil
   }
 });
 
-test('Excel and LibreOffice write ? for a letter, and the import refuses each such cell', () => {
+test('Excel and LibreOffice change letters, and the import refuses each such cell', () => {
   const columns = userEditColumns([
     category(
       'School',
@@ -1608,14 +1645,19 @@ test('Excel and LibreOffice write ? for a letter, and the import refuses each su
     savedAnswers('lost-letters/source.csv', columns, stored),
     stored.map(() => [keep, keep]),
   );
-  // Both files are plain ASCII, so the reader accepts them.
-  for (const name of ['excel-comma', 'libreoffice-windows-1252'])
+  // The first two files hold ? for a letter. They are plain ASCII, so the reader accepts them. For
+  // the third one, Excel opened the source without its byte order mark and saved it as CSV UTF-8.
+  for (const name of [
+    'excel-comma',
+    'libreoffice-windows-1252',
+    'excel-no-mark',
+  ])
     assert.deepEqual(
       savedAnswers(`lost-letters/${name}.csv`, columns, stored),
       [
-        [questionMarks, questionMarks],
-        [questionMarks, keep],
-        [questionMarks, keep],
+        [changedLetters, changedLetters],
+        [changedLetters, keep],
+        [changedLetters, keep],
         [keep, keep],
       ],
       name,

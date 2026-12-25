@@ -587,6 +587,18 @@ function lostLetters(text: string, stored: string): boolean {
   });
 }
 
+/**
+ * Whether a text holds the UTF-8 bytes of a stored one, read as Windows-1252. Excel reads a CSV
+ * file without a byte order mark in this way (the record, answer 3).
+ */
+function misreadLetters(text: string, stored: string): boolean {
+  return (
+    text !== stored &&
+    text ===
+      new TextDecoder('windows-1252').decode(new TextEncoder().encode(stored))
+  );
+}
+
 /** One line of a cell, as the value checks take it. */
 function enteredValue(
   text: string,
@@ -632,11 +644,15 @@ export function userEditAttributeAnswer(
     lines.length === 1 ? damagedNumber(lines[0], field, stored) : null;
   if (damage !== null) return refused('value-damaged', damage);
   if (
-    lines.some((line) => stored.texts.some((entry) => lostLetters(line, entry)))
+    lines.some((line) =>
+      stored.texts.some(
+        (entry) => lostLetters(line, entry) || misreadLetters(line, entry),
+      ),
+    )
   )
     return refused(
       'value-damaged',
-      'The spreadsheet replaced letters with question marks. Save the file as CSV UTF-8.',
+      'The spreadsheet changed letters of this value. Write them again and save the file as CSV UTF-8.',
     );
   let value: UserAttributeScalar[];
   try {
