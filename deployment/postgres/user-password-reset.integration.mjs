@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { clearAccessRows } from './access-cleanup.mjs';
 import { clearJobs } from './job-cleanup.mjs';
 
@@ -306,17 +306,21 @@ export async function qualifyUserPasswordReset({
       subject: user,
       enabled,
     });
-  /** An invitation whose Google sign-in is the user. No owner confirmed it yet. */
-  const invite = (user) =>
+  /** An invitation of the user. A pending one waits for an owner, and an open one names its person. */
+  const invite = (user, status) =>
     insert('application_invitations', {
       id: randomUUID(),
       created_by: full.id,
       issuer: 'https://accounts.google.com',
       label: 'UR',
       intended_grants: [],
-      status: 'pending',
-      candidate_subject: user,
-      candidate_name: 'UR',
+      status,
+      ...(status === 'pending'
+        ? { candidate_subject: user, candidate_name: 'UR' }
+        : {
+            expected_subject: user,
+            token_hash: randomBytes(32).toString('hex'),
+          }),
       expires_at: new Date(Date.now() + 3_600_000),
     });
   /** Remove the User Read rows of a person, over `inside` alone or over every OU. */
@@ -1229,20 +1233,39 @@ export async function qualifyUserPasswordReset({
     );
 
     await checkTrial(
-      'UR pending invitation: the begin and the admission refuse its person, except for a full administrator',
+      'UR pending invitation: the begin and the admission refuse its person and the person of an open invitation, except for a full administrator',
       async () => {
         const refusal = 'campus-commander-account';
-        const invited = await addUser();
-        await invite(invited);
-        for (const actor of [resetter, everywhere, superAdmin]) {
-          const expected = says('account-protected', { refusal });
-          await only(() => begin(actor, invited), expected, refusal);
-          // The person can also sign in between the begin and the send.
-          const signs = () => invite(user);
-          await refuses('a sign-in', guarded(refusal), signs, {}, actor);
+        for (const status of ['pending', 'issued', 'redeeming']) {
+          const invited = await addUser();
+          await invite(invited, status);
+          for (const actor of [resetter, everywhere, superAdmin]) {
+            const expected = says('account-protected', { refusal });
+            await only(() => begin(actor, invited), expected, status);
+            // The invitation can also start between the begin and the send.
+            const starts = () => invite(user, status);
+            await refuses(status, guarded(refusal), starts, {}, actor);
+          }
+          const request = await start(full, invited);
+          await gives(admit(full, request), says('admitted'), status);
         }
-        const request = await start(full, invited);
-        await gives(admit(full, request), says('admitted'));
+      },
+    );
+
+    await checkTrial(
+      'UR refusal: each later answer keeps the refusal of a refused reset',
+      async () => {
+        const target = await addUser();
+        const request = await start(resetter, target);
+        const role = { hasAdminRole: true };
+        const { reset: stored } = await admit(resetter, request, role);
+        assert.equal(stored.refusal, 'google-administrator');
+        const repeated = begin(resetter, target, { request });
+        await gives(repeated, says('existing', { reset: stored }), 'existing');
+        const again = admit(resetter, request);
+        await gives(again, says('settled', { reset: stored }), 'settled');
+        await gives(settle(request, 'done'), stored, 'a late settlement');
+        await gives(read(resetter, request), stored, 'the read function');
       },
     );
 
