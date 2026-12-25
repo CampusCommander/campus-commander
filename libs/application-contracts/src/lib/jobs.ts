@@ -1,14 +1,11 @@
 import * as z from 'zod';
-import {
-  deprovisionReasonSchema,
-  deviceSyncFailureSchema,
-  deviceUpdateChangesSchema,
-} from './devices';
+import { deprovisionReasonSchema, deviceUpdateChangesSchema } from './devices';
 import {
   DEVICE_EDIT_DUPLICATE_HEADER_REFUSAL_MAX_LENGTH,
   deviceImportModeSchema,
 } from './device-edit-template';
 import { entityTypeSchema } from './entity-types';
+import { jobFailureSchema } from './job-failures';
 import {
   userAttributeCategoryPlanPropertySchema,
   userAttributeFieldTypeSchema,
@@ -28,6 +25,8 @@ export type {
   PreviewDisplayId,
   ScheduleDisplayId,
 } from './job-identifiers';
+export { jobFailureSchema };
+export type { JobFailure } from './job-failures';
 
 const timestamp = z.iso.datetime({ offset: true });
 const count = z.number().int().min(0);
@@ -159,29 +158,6 @@ export const jobProgressSchema = z
     },
   );
 export type JobProgress = z.infer<typeof jobProgressSchema>;
-
-/** The job failure codes of section 1.2: the sync codes, the two revalidation codes, and the three
- * export and import codes of design section 1. A Sheet export adds its two codes (Drive slice
- * design section 6). */
-export const jobFailureSchema = z.union([
-  deviceSyncFailureSchema,
-  z.enum([
-    'permission-changed',
-    'connection-changed',
-    'storage-unavailable',
-    'inventory-unavailable',
-    'export-too-large',
-    'drive-unavailable',
-    'sheet-write-failed',
-    // A category job (K16, document B section 7.3).
-    'name-in-use',
-    'category-changed',
-    'not-found',
-    // An account action or reset refused a protected account (S4 design section 1).
-    'account-protected',
-  ]),
-]);
-export type JobFailure = z.infer<typeof jobFailureSchema>;
 
 /** The progress phases of design section 2, in job order. An export writes rows and prepares a
  * download. A validation reads a header, refreshes, compares, and writes a report. The Drive slice

@@ -103,9 +103,15 @@ const deviceRead = /^\/api\/devices\/[A-Za-z0-9_-]{1,128}$/;
 // category cache, and one user. Card K15 adds the plan read, the plan create, and the plan
 // confirm write. Card K23 adds the value preview read, its rows, its create, and its confirm.
 // Users S4-B3 adds the same four routes for an account preview, the destination picker, and the
-// actions of one user. The two preview words and the picker word are never a user ID.
+// actions of one user. The two preview words, the picker word, and the reset word are never a
+// user ID.
 const userRead =
-  /^\/api\/users\/(?:sync|org-units|account-org-units|attribute-categories|attribute-categories\/plans\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|(?:attribute|account)-previews\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:\/targets)?|(?!(?:attribute-previews|account-previews|account-org-units)(?:\/|$))[A-Za-z0-9_-]{1,128}(?:\/account-actions)?)$/;
+  /^\/api\/users\/(?:sync|org-units|account-org-units|attribute-categories|attribute-categories\/plans\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|(?:attribute|account)-previews\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:\/targets)?|(?!(?:attribute-previews|account-previews|account-org-units|password-resets)(?:\/|$))[A-Za-z0-9_-]{1,128}(?:\/account-actions)?)$/;
+// Users S4-R2: the password reset of one user, and the outcome of one reset by its request ID. The
+// POST stays outside userWrite, whose bodies get 98,304 bytes. It keeps the default 4,096-byte cap.
+const passwordResetWrite = '/api/users/password-resets';
+const passwordResetRead =
+  /^\/api\/users\/password-resets\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const userWrite =
   /^\/api\/users\/(?:sync|query|by-ids|freshness|selection(?:\/(?:ops|refresh|resolve))?|domain\/refresh|attribute-categories\/refresh|attribute-categories\/plans(?:\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/confirm)?|(?:attribute|account)-previews(?:\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/confirm)?)$/;
 // A selection preview carries up to 100 changes, and an edit list carries up to 2,500 edits on 500
@@ -268,6 +274,7 @@ export async function proxyApplication(
         eventStreams.has(pathname) ||
         deviceRead.test(pathname) ||
         userRead.test(pathname) ||
+        passwordResetRead.test(pathname) ||
         schoolRead.test(pathname) ||
         auditRead.test(pathname) ||
         auditReportFile.test(pathname) ||
@@ -293,6 +300,7 @@ export async function proxyApplication(
         pathname === '/api/schools/references/refresh' ||
         deviceWrite.test(pathname) ||
         userWrite.test(pathname) ||
+        pathname === passwordResetWrite ||
         schoolWrite.test(pathname) ||
         auditReportWrite.test(pathname) ||
         jobWrite.test(pathname) ||

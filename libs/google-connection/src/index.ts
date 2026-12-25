@@ -73,6 +73,16 @@ export type {
   UserValueWrite,
   ValueSendGate,
 } from './lib/users';
+export {
+  passwordResetClient,
+  readPasswordResetUser,
+  sendPasswordReset,
+} from './lib/user-password-reset';
+export type {
+  PasswordResetAnswer,
+  PasswordResetChange,
+  PasswordResetUser,
+} from './lib/user-password-reset';
 export type {
   GoogleConnectionDatabase,
   GoogleReadRequest,

@@ -650,10 +650,10 @@ export async function qualifyOwnJobRoutes({
             paths: report ? null : [inside],
           });
           const header = await jobs.header(session, customer, job.displayId);
-          assert.equal(header.can_cancel, true, type);
-          const answer = await cancel(requester, job.displayId);
-          // No request stops a reset (Users S4 design section 1). S4-R2 sets its canCancel to false.
+          // No request stops a reset (Users S4 design section 1).
           const reset = type === 'userPasswordReset';
+          assert.equal(header.can_cancel, !reset, type);
+          const answer = await cancel(requester, job.displayId);
           assert.equal(
             answer.status,
             reset ? 409 : 200,
