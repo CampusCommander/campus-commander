@@ -1,4 +1,4 @@
-import { signal } from '@angular/core';
+import { Component, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { vi } from 'vitest';
@@ -21,7 +21,10 @@ import {
 import { AuthStore } from '../auth.store';
 import { formatTimestamp } from '../jobs/job-fields';
 import { UserAccountBulkDialog } from './user-account-bulk-dialog';
-import { UserAccountConfirmationStore } from './user-account-confirmation.store';
+import {
+  ACCOUNT_CONFIRMATION_PREFIX,
+  UserAccountConfirmationStore,
+} from './user-account-confirmation.store';
 import type { AccountBulkAction } from './user-account-messages';
 import { UserAttributeEditFlow } from './user-attribute-edit-flow';
 import {
@@ -102,6 +105,8 @@ class Api {
   readonly once: Partial<
     Record<Route, (() => Response | Promise<Response>)[]>
   > = {};
+  /** Each answer of one route waits for this. */
+  readonly held: Partial<Record<Route, Promise<void>>> = {};
   readonly calls: { route: Route; path: string; body: unknown }[] = [];
   /** The contract refused a request or an answer of this fixture. */
   readonly faults: unknown[] = [];
@@ -118,6 +123,7 @@ class Api {
           ? 'prepare'
           : (parts[3] as 'targets' | 'confirm');
     this.calls.push({ route, path, body });
+    await this.held[route];
     const next = this.once[route]?.shift();
     if (next) return next();
     try {
@@ -278,37 +284,54 @@ const refusal =
   () =>
     Response.json({ reason, ...extra }, { status });
 
+/** The page shows the dialog until the dialog closes. */
+@Component({
+  imports: [UserAccountBulkDialog],
+  template: `@if (shown()) {
+    <app-user-account-bulk-dialog
+      [action]="action()"
+      [selection]="selection"
+      [selected]="selected()"
+      (accepted)="accepted($event)"
+      (closed)="closed()"
+    />
+  }`,
+})
+class Page {
+  readonly shown = signal(true);
+  readonly action = signal<AccountBulkAction>('suspend');
+  readonly selected = signal(0);
+  readonly selection = selection;
+  readonly accepted = vi.fn();
+  readonly closed = vi.fn(() => this.shown.set(false));
+}
+
 let api: Api;
 function setup() {
   api = new Api();
+  const session = signal<{ identity: typeof person } | null>({
+    identity: person,
+  });
+  const interruptedPrincipalId = signal<string | null>(null);
   TestBed.configureTestingModule({
     providers: [
       provideRouter([]),
       {
         provide: AuthStore,
-        useValue: {
-          session: signal({ identity: person }),
-          interruptedPrincipalId: signal(null),
-          request: api.request,
-        },
+        useValue: { session, interruptedPrincipalId, request: api.request },
       },
     ],
   });
   /** Open one dialog, as the page does. */
   const open = (action: AccountBulkAction, selected = 25) => {
-    const fixture = TestBed.createComponent(UserAccountBulkDialog);
-    fixture.componentRef.setInput('action', action);
-    fixture.componentRef.setInput('selection', selection);
-    fixture.componentRef.setInput('selected', selected);
-    const accepted = vi.fn();
-    // The page destroys the dialog when it closes.
-    const closed = vi.fn(() => fixture.destroy());
-    fixture.componentInstance.accepted.subscribe(accepted);
-    fixture.componentInstance.closed.subscribe(closed);
+    const fixture = TestBed.createComponent(Page);
+    const page = fixture.componentInstance;
+    page.action.set(action);
+    page.selected.set(selected);
     fixture.detectChanges();
-    return new View(fixture.nativeElement, fixture, accepted, closed);
+    return new View(fixture.nativeElement, fixture, page.accepted, page.closed);
   };
-  return { api, open };
+  return { api, open, session, interruptedPrincipalId };
 }
 
 /** What the person sees and does. */
@@ -385,6 +408,24 @@ class View {
     this.click('Continue to confirmation');
     await this.heading(heading);
   }
+
+  /** The page took the dialog away. */
+  gone = () =>
+    this.until(() =>
+      expect(this.root.querySelector('[role="dialog"]')).toBeNull(),
+    );
+}
+
+const unclear =
+  'Campus Commander did not confirm the job. The job may have started. Retry the confirmation to keep the same preview.';
+
+/** Send the confirm of Suspend, and lose its answer. */
+async function sendUnclear(api: Api, view: View) {
+  api.once.confirm = [refusal(503, 'orchestration-unavailable')];
+  await view.confirmStep('Suspend 20 users');
+  view.type('SUSPEND');
+  view.click('Suspend 20 users');
+  await view.until(() => expect(view.text('.action-note')).toBe(unclear));
 }
 
 beforeEach(() => sessionStorage.clear());
@@ -922,17 +963,6 @@ describe('a refusal', () => {
 });
 
 describe('a confirm without a clear answer', () => {
-  const unclear =
-    'Campus Commander did not confirm the job. The job may have started. Retry the confirmation to keep the same preview.';
-
-  async function sendUnclear(api: Api, view: View) {
-    api.once.confirm = [refusal(503, 'orchestration-unavailable')];
-    await view.confirmStep('Suspend 20 users');
-    view.type('SUSPEND');
-    view.click('Suspend 20 users');
-    await view.until(() => expect(view.text('.action-note')).toBe(unclear));
-  }
-
   it('repeats the same request, and shows one job', async () => {
     const { api, open } = setup();
     const view = open('suspend');
@@ -1236,6 +1266,184 @@ describe('the job', () => {
       ).toBe(kept);
     },
   );
+});
+
+describe('a change of the person without a reload', () => {
+  const kim = {
+    id: '9a1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a11',
+    displayName: 'Kim Ode',
+  };
+
+  /** The dialog of Lee waits for the answer of one route. */
+  async function waiting(route: Route) {
+    const tab = setup();
+    let release: () => void = () => undefined;
+    tab.api.held[route] = new Promise((resolve) => (release = resolve));
+    const view = tab.open('reactivate');
+    if (route !== 'prepare' && route !== 'targets') {
+      await view.review();
+      view.click('Reactivate 20 users');
+    }
+    await view.until(() => expect(tab.api.of(route)).toHaveLength(1));
+    return { ...tab, view, release };
+  }
+
+  /** The record that a confirm of Kim left in this tab. */
+  const keepForKim = (api: Api, displayId: string | null) =>
+    sessionStorage.setItem(
+      `${ACCOUNT_CONFIRMATION_PREFIX}${kim.id}`,
+      JSON.stringify({
+        preview: api.currentPreview(),
+        typedPhrase: 'SUSPEND',
+        displayId,
+      }),
+    );
+
+  it.each(['prepare', 'targets', 'confirm', 'job', 'rows'] as const)(
+    'closes the dialog, and ignores its late %s answer',
+    async (route) => {
+      const { api, session, view, release } = await waiting(route);
+      const accepted = view.accepted.mock.calls.length;
+      session.set({ identity: kim });
+      await view.gone();
+      expect(view.closed).toHaveBeenCalledOnce();
+
+      // Kim works on the page when the answer for Lee arrives.
+      const field = document.body.appendChild(document.createElement('input'));
+      field.focus();
+      const calls = api.calls.length;
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(api.calls).toHaveLength(calls);
+      expect(view.accepted.mock.calls).toHaveLength(accepted);
+      expect(document.activeElement).toBe(field);
+      await view.gone();
+      field.remove();
+    },
+  );
+
+  it('asks for no rows when the person changes with the preview answer', async () => {
+    const { api, open, session } = setup();
+    api.once.prepare = [
+      () => {
+        session.set({ identity: kim });
+        return Response.json(api.currentPreview());
+      },
+    ];
+    const view = open('suspend');
+    await view.gone();
+    expect(api.calls.map(({ route }) => route)).toEqual(['prepare']);
+  });
+
+  it('keeps an unclear confirm for the person who sent it', async () => {
+    const { api, open, session } = setup();
+    const view = open('suspend');
+    await sendUnclear(api, view);
+    session.set({ identity: kim });
+    await view.gone();
+
+    const other = open('sign-out');
+    await other.review();
+    expect(other.text('h2')).toBe('Sign out users');
+    other.click('Cancel');
+
+    session.set({ identity: person });
+    const next = open('reactivate');
+    await next.until(() => expect(next.text('.action-note')).toBe(unclear));
+    expect(next.text('h2')).toBe('Suspend users');
+    next.click('Retry');
+    await next.results();
+    const [first, second, ...more] = api.of('confirm');
+    expect(more).toEqual([]);
+    expect(second).toEqual(first);
+  });
+
+  it.each(['confirm', 'job'] as const)(
+    'gives the job back to its person after a change during the %s answer',
+    async (route) => {
+      const { api, open, session, view, release } = await waiting(route);
+      session.set({ identity: kim });
+      await view.gone();
+      release();
+      const store = TestBed.inject(UserAccountConfirmationStore);
+      expect(store.pending()).toBeNull();
+
+      session.set({ identity: person });
+      const next = open('suspend');
+      await next.results();
+      expect(next.text('h2')).toBe('Reactivate users');
+      expect(api.of('prepare')).toHaveLength(1);
+      expect(api.of('confirm')).toHaveLength(1);
+    },
+  );
+
+  // The session changes some milliseconds before the screen follows it.
+  it('confirms nothing for a click that meets the new person', async () => {
+    const { api, open, session } = setup();
+    const view = open('suspend');
+    await view.confirmStep('Suspend 20 users');
+    view.type('SUSPEND');
+    const submit = view.control('Suspend 20 users')!;
+    session.set({ identity: kim });
+    submit.click();
+    await view.gone();
+    expect(api.of('confirm')).toEqual([]);
+  });
+
+  it('repeats no confirm of the new person for a click on Retry', async () => {
+    const { api, open, session } = setup();
+    const view = open('suspend');
+    await sendUnclear(api, view);
+    keepForKim(api, null);
+    const retry = view.control('Retry')!;
+    session.set({ identity: kim });
+    retry.click();
+    await view.gone();
+    expect(api.of('confirm')).toHaveLength(1);
+  });
+
+  it('does not follow the job of the new person', async () => {
+    const { api, open, session } = setup();
+    const view = open('suspend');
+    await view.review();
+    keepForKim(api, 'UAC-009');
+    session.set({ identity: kim });
+    await view.gone();
+    expect(view.accepted).not.toHaveBeenCalled();
+    expect(api.of('job')).toEqual([]);
+
+    const own = open('sign-out');
+    await own.results();
+    expect(own.accepted.mock.calls).toEqual([['UAC-009']]);
+  });
+
+  it('stays open when the same person gets a new access', async () => {
+    const { api, session, view, release } = await waiting('targets');
+    session.set({ identity: { ...person } });
+    release();
+    await view.review();
+    expect(view.closed).not.toHaveBeenCalled();
+    expect(api.of('prepare')).toHaveLength(1);
+  });
+
+  it.each([
+    ['an ended session', person.id],
+    ['a failed session read', null],
+  ])('stays open through %s', async (_, interrupted) => {
+    const { api, open, session, interruptedPrincipalId } = setup();
+    const view = open('suspend');
+    await sendUnclear(api, view);
+    session.set(null);
+    interruptedPrincipalId.set(interrupted);
+    await view.until(() => expect(view.text('.action-note')).toBe(unclear));
+    interruptedPrincipalId.set(null);
+    session.set({ identity: person });
+    await view.until(() => expect(view.text('.action-note')).toBe(unclear));
+    expect(view.closed).not.toHaveBeenCalled();
+    view.click('Retry');
+    await view.results();
+    expect(api.of('confirm')).toHaveLength(2);
+  });
 });
 
 describe('the keyboard', () => {

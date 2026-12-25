@@ -235,6 +235,14 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
   private readonly confirmations = inject(UserAccountConfirmationStore);
   private readonly injector = inject(Injector);
 
+  /** The person who opened this dialog. Its preview, rows, and job belong to that person. */
+  private readonly owner = this.confirmations.person();
+  /** Another person took this tab over without a reload. A missing session names nobody else. */
+  private readonly takenOver = computed(() => {
+    const person = this.confirmations.person();
+    return person !== null && person !== this.owner;
+  });
+
   private readonly dialogTitle =
     viewChild.required<ElementRef<HTMLElement>>('dialogTitle');
   private readonly stepHeading =
@@ -430,15 +438,23 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
     return `${BULK_EXECUTED_BY} ${person.displayName} · ${formatTimestamp(job.finishedAt ?? job.createdAt)}`;
   });
 
-  /** The dialog closed. A late answer changes nothing here. */
-  private done = false;
+  private closing = false;
+  /**
+   * The dialog closed, or another person took the tab over. A late answer changes nothing here, and
+   * a late click sends nothing. The session changes before the screen does, so this asks the store.
+   */
+  private get done(): boolean {
+    return this.closing || this.takenOver();
+  }
 
   constructor() {
     // The store sends the confirm, so each of its answers arrives here, also the answer to a
-    // confirm that an earlier dialog sent.
+    // confirm that an earlier dialog sent. Another person never sees this dialog. The store keeps
+    // the confirmation for its own person.
     effect(() => {
       const kept = this.confirmations.pending();
-      untracked(() => this.track(kept));
+      const takenOver = this.takenOver();
+      untracked(() => (takenOver ? this.end() : this.track(kept)));
     });
   }
 
@@ -447,7 +463,7 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
-    this.done = true;
+    this.closing = true;
   }
 
   /**
@@ -455,8 +471,12 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
    * click of a double click was meant for the step before, so it closes nothing.
    */
   protected close(click?: MouseEvent): void {
-    if (this.done || (click?.detail ?? 0) > 1) return;
-    this.done = true;
+    if ((click?.detail ?? 0) <= 1) this.end();
+  }
+
+  private end(): void {
+    if (this.closing) return;
+    this.closing = true;
     this.closed.emit();
   }
 
@@ -506,7 +526,7 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
   /** Send one confirm. The store ignores a second click. */
   protected submit(): void {
     const preview = this.preview();
-    if (!preview || !this.canSubmit()) return;
+    if (this.done || !preview || !this.canSubmit()) return;
     void this.confirmations.confirm(
       preview,
       this.text().confirm && this.phrase().trim(),
@@ -514,7 +534,7 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
   }
 
   protected retry(): void {
-    void this.confirmations.retry();
+    if (!this.done) void this.confirmations.retry();
   }
 
   protected openView(view: AccountView): void {

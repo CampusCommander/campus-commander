@@ -48,8 +48,8 @@ export class UserAccountConfirmationStore {
   private readonly held = signal<
     Readonly<Record<string, AccountConfirmation | null>>
   >({});
-  /** An ended session keeps its person until somebody signs in again. */
-  private readonly person = computed(
+  /** The person of this tab. An ended session keeps its person until somebody signs in again. */
+  readonly person = computed(
     () =>
       this.auth.session()?.identity.id ?? this.auth.interruptedPrincipalId(),
   );
