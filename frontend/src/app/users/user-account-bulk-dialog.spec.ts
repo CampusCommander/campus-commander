@@ -993,6 +993,28 @@ describe('a confirm without a clear answer', () => {
     expect(view.control('Retry')).toBeDefined();
   });
 
+  it('shows the rows after Back in a dialog that opened with the kept word', async () => {
+    const { api, open } = setup();
+    const first = open('suspend');
+    await sendUnclear(api, first);
+    first.click('Close');
+
+    const view = open('suspend');
+    await view.until(() => expect(view.text('.action-note')).toBe(unclear));
+    api.once.confirm = [refusal(422, 'phrase-mismatch')];
+    view.click('Retry');
+    await view.until(() =>
+      expect(view.text('#account-phrase-error')).toBe(
+        'The phrase does not match. Type SUSPEND.',
+      ),
+    );
+    view.click('Back');
+    await view.until(() =>
+      expect(view.text('.pager-text')).toBe('1–10 of 23 users'),
+    );
+    expect(api.of('prepare')).toHaveLength(1);
+  });
+
   it('ends after a 410, because the API looked for the job first', async () => {
     const { api, open } = setup();
     const view = open('suspend');

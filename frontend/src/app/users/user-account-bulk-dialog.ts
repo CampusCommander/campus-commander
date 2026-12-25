@@ -490,6 +490,8 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
   protected back(): void {
     this.setPhrase('');
     this.show('review');
+    // A dialog that opened with a kept confirmation has not read the rows of its preview.
+    if (!this.review.rows().length) void this.review.open('all');
   }
 
   protected setPhrase(value: string): void {
