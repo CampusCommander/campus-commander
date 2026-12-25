@@ -1,4 +1,9 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   googleHosts,
@@ -16,6 +21,7 @@ import {
   expectedCounts,
   plainError,
   requestsBetween,
+  startScaleStack,
   toMiB,
 } from './scale-app-check.mjs';
 import { districtFixtures } from './scale-app-check-rehearsal.mjs';
@@ -97,6 +103,33 @@ test('each Google name has the address of the gate', () => {
       options[options.indexOf(`${host}:172.18.0.2`) - 1],
       '--add-host',
     );
+});
+
+test('a live run starts the gate alone, and the gate finds Google by its name and certificate', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'cc-scale-'));
+  const counts = createServer((_request, response) => response.end('{}'));
+  counts.listen(0, '127.0.0.1');
+  await once(counts, 'listening');
+  t.after(async () => {
+    counts.close();
+    counts.closeAllConnections();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const commands = [];
+  const docker = (...args) => {
+    commands.push(args);
+    return args[0] === 'port' ? `:${counts.address().port}` : '172.18.0.2';
+  };
+  const names = [];
+  const { gate } = await startScaleStack({
+    ...{ docker, directory, names, network: 'run', nodeImage: 'node' },
+    live: readGateSettings({ ...mode, ...live }).live,
+  });
+  const started = commands.filter(([command]) => command === 'run');
+  assert.deepEqual([started.length, names], [1, ['run-gate']]);
+  // No address and no CA of a mock, and no key path or administrator on a command line.
+  assert.doesNotMatch(commands.flat().join(' '), /add-host|CA_CERTS|made-up|@/);
+  assert.deepEqual(gate.hosts, googleHosts('172.18.0.2'));
 });
 
 test('the rehearsal holds the district of the seed evidence', () => {
