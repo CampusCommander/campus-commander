@@ -1562,6 +1562,18 @@ test('S4-W5: a Suspend behind eight single edits leaves in less than 3 seconds',
   }
 });
 
+test('S4-W5: a poll answer without a wait starts the next round', async () => {
+  // A call that stops after 10 minutes answers this, because its other batches are due.
+  const job = await startUserWrite({ pollRounds: 2, waitSeconds: 0 });
+  await fixture.waitForState(job.executionId, 'SUCCESS');
+  assert.deepEqual(
+    (await job.calls())
+      .filter(({ body }) => body.step === 'verifyApiData')
+      .map(({ body }) => body.round),
+    [0, 1, 2],
+  );
+});
+
 test('S4-W5: a Kestra restart during the wait repeats no batch step, and the job ends', async () => {
   const job = await startUserWrite({
     batches: 2,
