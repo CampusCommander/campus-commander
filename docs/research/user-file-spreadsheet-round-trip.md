@@ -1,6 +1,6 @@
 # What Excel and LibreOffice do to the user file
 
-Status: measured record, 2026-12-24. Card S5-P1. Card S5-B1 added each section from "A planted line" to "An export after a plain save". Card S5-W1 added "A long line" and the rule of a report.
+Status: measured record, 2026-12-24. Card S5-P1. Card S5-B1 added each section from "A planted line" to "An export after a plain save". Card S5-W1 added "A long line" and the rule of a report. The file guard card added "A formula behind a split" on 2026-12-25.
 Source: [Users S5 design](../superpowers/specs/2026-12-24-user-export-import-design.md), section 2 and row S5-P1 of section 16.
 
 This record answers the four open facts of that section. It changes no product code. Card S5-B1 fixes the cell forms from it.
@@ -125,7 +125,7 @@ A plain Save of the edited file in Excel gives the bytes of `excel-utf8-edited.c
 ## Answers
 
 1. **Does the guard tab keep a text, a date, and a long number? Yes**, in both programs. **No** in LibreOffice for a file with one guard tab outside quotes in each line, the header line too. **No** in Excel for an `.ods` file, where the tab becomes a space.
-2. **Does a list cell keep its line breaks and its order? Yes** for an opened file in both programs, also with 50 values. **No** for the text import of Excel. LibreOffice removes a line feed at the end of a cell, one in each save. Excel keeps it. The export writes no such cell for an attribute. A unit path can end with a line feed. The checksum leaves out the line feeds at the end of the path, so the row keeps its checksum.
+2. **Does a list cell keep its line breaks and its order? Yes** for an opened file in both programs, also with 50 values. **No** for the text import of Excel. LibreOffice removes a line feed at the end of a cell, one in each save. Excel keeps it. The export writes `[read only]` for each such cell, also for a name and a unit path. See "A formula behind a split".
 3. **Does a saved file stay UTF-8, with line ends and a byte order mark that the reader accepts? Yes** for `CSV UTF-8` of Excel and for LibreOffice. Both write the mark, `CRLF` after each record, `LF` in a cell, and a comma as separator. **No** for `CSV (Comma delimited)` of Excel when a cell holds a character outside ASCII:
    - Excel writes a character of Windows-1252, for example `é`, as one byte. The import refuses that file.
    - Excel writes each other character as `?`, and an emoji as `??`. A file with only such characters is then plain ASCII, and the reader accepts it. `lost-letters/excel-comma.csv` shows it.
@@ -199,6 +199,61 @@ The security review of card S5-B1 also ran Data > From Text/CSV (Power Query) in
 
 - The User ID column stood behind the Name column. The one-line value `ID-5` of a column after a list became the User ID of a new row.
 - A list stood before the User ID column. The new row held the user, the Checksum, and only the last value of the list.
+
+## A formula behind a split
+
+The security review of card S5-W1 found this case. The file guard card (2026-12-25) measured it with the same program versions and the same regional setting, for the user files and the device files.
+
+The guard tab stands at the start of a cell. A split can put another part of the cell at the start of a cell of its own, and Excel then runs a formula there. Excel splits a file in two ways:
+
+- **At `;`, in a Windows region with that list separator**, for example French (Canada), Germany, or Brazil. Excel then splits each line of a CSV file at `;` and not at the comma.
+- **At each line end of a cell, in the text import.** The closing quote of the cell then stands in its last line. When that line is empty or ends with a separator, the closing quote opens a new quoted cell. Each later quote of the row then has the opposite meaning, so the next cell splits at its commas.
+
+This table shows the files that ran a formula before the rule. The formula `=HYPERLINK(A2&A3)` showed texts of two other rows. `⏎` is a line end in a cell. In the rows with "and a later cell", a later cell of the row holds `Art,=HYPERLINK(A2&A3),x`.
+
+| Value                                               | Way into Excel                       | Files that ran the formula                 |
+| --------------------------------------------------- | ------------------------------------ | ------------------------------------------ |
+| `x;=HYPERLINK(A2&A3);y`                             | Split at `;`                         | The edit file and the report of both kinds |
+| `Room 4⏎` and a later cell                          | Text import at the comma             | The edit file and the report of both kinds |
+| `Room 4⏎near the door,` and a later cell            | Text import at the comma             | The edit file and the report of both kinds |
+| `Room 4⏎near the door;` and a later cell            | Text import at the comma and at `;`  | The edit file and the report of both kinds |
+| `x⏎=HYPERLINK(A2&A3)⏎y`                             | Text import, and also a split at `;` | The device report                          |
+| `Loaner bag⏎x y,=HYPERLINK(A2&A3),z⏎Back in cart 4` | Text import at the comma             | The device edit file and the device report |
+| `Loaner bag⏎-SUM(A2:A3)⏎Back in cart 4`             | Text import, and also a split at `;` | The device edit file and the device report |
+
+**One rule covers all four files.** A cell leaves as `[read only]` in two cases:
+
+- **A formula stands behind a `;`.** The part behind the sign starts with `=`, `+`, `-`, or `@`, after its spaces, tabs, and quotes. A phone number and a number with a sign are safe.
+- **The last line opens a quote.** The cell has two or more lines. The last one is empty, or it ends with a comma or a `;`. Quotes of the value behind that sign change nothing.
+
+**The device files have one more rule.** Each cell of a later line counts, as in the user files. Before, the edit file read the first cell of the line only, and the report read no later line. A list line with words stays, for example `- charger missing`. The text import shows `#NAME?` there. After its minus sign, such a line holds only letters, digits, spaces, `.`, `'`, `/`, and `-`. No digit stands directly behind a letter, because that is the form of a cell name.
+
+**The test of the list lines.** Excel split a file with 4,864 generated lines that start with a minus sign. The rule lets 3,732 of them stay. Excel kept 1,850 of these as text and showed `#NAME?` for 1,726. The other 156 became a number from their own digits or from `TRUE`. None of them read a cell or called a function.
+
+**The test of the files.** The real export steps wrote each file from made-up rows. Excel opened each file in four ways: a plain open, and the text import at the comma, at `;`, and at both signs. A planted formula names a cell or calls a function.
+
+| Files                                                     | Before the rule                                                     | With the rule                     |
+| --------------------------------------------------------- | ------------------------------------------------------------------- | --------------------------------- |
+| 160 random files, with 25 hostile rows in each            | 311 of 569 opens ran a planted formula. The run hit its time limit. | No planted formula in 640 opens   |
+| 240 more random files of this kind                        | Not run                                                             | No planted formula in 960 opens   |
+| 296 files, each with one value of the table or a near one | The table above shows them                                          | No planted formula in 1,184 opens |
+
+LibreOffice ran no formula at a plain open of 456 files with the rule, and of 456 files without it. Its option "Evaluate formulas" is off in the start state. These files are not in the repository.
+
+**The cost.** Such an ordinary value leaves as `[read only]`. A report does not show it either. The grid shows it.
+
+- A formula sign behind a `;`, for example `Room 4; @front desk` and `Bus 7; -late`. `Mon; Tue` and `+1 555 0100; +1 555 0101` stay.
+- A text with an empty last line, or with a last line that ends with a comma or a `;`. A text with one line stays, for example `Room 4,`.
+- In a device file, a later line such as `- room A2`, `- charger (missing)`, `- keys: two`, or `x y, @front desk`.
+
+**The limits.**
+
+- **A plain open in such a region is not tested.** The test did not change the Windows settings. The text import of Excel split the files at `;` alone.
+- **Tab beside the comma in the text import.** The guard tab is then a separator too. Excel ran the guarded formula `=HYPERLINK(A2&A3)` of all four files. In a test, quotes around each cell with a tab stopped it. The export writes no quotes there.
+- **Another quote sign in the text import.** With the apostrophe or with no sign, the quotes of the file protect no cell. Excel ran `Art,=HYPERLINK(A2&A3),x` of all four files.
+- **Another separator in the text import**, for example a colon or a space. The rule does not cover it.
+- **Plain arithmetic.** On a later line, Excel showed `-654` for `+1-555-0100` and `-1` for `- TRUE`. Such a formula reads no cell.
+- **The header of the device report has plain spaces.** LibreOffice took comma and space, `44/32`, for a report with four spaces in each line, with the rule and without it. "A sign in every line" shows the damage. The user report has no plain space in its header.
 
 ## A look-alike character
 
@@ -317,7 +372,7 @@ Both folders hold the same two users, in the units `/Students` and `/Staff`. Eac
   - **The rule.** In a report with one column, a cell with a formula behind a comma leaves as `[read only]`. Such a label leaves as its key. With the rule, Excel ran no formula in both reports, also after two saves.
   - **The cost.** The reader of this report does not see that value. A report with a second column shows it.
   - **The accepted limit: plain arithmetic.** A value such as `x,-1+1` stays in the report, because the guard allows this form for phone numbers. After one save Excel showed `x` and `0`. Such a formula reads no other cell.
-  - **The limit: a second save.** The rule covers one save in LibreOffice. The second open split the line at the comma and at the guard tab. After that save Excel ran the value `=HYPERLINK(A2&A3),x`. In a value with a comma, a formula behind a tab, `;`, `:`, `|`, a space, `\`, or `/` ran in the same way.
+  - **The limit: a second save.** The rule covers one save in LibreOffice. The second open split the line at the comma and at the guard tab. After that save Excel ran the value `=HYPERLINK(A2&A3),x`. In a value with a comma, a formula behind a tab, `;`, `:`, `|`, a space, `\`, or `/` ran in the same way. The value with the `;` now leaves as `[read only]`. See "A formula behind a split".
 - **The accepted limit: an older character set.** LibreOffice saved the label `ｓｅｐ＝x` as `sep=x` in Windows-1252, and Excel then ran the title. In US-ASCII it wrote each no-break space as a plain space. The next open in LibreOffice split the names again, and after that save Excel ran the formula behind a space. See "A look-alike character". The export has no guard against this limit.
 
 These files are not in the repository.
@@ -365,7 +420,9 @@ The review exported three users. One of them had five attributes with 16,000 let
 - **One rule covers each row.** No line of a row has more than 65,534 UTF-8 bytes, with its quotes, separators, and guards. While a line is longer, the longest attribute cell of the row leaves as `[read only]`. The checksum covers the cells as the file holds them.
 - **A line is a line of text.** A list ends a line after each value, so a row with long lists can hold more bytes. The review exported 14 users with 40 long cells each, with lists and quotes. With this rule, each cell and each checksum survived two saves in LibreOffice. A lone carriage return ends a line too. In the security review of card S5-W1, a row of 76,103 bytes with a carriage return in the name kept the comma, and no cell of another user changed.
 - **The limit: the header line.** The rule covers no header, because the import needs each key. The header line passes 65,534 bytes when each of 100 attributes has a header of 654 bytes or more. The user contract allows such labels and names.
-- **The limit: a save in Excel.** Excel writes quotes around each guarded cell, so a line within the limit can pass it. An edit file of three users had a line of 65,476 bytes, and 65,572 bytes after such a save. LibreOffice then took the space, `32`, and its save changed 151 cells. The header match accepts that file. A report with a line of 65,534 bytes split in the same way, and Excel then ran a formula. LibreOffice alone changed neither file.
+- **A save in Excel makes a line longer.** Excel writes quotes around each cell with a tab. An edit file of three users had a line of 65,476 bytes, and 65,572 bytes after such a save. LibreOffice then took the space, `32`, and its save changed 151 cells. The header match accepts the header of such a file, but the CSV reader of the app refuses the file with `malformed-quote`. After a third save, in Excel, the reader and the header match accepted the file. A report with a line of 65,534 bytes split in the same way, and Excel then ran a formula. LibreOffice alone changed neither file.
+  - **The rule.** The limit counts the quotes that Excel adds. So a line has at most 65,534 bytes after that save too.
+  - **The test.** The file guard card exported 25 files of three users, each with a line just below the limit. Excel saved each file, and then LibreOffice did. Without the rule, LibreOffice took comma and space, `44/32`, for two files, and 774 cells changed. The header match refuses these two files. With the rule, each cell of the 25 files stayed the same.
 - **A report follows the same rule.** The security review of card S5-W1 found this case, and card S5-W1 repeated it. One user had a list of 50 values, with at most 500 characters in each value. His line had 69,154 bytes, and LibreOffice took the space as the only separator. After one save Excel ran a formula in the title of that user, and its cell showed the addresses of two other users. With the rule, LibreOffice took the comma, `44`. Excel ran no formula, also after two saves.
   - **The cost.** A report shows `[read only]` for a list whose line is too long, for example 50 values of 500 `学`.
   - **The limit: the header line of a report.** The rule covers no header line. A report of 103 columns had a header line of 77,905 bytes, from labels of 200 characters. LibreOffice took the space, `32`. After that save Excel ran a formula, and its cell was blank.
@@ -384,7 +441,8 @@ No cell asked for a change, no checksum differed, and no file held a new row. Th
 
 ## Not proven
 
-- Another regional setting, for example a semicolon as list separator, a decimal comma, or month names of another language.
+- A plain open in a Windows region with a semicolon as list separator. "A formula behind a split" tested that split with the text import.
+- Another regional setting, for example a decimal comma, or month names of another language.
 - A Mac, Google Sheets, Excel for the web, and each other version of both programs.
 - A person who types in the window. The test set the edited cell through the automation interface.
 - The notice that Excel shows before it converts a CSV file. Microsoft says that it [shows by default](https://support.microsoft.com/en-us/excel/data-import-and-analysis-options-in-excel). A hidden run shows no notice.

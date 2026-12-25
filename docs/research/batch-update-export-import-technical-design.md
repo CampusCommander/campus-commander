@@ -359,7 +359,7 @@ flowchart TD
 - The writer streams into the artifact store. Memory stays bounded.
 - A cell that starts with `=`, `+`, `-`, `@`, a tab, or CR gets a leading tab, also behind spaces. Import removes exactly that tab, or one leading space in its place.
 - The row checksum covers the value without the added tab.
-- A cell that can name another device after a split leaves as `[read only]`. The [workflow record](../workflows/batch-update-export-import.md#a-split-file) holds the rule. It covers a Google Sheet too.
+- A cell that can name another device or run a formula after a split leaves as `[read only]`. The [workflow record](../workflows/batch-update-export-import.md#a-split-file) holds the rules. They cover a Google Sheet too.
 - The download uses an authorized short-lived link. The file expires after 30 days.
 
 ### 6.5 Google Sheet
