@@ -600,6 +600,75 @@ test('opens the page that the person presses while the count read runs', async (
   await expect(page).toHaveURL(/\/devices$/);
 });
 
+for (const way of ['a link', 'a link and reloads', 'browser Back'] as const)
+  test(`keeps the cleared filters when the person leaves by ${way} and returns`, async ({
+    page,
+  }) => {
+    let releaseCount!: () => void;
+    const holdCount = new Promise<void>((resolve) => (releaseCount = resolve));
+    let releaseScripts!: () => void;
+    const holdScripts = new Promise<void>(
+      (resolve) => (releaseScripts = resolve),
+    );
+    const counts: string[] = [];
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname === '/api/users/fleet-status')
+        counts.push(request.url());
+    });
+    const account = page.getByRole('heading', { name: 'Your account' });
+    const chips = page.locator('.chip-body');
+    await signIn(page, { holdCount });
+    // The link is the next history entry of the account page. After the reload the script of
+    // that page is not loaded, so browser Back opens it slowly too.
+    await page.goto('/account');
+    await expect(account).toBeVisible();
+    await page.evaluate(
+      (url) => history.pushState(null, '', url),
+      filtersUrl([
+        { field: 'orgUnitPath', operator: 'within', path: '/Students' },
+      ]),
+    );
+    await page.reload();
+    await expect(
+      page.getByText('Loading users…', { exact: true }),
+    ).toBeVisible();
+    const script = page.waitForRequest((request) =>
+      new URL(request.url()).pathname.endsWith('.js'),
+    );
+    await page.route('**/*.js', async (route) => {
+      await holdScripts;
+      return route.continue();
+    });
+    if (way === 'browser Back') await page.goBack();
+    else
+      await page
+        .getByRole('navigation')
+        .getByRole('link', { name: 'Your account', exact: true })
+        .click();
+    await script;
+    releaseCount();
+    await expect(chips).toHaveCount(1);
+    await page
+      .getByRole('button', { name: 'Clear filters', exact: true })
+      .click();
+    await expect(chips).toHaveCount(0);
+    releaseScripts();
+    await expect(account).toBeVisible();
+    await expect(page).toHaveURL(/\/account$/);
+    if (way === 'a link and reloads') {
+      await page.reload();
+      await expect(account).toBeVisible();
+    }
+    if (way === 'browser Back') await page.goForward();
+    else await page.goBack();
+    await expect(
+      page.getByRole('heading', { name: 'Users', exact: true }),
+    ).toBeVisible();
+    await expect(page).toHaveURL(/\/users$/);
+    await expect(chips).toHaveCount(0);
+    expect(counts).toHaveLength(1);
+  });
+
 test('keeps the filters and shows the line for an invalid link', async ({
   page,
 }) => {

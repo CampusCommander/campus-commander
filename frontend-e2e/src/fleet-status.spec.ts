@@ -1474,6 +1474,56 @@ test('keeps the Fleet Status answer when an older landing read answers last', as
   await expect(page.getByText('Loading device inventory…')).toHaveCount(0);
 });
 
+for (const way of ['a link', 'browser Back'] as const)
+  test(`keeps the cleared filters when the person leaves Devices by ${way} and returns`, async ({
+    page,
+  }) => {
+    const count = heldGate();
+    const scripts = heldGate();
+    const account = page.getByRole('heading', { name: 'Your account' });
+    const devices = page.getByRole('heading', { name: 'Devices', exact: true });
+    const chips = page.locator('.chip-body');
+    await signIn(page, { fleetWait: () => count.promise });
+    // The link is the next history entry of the account page. After the reload the script of
+    // that page is not loaded, so browser Back opens it slowly too.
+    await page.goto('/account');
+    await expect(account).toBeVisible();
+    await page.evaluate(
+      (url) => history.pushState(null, '', url),
+      `/devices?filters=${studentsLink}`,
+    );
+    await page.reload();
+    await expect(devices).toBeVisible();
+    const script = page.waitForRequest((request) =>
+      new URL(request.url()).pathname.endsWith('.js'),
+    );
+    await page.route('**/*.js', async (route) => {
+      await scripts.promise;
+      return route.continue();
+    });
+    if (way === 'browser Back') await page.goBack();
+    else
+      await page
+        .getByRole('navigation')
+        .getByRole('link', { name: 'Your account', exact: true })
+        .click();
+    await script;
+    count.open();
+    await expect(chips).toHaveCount(2);
+    await page
+      .getByRole('button', { name: 'Clear filters', exact: true })
+      .click();
+    await expect(chips).toHaveCount(0);
+    scripts.open();
+    await expect(account).toBeVisible();
+    await expect(page).toHaveURL(/\/account$/);
+    if (way === 'browser Back') await page.goForward();
+    else await page.goBack();
+    await expect(devices).toBeVisible();
+    await expect(page).toHaveURL(/\/devices$/);
+    await expect(chips).toHaveCount(0);
+  });
+
 test('keeps following full syncs after an obsolete landing read answers', async ({
   page,
 }) => {
