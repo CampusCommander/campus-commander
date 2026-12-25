@@ -264,7 +264,9 @@ BEGIN
   -- Each person needs the read action, the requester too.
   coverage:=cc.asset_coverage(p_actor,p_version,read_action);
   IF COALESCE(coverage IN ('all','scoped'),false) IS NOT TRUE THEN RETURN false; END IF;
-  -- The file holds what the requester read, so the OrgUnits of the job do not matter for that person.
+  -- The OrgUnits of the job do not matter for the requester, because a run of the requester writes
+  -- only what the requester read. One case differs: a schedule of another person runs a device export
+  -- with the access of that other person, and the requester gets the file of that run too.
   IF job.requested_by=p_actor THEN RETURN true; END IF;
   -- A job without target OrgUnits names no place, so its file needs the whole domain.
   IF job.target_org_unit_paths IS NULL OR cardinality(job.target_org_unit_paths)=0 THEN

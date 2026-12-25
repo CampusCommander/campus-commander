@@ -782,7 +782,9 @@ One file rule decides who gets the file of an export.
 The read permission is User Read for a user export and Device Read for a device export.
 
 - Each person needs job access and the read permission.
-- The requester needs the read permission in one OrgUnit or more, because the file holds what that person read.
+- The requester needs the read permission in one OrgUnit or more. A run of the requester holds only what that person read.
+  A schedule of another person runs a device export with the access of that other person.
+  The requester gets the file of that run too. A user export takes no schedule.
 - Each other person needs the read permission for every target OrgUnit of the job.
   Several access assignments together can give it.
 - A job without target OrgUnits admits another person only with the read permission for the whole domain.
