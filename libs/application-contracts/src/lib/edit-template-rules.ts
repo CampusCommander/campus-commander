@@ -4,7 +4,8 @@ import { CSV_MAX_CELL_LENGTH } from './csv';
 /**
  * The rules that the device file and the user file share
  * (`docs/superpowers/specs/2026-12-24-user-export-import-design.md`, section 1). A section number
- * below names `docs/research/batch-update-export-import-technical-design.md`.
+ * below names `docs/research/batch-update-export-import-technical-design.md`. "The record" is
+ * `docs/research/user-file-spreadsheet-round-trip.md`.
  *
  * This module holds no I/O and no column. Each template module passes its own version, columns,
  * and values.
@@ -33,8 +34,80 @@ export function isEditClearToken(cell: string | null): boolean {
   return cellText(cell).trim().toLowerCase() === EDIT_CLEAR_TOKEN;
 }
 
+/** The cell of a stored value that the file cannot hold. The import keeps that value. */
+export const EDIT_READ_ONLY_TOKEN = '[read only]';
+
+/** Whether a cell holds the read-only token, in any letter case and with outer spaces ignored. */
+export function isEditReadOnlyToken(cell: string): boolean {
+  return cell.trim().toLowerCase() === EDIT_READ_ONLY_TOKEN;
+}
+
 /** The characters that a spreadsheet reads as the start of a formula (section 6.4). */
 export const FORMULA_START = /^[=+\-@\t\r]/;
+
+/**
+ * A character that a program drops: a control character other than a tab and a line end, or one of
+ * two codes that XML cannot hold. Excel and LibreOffice drop a NUL at each place of a cell, and an
+ * `.ods` file drops the others (the record, "A dropped character"). The rest of the text can then
+ * run as a formula, read as `[clear]`, or name another row.
+ */
+export const EDIT_DROPPED_CHARACTER = /(?![\t\n\r])[\p{Cc}\ufffe\uffff]/u;
+
+/**
+ * The most UTF-8 bytes of a cell that Excel keeps. It saves a longer cell blank. From 32,759 UTF-16
+ * units it also starts a new row behind the cell, so the next cell can name another row (the
+ * record, "A long cell").
+ */
+export const EDIT_MAX_CELL_BYTES = 32768;
+
+/**
+ * The signs that LibreOffice writes as a hyphen in an older character set, as the inside of a
+ * character class. A bullet and a dash are two of them.
+ */
+export const EDIT_HYPHEN_LOOK_ALIKES =
+  '\\u2010-\\u2015\\u2022-\\u2024\\u2027\\u2043';
+
+const HYPHEN_BEHIND_ID = new RegExp(`(ID)[${EDIT_HYPHEN_LOOK_ALIKES}]`, 'gi');
+
+/**
+ * A text as LibreOffice writes it in an older character set, for example Windows-1252. A character
+ * outside that set becomes the ASCII character that looks like it, for example a wide `I` or a line
+ * separator. U+F100 becomes a NUL, and Excel drops that one (the record, "A look-alike character").
+ *
+ * Another hyphen counts in `ID-` only. A formula that starts with a minus sign never gives a User
+ * ID, so a line that starts with a bullet or a dash stays editable. The device file reads each
+ * hyphen and the other letters itself, because a Device ID can hold them at each place.
+ */
+function inOlderCharacterSet(text: string): string {
+  return text
+    .replace(/\uf100/g, '')
+    .replace(/[\uf101-\uf17f]/g, (form) =>
+      String.fromCharCode(form.charCodeAt(0) - 0xf100),
+    )
+    .replace(/[\uff00-\uff5e]/g, (form) =>
+      String.fromCharCode(form.charCodeAt(0) - 0xfee0),
+    )
+    .replace(/[\u2028\u2029]/g, '\n')
+    .replace(/\u201a/g, ',')
+    .replace(/[\u2018\u2019\u201b-\u201f\u2032\u2033\u2035\u2036]/g, "'")
+    .replace(/[\u2160\u2170]/g, 'I')
+    .replace(/[\u216e\u217e]/g, 'D')
+    .replace(HYPHEN_BEHIND_ID, '$1-');
+}
+
+/**
+ * The lines of a cell that can start a row of their own. The text import of Excel starts a new row
+ * at each line end of a cell, so a later line can stand in the first column and name another row
+ * (the record, "A planted line"). The first line never starts a row.
+ *
+ * Both forms of a cell count, as it stands and with the look-alike characters in ASCII, because a
+ * wide comma starts the next cell in the second form only.
+ */
+export function editLaterLines(cell: string): string[] {
+  return [cell, inOlderCharacterSet(cell)].flatMap((text) =>
+    text.split(/[\n\r]/).slice(1),
+  );
+}
 
 /**
  * The text of one cell. A null cell is empty text (section 8.2), so a stored field that Google
@@ -187,6 +260,10 @@ function duplicateHeaderReason(
  * column stays out of the mapping and returns a warning. Checksum is optional in Sync all rows
  * only.
  *
+ * The first template column names the row, so it stands first in the file too, and each other
+ * column can move. When it stands behind another column, a split can put a planted value with one
+ * line into it (the record, "A planted line").
+ *
  * `nameOf` gives a header its own name, for example the fixed key of an attribute. Two headers
  * with one name are duplicates. A null answer leaves the header to the common rule.
  */
@@ -249,5 +326,11 @@ export function matchEditHeaders<Key extends string>(
     if (index === undefined) continue;
     columns.push({ key: column.key, header: column.header, index });
   }
+  const [{ header, index }] = columns;
+  if (index !== 0)
+    return {
+      ok: false,
+      reason: `The ${header} column must be the first column of the file.`,
+    };
   return { ok: true, match: { columns, unknown, warnings } };
 }
