@@ -72,7 +72,7 @@ export interface UserAccountJobDependencies
 
 /**
  * The three actions that change a cached column (S4 design section 9). Each one reads the three
- * columns back, and a read-back that differs proves that Google did not keep the change.
+ * columns back, and only a read that shows the new value proves the change (Users S4-W4).
  */
 const cachedActions: ReadonlySet<UserAccountPreviewAction> = new Set([
   'suspend',
@@ -215,9 +215,13 @@ export function userAccountJobTypes(
       failed.kind === 'invalid-response'
         ? 'invalid-response'
         : partFailureCode(failed),
+    // A user who already chose a new password no longer carries the flag, so a later read proves
+    // less than the answer. The other actions of this set need the read-back.
+    answerProves: ({ action }) => action === 'require-password-change',
     compare: (user, observed, { action }, verifiedBy) => {
       const result = {
         ordinal: user.ordinal,
+        reason: null,
         googleStatus: 200,
         googleReason: null,
         verifiedBy,
@@ -230,19 +234,14 @@ export function userAccountJobTypes(
           ...result,
           outcome: 'succeeded',
           failure: null,
-          reason: null,
           observed: Object.fromEntries(
             observedFields(action).map((field) => [field, observed[field]]),
           ),
         };
-      // Only a read-back proves a difference. A user who already chose a new password no longer
-      // carries the flag, so the read-back of that action proves none.
-      const differs = verifiedBy === 'read-back';
       return {
         ...result,
-        outcome: differs && cachedActions.has(action) ? 'failed' : 'unknown',
+        outcome: 'unknown',
         failure: 'invalid-response',
-        reason: differs ? 'value-differs' : null,
         observed: null,
       };
     },
@@ -284,6 +283,7 @@ export function userAccountJobTypes(
       const { userId, primaryEmail } = accountEntryOf(item, options);
       return { ordinal, userId, primaryEmail };
     },
+    answerProves: () => true,
     compare: ({ ordinal }) => ({
       ordinal,
       outcome: 'succeeded',
