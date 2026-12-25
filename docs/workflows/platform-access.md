@@ -785,7 +785,7 @@ The read permission is User Read for a user export and Device Read for a device 
 - The requester gets the file of an own run with the read permission in one OrgUnit or more.
   An own run holds only what the requester read.
 - A schedule of another person runs a device export with the access of that other person.
-  The requester then needs the read permission for every target OrgUnit of the job.
+  For the file of that run, the requester needs the read permission for every target OrgUnit of the job.
   A run of a system schedule follows the same rule. A user export takes no schedule.
 - Each other person needs the read permission for every target OrgUnit of the job.
   Several access assignments together can give it.
