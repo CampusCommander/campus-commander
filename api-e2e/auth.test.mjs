@@ -220,7 +220,10 @@ const applicationImages = {
 // The host port choice and the API start recovery live in host-ports.mjs, so
 // a unit test can drive the daemon's port conflict.
 
-function request(url, { ca, cookie, method = 'GET', body, headers = {} } = {}) {
+function request(
+  url,
+  { ca, cookie, method = 'GET', body, headers = {}, timeout = 10_000 } = {},
+) {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     const target = new URL(url);
@@ -229,7 +232,7 @@ function request(url, { ca, cookie, method = 'GET', body, headers = {} } = {}) {
       {
         ca,
         method,
-        timeout: 10000,
+        timeout,
         ...(target.hostname === 'host.docker.internal'
           ? {
               lookup: (_host, _options, done) =>
@@ -1242,8 +1245,14 @@ test(
             artifactsRoot: config.artifacts.location,
             kestra: kestraFixture,
             docker,
-            // Q1b scope item 1: replace the API container through startApi.
-            restartApi: async () => {
+            // Q1b scope item 1: replace the API container through startApi. `kill` ends the
+            // process at once, as a crash does. Otherwise it first answers each open request.
+            restartApi: async ({ kill = false } = {}) => {
+              if (kill)
+                docker(
+                  'kill',
+                  api.spawnargs[api.spawnargs.indexOf('--name') + 1],
+                );
               await stopApiProcess(api, 'the API process');
               api = await startApi();
             },
