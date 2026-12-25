@@ -102,17 +102,16 @@ export class UserAccountFlow {
   private readonly auth = inject(AuthStore);
   private readonly jobs = inject(UserAttributeEditFlow);
 
-  /** `POST /api/users/account-previews`. S4-F2 passes the destination of Move to OU. */
+  /** `POST /api/users/account-previews`. S4-F2 adds the destination of Move to OU. */
   async prepare(
     { gridId, tabId }: UserSelectionKey,
     action: AccountBulkAction,
-    destination: string | null = null,
   ): Promise<AccountAnswer<AccountPreview>> {
     const answer = await this.call('/api/users/account-previews', {
       gridId,
       tabId,
       action,
-      destination,
+      destination: null,
     });
     const preview = ok(answer)
       ? userAccountPreviewSchema.safeParse(answer.body)
