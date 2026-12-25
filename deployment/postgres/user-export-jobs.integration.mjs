@@ -699,6 +699,56 @@ export async function qualifyUserExportJobs({
         }),
     );
 
+    // `picker` holds each permission through a role. For such a person, PostgreSQL keeps the plan of the
+    // sixth export in the session.
+    const everyone = ['a1', 'a2', 'b', 'c', 'd', 'h', 'gone'];
+    for (const [state, names, prepare] of [
+      [
+        'after 8 exports of the session at 7 users',
+        everyone,
+        async (session) => {
+          for (let round = 0; round < 8; round += 1)
+            await create(picker, everyone.map(user), {}, session);
+        },
+      ],
+      [
+        'after an ANALYZE at one user',
+        ['a1'],
+        (session) => session.query('ANALYZE cc.users'),
+      ],
+    ])
+      await check(
+        `UX growth: 50,000 users pass inside the statement limit of the API ${state}`,
+        () =>
+          sessions(['postgres'], async (session) => {
+            await session.query('SET LOCAL statement_timeout=0');
+            const { rows } = await session.query(
+              'SELECT to_jsonb(u) AS row FROM cc.users u WHERE user_id=ANY($1)',
+              [names.map(user)],
+            );
+            assert.equal(rows.length, names.length);
+            // A plan reads the size of the file, and the rolled back users of another check stay in it.
+            // TRUNCATE gives an empty file, and its lock keeps autovacuum out until the rollback.
+            await session.query('TRUNCATE cc.users');
+            await session.query(
+              "DELETE FROM pg_statistic WHERE starelid='cc.users'::regclass",
+            );
+            await session.query(
+              'INSERT INTO cc.users SELECT * FROM jsonb_populate_recordset(NULL::cc.users,$1)',
+              [JSON.stringify(rows.map(({ row }) => row))],
+            );
+            await prepare(session);
+            const users = await addMany(session);
+            await session.query("SET LOCAL statement_timeout='5s'");
+            const answer = await create(picker, users, {}, session);
+            assert.ok(
+              isDeepStrictEqual(answer.users, users),
+              'The job holds each user in grid order.',
+            );
+            assert.deepEqual(bare(answer).receipt, receipt(50_000, 0));
+          }),
+      );
+
     await checkTrial(
       'UX limit: 50,000 users pass in grid order, and one more user fails',
       async () => {
@@ -1074,10 +1124,16 @@ export async function qualifyUserExportJobs({
         );
         assert.deepEqual(
           rows,
-          FUNCTIONS.map((text) => ({
+          FUNCTIONS.map((text, index) => ({
             text,
             definer: true,
-            config: ['search_path=pg_catalog, cc'],
+            config: [
+              'search_path=pg_catalog, cc',
+              // Migration 093: each export gets a new plan.
+              ...(names[index] === 'create_user_export_job'
+                ? ['plan_cache_mode=force_custom_plan']
+                : []),
+            ],
             grantees: ['"cc-app"'],
           })),
         );

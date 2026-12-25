@@ -279,7 +279,13 @@ export function qualifyUserImportApplyJobs(given) {
           names.map((name) => ({
             name,
             definer: true,
-            config: ['search_path=pg_catalog, cc'],
+            config: [
+              'search_path=pg_catalog, cc',
+              // Migration 093: each export gets a new plan.
+              ...(name === 'create_user_export_job'
+                ? ['plan_cache_mode=force_custom_plan']
+                : []),
+            ],
             grantees: ['"cc-app"'],
           })),
         );
