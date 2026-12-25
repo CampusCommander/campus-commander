@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -442,7 +443,13 @@ test('a seed against late lists, quota answers, and lost answers makes 2,000 tes
       (reads += 1) % 7 === 3 && readFaults[Math.floor(reads / 7) % 4],
   });
   const { domain, run, files, printed } = setup;
-  const result = await run('seed', 2000);
+  const saved = [];
+  const log = (line) => {
+    printed.push(line);
+    if (existsSync(files.output))
+      saved.push(JSON.parse(readFileSync(files.output, 'utf8')).runs[0].status);
+  };
+  const result = await run('seed', 2000, { log });
   assert.equal(result.outcome, 'completed');
   assert.equal(result.status, 'passed');
   assertOutsideKept(setup, 'full seed');
@@ -508,7 +515,9 @@ test('a seed against late lists, quota answers, and lost answers makes 2,000 tes
   const answers = requests['create user'];
   assert.equal(answers.sent, creates.length);
   assert.ok(answers.quotaAnswers > 50 && answers.withoutAnswer > 50);
-  assert.ok(result.quotaWaitSeconds > 0);
+  assert.ok(result.quotaWaitMs > 0);
+  // A process that somebody kills leaves this status in the file.
+  assert.deepEqual([...new Set(saved)], ['unfinished']);
 
   // A second seed creates only what is missing.
   setup.options.fault = setup.options.readFault = undefined;

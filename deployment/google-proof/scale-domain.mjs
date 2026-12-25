@@ -268,9 +268,9 @@ export function requireRequest(request, scope) {
   if (method === 'GET') {
     if ([users, units, schemas].includes(url)) return;
     const key = decodeURIComponent(url.slice(users.length + 1));
-    const isKnown = scope.outside.has(fingerprint(key));
+    const isOutside = scope.outside.has(fingerprint(key));
     const admitted =
-      isTestAddress(key, domain) || (/^[\w-]+$/.test(key) && !isKnown);
+      isTestAddress(key, domain) || (/^[\w-]+$/.test(key) && !isOutside);
     if (!admitted || url !== userUrl(baseUrl, key)) refuse('read');
   } else if (params !== undefined) refuse('parameter');
   else if (is('POST', users)) {
@@ -350,28 +350,26 @@ const differencesOf = (before, after) =>
  */
 export async function runScale(command, credential, options) {
   const { subject } = credential;
-  const { limit = null, stopSignal, stepTimeoutMs = 25_000 } = options;
   const {
+    root,
+    limit = null,
+    stopSignal,
+    stepTimeoutMs = 25_000,
     baseUrl = DIRECTORY,
     clock = Date.now,
     random = Math.random,
+    log = console.error,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    clientFor = (scope) => singleScopeClient(credential, scope),
+    /** The first fingerprint of all outside the root. The ignored folder keeps it from Git. */
+    baseline: baselinePath = 'dist/google-proof/scale-domain-outside.json',
   } = options;
-  const { log = console.error } = options;
-  const sleep =
-    options.sleep ??
-    ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
-  const clientFor =
-    options.clientFor ?? ((scope) => singleScopeClient(credential, scope));
   const startedAt = clock();
   const recordedAt = new Date(startedAt).toISOString();
   const output =
     options.output ??
     `deployment/evidence/scale-domain-seed-${recordedAt.slice(0, 10)}.json`;
-  /** The first fingerprint of all outside the root. The ignored folder keeps it from Git. */
-  const baselinePath =
-    options.baseline ?? 'dist/google-proof/scale-domain-outside.json';
   const places = placesOf(baseUrl);
-  const { root } = options;
   const domain = lower(options.domain);
   /** What the guard knows. `outside` holds the digest of each ID outside the root, and it only grows. */
   const scope = { baseUrl, domain, root, subject, outside: new Set() };
@@ -388,7 +386,7 @@ export async function runScale(command, credential, options) {
     counts: null,
     outside: null,
     requests: {},
-    quotaWaitSeconds: 0,
+    quotaWaitMs: 0,
     createUsersSeconds: null,
     untilListShowsAllSeconds: null,
     stoppedBy: null,
@@ -517,7 +515,7 @@ export async function runScale(command, credential, options) {
       );
       if (wait === null) throw stop('quota-time-limit', kind, result);
       ({ stalledAt } = wait);
-      record.quotaWaitSeconds += wait.delayMs / 1000;
+      record.quotaWaitMs += wait.delayMs;
       await pause(wait.delayMs);
     }
   };
@@ -623,7 +621,7 @@ export async function runScale(command, credential, options) {
         users.filter((user) => !isInside(user)),
         'id',
       ),
-      // The root itself is no part of the district. Nobody renames or moves it in a run.
+      // The root itself also counts as outside, because no run changes it.
       units: digestsOf(
         units.filter((unit) => !isBelow(unit)),
         'orgUnitId',
@@ -895,13 +893,7 @@ export async function main(args = process.argv.slice(2), options = {}) {
   const result = await runScale(
     command,
     { subject, serviceAccount },
-    {
-      ...options,
-      domain,
-      root,
-      stopSignal,
-      ...(isWrite ? { limit } : {}),
-    },
+    { ...options, domain, root, stopSignal, limit: isWrite ? limit : null },
   );
   console.log(JSON.stringify(result, null, 2));
   if (result.status !== 'passed') process.exitCode = 1;
