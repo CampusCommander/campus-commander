@@ -192,6 +192,7 @@ export async function loadMigrations() {
       '089-user-password-reset',
       '090-result-counts',
       '091-user-export-jobs',
+      '092-user-import-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -525,11 +526,17 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       // Design section 14 slice 9c and scope item 3. The runtime role locks an import plan, writes
       // the executed plan row with its apply job, and reads the import job with its apply job. The
       // job type row and the plan table take no direct grant. `cc.read_import_job` replaces the 9b
-      // function and keeps its EXECUTE grant through CREATE OR REPLACE.
+      // function and keeps its EXECUTE grant through CREATE OR REPLACE. Migration 092 adds the type
+      // of the validation as the last argument and drops each earlier signature.
+      const importType = migrations.some(
+        ({ id }) => id === '092-user-import-jobs',
+      )
+        ? ',text'
+        : '';
       await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.lock_import_plan(uuid,integer,text,uuid,uuid,integer,text[]),
-        cc.execute_import_plan(uuid,integer,text,uuid,uuid,integer,text[],uuid),
-        cc.read_import_job(uuid,integer,text,text) TO ${role}`);
+        cc.lock_import_plan(uuid,integer,text,uuid,uuid,integer,text[]${importType}),
+        cc.execute_import_plan(uuid,integer,text,uuid,uuid,integer,text[],uuid${importType}),
+        cc.read_import_job(uuid,integer,text,text${importType}) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '043-sync-by-id-jobs')) {
       // Design 7.2. The API filters a refresh selection by read coverage before it starts a job, and
@@ -622,10 +629,16 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
     if (migrations.some(({ id }) => id === '053-import-validation-jobs')) {
       // Design section 14 slice 9b and scope items 5 and 7. The runtime role reads the import job
       // and cancels its plan through the functions. The plan table and the type row take no direct
-      // grant. The two replaced execution functions keep the grant of 040.
+      // grant. The two replaced execution functions keep the grant of 040. Migration 092 adds the
+      // type of the validation as the last argument and drops each earlier signature.
+      const importType = migrations.some(
+        ({ id }) => id === '092-user-import-jobs',
+      )
+        ? ',text'
+        : '';
       await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.read_import_job(uuid,integer,text,text),
-        cc.cancel_import_plan(uuid,integer,text,uuid,uuid,integer) TO ${role}`);
+        cc.read_import_job(uuid,integer,text,text${importType}),
+        cc.cancel_import_plan(uuid,integer,text,uuid,uuid,integer${importType}) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '054-device-preview-files')) {
       // Design 6.2 steps 2b and 8, slice 6c1. The runtime role opens one stateless device preview
