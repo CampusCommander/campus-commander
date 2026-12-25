@@ -1,0 +1,533 @@
+import * as z from 'zod';
+import { assetActionLabels } from './access';
+import { CSV_MAX_CELL_LENGTH } from './csv';
+import {
+  DEVICE_IMPORT_FAILED_OUTCOMES,
+  DEVICE_IMPORT_NOT_RUN_TEXTS,
+  DEVICE_IMPORT_REJECTION_TEXTS,
+  DEVICE_IMPORT_REPORT_PAGE_SIZE,
+  deviceImportCountsSchema,
+  deviceImportNotRunReasonSchema,
+  deviceImportNotRunSchema,
+  deviceImportReceiptSchema,
+  deviceImportRefreshSchema,
+  deviceImportReportQuerySchema,
+} from './device-import';
+import {
+  EDIT_UNKNOWN_HEADER_WARNING_MAX_LENGTH,
+  editImportModeSchema,
+} from './edit-template-rules';
+import {
+  jobAccountRowSchema,
+  jobAccountRowsPageSchema,
+  jobAccountRowViewSchema,
+  jobDisplayIdSchema,
+  jobImportPlanSchema,
+} from './jobs';
+import {
+  USER_EDIT_REFUSAL_CODES,
+  userEditCanonicalPath,
+  type UserEditRefusalCode,
+} from './user-edit-template';
+import {
+  jsonDictionarySchema,
+  USER_ACCOUNT_CONFIRM_PHRASES,
+  USER_ATTRIBUTE_FIELD_LIMIT,
+  userAccountGoogleRoleSchema,
+  userAttributeFieldSchema,
+  userAttributeKeySchema,
+  userAttributeRowValueSchema,
+  userRowSchema,
+  userStatusSchema,
+} from './users';
+
+/**
+ * The import contracts of the user export and import
+ * (`docs/superpowers/specs/2026-12-24-user-export-import-design.md`, sections 3 to 6, 9, and 10).
+ *
+ * A validation reads a file of the user template, stores a report and a plan, and Execute runs the
+ * plan as one job. This module holds the upload, the reasons, the report, the plan routes, the rows
+ * of the change job, and its job item. The cell rules stay in `user-edit-template.ts`. A shape or a
+ * text that users share with devices comes from `device-import.ts`.
+ */
+
+export {
+  /** The reason of a unit that does not exist, for a person with access to every unit. */
+  deviceImportUnitRejectionText as userImportUnitRejectionText,
+  /** The plan routes take the device shapes. */
+  deviceImportPlanCancelRequestSchema as userImportPlanCancelRequestSchema,
+  deviceImportPlanCancelAnswerSchema as userImportPlanCancelAnswerSchema,
+  /** The phrase is null for a plan that suspends no user. */
+  deviceImportExecuteRequestSchema as userImportExecuteRequestSchema,
+  type DeviceImportPlanCancelRequest as UserImportPlanCancelRequest,
+  type DeviceImportPlanCancelAnswer as UserImportPlanCancelAnswer,
+  type DeviceImportExecuteRequest as UserImportExecuteRequest,
+} from './device-import';
+
+const count = z.number().int().min(0);
+/** The number of a row in the file. The header row is row 1. */
+const fileRow = z.number().int().min(2);
+const { userId, orgUnitPath, primaryEmail } = userRowSchema.shape;
+const importId = jobDisplayIdSchema.refine((id) => id.startsWith('IMP-'), {
+  message: 'A validation job carries an IMP display ID.',
+});
+const changeId = jobDisplayIdSchema.refine((id) => id.startsWith('CHG-'), {
+  message: 'An import job carries a CHG display ID.',
+});
+
+/**
+ * A text of at most `max` code points. The CSV reader counts a cell in code points too. The `max`
+ * of Zod counts UTF-16 units, so it refuses a full cell of emoji that the reader accepts.
+ */
+function fileText(max: number) {
+  return z
+    .string()
+    .refine((text) => text.length <= max || [...text].length <= max, {
+      message: `The text holds at most ${max} characters.`,
+    });
+}
+const fileCell = fileText(CSV_MAX_CELL_LENGTH);
+
+/** The query of `POST /api/users/imports`. The file itself is the body. */
+export const userImportUploadQuerySchema = z.strictObject({
+  mode: editImportModeSchema,
+  name: deviceImportReceiptSchema.shape.name,
+});
+export type UserImportUploadQuery = z.infer<typeof userImportUploadQuerySchema>;
+
+/** The receipt of an upload, and of a file that is validated again. */
+export const userImportReceiptSchema = deviceImportReceiptSchema.extend({
+  displayId: importId,
+});
+export type UserImportReceipt = z.infer<typeof userImportReceiptSchema>;
+
+/** The body of `POST /api/users/imports/{displayId}/revalidate`. */
+export const userImportRevalidateRequestSchema = z.strictObject({});
+
+/**
+ * The reasons of a rejected row (design section 6). The first ones are the refusals of the user
+ * template, and each refusal brings its own text.
+ *
+ * `user-unknown` covers a hidden, an unknown, and a removed user. The three answers stay equal: the
+ * same code, column, submitted value, and text, and no value of the stored user. A difference tells
+ * a person that a hidden user exists (design section 5).
+ */
+export const USER_IMPORT_REJECTIONS = [
+  ...USER_EDIT_REFUSAL_CODES,
+  'user-id-duplicate',
+  'user-unknown',
+  'current-values-unavailable',
+  'outside-write-access',
+  'org-unit-outside',
+  'org-unit-unknown',
+  'status-archived',
+  'account-protected',
+] as const;
+export const userImportRejectionSchema = z.enum(USER_IMPORT_REJECTIONS);
+export type UserImportRejection = z.infer<typeof userImportRejectionSchema>;
+
+/** The text of each reason above that names no value and does not come from the template. */
+export const USER_IMPORT_REJECTION_TEXTS: Readonly<
+  Record<
+    Exclude<
+      UserImportRejection,
+      UserEditRefusalCode | 'outside-write-access' | 'org-unit-unknown'
+    >,
+    string
+  >
+> = Object.freeze({
+  'user-id-duplicate': 'Another row uses this User ID.',
+  'user-unknown': 'No user with this ID in your access.',
+  'current-values-unavailable':
+    DEVICE_IMPORT_REJECTION_TEXTS['current-values-unavailable'],
+  'org-unit-outside': 'This organization unit is outside your access.',
+  'status-archived': 'This user is archived. Leave New status blank.',
+  'account-protected':
+    'Used for the Google connection. An import cannot change its status or organization unit.',
+});
+
+/** The reason of a user that the person can read and cannot change. An import needs both
+ * permissions, and the text names the missing one and the unit of the user. */
+export function userImportOutsideAccessText(
+  permission: 'users:write' | 'users:bulk-actions',
+  path: string,
+): string {
+  return `Outside your access. You do not have ${assetActionLabels[permission]} for ${path}.`;
+}
+
+/** One reason of a rejected row. */
+export const userImportReasonSchema = z.strictObject({
+  code: userImportRejectionSchema,
+  /** The column of the refused cell, as the Cell column of the screen names it. */
+  column: fileCell.min(1).nullable(),
+  submittedValue: fileCell.nullable(),
+  /** The sentence of the screen. It can repeat a whole cell or a stored value, so it has no
+   * bound. */
+  text: z.string().min(1),
+});
+export type UserImportReason = z.infer<typeof userImportReasonSchema>;
+
+const differentValues = { message: 'A change holds two different values.' };
+const accountStatus = userStatusSchema.exclude(['archived']);
+const statusChange = z
+  .strictObject({
+    type: z.literal('status'),
+    currentValue: accountStatus,
+    newValue: accountStatus,
+  })
+  .refine((change) => change.currentValue !== change.newValue, differentValues);
+const orgUnitChange = z
+  .strictObject({
+    type: z.literal('org-unit'),
+    currentValue: orgUnitPath,
+    newValue: orgUnitPath,
+  })
+  .refine(
+    (change) =>
+      userEditCanonicalPath(change.currentValue) !==
+      userEditCanonicalPath(change.newValue),
+    differentValues,
+  );
+
+/** The change of one attribute. A null value is no value, so null never stands on both sides. */
+const attributeChange = z.strictObject({
+  type: z.literal('attribute'),
+  attribute: userAttributeKeySchema,
+  label: userAttributeFieldSchema.shape.displayName,
+  /**
+   * Each stored value is JSON, also one that breaks a rule of the value editor. A list entry
+   * without a readable value stays as Google stores it, so a change that drops it holds two values.
+   */
+  currentValue: z.json(),
+  newValue: z.json(),
+});
+function valuesDiffer(change: {
+  currentValue: unknown;
+  newValue: unknown;
+}): boolean {
+  return (
+    JSON.stringify(change.currentValue) !== JSON.stringify(change.newValue)
+  );
+}
+
+/**
+ * One change of a row, as the screen shows it. A list of an attribute holds its values alone,
+ * without the `type` that Google stores beside each value. A later slice adds an entry type for a
+ * new user.
+ */
+export const userImportChangeSchema = z.discriminatedUnion('type', [
+  statusChange,
+  orgUnitChange,
+  attributeChange
+    .extend({ newValue: userAttributeRowValueSchema.nullable() })
+    .refine(valuesDiffer, differentValues),
+]);
+export type UserImportChange = z.infer<typeof userImportChangeSchema>;
+
+/** The most changes of one user: the status, the organization unit, and each attribute. */
+export const USER_IMPORT_CHANGE_LIMIT = 2 + USER_ATTRIBUTE_FIELD_LIMIT;
+
+/** The reasons of a row that Execute leaves out (design section 9). */
+export const userImportNotRunReasonSchema =
+  deviceImportNotRunReasonSchema.extract([
+    'changed-after-validation',
+    'no-change-needed',
+  ]);
+export type UserImportNotRunReason = z.infer<
+  typeof userImportNotRunReasonSchema
+>;
+export const USER_IMPORT_NOT_RUN_TEXTS: Readonly<
+  Record<UserImportNotRunReason, string>
+> = Object.freeze({
+  'changed-after-validation':
+    DEVICE_IMPORT_NOT_RUN_TEXTS['changed-after-validation'],
+  'no-change-needed': DEVICE_IMPORT_NOT_RUN_TEXTS['no-change-needed'],
+});
+export const userImportNotRunSchema = deviceImportNotRunSchema.extend({
+  reason: userImportNotRunReasonSchema,
+});
+export type UserImportNotRun = z.infer<typeof userImportNotRunSchema>;
+
+/**
+ * The most code points of a warning. Both warnings of `matchUserEditHeaders` repeat a whole header
+ * cell, and the one of a removed attribute is the longer one.
+ */
+export const USER_IMPORT_WARNING_MAX_LENGTH = Math.max(
+  EDIT_UNKNOWN_HEADER_WARNING_MAX_LENGTH,
+  'The attribute of the column "" no longer exists. The column changes nothing.'
+    .length + CSV_MAX_CELL_LENGTH,
+);
+
+/**
+ * One row of the report. A rejected row shows the name and the email of its file cells, never of
+ * the stored user, so both are plain texts and the user ID can be missing.
+ */
+export const userImportReportRowSchema = z
+  .strictObject({
+    /** The key of the row: its number in the file, or null for the header row. */
+    row: fileRow.nullable(),
+    userId: userId.nullable(),
+    userName: fileCell.nullable(),
+    primaryEmail: fileCell.nullable(),
+    /** The chip of a Google administrator. */
+    googleRole: userAccountGoogleRoleSchema.nullable(),
+    /** The status first, then the move, then the attributes in file order. */
+    changes: z.array(userImportChangeSchema).max(USER_IMPORT_CHANGE_LIMIT),
+    reasons: z.array(userImportReasonSchema),
+    warnings: z.array(fileText(USER_IMPORT_WARNING_MAX_LENGTH).min(1)),
+    /** The reason that Execute left the row out. */
+    notRun: userImportNotRunSchema.nullable(),
+  })
+  .refine((row) => row.reasons.length === 0 || row.changes.length === 0, {
+    message: 'A rejected row holds no change.',
+  })
+  .refine(
+    (row) =>
+      row.googleRole === null ||
+      row.reasons.every((reason) => reason.code !== 'user-unknown'),
+    { message: 'A Google role of an unknown user tells that the user exists.' },
+  );
+export type UserImportReportRow = z.infer<typeof userImportReportRowSchema>;
+
+export const USER_IMPORT_REPORT_VIEWS = [
+  'proposed',
+  'rejected',
+  'warnings',
+  'not-run',
+] as const;
+export const userImportReportViewSchema = z.enum(USER_IMPORT_REPORT_VIEWS);
+export type UserImportReportView = z.infer<typeof userImportReportViewSchema>;
+
+/** The entries of one page of the report or of the change rows. */
+export const USER_IMPORT_PAGE_SIZE = DEVICE_IMPORT_REPORT_PAGE_SIZE;
+
+/** The entries that a view counts in one row. `total` counts them over the whole view. */
+const ENTRIES_OF_VIEW: Readonly<
+  Record<UserImportReportView, (row: UserImportReportRow) => number>
+> = {
+  proposed: (row) => row.changes.length,
+  rejected: (row) => (row.reasons.length === 0 ? 0 : 1),
+  warnings: (row) => row.warnings.length,
+  'not-run': (row) => (row.notRun === null ? 0 : 1),
+};
+
+function fitsPage(entries: readonly number[]): boolean {
+  return (
+    entries.every((entriesOfRow) => entriesOfRow > 0) &&
+    entries.reduce((sum, entriesOfRow) => sum + entriesOfRow, 0) <=
+      USER_IMPORT_PAGE_SIZE
+  );
+}
+const pageRule = {
+  message: `A page holds at most ${USER_IMPORT_PAGE_SIZE} entries, and each row holds at least one.`,
+};
+
+/** The place of one page in its view. A page past the last page answers the last page. */
+const pageShape = {
+  /** The 0-based index of this page. */
+  page: count,
+  pageCount: z.number().int().min(1),
+  /** The entries of the whole view. */
+  total: count,
+};
+const pageQuery = deviceImportReportQuerySchema.shape.page;
+
+/** The query of `GET /api/users/imports/{displayId}/report`. */
+export const userImportReportQuerySchema = z.strictObject({
+  view: userImportReportViewSchema.default('proposed'),
+  page: pageQuery,
+});
+export type UserImportReportQuery = z.output<
+  typeof userImportReportQuerySchema
+>;
+
+/** The refresh facts under the row counts. */
+export const userImportRefreshSchema = z.strictObject({
+  /** The users that this validation read from Google. */
+  staleUsersRead: count,
+  oldestObservedAt: deviceImportRefreshSchema.shape.oldestObservedAt,
+});
+export type UserImportRefresh = z.infer<typeof userImportRefreshSchema>;
+
+/** The proposed changes by kind, for the review and the confirm step. A user moves once and has one
+ * status change, so each of these three counts is also a number of users. */
+export const userImportSummarySchema = z
+  .strictObject({
+    changes: count,
+    attributeChanges: count,
+    attributeUsers: count,
+    moves: count,
+    reactivations: count,
+    suspensions: count,
+    /** The Google administrators among the proposed users. */
+    googleAdministrators: count,
+    /** The Google administrators among the suspended users. */
+    suspendedAdministrators: count,
+    /** The names of the first ten suspended users, in row order. */
+    suspendedNames: z.array(fileCell).max(10),
+  })
+  .refine(
+    (summary) =>
+      summary.changes ===
+      summary.attributeChanges +
+        summary.moves +
+        summary.reactivations +
+        summary.suspensions,
+    { message: 'The four kinds of change add up to the changes.' },
+  );
+export type UserImportSummary = z.infer<typeof userImportSummarySchema>;
+
+/**
+ * One page of the report. `proposed` pages by change, so a user stands on two pages when a page
+ * ends inside the user, and the second page repeats the row, the name, and the email. `rejected`
+ * and `not-run` page by row, and `warnings` pages by warning.
+ *
+ * No field counts the rejected rows by reason. Such a count tells how many hidden users a file
+ * names.
+ */
+export const userImportReportSchema = z
+  .strictObject({
+    jobId: z.uuid(),
+    displayId: importId,
+    view: userImportReportViewSchema,
+    ...pageShape,
+    rows: z.array(userImportReportRowSchema),
+    counts: deviceImportCountsSchema,
+    refresh: userImportRefreshSchema,
+    summary: userImportSummarySchema,
+    /** Null when no row proposes a change. */
+    plan: jobImportPlanSchema.nullable(),
+  })
+  .refine(
+    ({ view, rows }) => fitsPage(rows.map(ENTRIES_OF_VIEW[view])),
+    pageRule,
+  );
+export type UserImportReport = z.infer<typeof userImportReportSchema>;
+
+/** The word that a person types before Execute runs a plan that suspends a user. */
+export const USER_IMPORT_CONFIRM_PHRASE = USER_ACCOUNT_CONFIRM_PHRASES.suspend;
+
+/** The answer of `POST /api/users/imports/{displayId}/execute`. */
+export const userImportExecuteAnswerSchema = z.strictObject({
+  plan: jobImportPlanSchema,
+  /** The one job that runs the plan. */
+  receipt: z.strictObject({
+    jobId: z.uuid(),
+    displayId: changeId,
+    action: z.literal('apply-user-import'),
+    status: z.literal('accepted'),
+    userCount: count.min(1),
+  }),
+  /** The rows that do not run. The `not-run` view of the report names them. */
+  notRunCount: count,
+});
+export type UserImportExecuteAnswer = z.infer<
+  typeof userImportExecuteAnswerSchema
+>;
+
+/** The outcomes of the Failed view. An Unknown user stands there too, as on Devices. */
+export const USER_IMPORT_FAILED_OUTCOMES = DEVICE_IMPORT_FAILED_OUTCOMES;
+
+/** The query of `GET /api/jobs/{displayId}/user-import-rows`. */
+export const userImportChangeRowsQuerySchema = z.strictObject({
+  view: jobAccountRowViewSchema.default('all'),
+  page: pageQuery,
+});
+export type UserImportChangeRowsQuery = z.output<
+  typeof userImportChangeRowsQuerySchema
+>;
+
+/** One user of the change job. One request holds all changes of a user, so they share one outcome
+ * and one failure text. */
+export const userImportChangeRowSchema = jobAccountRowSchema
+  .pick({
+    userId: true,
+    userName: true,
+    primaryEmail: true,
+    outcome: true,
+    failureText: true,
+  })
+  .extend({
+    row: fileRow,
+    changes: z.array(userImportChangeSchema),
+  });
+export type UserImportChangeRow = z.infer<typeof userImportChangeRowSchema>;
+
+/** The six outcomes, which add up to `all`. */
+const outcomeTotals = jobAccountRowsPageSchema.shape.totals;
+
+/**
+ * One page of the change rows. It pages by change, as the `proposed` view of the report does.
+ *
+ * A row that does not run can name a user of another organization unit. Job access alone opens this
+ * answer, so it holds no such row, no reason of one, and no count of them (design section 10).
+ */
+export const userImportChangeRowsPageSchema = z
+  .strictObject({
+    view: jobAccountRowViewSchema,
+    ...pageShape,
+    rows: z.array(userImportChangeRowSchema),
+    totals: z.strictObject({ users: outcomeTotals, changes: outcomeTotals }),
+  })
+  .refine(
+    ({ rows }) => fitsPage(rows.map((row) => row.changes.length)),
+    pageRule,
+  )
+  .refine(
+    ({ view, rows, total, totals: { changes } }) =>
+      view === 'all'
+        ? total === changes.all
+        : total === changes.failed + changes.unknown &&
+          rows.every((row) =>
+            USER_IMPORT_FAILED_OUTCOMES.includes(row.outcome),
+          ),
+    {
+      message:
+        'The total counts the changes of the view, and the view `failed` holds Failed and Unknown.',
+    },
+  );
+export type UserImportChangeRowsPage = z.infer<
+  typeof userImportChangeRowsPageSchema
+>;
+
+/** One change of the job file. An attribute holds both values in the Google form, so a kept value
+ * of a list keeps its `type` and its `customType`. */
+export const userImportJobChangeSchema = z.discriminatedUnion('type', [
+  statusChange,
+  orgUnitChange,
+  attributeChange.refine(valuesDiffer, differentValues),
+]);
+export type UserImportJobChange = z.infer<typeof userImportJobChangeSchema>;
+
+/** The changes of one user in the job file. They leave as one request. */
+export const userImportJobEntrySchema = z.strictObject({
+  row: fileRow,
+  /** The cached address at Execute. */
+  primaryEmail,
+  changes: z
+    .array(userImportJobChangeSchema)
+    .min(1)
+    .max(USER_IMPORT_CHANGE_LIMIT)
+    .refine(
+      (changes) =>
+        new Set(
+          changes.map((change) =>
+            change.type === 'attribute' ? change.attribute : change.type,
+          ),
+        ).size === changes.length,
+      { message: 'Each change occurs once.' },
+    ),
+});
+export type UserImportJobEntry = z.infer<typeof userImportJobEntrySchema>;
+
+/** One item of the change job: `{ "<userId>": entry }`. */
+export const userImportJobItemSchema = jsonDictionarySchema(
+  userImportJobEntrySchema,
+).refine(
+  (item) => {
+    const users = Object.keys(item);
+    return users.length === 1 && userId.safeParse(users[0]).success;
+  },
+  { message: 'An import job item names one user.' },
+);
+export type UserImportJobItem = z.infer<typeof userImportJobItemSchema>;
