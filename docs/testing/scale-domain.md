@@ -30,6 +30,8 @@ Each user has a random password. The script never prints, returns, or stores it.
 - Commit the script first. The evidence names the commit.
 - Start each command in the root folder of the same checkout.
 - Run one command at a time.
+- Run `verify` once before the first seed. It only reads, and it tests the key, the scopes, and the test root.
+  It ends with `no-baseline`, because no fingerprint exists yet. Compare its counts of the outside with the counts above.
 
 The first seed writes the fingerprint of all outside the test root to `dist/google-proof/scale-domain-outside.json`.
 Each later command compares the domain with this file. Keep it until the last command ends.
@@ -80,17 +82,23 @@ The function `requireRequest` decides each request before it leaves:
 
 The script sends one request at a time.
 It creates up to 8 users for each second and deletes up to 4. It creates less than 1 unit for each second.
+It waits 65 seconds before it creates the category, because an old list can hide a category that exists.
 A quota answer waits and repeats, as in the app, for no more than 15 minutes.
 A 412, a 401, and a 403 that names no quota stop the command.
 
 ## Outcomes that stop a command
 
+After each stop, read `outside.differences` in the output.
+A number above 0 there has the meaning of `outside-differs`, also with another outcome.
+
 | Outcome                                                                              | Cause                                                      | Next step                                             |
 | ------------------------------------------------------------------------------------ | ---------------------------------------------------------- | ----------------------------------------------------- |
 | `outside-differs`                                                                    | An account, a unit, or a category outside the root differs | Report the counts to the owner. Run no other command. |
 | `root-holds-another-user`, `root-holds-another-unit`, or `test-address-outside-root` | Somebody moved or renamed an account or a unit             | Report it. A person corrects it in the Admin console. |
+| `client-users-refused`, `client-units-refused`, or `client-schemas-refused`          | Google gave no token for the scope of this collection      | Report it. The delegation needs the scope.            |
 | `address-in-use`                                                                     | Google keeps the address of a deleted user                 | Start the seed again later.                           |
 | `http-412` for `delete unit`                                                         | Google still counts a deleted user in the unit             | Start the remove again later.                         |
+| `http-412` for `create category`                                                     | Google holds the category, but no list showed it yet       | Start the seed again.                                 |
 | `user-list-not-complete`                                                             | The user list did not show all users in 30 minutes         | Start the seed again.                                 |
 | `no-baseline`                                                                        | The fingerprint file is missing                            | Report it. A new seed writes a new fingerprint.       |
 
