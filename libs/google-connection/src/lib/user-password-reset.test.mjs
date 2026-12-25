@@ -108,11 +108,11 @@ test('one token with the write scope serves the read and the send of a reset', a
 });
 
 test('the user read is one GET part, and each incomplete answer fails', async () => {
-  const read = async (answer, userId = 'u1') => {
-    const google = fakeGoogle(answer);
+  const read = async (answer, outer) => {
+    const google = fakeGoogle(answer, { outer });
     const result = await readPasswordResetUser(
       google.client,
-      userId,
+      'u1',
       signal(),
     ).catch((error) => error);
     assert.equal(google.requests.length, 1, 'one request for each read');
@@ -174,6 +174,26 @@ test('the user read is one GET part, and each incomplete answer fails', async ()
     const { result } = await read(() => answer);
     assert.equal(result.code, code, JSON.stringify(answer));
     assert.equal(result.cause, undefined);
+  }
+  // The batch client throws here, and its message repeats the message of a transport error. That
+  // error can hold the whole request with its token, so only a code leaves the reader.
+  const token = 'made-up-token';
+  const cut = Object.assign(new Error(token), {
+    config: { headers: { authorization: token } },
+    response: { status: 200, headers: {}, data: '' },
+  });
+  for (const [outer, code] of [
+    [{ status: 200, data: 'no parts' }, 'invalid-response'],
+    [{ status: 400 }, 'request-failed'],
+    [cut, 'invalid-response'],
+  ]) {
+    const { result } = await read(always, () => outer);
+    assert.deepEqual(
+      [result.name, result.code, result.cause],
+      ['GoogleConnectionError', code, undefined],
+    );
+    const text = inspect(result, { depth: null, showHidden: true });
+    assert.ok(!text.includes(token), 'the error holds a part of the request');
   }
 });
 
