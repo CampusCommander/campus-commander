@@ -169,16 +169,16 @@ export function accountRefusal(result, { subject, testUser }) {
     )
   )
     return 'account-read-incomplete';
-  // The delegated subject is one of these names. An ID stands last, because the first is the address.
-  const names = [
+  const addresses = [
     user.primaryEmail,
     ...(user.aliases ?? []),
     ...(user.nonEditableAliases ?? []),
-    user.id,
-  ].map((name) => String(name).toLowerCase());
-  if (names.includes(subject.toLowerCase())) return 'user-is-delegated-subject';
+  ].map((address) => String(address).toLowerCase());
+  if (addresses.includes(subject.toLowerCase()))
+    return 'user-is-delegated-subject';
   // Google also finds a user by an alias, so the address can name another user.
-  if (names[0] !== testUser.toLowerCase()) return 'user-has-another-address';
+  if (addresses[0] !== testUser.toLowerCase())
+    return 'user-has-another-address';
   if (user.isAdmin || user.isDelegatedAdmin) return 'user-is-administrator';
   if (user.suspended) return 'user-is-suspended';
   return user.archived ? 'user-is-archived' : null;

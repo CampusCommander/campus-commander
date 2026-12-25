@@ -232,6 +232,10 @@ test('the unknown ID opens after its 404, and each protected account opens nothi
           { testUser },
         ),
       );
+  // The ID of the account is the address of the delegated subject.
+  for (const id of [SUBJECT, SUBJECT.toUpperCase()])
+    for (const options of reset(`${users}/${encodeURIComponent(id)}`))
+      refuses(options, id, targetOf({ first: { ...ACCOUNT, id } }));
 });
 
 test('the reset functions of the app send nothing that the guard refuses', async (t) => {
@@ -445,6 +449,7 @@ test('each stop comes before the first reset', async (t) => {
   let reads = 0;
   for (const [reason, options] of [
     ...stoppedRuns(),
+    ['user-is-delegated-subject', { account: { id: SUBJECT.toUpperCase() } }],
     ...[true, undefined].map((changePasswordAtNextLogin) => [
       'forced-password-change-not-off',
       { account: { changePasswordAtNextLogin } },

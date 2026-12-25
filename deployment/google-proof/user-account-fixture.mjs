@@ -86,7 +86,6 @@ export const REFUSED_ACCOUNTS = [
   ['user-is-delegated-subject', { primaryEmail: SUBJECT.toUpperCase() }],
   ['user-is-delegated-subject', { aliases: [SUBJECT] }],
   ['user-is-delegated-subject', { nonEditableAliases: [SUBJECT] }],
-  ['user-is-delegated-subject', { id: SUBJECT.toUpperCase() }],
   // Google also finds a user by an alias. The address of the argument then names another user.
   [
     'user-has-another-address',

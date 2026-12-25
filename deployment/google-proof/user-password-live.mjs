@@ -67,6 +67,10 @@ const resetBody = (password, changePasswordAtNextLogin) => ({
   changePasswordAtNextLogin,
 });
 
+/** Google finds a user by the ID and by an address, so an ID can also name the delegated subject. */
+const isSubject = (id, { subject }) =>
+  id.toLowerCase() === subject.toLowerCase();
+
 /**
  * The requests of this check. A reset names the test user by the ID of the first read, or the
  * made-up ID after a read of this run answered 404. It carries a password that this run made.
@@ -74,6 +78,7 @@ const resetBody = (password, changePasswordAtNextLogin) => ({
 export function allowsPasswordRequest(request, target) {
   return allowsOpened(request, target, ({ baseUrl, state }) => {
     const { first, secrets, unknownIsFree } = state;
+    if (isSubject(first.id, target)) return [];
     const own = userUrl(baseUrl, first.id);
     const unknown = userUrl(baseUrl, UNKNOWN_USER);
     const users = unknownIsFree === true ? [own, unknown] : [own];
@@ -152,6 +157,7 @@ async function runPasswordSteps(tools, make) {
   await tools.openUnits();
   await tools.openAccount();
   const { first } = state;
+  if (isSubject(first.id, target)) throw halt('user-is-delegated-subject');
   // Both times need a change that starts at false. A missing field proves nothing.
   if (first.changePasswordAtNextLogin !== false)
     throw halt('forced-password-change-not-off');
