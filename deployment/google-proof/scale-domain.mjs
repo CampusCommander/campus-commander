@@ -181,10 +181,15 @@ const stable = (value) => {
 /** The digest of an ID or of a resource. The order of the keys and of a list decides nothing. */
 export const fingerprint = (value) =>
   createHash('sha256')
-    .update(JSON.stringify(stable(value)) ?? '')
+    .update(JSON.stringify(stable(value)))
     .digest('hex');
 
 const lower = (value) => String(value).toLowerCase();
+
+/** Google also finds a user by an address, and a unit by its path. Only a plain ID names one. */
+const USER_ID = /^[\w-]+$/;
+const UNIT_ID = /^id:[\w-]+$/;
+const isId = (id, form) => typeof id === 'string' && form.test(id);
 
 /** The segments of a unit path in lower case, or null for a path that can name another unit. */
 function segmentsOf(path) {
@@ -221,8 +226,7 @@ const isOwnCategory = (schema) => shapeOf(schema) === shapeOf(CATEGORY_BODY);
 /** The reason that a user is no test user, or null. The ID, the address, and the unit decide. */
 function strangerReason(user, { domain, root, outside }) {
   const { id, primaryEmail, orgUnitPath } = user;
-  // Google also finds a user by an address or an alias, so only a plain ID names a user.
-  if (!/^[\w-]+$/.test(id)) return 'id';
+  if (!isId(id, USER_ID)) return 'id';
   if (outside.has(fingerprint(id))) return 'outside-id';
   if (!isTestAddress(primaryEmail, domain)) return 'address';
   return levelBelow(root, orgUnitPath) === null ? 'unit' : null;
@@ -270,7 +274,7 @@ export function requireRequest(request, scope) {
     const key = decodeURIComponent(url.slice(users.length + 1));
     const isOutside = scope.outside.has(fingerprint(key));
     const admitted =
-      isTestAddress(key, domain) || (/^[\w-]+$/.test(key) && !isOutside);
+      isTestAddress(key, domain) || (isId(key, USER_ID) && !isOutside);
     if (!admitted || url !== userUrl(baseUrl, key)) refuse('read');
   } else if (params !== undefined) refuse('parameter');
   else if (is('POST', users)) {
@@ -292,8 +296,7 @@ export function requireRequest(request, scope) {
     if (refusal !== null) refuse(refusal);
   } else if (fresh && is('DELETE', `${units}/${fresh.orgUnitId}`)) {
     const { orgUnitId: id, orgUnitPath } = fresh;
-    // Google also finds a unit by its path, so only an ID names a unit.
-    if (typeof id !== 'string' || !/^id:[\w-]+$/.test(id)) refuse('id');
+    if (!isId(id, UNIT_ID)) refuse('id');
     if (scope.outside.has(fingerprint(id))) refuse('outside-id');
     if (!(levelBelow(root, orgUnitPath) >= 1)) refuse('unit');
   } else refuse('kind');
@@ -428,13 +431,6 @@ export async function runScale(command, credential, options) {
     return safe;
   };
 
-  const stopIfAsked = () => {
-    if (!finishing && stopSignal?.aborted) throw stopSignal.reason;
-  };
-  const pause = async (ms) => {
-    await sleep(ms);
-    stopIfAsked();
-  };
   /** End the run and record the last answer. */
   const stop = (outcome, request, { httpStatus, errorReason }) => {
     record.stoppedBy = { request, httpStatus, errorReason };
@@ -471,11 +467,11 @@ export async function runScale(command, credential, options) {
     for (let attempts = 1; ; attempts += 1) {
       const turn = (lastSent[kind] ?? -Infinity) + (GAP_MS[kind] ?? 0);
       if (turn > clock()) await sleep(turn - clock());
-      stopIfAsked();
       const request = await build();
       if (request === null) return null;
       const client = await clientOf(request.url);
-      stopIfAsked();
+      // Each request passes here right before it leaves. The last look goes on after a stop signal.
+      if (!finishing && stopSignal?.aborted) throw stopSignal.reason;
       lastSent[kind] = clock();
       // The quota wait reads a header of the error. The error also holds the request with its
       // password, so it never leaves this function.
@@ -529,7 +525,7 @@ export async function runScale(command, credential, options) {
       if (wait === null) throw stop('quota-time-limit', kind, result);
       ({ stalledAt } = wait);
       record.quotaWaitMs += wait.delayMs;
-      await pause(wait.delayMs);
+      await sleep(wait.delayMs);
     }
   };
 
@@ -547,7 +543,7 @@ export async function runScale(command, credential, options) {
       if (result === null || done(result) || (await landed())) return result;
       if (tries === TRIES)
         throw stop(`${kind.replace(' ', '-')}-failed`, kind, result);
-      await pause(backoffDelay(tries, BATCH_DEFAULTS, random));
+      await sleep(backoffDelay(tries, BATCH_DEFAULTS, random));
     }
   };
 
@@ -615,12 +611,6 @@ export async function runScale(command, credential, options) {
     return named;
   };
 
-  /** The comparison of all outside the root with the first fingerprint. */
-  const compare = (outside) => ({
-    comparedWith: baseline && baseline.takenAt,
-    differences: baseline && differencesOf(baseline.outside, outside),
-  });
-
   /** Read the domain, count inside the root, and compare all outside with the first fingerprint. */
   const look = async () => {
     const users = await readUsers();
@@ -664,7 +654,9 @@ export async function runScale(command, credential, options) {
       users: users.length - inside.length,
       units: units.filter((unit) => !isInside(unit)).length,
       categories: others.length,
-      ...compare(outside),
+      // Without a first fingerprint both stay null, because nothing was compared.
+      comparedWith: baseline && baseline.takenAt,
+      differences: baseline && differencesOf(baseline.outside, outside),
     };
     return { users, units, categories, outside };
   };
@@ -702,7 +694,6 @@ export async function runScale(command, credential, options) {
     else {
       baseline = { takenAt: recordedAt, outside: now.outside };
       await writeJson(baselinePath, baseline);
-      Object.assign(record.outside, compare(now.outside));
     }
     return now;
   };
@@ -716,7 +707,7 @@ export async function runScale(command, credential, options) {
     while (!(await check())) {
       since ??= clock();
       if (clock() - since >= SHOWN_LIMIT_MS) throw halt(outcome);
-      await pause(POLL_MS);
+      await sleep(POLL_MS);
     }
   };
 
@@ -747,8 +738,9 @@ export async function runScale(command, credential, options) {
     });
     const landed = async () => {
       const user = await readUser(userUrl(baseUrl, person.primaryEmail));
-      const reason = user ? strangerReason(user, scope) : null;
-      if (reason !== null) throw halt(`address-in-use-${reason}`);
+      // Google also answers a real account that holds this address as an alias.
+      if (user && strangerReason(user, scope) !== null)
+        throw halt('test-address-outside-root');
       return user !== undefined;
     };
     const done = (result) => isOk(result) || result.httpStatus === 409;
@@ -774,7 +766,7 @@ export async function runScale(command, credential, options) {
       // Google answers 412 for a category that exists, and a 412 ends the run. An old list can
       // hide a category of a stopped run or of a lost answer, so each create waits for the list.
       await repeat('create category', async () => {
-        await pause(SETTLE_MS);
+        await sleep(SETTLE_MS);
         if (await hasCategory()) return null;
         return { method: 'POST', url: places.schemas, data: CATEGORY_BODY };
       });
@@ -914,7 +906,7 @@ export async function main(args = process.argv.slice(2), options = {}) {
   const result = await runScale(
     command,
     { subject, serviceAccount },
-    { ...options, domain, root, stopSignal, limit: isWrite ? limit : null },
+    { ...options, domain, root, stopSignal, limit },
   );
   console.log(JSON.stringify(result, null, 2));
   if (result.status !== 'passed') process.exitCode = 1;
