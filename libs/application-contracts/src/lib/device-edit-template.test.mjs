@@ -29,6 +29,7 @@ import {
   deviceEditEscapeCell,
   deviceEditFieldCellIntent,
   deviceEditFieldChange,
+  deviceEditFileValue,
   deviceEditRowChecksum,
   deviceEditRowChecksumValues,
   deviceEditStatusCellIntent,
@@ -36,6 +37,7 @@ import {
   deviceImportModeSchema,
   matchDeviceEditHeaders,
 } from './device-edit-template.ts';
+import { asciiOf } from './spreadsheet.fixture.mjs';
 
 const columns = DEVICE_EDIT_TEMPLATE_COLUMNS;
 const column = (key) => {
@@ -560,6 +562,24 @@ test('a field cell keeps, clears, or assigns (section 7.3)', () => {
   });
 });
 
+test('a read-only cell keeps the stored value in each editable column', () => {
+  for (const token of ['[read only]', ' [READ ONLY] ', '[Read only]\n']) {
+    assert.deepEqual(deviceEditFieldCellIntent(token), { intent: 'keep' });
+    for (const field of fields)
+      assert.deepEqual(changeOf(field, token), { ok: true, change: null });
+    assert.deepEqual(statusOf(token), {
+      ok: true,
+      intent: { intent: 'none', status: null },
+    });
+  }
+  // A text with the token in it is a value.
+  assert.deepEqual(deviceEditFieldCellIntent('[read only] Room 12'), {
+    intent: 'assign',
+    value: '[read only] Room 12',
+  });
+  assert.equal(statusOf('[read only] ACTIVE').ok, false);
+});
+
 test('a field change passes deviceUpdateChangeSchema or returns its reason', () => {
   assert.deepEqual(changeOf('notes', ''), { ok: true, change: null });
   const assign = changeOf('notes', 'Room 12\nSecond line');
@@ -684,9 +704,127 @@ test('the formula escape round trip restores each value', () => {
   assert.equal(deviceEditUnescapeCell('\t\tHello'), '\tHello');
 });
 
+test('the reader takes one leading space for the guard, and the writer keeps each stored space', () => {
+  const values = ['=NOW()', '+1', '-1', '@x', '-A2', ' =NOW()', '  - bag'];
+  for (const value of values) {
+    const cell = deviceEditEscapeCell(value);
+    assert.equal(cell, `\t${value}`);
+    // Excel reads the tab of an .ods file as a space.
+    for (const read of [cell, ` ${value}`])
+      assert.equal(deviceEditUnescapeCell(read), value, JSON.stringify(read));
+  }
+  // A space before another text is a part of the value.
+  for (const value of [' North', '  Room 12', ' ', ' [clear]', ' #1']) {
+    assert.equal(deviceEditEscapeCell(value), value);
+    assert.equal(deviceEditUnescapeCell(value), value);
+  }
+});
+
+/** A cell with one line between two harmless lines. */
+const between = (line) => `Loaner\n${line}\nBack in cart 4`;
+
+test('a value with a later line that can name a device leaves as read only', () => {
+  for (const line of [
+    ...['device-9', 'DEVICE_9', '9', 'Repaired', '2026-03-01', '-----'],
+    // A program can drop spaces, tabs, and quotes.
+    ...['\tdevice-9', ' device-9 ', '\u00a0device-9', '"device-9', '\'"dev'],
+    ...["'device-9'", "'dev'ice-9", '" \' device-9 \' "'],
+    // The rest of the line plays no part, also with another separator and with a checksum.
+    ...['device-9,,,DISABLED,', 'device-9 ,x', "'device-9',,,DISABLED,"],
+    ...['device-9;;;DISABLED;', 'device-9\t\t\tDISABLED\t', 'device-9 \t On'],
+    'device-9,,,DISABLED,,,,,,1.aB3-dE5_gH7-jK9_mN1pQr',
+    // A formula that can give the text of another cell.
+    ...['=A2', '=2:2', '+A2', '@CHAR(50)', ' =A2', '"=A2', "'='A2"],
+    ...['-0&A2', '- 0 & A2', '--4&"a9"', "'-IF(1,0)&A2'"],
+    // The cost: these lines name no device, and nothing tells them from an ID or a formula.
+    ...['Returned, hinge broken', 'INC-0042', '\u2022', "Can't"],
+    ...['+1 555 0100', '@front desk', '- keys & charger'],
+  ])
+    for (const value of [
+      between(line),
+      `Loaner\r${line}`,
+      `Loaner\r\n${line}`,
+      `\n${line}`,
+    ])
+      assert.equal(
+        deviceEditFileValue(value),
+        '[read only]',
+        JSON.stringify(value),
+      );
+});
+
+test('an ordinary value of several lines stays in the file', () => {
+  for (const line of [
+    ...['Screen replaced', 'Back in cart 4, shelf 2', 'Room 12; shelf 2'],
+    ...['- charger missing', '\u2022 charger missing', '\u2013 no charger'],
+    ...['* charger', '- A2', '\u2014 \u2014', '(555) 0100', '3/4/2026', '50%'],
+    ...['Status: broken', 'Returned.', 'a/b', 'Zo\u00eb', '', '  ', '"'],
+    // Device ID is the first column, so only the first cell of a line can name a device.
+    ...['x y,device-9,,DISABLED,', ',device-9'],
+  ]) {
+    const value = between(line);
+    assert.equal(deviceEditFileValue(value), value, JSON.stringify(line));
+  }
+  // The first line never starts a row.
+  for (const value of ['device-9', 'device-9,,,DISABLED,\nRoom 12', '=A2', ''])
+    assert.equal(deviceEditFileValue(value), value);
+});
+
+test('a look-alike character at any place of a planted line counts as its ASCII character', () => {
+  const formsOf = (ascii) =>
+    [...asciiOf].filter(([, to]) => to === ascii).map(([from]) => from);
+  const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  let count = 0;
+  for (const value of [
+    `x y\n${letters}_${letters.toLowerCase()}-0123456789`,
+    ...['x y\rdevice-9,x', 'x y\ndevice-9;x', 'x y\ndevice-9\tOn it'],
+    ...[
+      'x y\n\t"\' device-9',
+      'x y\n=A2',
+      'x y\n+A2',
+      'x y\n@A2',
+      'x y\n-0&A2',
+    ],
+  ])
+    for (const [index, ascii] of [...value].entries())
+      for (const form of formsOf(ascii)) {
+        const planted = value.slice(0, index) + form + value.slice(index + 1);
+        const name = JSON.stringify(planted);
+        assert.equal(deviceEditFileValue(planted), '[read only]', name);
+        count += 1;
+      }
+  assert.ok(count > 300, String(count));
+  // U+F100 becomes a NUL, and Excel drops it.
+  assert.equal(deviceEditFileValue('x y\ndev\uf100ice-9'), '[read only]');
+  // A value with one line stays, as it does in ASCII.
+  assert.equal(deviceEditFileValue('device\u20109'), 'device\u20109');
+});
+
+test('a value that a program drops, or a part of it, leaves as read only', () => {
+  for (const code of [0, 1, 8, 11, 12, 14, 31, 127, 133, 159, 0xfffe, 0xffff])
+    for (const value of [
+      `${String.fromCharCode(code)}=NOW()`,
+      `Room ${String.fromCharCode(code)}12`,
+      `x y\ndev${String.fromCharCode(code)}ice-9`,
+    ])
+      assert.equal(deviceEditFileValue(value), '[read only]', String(code));
+  for (const value of ['Room\t12', 'Room 12\r\nShelf 2', 'Room\u200b12'])
+    assert.equal(deviceEditFileValue(value), value);
+  // Excel keeps 32,768 UTF-8 bytes of a cell, with the guard tab.
+  const bytes = (count) => '\u5b66'.repeat(count / 3);
+  for (const [value, stays] of [
+    [`ab${bytes(32766)}`, true],
+    [`abc${bytes(32766)}`, false],
+    [`=${bytes(32766)}`, true],
+    [`=b${bytes(32766)}`, false],
+    [` =${bytes(32766)}`, false],
+  ])
+    assert.equal(deviceEditFileValue(value), stays ? value : '[read only]');
+});
+
 const templateHeaders = DEVICE_EDIT_TEMPLATE_HEADERS;
 
-test('header matching maps the template in any order, letter case, and padding', () => {
+test('header matching maps each column behind Device ID in any order, letter case, and padding', () => {
   const direct = matchDeviceEditHeaders(templateHeaders);
   assert.equal(direct.ok, true);
   assert.deepEqual(
@@ -699,22 +837,39 @@ test('header matching maps the template in any order, letter case, and padding',
   );
   assert.deepEqual(direct.match.unknown, []);
   assert.deepEqual(direct.match.warnings, []);
-  const reordered = [...templateHeaders]
-    .reverse()
-    .map((header, index) =>
-      index % 2 === 0 ? ` ${header.toUpperCase()} ` : header.toLowerCase(),
-    );
+  const [deviceId, ...others] = templateHeaders;
+  const reordered = [deviceId, ...others.reverse()].map((header, index) =>
+    index % 2 === 0 ? ` ${header.toUpperCase()} ` : header.toLowerCase(),
+  );
   const shuffled = matchDeviceEditHeaders(reordered);
   assert.equal(shuffled.ok, true);
   for (const [position, entry] of shuffled.match.columns.entries()) {
     assert.equal(entry.key, columns[position].key);
-    assert.equal(entry.index, templateHeaders.length - 1 - position);
+    assert.equal(
+      entry.index,
+      position === 0 ? 0 : templateHeaders.length - position,
+    );
   }
   // A byte order mark on the first header stays outside the match.
   const marked = templateHeaders.map((header, index) =>
     index === 0 ? `\uFEFF${header}` : header,
   );
   assert.equal(matchDeviceEditHeaders(marked).ok, true);
+});
+
+test('header matching refuses a file whose first column is not Device ID', () => {
+  const [deviceId, serial, ...others] = templateHeaders;
+  for (const headers of [
+    [serial, deviceId, ...others],
+    [...others, serial, deviceId],
+    ['Grade', ...templateHeaders],
+    ['', ...templateHeaders],
+  ])
+    for (const mode of DEVICE_IMPORT_MODES)
+      assert.deepEqual(matchDeviceEditHeaders(headers, mode), {
+        ok: false,
+        reason: 'The Device ID column must be the first column of the file.',
+      });
 });
 
 test('header matching refuses a missing column and names it', () => {
@@ -835,9 +990,10 @@ test('header matching warns on an unknown column and keeps it out of the mapping
     false,
   );
   assert.equal(result.match.columns.length, 10);
-  const spaced = matchDeviceEditHeaders(['  Grade  ', ...templateHeaders]);
+  const [deviceId, ...others] = templateHeaders;
+  const spaced = matchDeviceEditHeaders([deviceId, '  Grade  ', ...others]);
   assert.equal(spaced.ok, true);
-  assert.deepEqual(spaced.match.unknown, [{ header: '  Grade  ', index: 0 }]);
+  assert.deepEqual(spaced.match.unknown, [{ header: '  Grade  ', index: 1 }]);
 });
 
 test('Checksum is optional in sync-all-rows only', () => {

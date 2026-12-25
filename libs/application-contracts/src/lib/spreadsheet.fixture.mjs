@@ -47,17 +47,20 @@ export const inUsAscii = (content) =>
 /**
  * The text import of Excel: each line is one row, and each row ends at the last filled column of the
  * file. A quote opens a cell at its start only, and the text after the closing quote joins the cell.
+ * A person picks the separators and the quote sign. The saved files hold the comma and `"` only.
  */
-export const textImport = (content) => {
+export const textImport = (content, separators = ',', quote = '"') => {
+  const pattern = new RegExp(
+    `^(?:${quote}((?:[^${quote}]|${quote}${quote})*)${quote}?)?([^${separators}]*)`,
+  );
   const rows = content
     .split(/\r\n?|\n/)
     .slice(0, -1)
     .map((line) => {
       const cells = [];
       for (let index = 0; index <= line.length; index += 1) {
-        const [taken, quoted = '', rest] =
-          /^(?:"((?:[^"]|"")*)"?)?([^,]*)/.exec(line.slice(index));
-        cells.push(quoted.replaceAll('""', '"') + rest);
+        const [taken, quoted = '', rest] = pattern.exec(line.slice(index));
+        cells.push(quoted.replaceAll(quote + quote, quote) + rest);
         index += taken.length;
       }
       return cells;

@@ -1,4 +1,5 @@
 import * as z from 'zod';
+import { csvTextBytes } from './csv';
 import {
   DEPROVISION_REASON_LABELS,
   DEPROVISION_REASONS,
@@ -10,12 +11,18 @@ import {
 } from './devices';
 import {
   EDIT_CLEAR_TOKEN,
+  EDIT_DROPPED_CHARACTER,
+  EDIT_HYPHEN_LOOK_ALIKES,
   EDIT_IMPORT_MODE_DEFAULT,
+  EDIT_MAX_CELL_BYTES,
+  EDIT_READ_ONLY_TOKEN,
   editCanonicalText,
   editChecksumIsWellFormed,
+  editLaterLines,
   editRowChecksum,
   FORMULA_START,
   isEditClearToken,
+  isEditReadOnlyToken,
   matchEditHeaders,
   type EditHeaderMapping,
   type EditHeaderMatch,
@@ -26,6 +33,7 @@ import {
 /**
  * The edit template of the batch update workflow
  * (`docs/research/batch-update-export-import-technical-design.md`, sections 6.4 and 7.1 to 8.5).
+ * "The record" is `docs/research/user-file-spreadsheet-round-trip.md`.
  *
  * This module holds no I/O. It defines the columns, the status codes, the field cell intents, the
  * formula escape, and the values of the row checksum. The rules that the user file shares stand in
@@ -284,13 +292,14 @@ function statusCellRefusal(value: string): string {
 
 /**
  * The effect of a Status cell (section 7.5). Outer spaces are ignored. A code matches exactly, in
- * upper case. Device eligibility stays with the validation job.
+ * upper case. `[read only]` asks for nothing, as a blank cell does. Device eligibility stays with
+ * the validation job.
  */
 export function deviceEditStatusCellIntent(
   cell: string,
 ): DeviceEditStatusCellResult {
   const value = cell.trim();
-  if (value === '')
+  if (value === '' || isEditReadOnlyToken(value))
     return { ok: true, intent: { intent: 'none', status: null } };
   const intent = statusCellIntentForCode(value);
   if (intent !== null) return { ok: true, intent };
@@ -305,13 +314,14 @@ export type DeviceEditFieldCellIntent =
 
 /**
  * The intent of one field cell (section 7.3). An empty cell, or one that holds spaces only, keeps
- * the value. `[clear]` in any letter case, with outer spaces ignored, clears the field. Any other
- * cell assigns its value, with its spaces kept.
+ * the value, and so does `[read only]`. `[clear]` clears the field. Both tokens count in any letter
+ * case, with outer spaces ignored. Any other cell assigns its value, with its spaces kept.
  */
 export function deviceEditFieldCellIntent(
   cell: string,
 ): DeviceEditFieldCellIntent {
-  if (cell.trim() === '') return { intent: 'keep' };
+  if (cell.trim() === '' || isEditReadOnlyToken(cell))
+    return { intent: 'keep' };
   if (isEditClearToken(cell)) return { intent: 'clear' };
   return { intent: 'assign', value: cell };
 }
@@ -375,21 +385,79 @@ export function deviceEditFieldChange(
 }
 
 /**
+ * The characters of a Device ID, and those that LibreOffice writes as such a character in an older
+ * character set: another hyphen, a middle dot, and a Roman numeral (the record, "A look-alike
+ * character"). `editLaterLines` turns the wide letters into ASCII.
+ */
+const ID_CHARACTERS = `\\w\\-${EDIT_HYPHEN_LOOK_ALIKES}\\u00b7\\u2160\\u2164\\u2169\\u216c-\\u2170\\u2174\\u2179\\u217c-\\u217f`;
+
+/**
+ * A later line of a cell that can name a device when it starts a row. A program can drop the
+ * spaces, tabs, and quotes around the first cell of that row. When a person picks the apostrophe as
+ * the quote sign, `'dev'ice-1` can become `device-1` too. The line counts in two cases:
+ *
+ * - **The first cell is a Device ID.** The import takes each word as an ID, for example `Repaired`.
+ *   The cell also ends at a semicolon or a tab, because the text import can split there too.
+ * - **The first cell is a formula that can give a text**, for example `=A2`, `+A2`, or `@CHAR(50)`.
+ *   A formula with a minus sign gives a number, a truth value, or an error, unless `&` joins a text
+ *   to it. So a list line such as `- charger missing` stays editable.
+ *
+ * The other cells of the line do not count, because the header match keeps Device ID in the first
+ * column. The Checksum cell plays no part, because a planted line can carry one. The match takes
+ * linear time, also in a long cell of an uploaded file.
+ */
+const NAMES_DEVICE = new RegExp(
+  `^[\\s"']*(?:[=+@]|[\\-${EDIT_HYPHEN_LOOK_ALIKES}].*&|[${ID_CHARACTERS}][${ID_CHARACTERS}"']*(?:\\s[\\s"']*)?(?:[,;\\t]|$))`,
+  's',
+);
+
+/**
+ * The value that a device file holds for a stored value: the value itself, or `[read only]`. The
+ * import keeps the stored value of a `[read only]` cell. A value leaves as `[read only]` in three
+ * cases:
+ *
+ * - A split of the row can name another device. The text import of Excel starts a new row at each
+ *   line end of a cell, and a person who can edit one device can plant such a line (the record, "A
+ *   planted line").
+ * - A program drops one of the characters (the record, "A dropped character").
+ * - Excel drops the whole cell, because it is too long with its guard (the record, "A long cell").
+ *
+ * The cost: the file does not show such a value. A report shows it, because a report has no Device
+ * ID column and no import reads it.
+ */
+export function deviceEditFileValue(value: string): string {
+  return EDIT_DROPPED_CHARACTER.test(value) ||
+    editLaterLines(value).some((line) => NAMES_DEVICE.test(line)) ||
+    csvTextBytes(deviceEditEscapeCell(value)) > EDIT_MAX_CELL_BYTES
+    ? EDIT_READ_ONLY_TOKEN
+    : value;
+}
+
+/** Whether a value starts a formula. A value behind spaces follows the same rule. */
+function needsGuard(value: string): boolean {
+  return FORMULA_START.test(value.replace(/^ +/, ''));
+}
+
+/**
  * The cell that the export writes (section 6.4). A value that starts a formula gets one leading
  * tab, so the spreadsheet stores text. The row checksum covers the value without that tab.
  */
 export function deviceEditEscapeCell(value: string): string {
-  return FORMULA_START.test(value) ? `\t${value}` : value;
+  return needsGuard(value) ? `\t${value}` : value;
 }
 
 /**
  * The value of a cell that the import reads (section 6.4). The import removes exactly the tab that
- * the export added, which follows one of the formula starts. A value that a person starts with a
+ * the export added, which stands before a value that needs it. A value that a person starts with a
  * tab and another character stays unchanged.
+ *
+ * Excel reads each tab of an `.ods` file as a space, so one leading space counts as the guard too
+ * (the record, "A guard that becomes a space"). The cost: a space that a person types before a
+ * formula sign drops out.
  */
 export function deviceEditUnescapeCell(cell: string): string {
   const rest = cell.slice(1);
-  return cell.startsWith('\t') && FORMULA_START.test(rest) ? rest : cell;
+  return /^[\t ]/.test(cell) && needsGuard(rest) ? rest : cell;
 }
 
 /**
