@@ -355,7 +355,7 @@ flowchart TD
 ### 6.4 CSV file
 
 - UTF-8 with a byte order mark, a comma separator, CRLF record ends, and RFC 4180 quoting.
-- Quoted cells keep commas, quotes, and line feeds.
+- Quoted cells keep commas, quotes, and line feeds. A cell with a `;` or a tab has quotes too, because Excel can split a file at these signs.
 - The writer streams into the artifact store. Memory stays bounded.
 - A cell that starts with `=`, `+`, `-`, `@`, a tab, or CR gets a leading tab, also behind spaces. Import removes exactly that tab, or one leading space in its place.
 - The row checksum covers the value without the added tab.

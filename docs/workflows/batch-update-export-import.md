@@ -81,13 +81,14 @@ A spreadsheet program can change an export before the import reads it. The [meas
 
 The rule also reads each look-alike character that LibreOffice writes as ASCII in an older character set. The Checksum cell plays no part, because a planted line can carry one.
 
-**The rule for a formula.** A split can also put a formula at the start of a cell. Excel then runs it, and its cell shows data of other devices. A cell leaves as `[read only]` in three more cases:
+**The rule for a formula.** A split can also put a formula at the start of a cell. Excel then runs it, and its cell shows data of other devices. A cell leaves as `[read only]` in four more cases:
 
 - **Behind a semicolon.** The part behind a `;` starts a formula. Excel splits a CSV file there in a Windows region with that list separator.
-- **An open quote.** The value has two or more lines, and the last one is empty or ends with a comma or a semicolon. In the text import, the next cells of the row then stand outside their quotes.
-- **On a later line.** A cell of a later line starts a formula. A list line with words stays, for example `- charger missing`.
+- **Into the next cell.** The last part of the value stands behind a `;`, or it is the last line of two or more. It starts with `+` or `-`, and it ends with an operator, for example `Math; -`. A split at `;` does not end a cell at the comma, so the next cell of the row can complete a formula.
+- **An open quote.** The value has two or more lines, and the last one is empty or ends with a comma, a semicolon, or a tab. In the text import, the next cells of the row then stand outside their quotes.
+- **On a later line.** A cell of a later line starts a formula. The line up to its first `;` counts too, with its commas, because `+5,5&A2` is one formula there. A list line with words stays, for example `- charger missing`.
 
-A formula starts with `=`, `+`, `-`, or `@`. A phone number and a number with a sign are no formula here. This rule covers a report too. "A formula behind a split" in the measured record holds the tests and the limits.
+A formula starts with `=`, `+`, `-`, or `@`. A phone number and a number with a sign are no formula alone. This rule covers a report too. The file also has quotes around each cell with a `;` or a tab, so a guard tab holds when Tab is a separator beside the comma. "A formula behind a split" in the measured record holds the tests and the limits.
 
 These points hold for both rules:
 
@@ -100,17 +101,18 @@ These points hold for both rules:
 
 **The cost.** The rules cannot tell these ordinary values from an ID or a formula. A value with one of them leaves an edit export as `[read only]`:
 
-| In a value                                                                                | Example                                                   | In a report                                         |
-| ----------------------------------------------------------------------------------------- | --------------------------------------------------------- | --------------------------------------------------- |
-| A later line with one word, one number, or a date with hyphens                            | `Repaired`, `INC-0042`, `2026-03-01`                      | Stays                                               |
-| A later line with one word, and then a comma, a semicolon, or a tab                       | `Returned, hinge broken`                                  | Stays                                               |
-| A later line that starts with `=`, `+`, or `@`                                            | `+1 555 0100`, `@front desk`                              | `+1 555 0100` stays. `@front desk` is `[read only]` |
-| A later line with a hyphen or a bullet first, and an `&` in it or an apostrophe before it | `- keys & charger`, `'- bag`                              | `'- bag` stays. `- keys & charger` is `[read only]` |
-| A later line with hyphens or underscores alone, or one bullet                             | `-----`, `•`                                              | Stays                                               |
-| A later line with a hyphen first, and a cell name, a bracket, a colon, or a percent sign  | `- room A2`, `- charger (missing)`, `- keys: two`, `- 5%` | `[read only]`                                       |
-| A formula sign behind a comma on a later line                                             | `x y, @front desk`                                        | `[read only]`                                       |
-| A formula sign behind a semicolon, on any line                                            | `Room 4; @front desk`, `Bus 7; -late`                     | `[read only]`                                       |
-| Two or more lines, and the last one is empty or ends with a comma or a semicolon          | A note with an empty last line                            | `[read only]`                                       |
+| In a value                                                                                       | Example                                                   | In a report                                                                         |
+| ------------------------------------------------------------------------------------------------ | --------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| A later line with one word, one number, or a date with hyphens                                   | `Repaired`, `INC-0042`, `2026-03-01`                      | Stays                                                                               |
+| A later line with one word, and then a comma, a semicolon, or a tab                              | `Returned, hinge broken`                                  | Stays                                                                               |
+| A later line that starts with `=`, `+`, or `@`                                                   | `+1 555 0100`, `@front desk`, `+1-555-0100, ask for Ana`  | `+1 555 0100` stays. `@front desk` and `+1-555-0100, ask for Ana` are `[read only]` |
+| A later line with a hyphen or a bullet first, and an `&` in it or an apostrophe before it        | `- keys & charger`, `'- bag`                              | `'- bag` stays. `- keys & charger` is `[read only]`                                 |
+| A later line with hyphens or underscores alone, or one bullet                                    | `-----`, `•`                                              | Stays. A last line `-----` is `[read only]`                                         |
+| A later line with a hyphen first, and a cell name, a bracket, a colon, or a percent sign         | `- room A2`, `- charger (missing)`, `- keys: two`, `- 5%` | `[read only]`                                                                       |
+| A formula sign behind a comma or a tab on a later line                                           | `x y, @front desk`                                        | `[read only]`                                                                       |
+| A formula sign behind a semicolon, on any line                                                   | `Room 4; @front desk`, `Bus 7; -late`                     | `[read only]`                                                                       |
+| A last line, or a part behind the last semicolon, that starts and ends with a plus or minus sign | `Blood type; +`, `Math; -`, a last line `- charger -`     | `[read only]`                                                                       |
+| Two or more lines, and the last one is empty or ends with a comma, a semicolon, or a tab         | A note with an empty last line                            | `[read only]`                                                                       |
 
 Each other later line stays in the file, for example `Screen replaced`, `Back in cart 4, shelf 2`, `- charger missing`, and `Status: broken`. The grid shows each value. In the rejected rows file, an edited value of this kind leaves as `[read only]` too. The person then writes it again.
 
@@ -122,7 +124,7 @@ Each other later line stays in the file, for example `Screen replaced`, `Back in
 - **A number or a date.** Excel turns `3/4` into `4-Mar`, and `+1-555-0100` into `-654`. Such a text has the form of a Device ID, so it names a device only when an ID is such a text. The rule covers `+`, and it does not cover the other lines of this kind.
 - **Rare character sets and UTF-7.** The limits of the user file hold for the device file too.
 - **An open apostrophe in LibreOffice.** A person can type the apostrophe as the string delimiter. A value with one apostrophe at its start, for example `'23 refresh`, then takes the next lines of the file into its cell. A text of another device can end that cell and fill the cells behind it. The rule reads one value at a time, so it does not cover this case. The review shows the changes. No run measured it.
-- **A formula with other settings of the text import.** With Tab beside the comma, the guard tab is a separator too, and Excel runs a guarded formula. With the apostrophe as the quote sign, or with none, Excel runs a formula behind a comma.
+- **A formula with other settings of the text import.** With Tab as the only separator, Excel runs a formula behind a tab. With the apostrophe as the quote sign, or with none, Excel runs a formula behind a comma.
 - **Not measured for a line that names a device.** The apostrophe as the quote sign of the text import, a semicolon or a tab beside the comma, and the option that merges separators. The rule covers them by the split rules of the record.
 
 ### Review, execute, or cancel
