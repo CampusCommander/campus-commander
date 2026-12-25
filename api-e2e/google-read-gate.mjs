@@ -23,13 +23,13 @@ const CLAIMS = ['iss', 'scope', 'aud', 'exp', 'iat', 'sub'];
 const TOKEN_FORM =
   /^grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=[\w-]+\.([\w-]+)\.[\w-]+$/;
 
-/** The forms that can pass, apart from a GET to the Directory API. */
+/** The forms that can pass, apart from a GET to the Directory API: method, host, and target. */
 const FORMS = new Map([
-  ['POST oauth2.googleapis.com/token', 'token'],
-  ['POST oauth2.googleapis.com/tokeninfo', 'tokeninfo'],
-  ['POST www.googleapis.com/batch/admin/directory_v1', 'batch'],
+  ['POST oauth2.googleapis.com /token', 'token'],
+  ['POST oauth2.googleapis.com /tokeninfo', 'tokeninfo'],
+  ['POST www.googleapis.com /batch/admin/directory_v1', 'batch'],
 ]);
-const DIRECTORY_READ = 'GET admin.googleapis.com/';
+const DIRECTORY_HOST = 'admin.googleapis.com';
 const FORM_TYPE = 'application/x-www-form-urlencoded';
 /** A header that names another method, and a body that another reader can cut or decode. */
 const BARRED_HEADER = /method|override|^transfer-encoding$|^content-encoding$/;
@@ -92,9 +92,11 @@ function readBatch(type, body) {
 }
 
 /** What a request asks for. The counts hold this word and nothing else of the request. */
-function kindOf(line) {
-  if (!line.startsWith(DIRECTORY_READ)) return FORMS.get(line) ?? 'other';
-  const [path] = line.split('?');
+function kindOf(method, host, target) {
+  // A target holds no space, so no host can take a part of the path.
+  if (method !== 'GET' || host !== DIRECTORY_HOST)
+    return FORMS.get(`${method} ${host} ${target}`) ?? 'other';
+  const [path] = target.split('?');
   const name = /\/(customers|domains|orgunits|schemas|users)\b/.exec(path)?.[1];
   return `read ${name ?? 'other'}`;
 }
@@ -102,7 +104,7 @@ function kindOf(line) {
 /** Decide on one request. The answer holds the request to Google, or the status of the refusal. */
 export function admit({ method, target, headers, body }) {
   const { host, authorization } = headers;
-  const kind = kindOf(`${method} ${host}${target}`);
+  const kind = kindOf(method, host, target);
   let read = null;
   if (!Object.keys(headers).some((name) => BARRED_HEADER.test(name))) {
     if (kind === 'token' && isReadToken(body)) read = { type: FORM_TYPE, body };

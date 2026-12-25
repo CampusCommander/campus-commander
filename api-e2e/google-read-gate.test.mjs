@@ -333,6 +333,11 @@ const REFUSED = {
     batch(part(GET)).replace(WWW, ADMIN),
     batch(part(GET)).replace('directory_v1', 'Directory_v1'),
     batch(part(GET)).replace('/batch', '/upload/../batch'),
+    // A host that holds a part of the path.
+    message('GET /directory/v1/users', `${ADMIN}/admin`),
+    ...['/batch', '/batch/admin'].map((start) =>
+      batch(part(GET)).replace(start, '').replace(WWW, `${WWW}${start}`),
+    ),
     message(`GET https://${WWW}${USERS}`, ADMIN),
     batch(part(`GET https://${ADMIN}${USERS}/1`)),
     batch(part(`GET //${ADMIN}${USERS}/1`)),
