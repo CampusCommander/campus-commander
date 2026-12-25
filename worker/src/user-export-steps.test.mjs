@@ -1,0 +1,1194 @@
+/**
+ * The export job type of the user file and the user report (Users S5-W1). Each case runs the type
+ * through the real step frame, the real join step, and a real file store. PostgreSQL is a double.
+ * S5-B5 holds the proof of the statement on PostgreSQL. All users are made up.
+ */
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { inspect } from 'node:util';
+import {
+  createCsvReader,
+  csvTextBytes,
+  matchUserEditHeaders,
+  userAttributeFieldTypeSchema,
+  userEditAttributeAnswer,
+  userEditAttributeCell,
+  userEditColumns,
+  userEditNewStatusAnswer,
+  userEditOrgUnitAnswer,
+  userEditRowChecksum,
+  userEditUnguardCell,
+  userEditUserIdAnswer,
+} from '@campus/application-contracts';
+import {
+  batchResultsPath,
+  createJobFileStore,
+  exportPath,
+  jobConfigPath,
+  resultsPath,
+} from '@campus/job-files';
+import { JobStepFrame } from './job-steps.ts';
+import { userExportJobTypes } from './user-export-steps.ts';
+
+const customerId = 'C0123456';
+const actions = ['users:read', 'users:bulk-actions', 'users:export'];
+const skipped = { error: 'skipped', reason: 'permission-changed' };
+const maximumBytes = 200_000_000;
+
+let location;
+before(async () => {
+  location = await mkdtemp(join(tmpdir(), 'cc-user-export-'));
+});
+after(async () => {
+  if (location) await rm(location, { recursive: true, force: true });
+});
+
+const field = (fieldName, fieldType = 'STRING', overrides = {}) => ({
+  fieldId: `fld-${fieldName}`,
+  fieldName,
+  displayName: fieldName,
+  fieldType,
+  multiValued: false,
+  indexed: true,
+  readAccessType: 'ADMINS_AND_SELF',
+  numericIndexingSpec: null,
+  holders: 1,
+  ...overrides,
+});
+const category = (schemaName, ...fields) => ({
+  schemaId: `sch-${schemaName}`,
+  schemaName,
+  displayName: schemaName,
+  etag: 'etag-1',
+  fields,
+  holders: 1,
+  readAt: null,
+});
+const edit = (...categories) => ({ purpose: 'edit', columns: [], categories });
+
+const idOf = (number) => String(10n ** 20n + BigInt(number));
+/** One row of `cc.users`, as the `pg` driver gives it. */
+const userRow = (number, overrides = {}) => ({
+  customer_id: customerId,
+  user_id: idOf(number),
+  primary_email: 'ana.lee@example.org',
+  org_unit_path: '/Students',
+  full_name: 'Ana Lee',
+  suspended: false,
+  archived: false,
+  last_login_time: new Date('2026-10-31T19:42:00.000Z'),
+  creation_time: new Date('2024-08-02T04:30:00.000Z'),
+  two_step_enrolled: true,
+  is_admin: false,
+  is_delegated_admin: false,
+  department: 'Science',
+  title: 'Student',
+  custom_schemas: {},
+  removed_at: null,
+  ...overrides,
+});
+
+/**
+ * `cc.screen_job_batch_scope` for one user (migration 088). `access` holds `all` or the unit paths
+ * of each action. Full access admits a removed and an unknown user too.
+ */
+function isOutside({ users, access }, id, itemActions, path) {
+  const user = users.get(id);
+  const live = user?.removed_at === null ? user.org_unit_path : undefined;
+  return itemActions.some(
+    (action) =>
+      access[action] !== 'all' &&
+      !(access[action]?.includes(path) && access[action].includes(live)),
+  );
+}
+
+/**
+ * The rows that the statement of the step gives. Each clause acts only when the text holds it. A
+ * statement without its screen gives a hidden user here, as PostgreSQL does, and a statement without
+ * `removed_at` gives a removed one. The select list decides the columns and their names.
+ */
+function exportRows(state, text, [customer, , ids, itemActions]) {
+  const sql = text.replace(/\s+/g, ' ');
+  const live = sql.includes(' AND u.removed_at IS NULL');
+  const screened =
+    sql.includes(' JOIN cc.screen_job_batch_scope($1,$2,(') &&
+    sql.includes("'entity','user', 'actions',$4::text[]") &&
+    sql.includes(' ON s.item_id=u.user_id AND NOT s.outside');
+  const withPath = sql.includes("'path',p.org_unit_path");
+  const columns = /^SELECT (.*?) FROM unnest/
+    .exec(sql)[1]
+    .split(',')
+    .map((item) => /^ ?u\.(\w+)(?: AS "(\w+)")?$/.exec(item));
+  return ids
+    .map((id) => state.users.get(id))
+    .filter(
+      (user) =>
+        user?.customer_id === customer &&
+        (!live || user.removed_at === null) &&
+        (!screened ||
+          !isOutside(
+            state,
+            user.user_id,
+            itemActions,
+            withPath ? user.org_unit_path : undefined,
+          )),
+    )
+    .map((user) =>
+      Object.fromEntries(
+        columns.map(([, column, name = column]) => [name, user[column]]),
+      ),
+    );
+}
+
+/** The job functions that the frame calls for one job, and the reads of the step. */
+function jobDatabase(job, state) {
+  const finished = ['succeeded', 'failed', 'cancelled', 'skipped'];
+  const execution = {
+    executionId: randomUUID(),
+    jobId: job.jobId,
+    status: 'queued',
+    startedAt: null,
+    cancelRequested: false,
+    steps: [],
+  };
+  const batches = new Map();
+  const publication = { revision: 1 };
+  const stepOf = (name) => execution.steps.find((step) => step.name === name);
+  const doneAnswer = ({ successCount, failureCount }) => ({
+    outcome: 'done',
+    successCount,
+    failureCount,
+    cancelRequested: false,
+  });
+  const functions = {
+    begin_job_execution([, , , , steps]) {
+      execution.steps = steps.map((name, position) => ({
+        name,
+        position,
+        status: 'pending',
+        batchCount: null,
+      }));
+      return { executionId: execution.executionId, number: 1, publication };
+    },
+    read_job_execution: () => structuredClone(execution),
+    start_job_execution_step([, , name, counts]) {
+      execution.status = 'running';
+      Object.assign(stepOf(name), {
+        status: 'running',
+        batchCount: counts.length,
+      });
+      for (const batch of counts.keys())
+        batches.set(`${name}:${batch}`, { status: 'pending', attempt: null });
+      return { outcome: 'running', statusChanged: true, publication };
+    },
+    claim_job_execution_batch([, , name, number, attempt]) {
+      const batch = batches.get(`${name}:${number}`);
+      if (finished.includes(batch.status)) return doneAnswer(batch);
+      if (batch.status === 'running')
+        return { outcome: 'running', cancelRequested: false };
+      Object.assign(batch, { status: 'running', attempt });
+      return { outcome: 'running', cancelRequested: false, publication };
+    },
+    release_job_execution_batch([, , name, number]) {
+      batches.get(`${name}:${number}`).released = true;
+      return { outcome: 'released' };
+    },
+    recover_job_execution_batch([, , name, number]) {
+      const batch = batches.get(`${name}:${number}`);
+      if (!batch.released) return { outcome: 'busy' };
+      batch.released = false;
+      return { outcome: 'recovered' };
+    },
+    finish_job_execution_batch([, , name, number, , status, ...counts]) {
+      const batch = batches.get(`${name}:${number}`);
+      const [successCount, failureCount] = counts;
+      Object.assign(batch, { status, successCount, failureCount });
+      return { ...doneAnswer(batch), outcome: status, publication };
+    },
+    finish_job_execution_step([, , name, status]) {
+      stepOf(name).status = status;
+      return { outcome: status, publication };
+    },
+    finalize_job_execution([, , status]) {
+      execution.status = status;
+      return { outcome: 'done', status, publication };
+    },
+  };
+  const calls = [];
+  const database = {
+    calls,
+    async query(text, values = []) {
+      if (text.startsWith('SET LOCAL')) return { rows: [] };
+      if (text.includes('FROM cc.jobs'))
+        return { rows: [{ ...job, displayId: 'EXP-001', createdAt: null }] };
+      const name = text.includes('JOIN cc.users')
+        ? 'export_read'
+        : text.includes('cc.user_attribute_categories')
+          ? 'category_cache'
+          : /cc\.([a-z_]+)\(/.exec(text)[1];
+      calls.push({ name, values });
+      // A change of the database, or a fault, at the moment of one call.
+      await state.at?.(name);
+      if (name === 'category_cache')
+        return { rows: [{ categories: state.cache }] };
+      if (name === 'export_read')
+        return { rows: exportRows(state, text, values) };
+      if (name === 'screen_job_batch_scope')
+        return {
+          rows: JSON.parse(values[2]).map(({ id, actions: asked, path }) => ({
+            itemId: id,
+            currentPath: state.users.get(id)?.org_unit_path ?? null,
+            outside: isOutside(state, id, asked, path),
+          })),
+        };
+      return { rows: [{ result: functions[name](values) }] };
+    },
+    transaction: async (work) => await work(database),
+  };
+  return database;
+}
+
+/**
+ * One job of `users`, after its `split`. `state` holds the users, the access of the requester, and
+ * the category cache, and a test changes it during the run.
+ */
+async function startExport({
+  users = [],
+  options = edit(),
+  access = Object.fromEntries(actions.map((action) => [action, 'all'])),
+  batchSize = 500,
+  maxBytes,
+}) {
+  const job = {
+    jobId: randomUUID(),
+    customerId,
+    type: 'userExport',
+    batchSize,
+  };
+  const state = {
+    users: new Map(users.map((user) => [user.user_id, user])),
+    access,
+    cache: options.categories,
+  };
+  const database = jobDatabase(job, state);
+  const store = await createJobFileStore({ location });
+  const [definition] = userExportJobTypes({ database, maxBytes });
+  const frame = new JobStepFrame({
+    database,
+    store,
+    types: new Map([[definition.type, definition]]),
+  });
+  const ids = users.map((user) => user.user_id);
+  await store.writeJson(
+    jobConfigPath(job.jobId),
+    {
+      ...job,
+      correlationId: randomUUID(),
+      options,
+      data: {
+        users: ids.map((id) => ({ [id]: {} })),
+        recorded: Object.fromEntries(
+          users.map((user) => [
+            user.user_id,
+            { orgUnitPath: user.org_unit_path },
+          ]),
+        ),
+      },
+    },
+    maximumBytes,
+  );
+  const call = (step, extra, signal = new AbortController().signal) =>
+    frame.run(
+      {
+        step,
+        customerId,
+        jobId: job.jobId,
+        correlationId: randomUUID(),
+        ...extra,
+      },
+      signal,
+    );
+  const { executionId } = await call('begin', {
+    kestraExecutionId: randomUUID(),
+  });
+  const { batches } = await call('split', { executionId });
+  const path = exportPath(job.jobId, executionId);
+  const run = {
+    state,
+    database,
+    store,
+    definition,
+    context: { jobId: job.jobId, customerId, executionId, options },
+    path,
+    build: (batch = 0, signal) =>
+      call('buildExport', { executionId, batch, attempt: 0 }, signal),
+    aggregate: () =>
+      call('aggregateDataset', { executionId, batch: 0, attempt: 0 }),
+    finalize: () => call('finalize', { executionId }),
+    stepFile: (step, batch = 0) =>
+      store.readJson(
+        batchResultsPath(job.jobId, executionId, step, batch),
+        maximumBytes,
+      ),
+    results: () =>
+      store.readJson(resultsPath(job.jobId, executionId), maximumBytes),
+    async file() {
+      const chunks = [];
+      for await (const chunk of await store.openRead(path)) chunks.push(chunk);
+      return Buffer.concat(chunks).toString('utf8');
+    },
+    /** Run each step, and give the text of the file. */
+    async complete() {
+      for (const batch of batches) await run.build(batch);
+      await run.aggregate();
+      await run.finalize();
+      return await run.file();
+    },
+  };
+  return run;
+}
+
+/** The records of a file. The reader drops the byte order mark. */
+function recordsOf(text) {
+  const reader = createCsvReader();
+  return [...reader.push(text), ...reader.end()].map(({ cells }) => cells);
+}
+
+/** A cell that a spreadsheet program runs. The guard puts a tab before each such text. */
+const runs = (cell) => /^[=+\-@]/.test(cell);
+
+/**
+ * Read an edit file as the import does, and give its records without the header. Nobody edited the
+ * file, so no row asks for a change.
+ */
+async function assertUnchanged(text, categories, users) {
+  const [headers, ...records] = recordsOf(text);
+  const columns = userEditColumns(categories);
+  const { ok, match, reason } = matchUserEditHeaders(headers, columns);
+  assert.equal(ok, true, reason);
+  assert.deepEqual(match.warnings, []);
+  assert.equal(records.length, users.length);
+  assert.equal([headers, ...records].flat().some(runs), false, 'A cell runs.');
+  const kinds = new Map(columns.map(({ key, kind }) => [key, kind]));
+  for (const [row, record] of records.entries()) {
+    const cellOf = ({ key, index }) => [
+      key,
+      userEditUnguardCell(record[index], kinds.get(key)),
+    ];
+    const cells = Object.fromEntries(match.columns.map(cellOf));
+    const attributes = match.attributes.map(cellOf);
+    const user = users[row];
+    const answers = [
+      userEditNewStatusAnswer(cells.newStatus),
+      userEditOrgUnitAnswer(cells.orgUnitPath, user.org_unit_path),
+      ...match.attributes.map(({ attribute }, index) =>
+        userEditAttributeAnswer(
+          attributes[index][1],
+          attribute,
+          user.custom_schemas,
+          false,
+        ),
+      ),
+    ];
+    assert.deepEqual(userEditUserIdAnswer(cells.userId), {
+      answer: 'user',
+      userId: user.user_id,
+    });
+    const changed = answers.findIndex(({ answer }) => answer !== 'keep');
+    assert.equal(changed, -1, `Row ${row + 1} asks for a change.`);
+    assert.equal(
+      await userEditRowChecksum({ ...cells, attributes }),
+      cells.checksum,
+      `Row ${row + 1} has another checksum.`,
+    );
+  }
+  return records;
+}
+
+test('the type holds two steps, the entity, and the three actions', async () => {
+  const definitions = userExportJobTypes({ database: {} });
+  assert.equal(definitions.length, 1);
+  const [definition] = definitions;
+  assert.equal(definition.type, 'userExport');
+  assert.equal(definition.dataKey, 'users');
+  assert.deepEqual(definition.steps, ['buildExport']);
+  assert.equal(definition.resultStep, 'buildExport');
+  assert.deepEqual(definition.after, ['aggregateDataset']);
+  assert.deepEqual(Object.keys(definition.handlers), [
+    'buildExport',
+    'aggregateDataset',
+  ]);
+  assert.deepEqual(definition.itemActions({ [idOf(1)]: {} }, edit()), {
+    entity: 'user',
+    actions,
+  });
+  assert.equal('entityIndex' in definition, false);
+});
+
+test('two batches give one file with a byte order mark, one header row, and each user in order', async () => {
+  const users = [3, 1, 2].map((number) =>
+    userRow(number, {
+      full_name: `User ${'abc'[number - 1]}`,
+      custom_schemas: { Data: { Room: 'North' } },
+    }),
+  );
+  const options = edit(category('Data', field('Room')));
+  const run = await startExport({ users, options, batchSize: 2 });
+  assert.deepEqual(await run.build(0), {
+    outcome: 'succeeded',
+    successCount: 2,
+    failureCount: 0,
+  });
+  assert.deepEqual(await run.build(1), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 0,
+  });
+  await run.aggregate();
+  assert.deepEqual(await run.finalize(), {
+    status: 'completed',
+    successCount: 3,
+    failureCount: 0,
+  });
+  const text = await run.file();
+  assert.equal(text.startsWith('\ufeffUser ID,Name,Primary email,'), true);
+  assert.equal(text.split('\ufeff').length, 2);
+  const [headers, ...rows] = recordsOf(text);
+  assert.deepEqual(headers, [
+    'User ID',
+    'Name',
+    'Primary email',
+    'Current status',
+    'New status',
+    'Organization unit',
+    'Room [Data.Room]',
+    'Checksum',
+  ]);
+  assert.deepEqual(
+    rows.map((cells) => cells.slice(0, 7)),
+    [
+      [3, 'User c'],
+      [1, 'User a'],
+      [2, 'User b'],
+    ].map(([number, name]) => [
+      `ID-${idOf(number)}`,
+      name,
+      'ana.lee@example.org',
+      'ACTIVE',
+      '',
+      '/Students',
+      'North',
+    ]),
+  );
+  await assertUnchanged(text, options.categories, users);
+  // One statement reads each batch.
+  assert.equal(
+    run.database.calls.filter(({ name }) => name === 'export_read').length,
+    2,
+  );
+  const facts = { rows: 3, columns: 8, sizeBytes: csvTextBytes(text) };
+  assert.deepEqual((await run.stepFile('aggregateDataset')).success, [
+    { 'export.csv': facts },
+  ]);
+  const { outputs, success, failure } = await run.results();
+  assert.deepEqual(outputs, { exportPath: run.path, ...facts, sheetUrl: null });
+  assert.deepEqual(failure, []);
+  // The result names each user, and it holds no cell.
+  assert.deepEqual(
+    success,
+    users.map((user) => ({ [user.user_id]: {} })),
+  );
+});
+
+/** One attribute for each cell form: the field, the stored value, and the cell of the file. */
+const cellForms = [
+  [field('Text'), 'Blue', 'Blue'],
+  [field('Zeros'), '004521', '\t004521'],
+  [field('Long_ID'), idOf(7), `\t${idOf(7)}`],
+  [field('Formula'), '=1+1', '\t=1+1'],
+  [field('Word'), 'TRUE', '\tTRUE'],
+  [field('Token'), '[clear]', '[read only]'],
+  [field('Whole', 'INT64'), 8, '8'],
+  [field('Twelve', 'INT64'), 123456789012, '\t123456789012'],
+  [field('Decimal', 'DOUBLE'), 3.5, '3.5'],
+  [field('Yes', 'BOOL'), true, 'Yes'],
+  [field('No', 'BOOL'), false, 'No'],
+  [field('Day', 'DATE'), '2026-12-24', '\t2026-12-24'],
+  [field('Email', 'EMAIL'), 'ana.lee@example.org', 'ana.lee@example.org'],
+  [field('Phone', 'PHONE'), '+1 555 0100', '\t+1 555 0100'],
+  [
+    field('List', 'STRING', { multiValued: true }),
+    ['Robotics', 'Band', 'Chess'].map((value) => ({ value, type: 'work' })),
+    'Robotics\nBand\nChess',
+  ],
+  [
+    field('Broken_List', 'STRING', { multiValued: true }),
+    [{ value: 'one\ntwo' }],
+    '[read only]',
+  ],
+  [
+    field('Long_List', 'STRING', { multiValued: true }),
+    Array.from({ length: 50 }, () => ({ value: 'v'.repeat(500) })),
+    '[read only]',
+  ],
+  [field('Wrong_Type', 'INT64'), 'eight', '[read only]'],
+  [field('Digit', 'STRING', { displayName: 'Grade 9' }), 'Green', 'Green'],
+  [field('Label', 'STRING', { displayName: '=Label' }), 'Red', 'Red'],
+];
+
+test('the edit file holds each cell form, with its guard and without a value', async () => {
+  const forms = category('Forms', ...cellForms.map(([form]) => form));
+  const hostile = category('__proto__', field('constructor'));
+  const options = edit(forms, hostile);
+  // JSON keeps an own `__proto__`, as the driver does for a jsonb column.
+  const values = JSON.stringify(
+    Object.fromEntries(cellForms.map(([form, v]) => [form.fieldName, v])),
+  );
+  const users = [
+    userRow(1, {
+      full_name: `Ana\nID-${idOf(2)}`,
+      custom_schemas: JSON.parse(
+        `{"Forms":${values},"__proto__":{"constructor":"own"}}`,
+      ),
+    }),
+    userRow(2, { full_name: null, org_unit_path: '/Students/Grade 9' }),
+  ];
+  const text = await (await startExport({ users, options })).complete();
+  const [headers, full, empty] = recordsOf(text);
+  assert.deepEqual(
+    [...new Set(cellForms.map(([form]) => form.fieldType))].sort(),
+    [...userAttributeFieldTypeSchema.options].sort(),
+  );
+  // Each header stands as the template writes it, without a guard. A label that starts a formula stays
+  // out, and a label with a digit stays.
+  assert.deepEqual(
+    headers,
+    userEditColumns(options.categories).map(({ header }) => header),
+  );
+  assert.deepEqual(headers.slice(-4, -1), [
+    'Grade 9 [Forms.Digit]',
+    '[Forms.Label]',
+    'constructor [__proto__.constructor]',
+  ]);
+  // The second line of the name can name another user after a split.
+  assert.deepEqual(full.slice(0, 6), [
+    `ID-${idOf(1)}`,
+    '[read only]',
+    'ana.lee@example.org',
+    'ACTIVE',
+    '',
+    '/Students',
+  ]);
+  assert.deepEqual(full.slice(6, -1), [
+    ...cellForms.map(([, , cell]) => cell),
+    'own',
+  ]);
+  assert.deepEqual(empty.slice(1, -1), [
+    '',
+    'ana.lee@example.org',
+    'ACTIVE',
+    '',
+    '\t/Students/Grade 9',
+    ...cellForms.map(() => ''),
+    '',
+  ]);
+  await assertUnchanged(text, options.categories, users);
+});
+
+test('a row of 65,534 bytes stays whole, and one byte more takes its longest attribute alone', async () => {
+  const names = ['A', 'B', 'C', 'D', 'E'];
+  const { categories } = edit(
+    category('S', ...names.map((name) => field(name))),
+  );
+  const long = (over, rest) => ({
+    S: Object.fromEntries(
+      names.map((name, index) => [
+        name,
+        'x'.repeat([16_000, 16_000 + over, 16_000, 15_000, rest][index]),
+      ]),
+    ),
+  });
+  const exported = async (custom_schemas) => {
+    // The unit path holds a digit, so its guard counts.
+    const users = [
+      userRow(1, { custom_schemas, org_unit_path: '/Students/Grade 9' }),
+    ];
+    const run = await startExport({ users, options: edit(...categories) });
+    const text = await run.complete();
+    await assertUnchanged(text, categories, users);
+    return {
+      bytes: csvTextBytes(text.split('\r\n')[1]),
+      cells: recordsOf(text)[1],
+    };
+  };
+  const { bytes } = await exported(long(1, 1));
+  const rest = 65_534 - bytes + 1;
+  const whole = await exported(long(1, rest));
+  assert.equal(whole.bytes, 65_534);
+  assert.deepEqual(whole.cells.slice(6, 11), Object.values(long(1, rest).S));
+  const cut = await exported(long(1, rest + 1));
+  assert.deepEqual(cut.cells.slice(6, 11), [
+    ...Object.values(long(1, rest + 1).S).toSpliced(1, 1, '[read only]'),
+  ]);
+});
+
+/** A seeded source of numbers from 0 to 1, so a failed run repeats. */
+function randomFrom(seed) {
+  let state = seed;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+/** Texts that a program converts, splits, drops, or runs, and texts that the reader treats alone. */
+const hostileParts = [
+  ...['=2:2', '@SUM(A1)', '+1+1', '-1', '=HYPERLINK("x")', '#N/A', '|', ';'],
+  ...['\t', '\0', '\r', '\n', '\r\n', ' ', '  ', ',', '"', '""', "'", '\ufeff'],
+  ...[`ID-${idOf(5)}`, `\nID-${idOf(5)}`, '\n=2:2', '\u2028ID-1', '\uff29D-1'],
+  ...['[read only]', '[clear]', ' [CLEAR] ', '__proto__', 'constructor'],
+  ...['004521', '1E+05', '2.0045E+13', '12/24/2026', 'MAR1', 'TRUE', 'false'],
+  ...['\u{1F600}', '\u5b66', 'Caf\u00e9', 'Cafe\u0301', '\uf100', '\ufffe'],
+  ...['North', 'x'.repeat(500)],
+];
+/** Texts near the limit of one cell. A row with several of them passes the limit of one line. */
+const longParts = [
+  'x'.repeat(16_384),
+  '\u5b66'.repeat(9_000),
+  '"'.repeat(8_000),
+];
+
+test('10,000 random users with hostile values read as unchanged', async () => {
+  const random = randomFrom(20_261_225);
+  const pick = (list) => list[Math.floor(random() * list.length)];
+  const text = () =>
+    Array.from({ length: Math.floor(random() * 4) }, () =>
+      pick(hostileParts),
+    ).join('');
+  const scalars = [
+    ...[text, text, text, text],
+    () => Math.floor((random() - 0.5) * 10 ** Math.floor(random() * 16)),
+    () => (random() - 0.5) * 10 ** Math.floor(random() * 20),
+    () => random() < 0.5,
+    () => pick(['2026-12-24', '2026-02-30', 'true', '8', '-0', '1e3']),
+    () => pick([null, {}, [], { type: 'work' }, [[text()]]]),
+  ];
+  const fields = userAttributeFieldTypeSchema.options.flatMap((type) => [
+    field(`One_${type}`, type, { displayName: text() || type }),
+    field(`Many_${type}`, type, { multiValued: true }),
+  ]);
+  const categories = [
+    category('Data', ...fields),
+    category('__proto__', field('constructor'), field('toString')),
+  ];
+  const valueOf = () =>
+    random() < 0.4
+      ? Array.from({ length: Math.floor(random() * 5) }, () =>
+          random() < 0.5 ? pick(scalars)() : { value: pick(scalars)() },
+        )
+      : pick(scalars)();
+  const valuesOf = (list, value) =>
+    `{${list
+      .filter(() => random() < 0.6)
+      .map(({ fieldName }) => `"${fieldName}":${JSON.stringify(value())}`)
+      .join(',')}}`;
+  const users = Array.from({ length: 10_000 }, (_, number) => {
+    const value = random() < 0.02 ? () => pick(longParts) : valueOf;
+    return userRow(number, {
+      full_name: random() < 0.1 ? null : text(),
+      primary_email: `${pick(['ana', '-2+3', '+1', "o'neil", '0012'])}@example.org`,
+      org_unit_path: `/${text()}`,
+      suspended: random() < 0.3,
+      archived: random() < 0.3,
+      custom_schemas: JSON.parse(
+        `{"Data":${valuesOf(fields, value)},"__proto__":${valuesOf(categories[1].fields, value)}}`,
+      ),
+    });
+  });
+  const run = await startExport({ users, options: edit(...categories) });
+  const file = await run.complete();
+  const records = await assertUnchanged(file, categories, users);
+  const longest = file
+    .split(/[\r\n]/)
+    .reduce((most, line) => Math.max(most, csvTextBytes(line)), 0);
+  assert.ok(longest <= 65_534, `A line has ${longest} bytes.`);
+  // The line limit replaced cells that their attribute can hold, so the run reached that limit.
+  const columns = userEditColumns(categories);
+  const limited = records.filter((record, row) =>
+    columns.some(
+      ({ attribute }, index) =>
+        attribute !== null &&
+        record[index] === '[read only]' &&
+        userEditAttributeCell(users[row].custom_schemas, attribute) !==
+          '[read only]',
+    ),
+  );
+  assert.ok(limited.length > 50, `The limit met ${limited.length} rows.`);
+});
+
+/** The columns of states 07 and 08. */
+const stateColumns = [
+  ...['fullName', 'primaryEmail', 'orgUnitPath', 'status', 'lastLoginTime'],
+  ...['twoStep', 'attr:Student_Data.Grade', 'attr:Student_Data.Homeroom'],
+];
+const studentData = category(
+  'Student_Data',
+  field('Grade', 'INT64', { displayName: 'Grade level' }),
+  field('Homeroom'),
+  ...Array.from({ length: 10 }, (_, index) => field(`More_${index}`)),
+);
+const bus = category(
+  'Bus',
+  field('Room', 'STRING', { displayName: 'Homeroom' }),
+  field('Route'),
+);
+
+test('14 attributes give 21 columns for editing, and a report gives the eight columns of the grid', async () => {
+  const users = [
+    userRow(1, {
+      suspended: true,
+      archived: true,
+      custom_schemas: { Student_Data: { Grade: 8, Homeroom: 'B 12' } },
+    }),
+  ];
+  const categories = [studentData, bus];
+  const file = await startExport({ users, options: edit(...categories) });
+  const [editHeaders, editCells] = recordsOf(await file.complete());
+  assert.equal(editHeaders.length, 21);
+  assert.equal(editCells[3], 'ARCHIVED');
+  assert.equal((await file.results()).outputs.columns, 21);
+  const run = await startExport({
+    users,
+    options: { purpose: 'report', columns: stateColumns, categories },
+  });
+  const text = await run.complete();
+  const [headers, cells] = recordsOf(text);
+  assert.deepEqual(headers, [
+    'Name',
+    'Primary email',
+    'Organization unit',
+    'Status',
+    'Last sign-in',
+    '\t2-step verification',
+    'Grade level',
+    'Homeroom · Student_Data',
+  ]);
+  assert.deepEqual(cells, [
+    'Ana Lee',
+    'ana.lee@example.org',
+    '/Students',
+    'Archived',
+    '\t2026-10-31T19:42:00.000Z',
+    'Enrolled',
+    '8',
+    '\tB 12',
+  ]);
+  assert.equal((await run.results()).outputs.columns, 8);
+  // A report is no import file.
+  const match = matchUserEditHeaders(headers, userEditColumns(categories));
+  assert.equal(match.ok, false);
+});
+
+test('a report guards each cell with the kind of its column, and each header', async () => {
+  const labels = [
+    '=1+1',
+    'Tab\there',
+    `Line\nID-${idOf(2)}`,
+    'Room 12',
+    'Homeroom',
+  ];
+  const types = ['INT64', 'DOUBLE', 'STRING', 'STRING', 'STRING'];
+  const reported = category(
+    'Data',
+    ...labels.map((displayName, index) =>
+      field(`F${index}`, types[index], { displayName }),
+    ),
+  );
+  const users = [
+    userRow(1, {
+      full_name: '=HYPERLINK("https://example.org")',
+      org_unit_path: `/Students\nID-${idOf(2)}`,
+      last_login_time: null,
+      creation_time: null,
+      department: '@SUM(A1)',
+      title: null,
+      custom_schemas: {
+        Data: { F0: 42, F1: 123456789012, F2: '42', F3: '-1+1' },
+      },
+    }),
+  ];
+  const run = await startExport({
+    users,
+    options: {
+      purpose: 'report',
+      columns: [
+        ...['fullName', 'orgUnitPath', 'lastLoginTime', 'creationTime'],
+        ...['department', 'title', 'adminRole'],
+        ...labels.map((_, index) => `attr:Data.F${index}`),
+      ],
+      categories: [reported, bus],
+    },
+  });
+  const [headers, cells] = recordsOf(await run.complete());
+  assert.deepEqual(headers.slice(7), [
+    '\t=1+1',
+    'Tab\there',
+    '[read only]',
+    '\tRoom 12',
+    'Homeroom · Data',
+  ]);
+  assert.deepEqual(cells, [
+    '\t=HYPERLINK("https://example.org")',
+    '[read only]',
+    'Never',
+    '',
+    '\t@SUM(A1)',
+    '',
+    'Not an admin',
+    // A short number stays a number. The same digits of a text take the guard.
+    '42',
+    '\t123456789012',
+    '\t42',
+    '\t-1+1',
+    '',
+  ]);
+});
+
+const inStudents = () =>
+  Object.fromEntries(actions.map((action) => [action, ['/Students']]));
+
+test('a user that moves, disappears, or leaves the cache after the first screen gives one equal entry', async () => {
+  const users = [1, 2, 3, 4].map((number) =>
+    userRow(number, { full_name: `Name-of-${number}` }),
+  );
+  const run = await startExport({ users, access: inStudents() });
+  const [hidden, unknown, removed, live] = users.map((user) => user.user_id);
+  run.state.at = (name) => {
+    if (name !== 'export_read') return;
+    run.state.users.get(hidden).org_unit_path = '/Staff';
+    run.state.users.delete(unknown);
+    run.state.users.get(removed).removed_at = new Date();
+  };
+  assert.deepEqual(await run.build(), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 3,
+  });
+  const entries = [hidden, unknown, removed].map((id) => ({ [id]: skipped }));
+  const step = await run.stepFile('buildExport');
+  assert.deepEqual(step.failure, entries);
+  await run.aggregate();
+  await run.finalize();
+  const { status, success, failure, outputs } = await run.results();
+  assert.equal(status, 'completed-with-errors');
+  assert.deepEqual(success, [{ [live]: {} }]);
+  assert.deepEqual(failure, entries);
+  assert.equal(outputs.rows, 1);
+  const [, ...rows] = recordsOf(await run.file());
+  assert.deepEqual(
+    rows.map((cells) => cells.slice(0, 2)),
+    [[`ID-${live}`, '\tName-of-4']],
+  );
+  assert.doesNotMatch(JSON.stringify(step), /Name-of-[123]/);
+  // The job counts one success, three failures, and three skipped users among them.
+  const { values } = run.database.calls.findLast(
+    ({ name }) => name === 'finalize_job_execution',
+  );
+  assert.deepEqual(values.slice(2), [
+    'completed-with-errors',
+    1,
+    3,
+    'permission-changed',
+    3,
+    0,
+    0,
+    0,
+  ]);
+});
+
+test('a requester with access to every unit exports no removed user', async () => {
+  const run = await startExport({
+    users: [userRow(1), userRow(2, { removed_at: new Date() })],
+  });
+  const [, ...rows] = recordsOf(await run.complete());
+  assert.deepEqual(
+    rows.map(([id]) => id),
+    [`ID-${idOf(1)}`],
+  );
+  assert.deepEqual((await run.results()).failure, [{ [idOf(2)]: skipped }]);
+});
+
+for (const action of actions)
+  test(`a user leaves the batch when the requester loses ${action} alone`, async () => {
+    const run = await startExport({
+      users: [userRow(1)],
+      access: inStudents(),
+    });
+    run.state.at = (name) => {
+      if (name === 'export_read') run.state.access[action] = ['/Staff'];
+    };
+    await run.build();
+    assert.deepEqual(await run.stepFile('buildExport'), {
+      success: [],
+      failure: [{ [idOf(1)]: skipped }],
+    });
+  });
+
+test('a category that changes between two batches changes no header and no column', async () => {
+  const frozen = [category('Data', field('Room'), field('Route'))];
+  const users = [1, 2].map((number) =>
+    userRow(number, {
+      custom_schemas: { Data: { Room: 'North', Route: 'Red', Later: 'x' } },
+    }),
+  );
+  const columns = ['attr:Data.Route', 'fullName', 'attr:Data.Room'];
+  for (const [options, headers, cells] of [
+    [
+      edit(...frozen),
+      ['Room [Data.Room]', 'Route [Data.Route]'],
+      ['North', 'Red'],
+    ],
+    [
+      { purpose: 'report', columns, categories: frozen },
+      ['Route', 'Name', 'Room'],
+      ['Red', 'Ana Lee', 'North'],
+    ],
+  ]) {
+    const run = await startExport({ users, options, batchSize: 1 });
+    await run.build(0);
+    run.state.cache = [
+      category('Data', field('Later'), field('Room', 'INT64')),
+    ];
+    await run.build(1);
+    await run.aggregate();
+    const records = recordsOf(await run.file());
+    const shown = records.map((record) =>
+      options.purpose === 'edit' ? record.slice(6, -1) : record,
+    );
+    assert.deepEqual(shown, [headers, cells, cells]);
+    assert.equal(
+      run.database.calls.some(({ name }) => name === 'category_cache'),
+      false,
+    );
+  }
+});
+
+test('the step refuses options with an unknown key, a wrong column, or no attribute', async () => {
+  const categories = [bus];
+  for (const options of [
+    { ...edit(bus), format: 'csv' },
+    { ...edit(bus), columns: ['fullName'] },
+    { purpose: 'report', columns: [], categories },
+    { purpose: 'report', columns: ['title', 'title'], categories },
+    { purpose: 'report', columns: ['attr:Bus.Homeroom'], categories },
+  ]) {
+    const run = await startExport({ users: [userRow(1)], options });
+    for (const step of [run.build, run.aggregate])
+      await assert.rejects(step(), { code: 'job-step-unavailable' });
+    assert.equal(await run.store.exists(run.path), false);
+    assert.throws(
+      () => run.definition.handlers.aggregateDataset.headersOf(options),
+      { message: 'The options of the user export are invalid.' },
+    );
+  }
+});
+
+test('an empty job writes the header row alone', async () => {
+  const run = await startExport({ options: edit(bus) });
+  // The frame needs a first batch to finish a single step, so the step runs alone, as on Devices.
+  const { success } = await run.definition.handlers.aggregateDataset.run(
+    run.context,
+    { store: run.store, batches: () => 0 },
+  );
+  const text = await run.file();
+  assert.equal(
+    text,
+    `\ufeff${userEditColumns([bus])
+      .map(({ header }) => header)
+      .join(',')}\r\n`,
+  );
+  assert.deepEqual(success, [
+    { 'export.csv': { rows: 0, columns: 9, sizeBytes: csvTextBytes(text) } },
+  ]);
+});
+
+test('a header or a row above the file limit ends with export-too-large and leaves no file', async () => {
+  // The header has 94 bytes with the byte order mark.
+  for (const maxBytes of [64, 100]) {
+    const run = await startExport({ users: [userRow(1)], maxBytes });
+    await run.build();
+    await run.aggregate();
+    assert.deepEqual(await run.stepFile('aggregateDataset'), {
+      success: [],
+      failure: [{ aggregateDataset: { error: 'export-too-large' } }],
+    });
+    await run.finalize();
+    const { status, failureCode, ...results } = await run.results();
+    assert.equal(status, 'failed');
+    assert.equal(failureCode, 'export-too-large');
+    assert.equal('outputs' in results, false);
+    assert.equal(await run.store.exists(run.path), false);
+  }
+});
+
+test('a repeated join keeps the bytes of the first file', async () => {
+  const run = await startExport({ users: [userRow(1)] });
+  await run.build();
+  // The file stands, and the volume refuses the answer of the step.
+  const { writeJson } = run.store;
+  run.store.writeJson = async () => {
+    throw Object.assign(new Error('The job volume is full.'), {
+      code: 'ENOSPC',
+    });
+  };
+  await assert.rejects(run.aggregate(), { code: 'job-step-unavailable' });
+  const first = await run.file();
+  run.store.writeJson = writeJson;
+  assert.deepEqual(await run.aggregate(), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 0,
+  });
+  assert.equal(await run.file(), first);
+  await run.finalize();
+  assert.equal((await run.results()).outputs.sizeBytes, csvTextBytes(first));
+});
+
+test('a database fault throws, and the repeated call completes the batch', async () => {
+  const run = await startExport({ users: [userRow(1)] });
+  run.state.at = (name) => {
+    if (name === 'export_read')
+      throw Object.assign(new Error('terminated'), { code: '57P01' });
+  };
+  await assert.rejects(run.build(), {
+    statusCode: 503,
+    code: 'job-step-unavailable',
+  });
+  // PostgreSQL refuses the call itself, so a repeat gives the same answer.
+  run.state.at = (name) => {
+    if (name === 'export_read')
+      throw Object.assign(new Error('refused'), { code: '22023' });
+  };
+  await assert.rejects(run.build(), {
+    statusCode: 409,
+    code: 'job-state-refused',
+  });
+  run.state.at = undefined;
+  const [, row] = recordsOf(await run.complete());
+  assert.equal(row[0], `ID-${idOf(1)}`);
+});
+
+/** One value in each field and in each attribute type of a user. */
+const planted = {
+  full_name: 'Planted Name',
+  primary_email: 'planted.email@example.org',
+  org_unit_path: '/Planted-Unit',
+  department: 'Planted Department',
+  title: 'Planted Title',
+  last_login_time: new Date('1999-03-04T05:06:07.000Z'),
+  creation_time: new Date('1998-02-03T04:05:06.000Z'),
+};
+const plantedValues = {
+  STRING: 'Planted String',
+  INT64: 739184650213,
+  DOUBLE: 40718.529,
+  BOOL: 'Planted Bool',
+  DATE: '1987-06-05',
+  EMAIL: 'planted.attribute@example.org',
+  PHONE: '+1 555 0147',
+};
+const plantedTexts = [
+  /planted/i,
+  /1999-03-04|1998-02-03|1987-06-05/,
+  /739184650213|40718\.529|555 0147/,
+];
+
+test('no log line, no error, no answer, and no results.json holds a value of a user', async (context) => {
+  const lines = [];
+  for (const method of ['log', 'info', 'warn', 'error', 'debug'])
+    context.mock.method(console, method, (...parts) =>
+      lines.push(inspect(parts, { depth: null })),
+    );
+  const options = edit(
+    category(
+      'Data',
+      ...Object.keys(plantedValues).map((type) => field(type, type)),
+    ),
+  );
+  const user = (overrides) =>
+    userRow(1, {
+      ...planted,
+      custom_schemas: { Data: plantedValues },
+      ...overrides,
+    });
+  /** The text of a call: its answer, or its error with each cause and each own property. */
+  const shown = async (call) =>
+    inspect(await call().catch((error) => error), {
+      depth: null,
+      showHidden: true,
+    });
+  const cases = [
+    { name: 'a whole run' },
+    { name: 'a report', columns: ['fullName', 'attr:Data.STRING'] },
+    { name: 'a broken row', user: user({ title: { text: 'Planted Title' } }) },
+    { name: 'a broken time', user: user({ last_login_time: 'Planted Time' }) },
+    {
+      name: 'a database fault',
+      fault: Object.assign(new Error('value "Planted Name" is too long'), {
+        code: '22001',
+        detail: 'Failing row contains (Planted Name).',
+        where: 'planted.email@example.org',
+        parameters: ['Planted Name'],
+        cause: new Error('Planted Name'),
+      }),
+    },
+    { name: 'a file above the limit', maxBytes: 100 },
+    { name: 'an aborted signal', signal: AbortSignal.abort() },
+  ];
+  for (const { name, columns, fault, maxBytes, signal, ...entry } of cases) {
+    const run = await startExport({
+      users: [entry.user ?? user()],
+      options: columns ? { ...options, purpose: 'report', columns } : options,
+      maxBytes,
+    });
+    run.state.at = (called) => {
+      if (called === 'export_read' && fault) throw fault;
+    };
+    const { buildExport } = run.definition.handlers;
+    const direct = await shown(async () => {
+      const { success } = await buildExport.sendRound(
+        [{ [idOf(1)]: {} }],
+        run.context,
+      );
+      return success.length;
+    });
+    const texts = [
+      direct,
+      await shown(() => run.build(0, signal)),
+      await shown(run.aggregate),
+      await shown(run.finalize),
+      lines.splice(0).join('\n'),
+    ];
+    // The result file names each user by ID. No other text does.
+    const failed = entry.user !== undefined || fault !== undefined;
+    for (const text of texts) assert.equal(text.includes(idOf(1)), false, name);
+    texts.push(failed ? '' : JSON.stringify(await run.results()));
+    for (const text of texts)
+      for (const value of plantedTexts) assert.doesNotMatch(text, value, name);
+    assert.match(
+      direct,
+      entry.user
+        ? /The user export read answered an invalid row\./
+        : fault
+          ? /The user export read failed\./
+          : /^1$/,
+      name,
+    );
+    assert.equal(texts[4].includes('job-step step=buildExport'), true, name);
+  }
+});
