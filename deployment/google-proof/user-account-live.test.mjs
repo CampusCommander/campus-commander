@@ -364,6 +364,7 @@ test('a complete run sends the eight steps, answers each question, and restores 
     httpStatus: 200,
     active: true,
     unit: '/first-unit',
+    forcedPasswordChange: false,
     holdsValue: false,
     categoryHttpStatus: 404,
   };
@@ -461,6 +462,44 @@ test('each stop comes before the first write', async (t) => {
     assert.deepEqual(warnings, [], reason);
     assert.equal(evidence.findings.suspend.answer, 'not possible');
     assert.equal(evidence.findings.suspend.reason, reason);
+  }
+});
+
+test('a 403, a 412, and a 429 end the setup at the category, and the evidence names it', async (t) => {
+  for (const status of [403, 412, 429]) {
+    const stoppedBy = (request, errorReason) => ({
+      at: 'setup',
+      request,
+      httpStatus: status,
+      errorReason,
+    });
+    // The refusal proves that the run created no category, so the cleanup deletes none.
+    const refused = await run(t, { fault: (number) => number === 1 && status });
+    assert.equal(refused.evidence.outcome, `http-${status}`);
+    assert.equal(refused.evidence.status, 'stopped');
+    assert.deepEqual(
+      refused.written.stoppedBy,
+      stoppedBy('write schemas', 'writeFault'),
+    );
+    assert.equal(refused.directory.writes.length, 1);
+
+    // The insert is accepted, and a read of the wait for the category meets the limit.
+    const waiting = await run(t, {
+      lagMs: 3000,
+      readFault: (call, written, now) =>
+        written === 1 && now === 2000 && status,
+    });
+    assert.equal(waiting.evidence.outcome, `http-${status}`);
+    assert.equal(waiting.evidence.status, 'failed');
+    assert.deepEqual(
+      waiting.written.stoppedBy,
+      stoppedBy('read schemas', 'readFault'),
+    );
+    assert.deepEqual(
+      waiting.directory.writes.map(({ method }) => method),
+      ['POST', 'DELETE'],
+    );
+    assertRestored(waiting, String(status));
   }
 });
 
@@ -663,7 +702,7 @@ test('a refused restore never passes, also when a stale read shows the first acc
 
 test('a final read without an answer never proves the restore', async (t) => {
   for (const [part, open] of [
-    ['/users/', 'status, unit, values, final read'],
+    ['/users/', 'status, unit, password change, values, final read'],
     ['/schemas/', 'category'],
   ]) {
     // Each read of this part fails after the first restore round.
@@ -734,11 +773,18 @@ test('a refused mixed PATCH leaves the question of the null value without an ans
   assert.ok(stepOf(result.evidence, 'before-7'));
 });
 
-test('a state that no read shows in 60 seconds ends the steps', async (t) => {
+test('a state that no read shows in 120 seconds ends the steps', async (t) => {
+  // The slowest change of the live runs needed 61.2 seconds.
+  const slow = await run(t, {
+    delayMs: (number) => (number === 2 ? 119_500 : 0),
+  });
+  assert.equal(slow.evidence.status, 'passed');
+  assert.equal(stepOf(slow.evidence, 1).shownAfterSeconds, 120);
+
   const { evidence, directory } = await run(t, { staleUser: true });
   assert.equal(evidence.outcome, 'step-1-not-shown');
   assert.equal(evidence.status, 'failed');
-  assert.equal(stepOf(evidence, 1).reads, 61);
+  assert.equal(stepOf(evidence, 1).reads, 121);
   assert.equal(evidence.findings.suspend.answer, 'yes');
   assert.equal(evidence.findings.suspend.shownAfterSeconds, null);
   assert.equal(directory.state().user.suspended, false);
