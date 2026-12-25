@@ -47,8 +47,9 @@ export function finishedFailure(
 
 /**
  * The arrays of one batchResults file (design 5.5). The optional third array holds the items that
- * wait for their polls, which only a command issue step writes (design 5.5, ruling Q8; card 6b
- * scope item 1). A step without it keeps the two-array file of slice 4.
+ * wait for their polls (design 5.5, ruling Q8; card 6b scope item 1). A command issue step writes
+ * it, and so does the read-back of a user write. A step without it keeps the two-array file of
+ * slice 4.
  */
 export interface JobStepArrays {
   success: JobItem[];
