@@ -122,16 +122,17 @@ A plain Save of the edited file in Excel gives the bytes of `excel-utf8-edited.c
 ## Answers
 
 1. **Does the guard tab keep a text, a date, and a long number? Yes**, in both programs. **No** in LibreOffice for a file with one guard tab outside quotes in each line, the header line too. **No** in Excel for an `.ods` file, where the tab becomes a space.
-2. **Does a list cell keep its line breaks and its order? Yes** for an opened file in both programs, also with 50 values. **No** for the text import of Excel. LibreOffice removes a line feed at the end of a cell, one in each save. Excel keeps it.
+2. **Does a list cell keep its line breaks and its order? Yes** for an opened file in both programs, also with 50 values. **No** for the text import of Excel. LibreOffice removes a line feed at the end of a cell, one in each save. Excel keeps it. **The limit: a unit path that ends with a line feed.** An export of 3,000 random rows held 74 such paths. After a save in LibreOffice, each of these rows had another checksum and looked like an edited row. No cell of them asked for a change.
 3. **Does a saved file stay UTF-8, with line ends and a byte order mark that the reader accepts? Yes** for `CSV UTF-8` of Excel and for LibreOffice. Both write the mark, `CRLF` after each record, `LF` in a cell, and a comma as separator. **No** for `CSV (Comma delimited)` of Excel when a cell holds a character outside ASCII:
    - Excel writes a character of Windows-1252, for example `é`, as one byte. The import refuses that file.
    - Excel writes each other character as `?`, and an emoji as `??`. A file with only such characters is then plain ASCII, and the reader accepts it. `lost-letters/excel-comma.csv` shows it.
    - A later save as `CSV UTF-8` keeps each `?`. Excel opened the refused file with the value `Zoë Wa??sa` and saved it as `CSV UTF-8`. The reader accepts the new file, which is not in the repository.
    - `CSV (MS-DOS)` wrote the same `?` for that source. `CSV (Macintosh)` wrote `ı` as one byte and each other letter of that source as `?`. These two files are not in the repository.
    - LibreOffice does the same when a person saves with the character set Windows-1252 or US-ASCII. It writes one `?` for an emoji. `lost-letters/libreoffice-windows-1252.csv` shows it.
-   - **One rule finds each lost letter of these files.** The cell equals the stored text with `?` in place of one or more characters outside ASCII. The import refuses such a cell of an attribute.
+   - **One rule finds each lost letter of these files.** The cell equals the stored text with `?` in place of one or more characters outside ASCII. The import refuses such a cell of an attribute. Excel wrote `?` or `??` for each of 65,507 characters outside Windows-1252, and the rule found each of them.
    - **A file without the byte order mark.** LibreOffice wrote no mark when the script saved an `.ods` file as CSV without filter options. The reader accepts that file. Excel opens it as Windows-1252, so `Zoë` becomes `ZoÃ«`. A save as `CSV UTF-8` keeps the wrong letters. `lost-letters/excel-no-mark.csv` shows it.
-   - **One rule finds each wrong letter of such a file.** The cell equals the UTF-8 bytes of the stored text, read as Windows-1252. Excel wrote this form for each of 64,344 characters. The import refuses such a cell of an attribute.
+   - **One rule finds each wrong letter of such a file.** The cell equals the UTF-8 bytes of the stored text, read as Windows-1252. Excel wrote this form for each of 64,350 characters. The import refuses such a cell of an attribute.
+   - **The limit: a unit path.** The two rules cover attributes only. A damaged path, for example `/Wa??sa`, reads as a new path. Card S5-W2 refuses a path that no unit has.
    - **The limit: another code page.** `CSV (MS-DOS)` writes `ë` as one byte of its own code page, and the import refuses that file. Excel opened the file as Windows-1252 and saved it as `CSV UTF-8`. The import then reads the new value `Zo‰`. These files are not in the repository.
 4. **Do `ID-`, the checksum, `Yes`, `No`, `[clear]`, and `[read only]` stay the same? Yes**, in both programs and in each run, plain and guarded.
 5. **Which plain texts does each program convert?** The table marks the texts of the card, and `more-texts/` gives the classes:
@@ -232,6 +233,7 @@ Both programs store the guard tab of an `.ods` file as a tab element. LibreOffic
   - A single space at the end of a cell with one line
   - The spaces at both ends of each line in a cell with more lines
   - All but one of two or more spaces in a row in such a cell
+- **The limit: the option "Trim spaces".** With this option of its import dialog, LibreOffice removed the spaces at both ends of 605 cells of the same export. Then 526 cells read as a new value or were refused. No guard was lost. The option is off in the start state.
 - **The limit: a second open.** The new CSV file holds a space in place of the tab. Excel opened that file again and converted each cell that is a number or an amount, for example `␣004521` to `4521` and `␣12345678.125` to `12345678.13`. Dates, `MAR1`, and formulas stayed. The import refuses the lost zeros and the short number form. It reads each other changed number as a new value.
 - **The limit: a web page.** Excel saved the CSV file as a web page (`.htm`) and opened that file. The guard was gone. Excel wrote `004521` as `4521`, and it ran `=NOW()`.
 
