@@ -736,6 +736,8 @@ test('a value with a later line that can name a device leaves as read only', () 
     // A formula that can give the text of another cell.
     ...['=A2', '=2:2', '+A2', '@CHAR(50)', ' =A2', '"=A2', "'='A2"],
     ...['-0&A2', '- 0 & A2', '--4&"a9"', "'-IF(1,0)&A2'"],
+    // As the quote sign, the apostrophe joins the next cells of the row to the formula.
+    ...["'--LEN(", "'- bag", '"\' -4', "'\u2022 bag"],
     // The cost: these lines name no device, and nothing tells them from an ID or a formula.
     ...['Returned, hinge broken', 'INC-0042', '\u2022', "Can't"],
     ...['+1 555 0100', '@front desk', '- keys & charger'],

@@ -400,14 +400,16 @@ const ID_CHARACTERS = `\\w\\-${EDIT_HYPHEN_LOOK_ALIKES}\\u00b7\\u2160\\u2164\\u2
  *   The cell also ends at a semicolon or a tab, because the text import can split there too.
  * - **The first cell is a formula that can give a text**, for example `=A2`, `+A2`, or `@CHAR(50)`.
  *   A formula with a minus sign gives a number, a truth value, or an error, unless `&` joins a text
- *   to it. So a list line such as `- charger missing` stays editable.
+ *   to it. So a list line such as `- charger missing` stays editable. An apostrophe before the minus
+ *   sign counts without `&`. As the quote sign, it joins the next cells of the row to the formula,
+ *   and this rule reads one cell.
  *
  * The other cells of the line do not count, because the header match keeps Device ID in the first
  * column. The Checksum cell plays no part, because a planted line can carry one. The match takes
  * linear time, also in a long cell of an uploaded file.
  */
 const NAMES_DEVICE = new RegExp(
-  `^[\\s"']*(?:[=+@]|[\\-${EDIT_HYPHEN_LOOK_ALIKES}].*&|[${ID_CHARACTERS}][${ID_CHARACTERS}"']*(?:\\s[\\s"']*)?(?:[,;\\t]|$))`,
+  `^(?:[\\s"]*'[\\s"']*[\\-${EDIT_HYPHEN_LOOK_ALIKES}]|[\\s"']*(?:[=+@]|[\\-${EDIT_HYPHEN_LOOK_ALIKES}].*&|[${ID_CHARACTERS}][${ID_CHARACTERS}"']*(?:\\s[\\s"']*)?(?:[,;\\t]|$)))`,
   's',
 );
 

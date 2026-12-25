@@ -284,8 +284,9 @@ test('a split of an export with hostile values never names another device', asyn
       ...['device-other', 'device-2', 'DEVICE_1', 'Repaired', "'dev'ice-2"],
       ...['device\u2010other', '\uff44evice-2', '=A2', '=2:2', '+A2', '@A2'],
       ...['-0&A2', '\uff1dA2', '\0device-2', '=\u0001A2'],
-      // Harmless lines keep some cells editable, so the file still splits.
-      ...Array(9).fill('x y'),
+      // Harmless lines keep some cells editable, so the file still splits. A quote that stays open
+      // can join the `&` of a later cell to the last line of a cell.
+      ...Array(9).fill('x & y'),
       ...Array(9).fill('- charger'),
       ...['\u2022 A2', '(555) 0100', '[clear] it', '1.aB3-dE5_gH7-jK9_mN1pQr'],
     ],
@@ -341,7 +342,7 @@ test('a split of an export with hostile values never names another device', asyn
           separators,
           quote,
         );
-        assert.ok(split.length > 2900, String(split.length));
+        assert.ok(split.length > 2500, String(split.length));
         assert.deepEqual(
           split.filter(names).map(([cell]) => cell),
           owners,
