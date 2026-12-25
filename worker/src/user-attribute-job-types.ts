@@ -45,10 +45,6 @@ export interface UserAttributeJobDependencies {
   readonly reader: Pick<GoogleUserWriter, 'valueReads'>;
   readonly cache: Pick<EntityCache, 'increment' | 'publish'>;
   readonly now?: () => Date;
-  readonly sleep?: (
-    milliseconds: number,
-    signal: AbortSignal,
-  ) => Promise<boolean>;
   readonly writeTimeoutMilliseconds?: number;
   readonly readTimeoutMilliseconds?: number;
 }
@@ -193,7 +189,6 @@ export function userAttributeJobTypes(
       },
       cache: dependencies.cache,
       now: dependencies.now,
-      sleep: dependencies.sleep,
       writeTimeoutMilliseconds: dependencies.writeTimeoutMilliseconds,
       readTimeoutMilliseconds: dependencies.readTimeoutMilliseconds,
     },
@@ -209,6 +204,7 @@ export function userAttributeJobTypes(
       dataKey: 'users',
       itemActions: userAttributeItemActions,
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
+      pollStep: 'verifyApiData',
       resultStep: 'verifyApiData',
       recordedOutcomeStep: 'updateApiData',
       userWrite: true,

@@ -72,6 +72,7 @@ import {
   syncFailureText,
 } from './user-fields';
 import { entityFreshnessBanner } from '../entity-kit/entity-freshness';
+import { spentParameter } from '../entity-kit/spent-parameter';
 import { UserGrid } from './user-grid';
 import type { UserView } from './user-descriptor';
 import { predicateFieldKey } from './user-filter-model';
@@ -256,6 +257,8 @@ export class UsersPage implements OnInit, OnDestroy {
   private destroyed = false;
   /** The ?filters= value that this page expanded, so a repeat does not replace the chips again. */
   private landedFilters: string | null = null;
+  /** Drops ?filters= after its landing (design section 8.4). */
+  private readonly dropFilters = spentParameter('filters');
   /** The landing that may still change the chips. A newer link, a removal, or a leave ends it. */
   private landingToken = 0;
   /** The grid asked for its first block, so a later landing replaces chips in place. */
@@ -433,12 +436,7 @@ export class UsersPage implements OnInit, OnDestroy {
     }
     this.store.setPredicates(predicates);
     // The landing parameter is spent. A later chip edit stays.
-    void this.router.navigate([], {
-      relativeTo: this.route,
-      queryParams: { filters: null },
-      queryParamsHandling: 'merge',
-      replaceUrl: true,
-    });
+    this.dropFilters(value);
   }
 
   /**
