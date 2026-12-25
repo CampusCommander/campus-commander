@@ -3,7 +3,10 @@
  * The guard comes first: which requests leave the process. Each test runs without network.
  */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { JWT, OAuth2Client } from 'google-auth-library';
 import {
   ACCOUNT,
@@ -13,7 +16,10 @@ import {
   REFUSED_ACCOUNTS,
   SUBJECT,
   TEST_USER,
+  assertRestored,
   mockGoogle,
+  runAgainstFake,
+  stoppedRuns,
 } from './user-account-fixture.mjs';
 
 const { GoogleUserReader, GoogleUserWriter } = await import(
@@ -22,16 +28,23 @@ const { GoogleUserReader, GoogleUserWriter } = await import(
 const { buildMultipartBody } = await import(
   '../../libs/google-connection/src/lib/batch.ts'
 );
-const { CATEGORY, DIRECTORY, halt, requireRequest } = await import(
-  './user-account-live.mjs'
-);
-const { UNKNOWN_USER, allowsSignOutRequest, openApp, sentRequest } =
-  await import('./user-signout-live.mjs');
+const { CATEGORY, DIRECTORY, SCOPES, halt, requireRequest, stopOnSignals } =
+  await import('./user-account-live.mjs');
+const {
+  UNKNOWN_USER,
+  allowsSignOutRequest,
+  openApp,
+  runSignOut,
+  sentRequest,
+  usage,
+} = await import('./user-signout-live.mjs');
 
 const BATCH_URL = 'https://www.googleapis.com/batch/admin/directory_v1';
 const BOUNDARY = 'batch_00000000-0000-4000-8000-000000000000';
 const SIGN_OUT_SCOPE =
   'https://www.googleapis.com/auth/admin.directory.user.security';
+const ROLE_SCOPE =
+  'https://www.googleapis.com/auth/admin.directory.rolemanagement.readonly';
 /** The immutable ID and an alias of the delegated subject. The script never learns them. */
 const SUBJECT_ID = 'real-owner-id';
 const SUBJECT_ALIAS = 'real-alias@real-tenant.test';
@@ -154,6 +167,8 @@ test('no path signs out or writes the delegated subject or a second user', () =>
     refuses({ method: 'GET', url: `${users}/${person}` }, person);
   }
   refuses({ method: 'GET', url: `${users}/${encodeURIComponent(SUBJECT)}` });
+  // The list of the first check can name each user, so it is closed here.
+  refuses({ method: 'GET', url: users, params: { query: SUBJECT } });
 });
 
 test('the account of the first read decides, and each protected account opens nothing', () => {
@@ -351,7 +366,7 @@ const reply = (status, body) => ({
     'Content-ID: <response-cc-1>',
     '',
     `HTTP/1.1 ${status} Fixture`,
-    'X-Fixture: value',
+    'X-Fixture: real-header-value',
     '',
     body === undefined ? '' : JSON.stringify(body),
     '--reply--',
@@ -385,13 +400,12 @@ function openOn(t, answer, stopIfAsked = () => undefined, limitMs = 60_000) {
     return await answer(options);
   });
   t.after(end);
-  const double = OAuth2Client.prototype.request;
-  const app = openApp(targetOf(), stopIfAsked, limitMs);
-  return { app, sent, double };
+  const call = openApp(targetOf(), stopIfAsked, limitMs);
+  return { call, sent };
 }
 
 test('a function of the app sends nothing that the guard refuses', async (t) => {
-  const { app, sent, double } = openOn(t, () => reply(204));
+  const { call, sent } = openOn(t, () => reply(204));
   for (const work of [
     signOut(SUBJECT_ID),
     signOut(SUBJECT),
@@ -402,10 +416,10 @@ test('a function of the app sends nothing that the guard refuses', async (t) => 
     readRole(SUBJECT_ID),
     readRole('second-user-id'),
   ])
-    await assert.rejects(app.call(work), { code: 'request-refused' });
+    await assert.rejects(call(work), { code: 'request-refused' });
   assert.deepEqual(sent, []);
 
-  const { value, error, answers } = await app.call(signOut(ACCOUNT.id));
+  const { value, error, answers } = await call(signOut(ACCOUNT.id));
   assert.equal(error, undefined);
   assert.deepEqual(value.succeeded.get(ACCOUNT.id), [true]);
   assert.deepEqual(answers, [
@@ -431,8 +445,6 @@ test('a function of the app sends nothing that the guard refuses', async (t) => 
   const other = { method: 'POST', url: `${users}/${SUBJECT_ID}/signOut` };
   await assert.rejects(client.request(other), { code: 'request-refused' });
   assert.equal(sent.length, 1);
-  app.close();
-  assert.equal(OAuth2Client.prototype.request, double);
 });
 
 test('the first 403, 412, or 429 ends a function of the app, and nothing repeats', async (t) => {
@@ -459,9 +471,8 @@ test('the first 403, 412, or 429 ends a function of the app, and nothing repeats
         },
       ]),
     ]) {
-      const { app, sent } = openOn(t, answer);
-      const { answers } = await app.call(work);
-      app.close();
+      const { call, sent } = openOn(t, answer);
+      const { answers } = await call(work);
       assert.equal(sent.length, 1, `${label} ${status}`);
       assert.deepEqual(
         answers.map(({ httpStatus, errorReason }) => [httpStatus, errorReason]),
@@ -474,7 +485,7 @@ test('the first 403, 412, or 429 ends a function of the app, and nothing repeats
 
 test('a stop signal between the token and the request sends nothing', async (t) => {
   let checks = 0;
-  const { app, sent } = openOn(
+  const { call, sent } = openOn(
     t,
     () => reply(204),
     () => {
@@ -482,8 +493,7 @@ test('a stop signal between the token and the request sends nothing', async (t) 
       if ((checks += 1) > 1) throw halt('stop-SIGTERM');
     },
   );
-  await assert.rejects(app.call(signOut(ACCOUNT.id)), { code: 'stop-SIGTERM' });
-  app.close();
+  await assert.rejects(call(signOut(ACCOUNT.id)), { code: 'stop-SIGTERM' });
   assert.deepEqual(sent, []);
 });
 
@@ -496,8 +506,8 @@ test(
     const lost = openOn(t, () => {
       throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
     });
-    const { value, answers } = await lost.app.call(signOut(ACCOUNT.id));
-    lost.app.close();
+    const { value, answers } = await lost.call(signOut(ACCOUNT.id));
+    t.mock.restoreAll();
     assert.equal(value.failed.get(ACCOUNT.id).kind, 'transient');
     assert.deepEqual(answers, [
       { httpStatus: null, errorReason: 'ECONNRESET' },
@@ -509,8 +519,7 @@ test(
     );
 
     const silent = openOn(t, () => new Promise(() => undefined), undefined, 50);
-    const hung = await silent.app.call(signOut(ACCOUNT.id));
-    silent.app.close();
+    const hung = await silent.call(signOut(ACCOUNT.id));
     assert.equal(hung.error.code, 'timeout');
     assert.equal(hung.value, undefined);
   },
@@ -522,10 +531,10 @@ test(
     timeout: 10_000,
   },
   async (t) => {
-    const { app, sent } = openOn(t, () => reply(204), undefined, 20);
+    const { call, sent } = openOn(t, () => reply(204), undefined, 20);
     const token = Promise.withResolvers();
     t.mock.method(JWT.prototype, 'getAccessToken', () => token.promise);
-    const { error } = await app.call(signOut(ACCOUNT.id));
+    const { error } = await call(signOut(ACCOUNT.id));
     assert.equal(error.code, 'timeout');
     // The token arrives after the limit, so the function goes on to its request.
     token.resolve({ token: SIGN_OUT_SCOPE });
@@ -536,6 +545,303 @@ test(
     client.setCredentials({ access_token: 'fixture' });
     await client.request({ method: 'GET', url: byAddress });
     assert.equal(sent.length, 1);
-    app.close();
   },
 );
+
+/** Answer the clients of the script and of the app from one fake Directory. */
+const googleOf = (directory) => async (scope, options) => {
+  const answer = directory.request(scope, sentRequest(options));
+  if (options.url !== BATCH_URL) return await answer;
+  try {
+    const { status, data } = await answer;
+    return reply(status, data);
+  } catch (error) {
+    if (!error.response) throw error;
+    return reply(error.response.status, error.response.data);
+  }
+};
+/** One run of the check. Each Google client of the script and of the app meets the fake. */
+async function run(t, options = {}) {
+  let end;
+  const result = await runAgainstFake(t, runSignOut, {
+    ...options,
+    run: (directory) => {
+      end = mockGoogle(t, googleOf(directory));
+      return { baseUrl: DIRECTORY, clientFor: undefined, ...options.run };
+    },
+  });
+  end();
+  return result;
+}
+/** The writes of a complete run: the step, the method, the URL, and the body. */
+const ACTIVE = { suspended: false };
+const FREE = { changePasswordAtNextLogin: false };
+const WRITES = [
+  ['sign-out-active', 'POST', `${own}/signOut`, undefined],
+  ['sign-out-again', 'POST', `${own}/signOut`, undefined],
+  [
+    'require-password-change',
+    'PATCH',
+    own,
+    { changePasswordAtNextLogin: true },
+  ],
+  ['end-password-change', 'PATCH', byAddress, FREE],
+  ['suspend', 'PATCH', own, { suspended: true }],
+  ['sign-out-suspended', 'POST', `${own}/signOut`, undefined],
+  ['reactivate', 'PATCH', own, ACTIVE],
+  [
+    'sign-out-unknown-id',
+    'POST',
+    `${users}/${UNKNOWN_USER}/signOut`,
+    undefined,
+  ],
+];
+const RESTORE = [
+  ['PATCH', byAddress, ACTIVE],
+  ['PATCH', byAddress, { orgUnitPath: FIRST_UNIT }],
+  ['PATCH', byAddress, FREE],
+];
+const sentWrites = ({ writes }) =>
+  writes.map(({ method, url, data }) => [method, url, data]);
+
+test('a complete run records each answer, restores the user, and leaves no tenant value', async (t) => {
+  const result = await run(t, {
+    lagMs: 1500,
+    // One account field changes with the first sign-out.
+    view: (user, written) =>
+      written > 0 ? { ...user, lastLoginTime: 'real-time' } : user,
+  });
+  const { directory, written } = result;
+  assert.equal(written.outcome, 'completed');
+  assert.equal(written.status, 'passed');
+  assertRestored(result, 'complete run');
+  assert.deepEqual(sentWrites(directory), [
+    ...WRITES.map(([, ...write]) => write),
+    ...RESTORE,
+  ]);
+  for (const { scope, path } of directory.calls) {
+    const [, expected] = [
+      ['/signOut', SIGN_OUT_SCOPE],
+      ['/roleassignments', ROLE_SCOPE],
+      ['/orgunits', SCOPES.units],
+      [`/schemas/${CATEGORY}`, SCOPES.schemas],
+      ['', SCOPES.user],
+    ].find(([end]) => path.endsWith(end));
+    assert.equal(scope, expected, path);
+  }
+
+  const answer = (step, httpStatus, facts) => ({
+    step,
+    requests: 1,
+    httpStatus,
+    errorReason: httpStatus === 404 ? 'notFound' : null,
+    ...facts,
+  });
+  const byApp = (step, httpStatus, hasBody, error = null) =>
+    answer(step, httpStatus, {
+      partHeaders: ['x-fixture'],
+      hasBody,
+      worker: {
+        outcome: error ? 'failed' : 'succeeded',
+        error,
+        // The worker records no Google status for a sign-out that succeeded.
+        googleStatus: hasBody ? httpStatus : null,
+      },
+    });
+  const changed = (step) => ({
+    ...byApp(step, 200, true),
+    shownAfterSeconds: 2,
+  });
+  const verified = (capability) => ({
+    capability,
+    scopeVerified: true,
+    failure: null,
+  });
+  const roleRead = (step, holdsRole, answerKeys) =>
+    answer(step, 200, { holdsRole, answerKeys });
+  assert.deepEqual(written.steps, [
+    answer('health-checks', 200, {
+      results: [verified('user-sign-out'), verified('user-role-read')],
+    }),
+    roleRead('role-read-test-user', false, ['etag', 'kind']),
+    roleRead('role-read-subject', true, ['etag', 'items', 'kind']),
+    byApp('sign-out-active', 204, false),
+    byApp('sign-out-again', 204, false),
+    {
+      step: 'fields-after-sign-out',
+      readAfterSeconds: 60,
+      changedFields: ['lastLoginTime'],
+      changedFieldsBefore: [],
+    },
+    changed('require-password-change'),
+    answer('end-password-change', 200, { shownAfterSeconds: 2 }),
+    changed('suspend'),
+    byApp('sign-out-suspended', 204, false),
+    changed('reactivate'),
+    answer('read-unknown-id', 404),
+    byApp('sign-out-unknown-id', 404, true, 'not-found'),
+    answer('role-read-unknown-id', 404, {
+      failure: 'request-failed',
+      holdsRole: null,
+      answerKeys: ['error'],
+    }),
+  ]);
+  const last = {
+    httpStatus: 200,
+    active: true,
+    unit: '/first-unit',
+    mustChangePassword: false,
+    holdsValue: false,
+    categoryHttpStatus: 404,
+  };
+  assert.deepEqual(written.finalRead, {
+    ...last,
+    heldForSeconds: 65,
+    later: { ...last, afterSeconds: 180 },
+  });
+  const text = JSON.stringify(written);
+  for (const value of ['real-', 'Real', ACCOUNT.customerId, UNKNOWN_USER])
+    assert.ok(!text.includes(value), value);
+});
+
+test('each stop comes before the first sign-out', async (t) => {
+  const failed = (key) => ({
+    readFault: ({ params }) => params.userKey === key && 500,
+  });
+  for (const [reason, options] of [
+    ...stoppedRuns(),
+    ...[true, undefined].map((changePasswordAtNextLogin) => [
+      'user-must-change-password',
+      { account: { changePasswordAtNextLogin } },
+    ]),
+    ['test-user-role-not-excluded', { holdsRole: true }],
+    ['test-user-role-not-excluded', failed(ACCOUNT.id)],
+  ]) {
+    const { evidence, directory, warnings } = await run(t, options);
+    assert.equal(evidence.outcome, reason);
+    assert.equal(evidence.status, 'stopped', reason);
+    assert.deepEqual(directory.writes, [], reason);
+    assert.deepEqual(warnings, [], reason);
+  }
+});
+
+test('a fault at each write ends or records its step, and the user is restored', async (t) => {
+  for (const [index, [step, method]] of WRITES.entries())
+    for (const fault of ['lost', 'late', 'dropped', 'thrown', 500, 400, 403]) {
+      const label = `${step}: ${fault}`;
+      // Each read lags, so the first reads of the restore show an older account.
+      const result = await run(t, {
+        lagMs: 2000,
+        fault: (number) => number === index + 1 && fault,
+      });
+      const { outcome, stoppedBy, steps } = result.evidence;
+      const entry = steps.find((one) => one.step === step);
+      assertRestored(result, label);
+      const refused = method === 'PATCH' ? `${step}-refused` : 'completed';
+      const expected = { 403: 'http-403', 400: refused, 500: refused };
+      assert.equal(outcome, expected[fault] ?? `${step}-without-answer`, label);
+      if (fault === 403) assert.equal(stoppedBy.at, step);
+      if (step !== 'end-password-change')
+        assert.equal(
+          entry.worker.outcome,
+          [400, 403].includes(fault) ? 'failed' : 'unknown',
+          label,
+        );
+    }
+});
+
+test('a 403, a 412, and a 429 end the run at each call of the app', async (t) => {
+  for (const status of [403, 412, 429]) {
+    let reads = 0;
+    const isSecondRead = ({ path }) =>
+      path.endsWith(encodeURIComponent(TEST_USER)) && (reads += 1) === 2;
+    for (const [step, isRead] of [
+      ['health-checks', ({ params }) => params.maxResults === 1],
+      ['role-read-test-user', ({ params }) => params.userKey === ACCOUNT.id],
+      ['role-read-subject', ({ params }) => params.userKey === SUBJECT],
+      ['read-before-sign-out', isSecondRead],
+      ['suspend', ({ params }) => params.fields === 'id,suspended'],
+      ['read-unknown-id', ({ path }) => path.endsWith(`/${UNKNOWN_USER}`)],
+      ['role-read-unknown-id', ({ params }) => params.userKey === UNKNOWN_USER],
+    ]) {
+      const result = await run(t, {
+        readFault: (call) => isRead(call) && status,
+      });
+      const { outcome, stoppedBy, restored } = result.evidence;
+      assert.equal(outcome, `http-${status}`, step);
+      assert.equal(stoppedBy.at, step);
+      assert.equal(stoppedBy.httpStatus, status);
+      if (restored !== null) assertRestored(result, step);
+      else assert.deepEqual(result.directory.writes, [], step);
+    }
+  }
+});
+
+test('a change that no read shows ends the run', async (t) => {
+  const result = await run(t, {
+    view: (user, written) => (written < 6 ? { ...user, ...ACTIVE } : user),
+  });
+  assert.equal(result.evidence.outcome, 'suspend-not-shown');
+  assert.equal(result.evidence.steps.at(-1).shownAfterSeconds, null);
+  assertRestored(result, 'not shown');
+});
+
+test('a stop in each step sends no later step and restores the user', async (t) => {
+  const stop = async (hook, at) => {
+    const events = new EventEmitter();
+    const result = await run(t, {
+      [hook]: (number) => number === at && events.emit('SIGTERM'),
+      run: { stopSignal: stopOnSignals(events) },
+    });
+    assertRestored(result, `${hook} ${at}`);
+    assert.equal(result.evidence.outcome, 'stop-SIGTERM', `${hook} ${at}`);
+    return sentWrites(result.directory);
+  };
+  for (const at of WRITES.keys()) {
+    const writes = await stop('onWrite', at + 1);
+    assert.deepEqual(writes[at + 1], RESTORE[0]);
+  }
+  // The steps wait 41 times: 60 seconds once, and one second in the holds of the four changes.
+  for (let at = 1; at <= 41; at += 1) await stop('onSleep', at);
+});
+
+test('a forced password change that stays never passes', async (t) => {
+  for (const fault of [400, 'ignored']) {
+    const { evidence, warnings } = await run(t, {
+      fault: (number, { data }) =>
+        data?.changePasswordAtNextLogin === false && fault,
+    });
+    assert.equal(evidence.status, 'failed');
+    assert.equal(evidence.restored, false);
+    assert.equal(evidence.finalRead.mustChangePassword, true);
+    assert.match(warnings[0], /Not proven: .*password change/);
+  }
+});
+
+test('an unknown ID that a read finds gets no sign-out', async (t) => {
+  for (const options of [
+    { otherUsers: [UNKNOWN_USER] },
+    { readFault: ({ path }) => path.endsWith(`/${UNKNOWN_USER}`) && 500 },
+  ]) {
+    const result = await run(t, options);
+    assert.equal(result.evidence.outcome, 'unknown-id-exists');
+    assertRestored(result, 'unknown ID');
+    assert.equal(result.directory.writes.length, 7 + RESTORE.length);
+  }
+});
+
+test('the script prints its own usage without arguments', () => {
+  const register = '../../libs/application-contracts/test-register.mjs';
+  const { status, stderr } = spawnSync(
+    process.execPath,
+    [
+      '--import',
+      new URL(register, import.meta.url).href,
+      fileURLToPath(new URL('./user-signout-live.mjs', import.meta.url)),
+    ],
+    { encoding: 'utf8' },
+  );
+  assert.equal(status, 2);
+  assert.ok(stderr.includes(usage));
+  assert.match(usage, /user-signout-live\.mjs <key-file>/);
+});

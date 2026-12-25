@@ -135,22 +135,14 @@ function describeReads({ bodies, times, proofs, reads, shownAt }, etag) {
 
 /** Run the series in order. A thrown code ends them, and `runCheck` then restores the user. */
 async function runSeries(tools) {
-  const { clock, evidence, pause, readBack, save, shows, state } = tools;
-  const { requireAllowed } = tools;
+  const { clock, evidence, requireAllowed, save, shows, state } = tools;
   await tools.openUnits();
   await tools.openAccount();
+  await tools.openCategory();
   let lastEtag = state.first.etag;
 
-  /** Read the user until `shown` is true for the hold. The last read must be a good one. */
-  const watchUser = async (at, shown, limits) => {
-    const read = async () => {
-      const result = await readBack(READ_FIELDS);
-      requireAllowed(at, 'read', result);
-      return result;
-    };
-    const proof = (result) => (isOk(result) ? shown(result) : null);
-    return await tools.watch(read, proof, { ...limits, wait: pause });
-  };
+  const watchUser = (at, shown, limits) =>
+    tools.watchUser(at, READ_FIELDS, shown, limits);
   /** The record of the last read. A run without a good last read ends. */
   const requireRead = (at, seen) => {
     if (!isOk(seen)) throw halt(`${at}-without-read`);

@@ -35,6 +35,7 @@ export const ACCOUNT = Object.freeze({
   isDelegatedAdmin: false,
   suspended: false,
   archived: false,
+  changePasswordAtNextLogin: false,
   orgUnitPath: FIRST_UNIT,
 });
 export const target = {
@@ -102,7 +103,8 @@ export const thrownFault = () =>
  * `readFault(call, written, now)` fails a read, `lagMs` delays each read, `delayMs(number, call)`
  * delays the reads of one write, `view(user, written, now)` changes what a read shows,
  * `staleUser` always reads the account before the run, and `sameEtag` gives an answer the etag
- * of the reads.
+ * of the reads. The test user has two keys, its ID and its address. Another key answers 404, unless
+ * `otherUsers` names it. `holdsRole` gives the test user an administrator role.
  */
 export function createDirectory(options = {}) {
   const units = options.units ?? ['/', FIRST_UNIT, OTHER_UNIT];
@@ -125,9 +127,17 @@ export function createDirectory(options = {}) {
   };
   const visible = () =>
     history.findLast((entry) => entry.at <= now - (options.lagMs ?? 0)).state;
+  const requireUser = (key) => {
+    const known = [ACCOUNT.id, TEST_USER, ...(options.otherUsers ?? [])];
+    if (!known.includes(decodeURIComponent(key)))
+      throw httpError(404, 'notFound');
+  };
+  const userKeyOf = (path) => /\/users\/([^/]+)/.exec(path)?.[1];
 
   const applyUser = ({ method, data }, fault, delay) => {
     const user = clone(state.user);
+    if ('changePasswordAtNextLogin' in data)
+      user.changePasswordAtNextLogin = data.changePasswordAtNextLogin;
     if ('suspended' in data) {
       user.suspended = data.suspended;
       user.suspensionReason = data.suspended ? 'ADMIN' : undefined;
@@ -159,7 +169,9 @@ export function createDirectory(options = {}) {
   };
 
   const apply = (call, fault, delay) => {
-    const { method, data } = call;
+    const { method, path, data } = call;
+    if (userKeyOf(path)) requireUser(userKeyOf(path));
+    if (path.endsWith('/signOut')) return { status: 204, data: undefined };
     if (method === 'PATCH' || method === 'PUT')
       return applyUser(call, fault, delay);
     const present = method === 'POST';
@@ -209,6 +221,17 @@ export function createDirectory(options = {}) {
       if (!seen.category) throw httpError(404, 'notFound');
       return { schemaName: CATEGORY };
     }
+    if (path.endsWith('/roleassignments')) {
+      const { userKey = SUBJECT } = params;
+      if (userKey !== SUBJECT) requireUser(userKey);
+      const holds = userKey === SUBJECT || options.holdsRole;
+      return {
+        kind: 'admin#directory#roleAssignments',
+        etag: 'real-role-etag',
+        items: holds ? [{ roleId: 'real-role-id' }] : undefined,
+      };
+    }
+    requireUser(userKeyOf(path));
     const stored = options.staleUser ? history[0].state.user : seen.user;
     const seenUser = options.view?.(stored, writes.length, now) ?? stored;
     const masked = params.fields?.split(',') ?? Object.keys(seenUser);
@@ -321,10 +344,12 @@ export async function runAgainstFake(t, check, options = {}) {
       ? options.run(directory)
       : options.run),
   });
-  const evidence = await check(
-    { subject: SUBJECT, serviceAccount: { client_id: CLIENT_ID } },
-    run,
-  );
+  const serviceAccount = {
+    client_id: CLIENT_ID,
+    client_email: 'proof@example.iam.gserviceaccount.com',
+    private_key: 'fixture',
+  };
+  const evidence = await check({ subject: SUBJECT, serviceAccount }, run);
   const written = JSON.parse(await readFile(run.output, 'utf8'));
   directory.settle();
   return { evidence, written, directory, warnings };
@@ -410,11 +435,12 @@ export async function runCommand(t, main, check, options = {}) {
   }
 }
 
-/** The user is active, in the first unit, and without a value. The category is gone. */
+/** The user is active, in the first unit, and without a value or a forced password change. */
 export function assertRestored({ evidence, directory, warnings }, label) {
   const { user, category } = directory.state();
   assert.equal(user.suspended, false, `${label}: active`);
   assert.equal(user.orgUnitPath, FIRST_UNIT, `${label}: the first unit`);
+  assert.equal(user.changePasswordAtNextLogin, false, `${label}: password`);
   assert.equal(user.customSchemas, undefined, `${label}: no value`);
   assert.equal(category, false, `${label}: no category`);
   assert.equal(evidence.restored, true, `${label}: proven`);

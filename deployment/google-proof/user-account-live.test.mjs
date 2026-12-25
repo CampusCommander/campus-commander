@@ -364,6 +364,7 @@ test('a complete run sends the eight steps, answers each question, and restores 
     httpStatus: 200,
     active: true,
     unit: '/first-unit',
+    mustChangePassword: false,
     holdsValue: false,
     categoryHttpStatus: 404,
   };
@@ -701,7 +702,7 @@ test('a refused restore never passes, also when a stale read shows the first acc
 
 test('a final read without an answer never proves the restore', async (t) => {
   for (const [part, open] of [
-    ['/users/', 'status, unit, values, final read'],
+    ['/users/', 'status, unit, password change, values, final read'],
     ['/schemas/', 'category'],
   ]) {
     // Each read of this part fails after the first restore round.
