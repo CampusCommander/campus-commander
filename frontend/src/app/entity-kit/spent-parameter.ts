@@ -14,7 +14,10 @@ const entryKey = (navigationId: number, name: string, value: string | null) =>
 class HistoryEntries {
   private readonly router = inject(Router);
   private readonly location = inject(Location);
-  /** The spent parameters of the entries that the browser left before they could change. */
+  /**
+   * The spent parameters of the entries that the browser left before they could change.
+   * Accepted limit: a reload clears this set, so browser Forward then applies such a link once more.
+   */
   private readonly left = new Set<string>();
 
   constructor() {
