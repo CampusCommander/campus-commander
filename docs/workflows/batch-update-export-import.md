@@ -47,6 +47,7 @@ One import job runs the changes (IMP-2). Its job page shows each result.
 
 - A blank cell keeps the current value. `[clear]` empties Annotated location, Annotated user, or Notes.
 - `[clear]` in Asset tag or Organization unit rejects the row.
+- `[read only]` stands for a value that the file does not show. It keeps the current value. See [A split file](#a-split-file).
 - The Status cell holds Google's status value, for example `ACTIVE`. The person changes it to request a status.
 - Status codes: `ACTIVE` re-enables, `DISABLED` disables, and `DEPROVISION:<reason code>` deprovisions.
 - Reason codes: `RETIRING_DEVICE`, `DIFFERENT_MODEL_REPLACEMENT`, `SAME_MODEL_REPLACEMENT`, and `UPGRADE_TRANSFER`.
@@ -67,6 +68,46 @@ One import job runs the changes (IMP-2). Its job page shows each result.
 - Each Organization unit path must exist in the organization unit tree. A mistyped unit rejects the row before any write.
 - A missing, malformed, or duplicated device ID rejects its row, in both modes.
 - Blank rows count nowhere. Header matching ignores outer spaces and letter case.
+- Device ID must be the first column. Each other column can move.
+
+### A split file
+
+A spreadsheet program can change an export before the import reads it. The [measured record](../research/user-file-spreadsheet-round-trip.md) holds each case. The text import of Excel starts a new row at each line end of a cell. A person who can edit the notes of one device can write the line `device-other,,,DISABLED,` there. After the split, that line disabled another device through the rights of the person who imports the file.
+
+**The rule.** A cell leaves as `[read only]` when a later line of it can name a device. The rule reads the first cell of the line, without the spaces, tabs, and quotes around it. That cell ends at a comma, a semicolon, or a tab. It can name a device in two forms:
+
+- **A Device ID.** The import accepts each text of letters, digits, hyphens, and underscores.
+- **A formula that can give a text.** It starts with `=`, `+`, or `@`, or it starts with a minus sign and holds `&`. In Excel, `-0&A2` gave `0` and the ID of row 2. Each of 14 formulas with a minus sign and no `&` gave a number or an error.
+
+The rule also reads each look-alike character that LibreOffice writes as ASCII in an older character set. The Checksum cell plays no part, because a planted line can carry one.
+
+- The rule covers each cell of an edit export, as a CSV file and as a Google Sheet. It covers each cell of the rejected rows file too, also the reason.
+- A cell with a character that a program drops leaves as `[read only]`. So does a cell above 32,768 UTF-8 bytes with its guard. Only the rejected rows file can hold such a long cell, because an export accepts at most 4,096 characters in a value.
+- The import keeps the stored value of a `[read only]` cell. The row checksum covers the text `[read only]`, so an unedited row reads as unchanged. The person can write a new value over it.
+- The import refuses a file whose first column is not Device ID. A split of such a file can put a value with one line into that column.
+- Excel reads the guard tab of an `.ods` file as a space. The import takes one leading space as the guard when a formula sign follows. The export guards a value with spaces before a formula sign, so a stored space stays.
+- A report keeps each value. It has no Device ID column, so no import reads it.
+
+**The cost.** The rule cannot tell these ordinary later lines from an ID or a formula. A value with one of them leaves as `[read only]`:
+
+| Later line of a value                                     | Example                              |
+| --------------------------------------------------------- | ------------------------------------ |
+| One word, one number, or a date with hyphens              | `Repaired`, `INC-0042`, `2026-03-01` |
+| One word, and then a comma, a semicolon, or a tab         | `Returned, hinge broken`             |
+| A line that starts with `=`, `+`, or `@`                  | `+1 555 0100`, `@front desk`         |
+| A line that starts with a hyphen or a bullet, with an `&` | `- keys & charger`                   |
+| Hyphens or underscores alone, or one bullet               | `-----`, `•`                         |
+
+Each other later line stays in the file, for example `Screen replaced`, `Back in cart 4, shelf 2`, `- charger missing`, and `Status: broken`. The grid and a report show each value. In the rejected rows file, an edited value of this kind leaves as `[read only]` too. The person then writes it again.
+
+**The limits.**
+
+- **The row of the device itself.** A split leaves only the first line of a cell in its row. The import reads that line as a new value of the same device, and the review shows the change.
+- **Lost letters.** A file format that does not hold a letter gets `?` in its place. The import reads `Wa??sa` as a new value. Save the file as CSV UTF-8.
+- **Another separator.** A person can type one more separator into the text import, for example a colon. The rule does not cover it, because it would then take lines such as `Status: broken`.
+- **A number or a date.** Excel turns `3/4` into `4-Mar`, and `+1-555-0100` into `-654`. Such a text has the form of a Device ID. The rule covers `+`, and it does not cover the other lines of this kind.
+- **Rare character sets and UTF-7.** The limits of the user file hold for the device file too.
+- **Not measured.** The apostrophe as the quote sign of the text import, and a semicolon or a tab beside the comma. The rule covers both by the split rules of the record.
 
 ### Review, execute, or cancel
 
