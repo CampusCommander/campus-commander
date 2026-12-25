@@ -1,5 +1,5 @@
--- Users S5-B4b: an export of 50,000 users passes in each state of the database session and of the table
--- statistics (decision D1 of the S5-B4 review). No function body changes.
+-- Users S5-B4b: two settings for the plan of a large user export (decision D1 of the S5-B4 review). No
+-- function body changes.
 
 -- At the sixth export of a person with limited access, PostgreSQL makes one plan and keeps it in the
 -- session. A plan from a small `cc.users` compares each selected user with each stored user. After the

@@ -154,7 +154,7 @@ export async function withImportFixture(
       [id, grants],
     );
   };
-  /** A person whose display name is the own subject, so an answer with another name is wrong. */
+  /** Each person has a different display name, so a read with the name of another person fails. */
   const person = async (grants) => {
     const id = randomUUID();
     people.push(id);
