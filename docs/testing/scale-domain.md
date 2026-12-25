@@ -90,6 +90,7 @@ A 412, a 401, and a 403 that names no quota stop the command.
 
 After each stop, read `outside.differences` in the output.
 A number above 0 there has the meaning of `outside-differs`, also with another outcome.
+The value `null` means that the command compared nothing. Run `verify` to compare again.
 
 | Outcome                                                                                                              | Cause                                                      | Next step                                             |
 | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- | ----------------------------------------------------- |
