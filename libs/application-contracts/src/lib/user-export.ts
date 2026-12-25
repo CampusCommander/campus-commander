@@ -8,6 +8,7 @@ import {
   type JobExportPurpose,
 } from './jobs';
 import {
+  canNameAnotherUser,
   USER_EDIT_READ_ONLY_TOKEN,
   userEditGuardCell,
   userEditLabelIsSafe,
@@ -285,8 +286,8 @@ export function userReportCellBreaks(text: string, columns: number): boolean {
   const [, ...parts] = text.split(',');
   return (
     userEditGuardCell(text).length > USER_REPORT_CELL_MAX_UNITS ||
-    (columns === 1 &&
-      userEditGuardCell(`\n${parts.join(',')}`) === USER_EDIT_READ_ONLY_TOKEN)
+    // This line feed is not a part of the cell, so the rule for a last line does not read it.
+    (columns === 1 && canNameAnotherUser(`\n${parts.join(',')}`))
   );
 }
 
@@ -321,9 +322,13 @@ export function userReportHeaders({
  */
 export const USER_EDIT_LINE_MAX_BYTES = 65_534;
 
-/** The bytes of each line of a cell, as the file holds the cell. */
+/**
+ * The bytes of each line of a cell, as Excel saves the cell. It writes quotes around each cell with a
+ * tab, and the export writes none there.
+ */
 function lineBytes(cell: string): number[] {
-  return csvCellText(cell)
+  const text = csvCellText(cell);
+  return (text === cell && cell.includes('\t') ? `"${text}"` : text)
     .split(/[\r\n]/)
     .map((line) => csvTextBytes(line));
 }

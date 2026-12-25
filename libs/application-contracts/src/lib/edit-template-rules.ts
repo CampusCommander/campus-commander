@@ -45,6 +45,39 @@ export function isEditReadOnlyToken(cell: string): boolean {
 /** The characters that a spreadsheet reads as the start of a formula (section 6.4). */
 export const FORMULA_START = /^[=+\-@\t\r]/;
 
+/** A phone number, or a number with a sign. A program can run each other text with such a start. */
+const SIGNED_NUMBER = /^[+-](?:[\d\s().+/-]*|[\d.]+e[+-]?\d+)$/i;
+
+/**
+ * Whether a part of a cell starts a formula when a split puts it into a cell of its own. A program
+ * can drop the spaces, tabs, and quotes before it.
+ */
+export function editStartsFormula(part: string): boolean {
+  const text = part.replace(/^[\s"']+/, '');
+  return FORMULA_START.test(text) && !SIGNED_NUMBER.test(text);
+}
+
+/**
+ * A last line that is empty or ends with a comma or a semicolon, with quotes of the value behind it.
+ * The text import of Excel starts a new row at that line, so the closing quote of the cell opens a
+ * quote there. The next cells of the row then stand outside their quotes.
+ */
+const OPENS_QUOTE = /[\n\r](?:[^\n\r]*[,;])?"*$/;
+
+/**
+ * Whether a split of the row runs a formula that stands in this cell, or in a cell behind it (the
+ * record, "A formula behind a split"):
+ *
+ * - Excel splits a CSV file at `;` in a Windows region with that list separator. A guard stands at
+ *   the start of the cell, so a formula behind a `;` has none.
+ * - The last line of the cell opens a quote.
+ */
+export function editSplitRuns(cell: string): boolean {
+  return (
+    OPENS_QUOTE.test(cell) || cell.split(';').slice(1).some(editStartsFormula)
+  );
+}
+
 /**
  * A character that a program drops: a control character other than a tab and a line end, or one of
  * two codes that XML cannot hold. Excel and LibreOffice drop a NUL at each place of a cell, and an

@@ -12,6 +12,7 @@ import { after, before, test } from 'node:test';
 import { inspect } from 'node:util';
 import {
   createCsvReader,
+  csvRecordText,
   csvTextBytes,
   matchUserEditHeaders,
   USER_REPORT_FIELD_IDS,
@@ -35,6 +36,13 @@ import {
 } from '@campus/job-files';
 import { JobStepFrame } from './job-steps.ts';
 import { userExportJobTypes } from './user-export-steps.ts';
+import {
+  excelRecord,
+  ordinaryTexts,
+  refusedTexts,
+  runningCells,
+  splitFormulas,
+} from '../../libs/application-contracts/src/lib/spreadsheet.fixture.mjs';
 
 const customerId = 'C0123456';
 const actions = ['users:read', 'users:bulk-actions', 'users:export'];
@@ -604,14 +612,14 @@ test('the edit file holds each cell form, with its guard and without a value', a
   await assertUnchanged(text, options.categories, users);
 });
 
-test('a row of 65,534 bytes stays whole, and one byte more takes its longest attribute alone', async () => {
+test('a row of 65,534 bytes stays whole after a save in Excel, and one byte more takes its longest attribute alone', async () => {
   const names = ['A', 'B', 'C', 'D', 'E'];
   const categories = [category('S', ...names.map((name) => field(name)))];
   /** Five values. The second one is the longest, and the last one has `rest` letters. */
   const values = (rest) =>
     [16_000, 16_001, 16_000, 15_000, rest].map((size) => 'x'.repeat(size));
   const exported = async (row) => {
-    // The unit path holds a digit, so its guard counts.
+    // The unit path holds a digit, so its guard counts, and so do the quotes that Excel adds to it.
     const users = [
       userRow(1, {
         org_unit_path: '/Students/Grade 9',
@@ -624,7 +632,7 @@ test('a row of 65,534 bytes stays whole, and one byte more takes its longest att
     const text = await run.complete();
     await assertUnchanged(text, categories, users);
     return {
-      bytes: csvTextBytes(text.split('\r\n')[1]),
+      bytes: csvTextBytes(excelRecord(recordsOf(text)[1])) - 2,
       attributes: recordsOf(text)[1].slice(6, 11),
     };
   };
@@ -717,10 +725,29 @@ test('10,000 random users with hostile values read as unchanged', async () => {
   const run = await startExport({ users, options: edit(...categories) });
   const file = await run.complete();
   const records = await assertUnchanged(file, categories, users);
-  const longest = file
+  // Excel adds quotes in its save, and no line passes the limit there.
+  const longest = records
+    .map(excelRecord)
+    .join('')
     .split(/[\r\n]/)
     .reduce((most, line) => Math.max(most, csvTextBytes(line)), 0);
   assert.ok(longest <= 65_534, `A line has ${longest} bytes.`);
+  // No split runs a formula, in this file and in a report with each column.
+  const report = await startExport({
+    users,
+    options: {
+      purpose: 'report',
+      columns: [
+        ...USER_REPORT_FIELD_IDS,
+        ...fields.map(({ fieldName }) => `attr:Data.${fieldName}`),
+      ],
+      categories,
+    },
+  });
+  for (const text of [file, await report.complete()]) {
+    const running = runningCells(text.slice(1));
+    assert.equal(running.length, 0, running[0]);
+  }
   // The line limit replaced cells that their attribute can hold, so the run reached that limit.
   const columns = userEditColumns(categories);
   const limited = records.filter((record, row) =>
@@ -872,6 +899,7 @@ test('no header line of a report holds a plain space, also when each row holds o
 
 test('no program cuts a cell or a line of a report', async () => {
   const names = ['One', 'Two', 'Three'];
+  let columns = ['fullName', ...names.map((name) => `attr:Info.${name}`)];
   const report = async (...lists) => {
     const info = Object.fromEntries(
       lists.map((list, index) => [
@@ -883,7 +911,7 @@ test('no program cuts a cell or a line of a report', async () => {
       users: [userRow(1, { custom_schemas: { Info: info } })],
       options: {
         purpose: 'report',
-        columns: ['fullName', ...names.map((name) => `attr:Info.${name}`)],
+        columns,
         categories: [
           category(
             'Info',
@@ -902,6 +930,13 @@ test('no program cuts a cell or a line of a report', async () => {
   // LibreOffice cuts a line at 65,534 bytes. Each list here is within the cell limit.
   const list = Array(21).fill('学'.repeat(500));
   assert.equal(await report(list, list, list), 1);
+  // The guard counts, and an emoji has two units.
+  assert.equal(await report([`=${'x'.repeat(32_756)}`]), 0);
+  assert.equal(await report([`=${'x'.repeat(32_757)}`]), 1);
+  assert.equal(await report(Array(50).fill('\u{1f600}x'.repeat(250))), 1);
+  // The limit holds in a report with one column too.
+  columns = ['attr:Info.One'];
+  assert.equal(await report(['x'.repeat(32_759)]), 1);
 });
 
 test('a report with one column holds no formula behind a comma', async () => {
@@ -919,11 +954,19 @@ test('a report with one column holds no formula behind a comma', async () => {
     return recordsOf(await run.complete());
   };
   const planted = 'Lee,=HYPERLINK(A2&A3)';
-  assert.deepEqual(await report(['fullName'], 'Room', planted, 'Lee, Ana'), [
-    ['Name'],
-    ['[read only]'],
-    ['Lee, Ana'],
-  ]);
+  // The formula can stand behind each comma.
+  const later = ['Lee,x,=A2', 'Lee,=A2,x'];
+  assert.deepEqual(
+    await report(['fullName'], 'Room', planted, 'Lee, Ana', 'Lee', ...later),
+    [
+      ['Name'],
+      ['[read only]'],
+      ['Lee, Ana'],
+      ['Lee'],
+      ['[read only]'],
+      ['[read only]'],
+    ],
+  );
   assert.deepEqual(
     (await report(['attr:Info.Room'], 'Room,=A2', 'Ana Lee'))[0],
     ['[Info.Room]'],
@@ -936,6 +979,62 @@ test('a report with one column holds no formula behind a comma', async () => {
       [`\t${planted}`, ''],
     ],
   );
+});
+
+const info = category('Info', field('Room'), field('Note'));
+/** The options of both files with these two attributes. */
+const bothFiles = {
+  'edit file': edit(info),
+  report: {
+    purpose: 'report',
+    columns: ['fullName', 'primaryEmail', 'attr:Info.Room', 'attr:Info.Note'],
+    categories: [info],
+  },
+};
+/** The cells of one column of a file without their guard tab. The header can hold a key too. */
+const columnOf = ([headers, ...records], label) => {
+  const at = headers.findIndex((header) => header.startsWith(label));
+  return records.map((cells) => cells[at].replace(/^\t/, ''));
+};
+
+for (const [name, first, next] of splitFormulas)
+  for (const [title, options] of Object.entries(bothFiles))
+    test(`Excel runs no formula ${name} in the ${title} of users`, async () => {
+      const users = [
+        ...[1, 2, 3].map((number) => userRow(number)),
+        userRow(4, {
+          full_name: first,
+          custom_schemas: { Info: { Note: next } },
+        }),
+      ];
+      const text = await (await startExport({ users, options })).complete();
+      assert.deepEqual(runningCells(text.slice(1)), []);
+      assert.deepEqual(columnOf(recordsOf(text), 'Name'), [
+        ...['Ana Lee', 'Ana Lee', 'Ana Lee'],
+        '[read only]',
+      ]);
+      // The cell with one line stays, because the quotes around it hold.
+      assert.equal(columnOf(recordsOf(text), 'Note')[3], next);
+      // The same cells without the rule run the formula, so this test can fail.
+      assert.ok(runningCells(csvRecordText(['x', first, next, 'x'])).length);
+    });
+
+test('ordinary user values with a semicolon, a comma, or two lines stay in both files', async () => {
+  const users = [...ordinaryTexts, ...refusedTexts].map((value, number) =>
+    userRow(number, {
+      full_name: value,
+      custom_schemas: { Info: { Room: value } },
+    }),
+  );
+  for (const options of Object.values(bothFiles)) {
+    const run = await startExport({ users, options });
+    const records = recordsOf(await run.complete());
+    for (const label of ['Name', 'Room'])
+      assert.deepEqual(columnOf(records, label), [
+        ...ordinaryTexts,
+        ...refusedTexts.map(() => '[read only]'),
+      ]);
+  }
 });
 
 test('a report guards each cell with the kind of its column, and an unsafe label leaves as its key', async () => {

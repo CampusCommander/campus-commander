@@ -10,10 +10,13 @@ import {
   folder,
   inUsAscii,
   lookAlikes,
+  ordinaryTexts,
   readFile,
+  refusedTexts,
   savedFile,
   savedText,
   seeded,
+  splitFormulas,
   textImport,
 } from './spreadsheet.fixture.mjs';
 import {
@@ -649,6 +652,23 @@ test('a cell with a later line that can name another user leaves as read only', 
   assert.equal(write(decimals, [0.5, -3.1, -1.5e-7]), '0.5\n-3.1\n-1.5e-7');
 });
 
+test('a cell that a split can run as a formula leaves as read only', () => {
+  for (const cell of [
+    ...splitFormulas.map(([, text]) => text),
+    ...refusedTexts,
+  ])
+    for (const kind of ['text', 'number', 'user-id', 'checksum'])
+      assert.equal(userEditGuardCell(cell, kind), '[read only]', cell);
+  for (const cell of ordinaryTexts) {
+    assert.equal(userEditUnguardCell(userEditGuardCell(cell), 'text'), cell);
+    assert.equal(write(text, cell), cell);
+  }
+  // The last value of a list stands in the last line of its cell.
+  assert.equal(write(list, ['Chess', 'Art,']), '[read only]');
+  assert.equal(write(list, ['Art,', 'Chess']), 'Art,\nChess');
+  assert.equal(write(list, ['Art,']), 'Art,');
+});
+
 test('a text with a character that a program drops leaves as read only', () => {
   // Excel and LibreOffice drop a NUL, and an .ods file drops the others too.
   for (const dropped of ['\0', '\u0001', '\u001f', '\ufffe', '\uffff'])
@@ -1076,16 +1096,26 @@ test('one changed letter in a cell, a key, or the User ID changes the checksum',
   );
 });
 
-test('a line feed at the end of a unit path plays no part in the checksum', async () => {
-  // LibreOffice drops one at the end of a cell in each save.
+test('a unit path with a line end behind it hashes as read only', async () => {
+  // LibreOffice drops one line feed at the end of a cell in each save. The guard replaces such a
+  // path, so a save changes no checksum.
   const checksumOf = (orgUnitPath) =>
     userEditRowChecksum({ ...goldenRow, orgUnitPath });
-  const checksum = await checksumOf('/Students');
-  for (const end of ['\n', '\n\n', '\r\n', '\r'])
+  const checksum = await checksumOf('[read only]');
+  for (const end of ['\n', '\n\n', '\r\n', '\r']) {
+    assert.equal(userEditGuardCell(`/Students${end}`), '[read only]');
     assert.equal(await checksumOf(`/Students${end}`), checksum);
+  }
   // Each other line feed is a part of the path, and so is a space.
-  for (const path of ['/Students\nA', '/Students\n ', '/Students ', '/'])
-    assert.notEqual(await checksumOf(path), checksum, path);
+  const paths = [
+    '/Students',
+    '/Students\nA',
+    '/Students\n ',
+    '/Students ',
+    '/',
+  ];
+  const checksums = await Promise.all(paths.map(checksumOf));
+  assert.equal(new Set([checksum, ...checksums]).size, paths.length + 1);
   assert.notEqual(
     await checksumOf('/Students\nA'),
     await checksumOf('/StudentsA'),
@@ -1583,21 +1613,27 @@ test('LibreOffice drops a line feed at the end of a cell, so such a text leaves 
     notes.map((note) => write(text, note)),
     ['[read only]', '[read only]', '[read only]', 'Blue\nRed', '\nBlue'],
   );
-  // The last user has such a unit path. It stays editable, and the row keeps its checksum.
+  // The last user has such a unit path. A new export writes `[read only]` for it. In this older file the
+  // cell still keeps the unit, and the row reads as edited until LibreOffice drops the line feed.
   const columns = userEditColumns([
     category('School', field('Note', 'STRING')),
   ]);
-  for (const [name, path] of [
-    ['source', '/Students\n'],
-    ['excel-utf8', '/Students\n'],
-    ['libreoffice', '/Students'],
+  assert.equal(userEditGuardCell('/Students\n'), '[read only]');
+  for (const [name, path, unedited] of [
+    ['source', '/Students\n', false],
+    ['excel-utf8', '/Students\n', false],
+    ['libreoffice', '/Students', true],
   ]) {
     const [headers, ...records] = savedFile(`line-feed-at-end/${name}.csv`);
     const match = matchOf(headers, 'sync-changes', columns);
     const { checksum, ...cells } = importRow(match, records[5], columns);
     assert.equal(cells.orgUnitPath, path, name);
     assert.deepEqual(userEditOrgUnitAnswer(path, '/Students\n'), keep, name);
-    assert.equal(await userEditRowChecksum(cells), checksum, name);
+    assert.equal(
+      (await userEditRowChecksum(cells)) === checksum,
+      unedited,
+      name,
+    );
   }
 });
 

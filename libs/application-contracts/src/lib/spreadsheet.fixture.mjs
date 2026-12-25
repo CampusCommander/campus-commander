@@ -4,7 +4,7 @@
  * each function here with the files that the programs saved.
  */
 import { readFileSync } from 'node:fs';
-import { createCsvReader, csvRecordText } from './csv.ts';
+import { createCsvReader, csvCellText, csvRecordText } from './csv.ts';
 
 /** The folder of the saved files of the record. */
 export const folder = new URL(
@@ -21,6 +21,15 @@ export const savedText = (name) =>
     readFileSync(new URL(name, folder)),
   );
 export const savedFile = (name) => readFile(savedText(name));
+/** One record as Excel saves it: it writes quotes around each cell with a tab too. */
+export const excelRecord = (cells) =>
+  `${cells
+    .map((cell) =>
+      cell.includes('\t')
+        ? `"${cell.replaceAll('"', '""')}"`
+        : csvCellText(cell),
+    )
+    .join(',')}\r\n`;
 
 /** Each character that LibreOffice writes as another ASCII character in US-ASCII. */
 export const [lookAlikes, asciiCells] = ['source', 'libreoffice-us-ascii'].map(
@@ -72,6 +81,44 @@ export const textImport = (content, separators = ',', quote = '"') => {
     Array.from({ length: width }, (_, index) => cells[index] ?? ''),
   );
 };
+
+const formula = '=HYPERLINK(A2&A3)';
+/**
+ * A value, and the value of a later cell of the same row. Excel ran the formula in the four files
+ * before their rule, and its cell showed texts of two other rows (the record, "A formula behind a
+ * split").
+ */
+export const splitFormulas = [
+  ['behind a semicolon', `x;${formula};y`, 'none'],
+  ['behind a last line without a text', 'Room 4\n', `Art,${formula},x`],
+  [
+    'behind a last line that ends with a comma',
+    'Room 4\nnear the door,',
+    `Art,${formula},x`,
+  ],
+  [
+    'behind a last line that ends with a semicolon',
+    'Room 4\nnear the door;',
+    `Art,${formula},x`,
+  ],
+];
+/** Values with a `;`, a comma, or two lines that stay in each file. */
+export const ordinaryTexts = [
+  ...['Mon; Tue', '+1 555 0100; +1 555 0101', 'Room 4, near the door'],
+  'Room 4\nnear the door',
+];
+/** The accepted cost of the rule: ordinary values that leave as `[read only]`. */
+export const refusedTexts = ['Room 4; @front desk', 'Bus 7; -late'];
+/**
+ * The planted formulas that stand at the start of a cell after a split of a file: at `;` alone, as
+ * in a region with that list separator, and in the text import at the comma and at both signs.
+ */
+export const runningCells = (content) =>
+  [';', ',', ',;'].flatMap((separators) =>
+    textImport(content, separators)
+      .flat()
+      .filter((cell) => /^[=+\-@]HYPERLINK\(/.test(cell)),
+  );
 
 /** A seeded generator, so each run builds the same values. */
 export const seeded = (state) => () => {

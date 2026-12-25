@@ -13,6 +13,8 @@ import {
   editChecksumIsWellFormed,
   editLaterLines,
   editRowChecksum,
+  editSplitRuns,
+  editStartsFormula,
   FORMULA_START,
   isEditClearToken,
   isEditReadOnlyToken,
@@ -203,9 +205,6 @@ function needsGuard(cell: string, kind: UserEditCellKind): boolean {
   return isConvertedStart(text) || CONVERTED_TEXT.test(text);
 }
 
-/** A phone number, or a number with a sign. A program can run each other text with such a start. */
-const SIGNED_NUMBER = /^[+-](?:[\d\s().+/-]*|[\d.]+e[+-]?\d+)$/i;
-
 /**
  * Whether a split of the row can name another user. The text import of Excel starts a new row at
  * each line end of a cell, so a later line can stand in the User ID column (the record, "A planted
@@ -218,28 +217,32 @@ const SIGNED_NUMBER = /^[+-](?:[\d\s().+/-]*|[\d.]+e[+-]?\d+)$/i;
  * The first line of a cell stays editable, because it never starts a row. A split puts it into the
  * User ID column only when a person moved that column, and the header match refuses such a file.
  */
-function canNameAnotherUser(cell: string): boolean {
+export function canNameAnotherUser(cell: string): boolean {
   return editLaterLines(cell)
     .flatMap((line) => line.split(','))
     .map((part) => part.replace(/^[\s"']+/, ''))
     .some(
       (part) =>
         part.toUpperCase().startsWith(USER_ID_PREFIX) ||
-        (FORMULA_START.test(part) && !SIGNED_NUMBER.test(part)),
+        editStartsFormula(part),
     );
 }
 
 /**
  * Write the guard of one cell: a leading tab that makes a spreadsheet store the cell as text. A
  * cell leaves as `[read only]` instead when a program drops one of its characters, or when it can
- * name another user after a split. This covers each cell of a file, also a name and an
- * organization unit.
+ * name another user or run a formula after a split. This covers each cell of a file, also a name
+ * and an organization unit.
  */
 export function userEditGuardCell(
   cell: string,
   kind: UserEditCellKind = 'text',
 ): string {
-  if (EDIT_DROPPED_CHARACTER.test(cell) || canNameAnotherUser(cell))
+  if (
+    EDIT_DROPPED_CHARACTER.test(cell) ||
+    canNameAnotherUser(cell) ||
+    editSplitRuns(cell)
+  )
     return EDIT_READ_ONLY_TOKEN;
   return needsGuard(cell, kind) ? `\t${cell}` : cell;
 }
@@ -708,9 +711,7 @@ export interface UserEditRowCells {
  * The row checksum. The hash covers the version, the word `user`, and the canonical cells. Each
  * attribute stands beside its key, in the code unit order of the keys, so the column order and the
  * labels play no part. The path counts as the file holds it, so a path that the guard replaced
- * hashes as `[read only]`. LibreOffice drops a line feed at the end of a cell, so the line feeds at
- * the end of the path play no part. The checksum marks an edited row. It proves nothing about a
- * permission.
+ * hashes as `[read only]`. The checksum marks an edited row. It proves nothing about a permission.
  */
 export async function userEditRowChecksum(
   row: UserEditRowCells,
@@ -718,16 +719,14 @@ export async function userEditRowChecksum(
   const pairs = row.attributes
     .map(([key, cell]) => [key, editCanonicalText(cell)] as const)
     .sort(([left], [right]) => (left < right ? -1 : 1));
-  const path = userEditCanonicalPath(
-    userEditUnguardCell(userEditGuardCell(row.orgUnitPath), 'text'),
-  );
   return await editRowChecksum([
     USER_EDIT_TEMPLATE_VERSION,
     'user',
     editCanonicalText(row.userId),
     deviceEditCanonicalStatusCell(row.newStatus),
-    // The lookbehind keeps the match fast in a cell with thousands of line feeds.
-    path.replace(/(?<!\n)\n+$/, ''),
+    userEditCanonicalPath(
+      userEditUnguardCell(userEditGuardCell(row.orgUnitPath), 'text'),
+    ),
     ...pairs,
   ]);
 }

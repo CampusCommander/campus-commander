@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import * as device from './device-edit-template.ts';
 import * as rules from './edit-template-rules.ts';
+import { ordinaryTexts } from './spreadsheet.fixture.mjs';
 
 const columns = [
   { key: 'id', header: 'Row ID' },
@@ -141,4 +142,28 @@ test('the canonical text, the clear token, and the formula starts are the device
     assert.equal(rules.FORMULA_START.test(`${start}a`), true, start);
   for (const other of ['a=', ' =a', '#a', '1', ''])
     assert.equal(rules.FORMULA_START.test(other), false, other);
+});
+
+test('a split runs a formula behind a semicolon, and behind a last line that opens a quote', () => {
+  const holds = (expected, cells) => {
+    for (const cell of cells)
+      assert.equal(rules.editSplitRuns(cell), expected, JSON.stringify(cell));
+  };
+  // A program can drop the spaces, tabs, and quotes before the formula.
+  for (const start of ['', ' ', '\t', '"', "'", ' "\t'])
+    for (const sign of ['=', '+', '-', '@']) {
+      const part = `${start}${sign}A2`;
+      holds(true, [`x;${part}`, `x;y;${part};z`, `x\ny;${part}\nz`]);
+    }
+  // Only quotes stand between the closing quote and the last separator or the last line end.
+  for (const end of ['\n', '\r', '\r\n', '\nx,', '\rx;', '\nx,y,', '\n,'])
+    holds(true, [`Room 4${end}`, `Room 4${end}"`, `Room 4${end}""`]);
+  holds(false, ordinaryTexts);
+  // A phone number and a number with a sign are no formula.
+  holds(false, ['x; +1 (555) 010-0100', 'x;-0.5', 'x;-1.5e-7', 'x;', ';#1']);
+  // The guard covers the start of a cell, and a cell with one line keeps its quotes.
+  holds(false, ['=A2', '=A2;x', '', 'x,', 'x;', 'x,"', '"', 'x,=A2,y']);
+  // Excel opened no quote behind another character, or on a line in the middle.
+  holds(false, ['x\n ', 'x\n\t', 'x\ny, ', "x\n'", 'x\n"y', 'x\ny,"z']);
+  holds(false, ['\nx', 'x\n\ny', 'x\ny,\nz', 'x\ny;\nz', 'x\n"\nz']);
 });
