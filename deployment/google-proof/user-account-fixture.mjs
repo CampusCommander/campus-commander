@@ -79,11 +79,15 @@ export const REFUSED_ACCOUNTS = [
   ].map((name) => ['account-read-incomplete', { [name]: undefined }]),
 ];
 
-const clone = (value) =>
+export const clone = (value) =>
   value === undefined ? undefined : JSON.parse(JSON.stringify(value));
-const httpError = (status, reason) =>
+export const httpError = (status, reason, retryAfter) =>
   Object.assign(new Error(`HTTP ${status}`), {
-    response: { status, data: { error: { errors: [{ reason }] } } },
+    response: {
+      status,
+      data: { error: { errors: [{ reason }] } },
+      headers: new Headers(retryAfter && { 'retry-after': retryAfter }),
+    },
   });
 const lostAnswer = () =>
   Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
@@ -99,12 +103,14 @@ export const thrownFault = () =>
  * A fake Directory with its own clock. `fault(number, call)` names the fault of a write:
  * `lost` and `thrown` apply the write and lose its answer, `late` applies it `lateMs` after the
  * answer is lost, `dropped` loses the request, `ignored` confirms a change that it never stores,
- * `hang` never answers, and a number refuses the write with that status and with `reason`.
- * `readFault(call, written, now)` fails a read, `lagMs` delays each read, `delayMs(number, call)`
- * delays the reads of one write, `view(user, written, now)` changes what a read shows,
- * `staleUser` always reads the account before the run, and `sameEtag` gives an answer the etag
- * of the reads. The test user has two keys, its ID and its address. Another key answers 404, unless
- * `otherUsers` names it. `holdsRole` gives the test user an administrator role.
+ * `hang` never answers, and a number refuses the write with that status and with `reason`. A list
+ * of a status, a reason, and a Retry-After value does the same with its own values.
+ * `readFault(call, written, now)` fails a read, also with a list or with `lost`. `lagMs` delays each
+ * read, `delayMs(number, call)` delays the reads of one write, `view(user, written, now)` changes
+ * what a read shows, `staleUser` always reads the account before the run, and `sameEtag` gives an
+ * answer the etag of the reads. The test user has two keys, its ID and its address. Another key
+ * answers 404, unless `otherUsers` names it. `holdsRole` gives the test user an administrator role.
+ * `model` replaces the one account by another store.
  */
 export function createDirectory(options = {}) {
   const units = options.units ?? ['/', FIRST_UNIT, OTHER_UNIT];
@@ -168,7 +174,7 @@ export function createDirectory(options = {}) {
     return { status: 200, data: answer };
   };
 
-  const apply = (call, fault, delay) => {
+  const applyAccount = (call, fault, delay) => {
     const { method, path, data } = call;
     if (userKeyOf(path)) requireUser(userKeyOf(path));
     if (path.endsWith('/signOut')) return { status: 204, data: undefined };
@@ -186,16 +192,8 @@ export function createDirectory(options = {}) {
     );
     return present ? { status: 200, data } : { status: 204, data: undefined };
   };
-  /** Apply a write whose answer is lost. The check does not see a refusal of it. */
-  const applyUnseen = (call, delay) => {
-    try {
-      apply(call, undefined, delay);
-    } catch {
-      // The refusal changes nothing.
-    }
-  };
 
-  const read = ({ path, params }) => {
+  const readAccount = ({ path, params }) => {
     const seen = visible();
     if (path.endsWith('/orgunits')) {
       if (params.type !== 'all_including_parent')
@@ -238,6 +236,19 @@ export function createDirectory(options = {}) {
     return Object.fromEntries(masked.map((name) => [name, seenUser[name]]));
   };
 
+  const { apply, read } = options.model?.(() => now) ?? {
+    apply: applyAccount,
+    read: readAccount,
+  };
+  /** Apply a write whose answer is lost. The check does not see a refusal of it. */
+  const applyUnseen = (call, delay) => {
+    try {
+      apply(call, undefined, delay);
+    } catch {
+      // The refusal changes nothing.
+    }
+  };
+
   const request = async (scope, { method, url, data, params = {} }) => {
     open += 1;
     mostOpen = Math.max(mostOpen, open);
@@ -248,8 +259,10 @@ export function createDirectory(options = {}) {
     const call = { scope, method, url, path, data: clone(data), params, now };
     calls.push(call);
     if (method === 'GET') {
-      const status = options.readFault?.(call, writes.length, now);
-      if (status) throw httpError(status, 'readFault');
+      const failed = options.readFault?.(call, writes.length, now);
+      const [status, reason = 'readFault'] = [failed].flat();
+      if (status === 'lost') throw lostAnswer();
+      if (status) throw httpError(status, reason);
       return { status: 200, data: clone(read(call)) };
     }
     const number = writes.push(call);
@@ -259,8 +272,10 @@ export function createDirectory(options = {}) {
     if (fault === 'late')
       late.push({ at: now + (options.lateMs ?? 5000), call });
     if (fault === 'late' || fault === 'dropped') throw lostAnswer();
-    if (Number.isInteger(fault))
-      throw httpError(fault, options.reason ?? 'writeFault');
+    const [status, reason = options.reason ?? 'writeFault', retryAfter] = [
+      fault,
+    ].flat();
+    if (Number.isInteger(status)) throw httpError(status, reason, retryAfter);
     const lose = { lost: lostAnswer, thrown: thrownFault }[fault];
     if (lose === undefined)
       return apply(call, fault, options.delayMs?.(number, call));

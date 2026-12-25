@@ -317,7 +317,7 @@ const nonAssetPagesClosed = (
   }
 };
 
-it('the Platform Admin preset keeps the nine district actions, the 15 asset coverages, and every guarded shell page', () => {
+it('the Platform Admin preset keeps the nine district actions, the 16 asset coverages, and every guarded shell page', () => {
   const grants = grantsForPreset('platform-administrator', {
     kind: 'platform',
   });

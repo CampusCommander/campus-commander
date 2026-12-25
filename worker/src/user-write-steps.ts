@@ -38,22 +38,27 @@ import {
  * 7.3, 8, 10, and 14 slice 8b). A family runs the steps `updateApiData`, `verifyApiData`, and
  * `updateEntityCache` in that order (Ruling 2).
  *
- * `updateApiData` sends one Google write per round and never writes the EntityCache. `verifyApiData`
- * reads back `unknown` users only, 30 seconds after the last write answer, in chunks of 250, for
- * at most three passes. Only `updateEntityCache` writes the EntityCache, and it moves the user
- * query generation and publishes one user `entity-batch` event after that write commits.
+ * `updateApiData` sends one Google write per round and never writes the EntityCache. An answer of
+ * Google alone proves no change, so a 2xx answer stays `unknown`, unless the family says that its
+ * answer proves the change. `verifyApiData` reads the `unknown` users back 40, 60, and 90 seconds
+ * after the last write answer, in chunks of 250. A user is Succeeded when a read shows the change,
+ * and no read settles a user as Failed (rule D12 of the user workflow, Users S4-W4). Only
+ * `updateEntityCache` writes the EntityCache, and it moves the user query generation and publishes
+ * one user `entity-batch` event after that write commits.
  *
  * The family supplies the request of one user, the comparison of an answer or a read-back with
  * the wanted value, and the cache write. A family without a read-back omits its reader.
  */
 
-/** B section 7.3: the read-back starts 30 seconds after the write answer or later. */
-export const READ_BACK_DELAY_SECONDS = 30;
+/**
+ * The seconds after the last write answer of a batch at which its read-back passes start. In 500
+ * live changes, the slowest one needed 61.2 seconds to show. Until second 34.5, a read showed the
+ * new state and a later read the old state again.
+ */
+const READ_BACK_SECONDS: readonly number[] = [40, 60, 90];
 
 /** The chunk bound of one masked read-back (Ruling 4). */
 const READ_BACK_CHUNK = 250;
-/** The automatic pass bound of the read-back (Ruling 4). */
-const READ_BACK_PASSES = 3;
 
 const DEFAULT_WRITE_TIMEOUT_MS = 60_000;
 const DEFAULT_READ_TIMEOUT_MS = 25_000;
@@ -116,11 +121,12 @@ export interface UserWriteOptions {
   readonly roundSize: number;
 }
 
-/** One read-back answer of one chunk. */
+/**
+ * The users of one chunk whose state a read shows. A user without a readable answer is absent, and
+ * its next pass reads it again.
+ */
 export interface UserWriteReadAnswer<Observation> {
-  readonly values: Map<string, Observation>;
-  readonly missing: readonly string[];
-  readonly failed: Map<string, BatchFailure>;
+  readonly values: ReadonlyMap<string, Observation>;
 }
 
 /** The Google write call of one envelope. */
@@ -202,7 +208,16 @@ export interface UserWriteOperation<
   ): Promise<ReadonlyMap<string, UserWriteRefusal>>;
   /** The failure code of one failed part. A family without it keeps `partFailureCode`. */
   readonly partFailure?: (failed: BatchFailure) => string;
-  /** Compare an answer or a read-back with the wanted value of one request. */
+  /**
+   * True when a matching 2xx answer proves the change of this job, so no read has to show it. A
+   * family without it takes the safe rule: each 2xx answer settles Unknown, and the read-back
+   * decides. The user import (S5-W3) leaves it out.
+   */
+  answerProves?(options: Options): boolean;
+  /**
+   * Compare an answer or a read-back with the wanted value of one request. It gets an answer only
+   * when `answerProves` is true. A read that does not match leaves the user Unknown.
+   */
   compare(
     request: Request,
     observed: Answer | ReadObservation,
@@ -392,10 +407,7 @@ class UserWriteSendStep<
       if (snapshot.sent.has(request.userId)) {
         values.set(
           request.userId,
-          resultValue(
-            unknownOf(request, 'network-failure', null, null, null),
-            this.now(),
-          ),
+          resultValue(unknownOf(request, 'network-failure', null), this.now()),
         );
         continue;
       }
@@ -531,8 +543,6 @@ class UserWriteSendStep<
                     ? 'request-failed'
                     : 'network-failure',
                   null,
-                  null,
-                  null,
                 ),
                 stamp,
               )
@@ -565,7 +575,7 @@ class UserWriteSendStep<
               },
               stamp,
             )
-          : resultValue(unknownOf(request, code, null, null, null), stamp);
+          : resultValue(unknownOf(request, code, null), stamp);
         values.set(request.userId, value);
         if (journal !== undefined)
           await journal.answered(request.userId, value);
@@ -632,11 +642,14 @@ function verifyPassStartPath(context: JobStepContext, pass: number): string {
     context.executionId,
     context.step,
     context.batch,
-    READ_BACK_PASSES + pass,
+    READ_BACK_SECONDS.length + pass,
   );
 }
 
-/** `verifyApiData` of a user write family: read back `unknown` users only (Ruling 4, guard G3). */
+/**
+ * `verifyApiData` of a user write family: read back `unknown` users only (Ruling 4, guard G3). A
+ * pass reads the users that no earlier pass matched.
+ */
 class UserWriteVerifyStep<
     Request extends UserWriteUser,
     Options extends UserWriteOptions,
@@ -661,7 +674,10 @@ class UserWriteVerifyStep<
     }
     const latest = new Map<string, JobItemValue>();
     const pending = new Set<string>();
-    let anchor = this.now().getTime();
+    // The seconds of each pass count from the newest write answer of the batch. A missing, an
+    // invalid, or a future time counts as now, so no user gets a read before second 40.
+    const now = this.now().getTime();
+    let start = 0;
     for (const entry of input.failure) {
       if (failureCode(entry) !== 'unknown') continue;
       const key = entityIdOf(entry);
@@ -669,10 +685,9 @@ class UserWriteVerifyStep<
       latest.set(key, value);
       pending.add(key);
       const observedAt = value['observedAt'];
-      if (typeof observedAt === 'string') {
-        const parsed = Date.parse(observedAt);
-        if (Number.isFinite(parsed) && parsed > anchor) anchor = parsed;
-      }
+      const answered =
+        typeof observedAt === 'string' ? Date.parse(observedAt) : NaN;
+      start = Math.max(start, answered <= now ? answered : now);
     }
     if (pending.size === 0)
       return { success: [...input.success], failure: [...input.failure] };
@@ -686,11 +701,11 @@ class UserWriteVerifyStep<
     const unknownKeys = new Set(pending);
     let pass = 0;
     // Recover every consumed pass, across a missing earlier checkpoint (review round 3, R3).
-    // A completed checkpoint supplies its settled outcomes and completion time, and a dispatch
-    // record with no checkpoint supplies the consumed pass and its last wait anchor. The scan
+    // A completed checkpoint supplies its settled outcomes, and a dispatch record with no
+    // checkpoint supplies the consumed pass. Neither one moves the time of a later pass. The scan
     // reads all three pass slots in order, so a gap never hides a later kept file or makes the
     // handler rewrite a consumed dispatch path.
-    for (let index = 1; index <= READ_BACK_PASSES; index += 1) {
+    for (let index = 1; index <= READ_BACK_SECONDS.length; index += 1) {
       const path = batchResultsRoundPath(
         context.jobId,
         context.executionId,
@@ -699,49 +714,41 @@ class UserWriteVerifyStep<
         index,
       );
       if (await store.exists(path)) {
-        const saved = verifyPassOf(
+        const entries = verifyPassOf(
           await store.readJson(path, JOB_RESULTS_MAX_BYTES),
           index,
           unknownKeys,
         );
-        for (const entry of saved.entries) {
+        for (const entry of entries) {
           const key = entityIdOf(entry);
           const value = entry[key] ?? {};
           latest.set(key, value);
           if (failureCode({ [key]: value }) !== 'unknown') pending.delete(key);
         }
         pass = index;
-        if (saved.completedAt > anchor) anchor = saved.completedAt;
         continue;
       }
       // A dispatch record with no result checkpoint consumed its pass, so the retry counts
       // it and sends no extra automatic pass (review round 2, R3).
-      const startPath = verifyPassStartPath(context, index);
-      if (await store.exists(startPath)) {
-        const started = verifyPassStartOf(
-          await store.readJson(startPath, JOB_RESULTS_MAX_BYTES),
-          index,
-        );
-        pass = index;
-        if (started.startedAt > anchor) anchor = started.startedAt;
-      }
+      if (await store.exists(verifyPassStartPath(context, index))) pass = index;
     }
 
     const mask = reader.mask(options);
     const readTimeout =
       this.dependencies.readTimeoutMilliseconds ?? DEFAULT_READ_TIMEOUT_MS;
-    while (pending.size > 0 && pass < READ_BACK_PASSES) {
+    while (pending.size > 0 && pass < READ_BACK_SECONDS.length) {
       // A worker interruption is a retryable interruption. It releases the claim without a
       // canonical result, so the retry resumes from the kept pass files (review round 1, R2).
       if (context.signal.aborted)
         throw new Error('The job step read-back was aborted.');
-      const target = anchor + READ_BACK_DELAY_SECONDS * 1000;
-      const now = this.now().getTime();
-      if (target > now) {
+      // A pass whose time is over starts at once, so a repeated step starts no new wait.
+      const wait =
+        start + READ_BACK_SECONDS[pass] * 1000 - this.now().getTime();
+      if (wait > 0) {
         const slept =
           this.dependencies.sleep !== undefined
-            ? await this.dependencies.sleep(target - now, context.signal)
-            : await sleepFor(target - now, context.signal);
+            ? await this.dependencies.sleep(wait, context.signal)
+            : await sleepFor(wait, context.signal);
         if (!slept || context.signal.aborted)
           throw new Error('The job step read-back was aborted.');
       }
@@ -749,13 +756,13 @@ class UserWriteVerifyStep<
       const keys = [...pending];
       // Keep the consumed pass budget before dispatch (review round 2, R3). A refused or
       // missing result checkpoint leaves this record, so the retry never sends a fourth pass.
-      const start: VerifyPassStart = {
+      const record: VerifyPassStart = {
         pass: nextPass,
-        startedAt: new Date(this.now().getTime()).toISOString(),
+        startedAt: this.now().toISOString(),
       };
       await store.writeJson(
         verifyPassStartPath(context, nextPass),
-        start,
+        record,
         JOB_RESULTS_MAX_BYTES,
       );
       for (let index = 0; index < keys.length; index += READ_BACK_CHUNK) {
@@ -768,7 +775,8 @@ class UserWriteVerifyStep<
           for (const key of chunk) pending.delete(key);
           continue;
         }
-        let read: UserWriteReadAnswer<ReadObservation>;
+        // The users of a chunk without an answer stay for the next pass.
+        let read: UserWriteReadAnswer<ReadObservation> | undefined;
         try {
           read = await reader.read(
             connection.credential,
@@ -779,71 +787,36 @@ class UserWriteVerifyStep<
         } catch {
           if (context.signal.aborted)
             throw new Error('The job step read-back was aborted.');
-          const stamp = this.now();
-          for (const key of chunk) {
-            const request = requests.get(key);
-            if (request === undefined)
-              throw new Error('The value job read-back lost its item.');
-            latest.set(
-              key,
-              resultValue(
-                unknownOf(
-                  request,
-                  'network-failure',
-                  'verification-failed',
-                  null,
-                  'read-back',
-                ),
-                stamp,
-              ),
-            );
-          }
-          continue;
         }
         const stamp = this.now();
         for (const key of chunk) {
           const request = requests.get(key);
           if (request === undefined)
             throw new Error('The value job read-back lost its item.');
-          const failed = read.failed.get(key);
-          const observed = read.values.get(key);
-          const result = read.missing.includes(key)
-            ? notFound(request, 'read-back')
-            : failed !== undefined
-              ? classifyFailure(
-                  request,
-                  failed,
-                  'read-back',
-                  this.operation.partFailure,
-                )
-              : observed === undefined
-                ? unknownOf(
-                    request,
-                    'invalid-response',
-                    'verification-failed',
-                    null,
-                    'read-back',
-                  )
-                : this.operation.compare(
-                    request,
-                    observed,
-                    options,
-                    'read-back',
-                  );
-          const value = resultValue(result, stamp);
-          latest.set(key, value);
-          if (
-            typeof value['error'] !== 'string' ||
-            value['error'] !== 'unknown'
-          )
+          const observed = read?.values.get(key);
+          const result =
+            observed === undefined
+              ? undefined
+              : this.operation.compare(request, observed, options, 'read-back');
+          if (result?.outcome === 'succeeded') {
+            latest.set(key, resultValue(result, stamp));
             pending.delete(key);
+            continue;
+          }
+          // Only a match proves something. Every other read leaves the user Unknown with the code
+          // of its write, so no text takes the answer of a read for an answer to the change.
+          latest.set(key, {
+            ...latest.get(key),
+            reason:
+              result === undefined ? 'verification-failed' : 'value-differs',
+            verifiedBy: 'read-back',
+          });
         }
       }
       pass = nextPass;
-      anchor = this.now().getTime();
       const passFile: VerifyPassFile = {
         pass,
-        completedAt: new Date(anchor).toISOString(),
+        completedAt: this.now().toISOString(),
         entries: keys.map((key) => ({ [key]: latest.get(key) ?? {} })),
       };
       await store.writeJson(
@@ -878,30 +851,12 @@ class UserWriteVerifyStep<
   }
 }
 
-/** Read one kept pass dispatch record (review round 2, R3). */
-function verifyPassStartOf(
-  value: unknown,
-  pass: number,
-): { readonly startedAt: number } {
-  if (value === null || typeof value !== 'object' || Array.isArray(value))
-    throw new Error('The value job read-back pass start file is invalid.');
-  const record = value as Record<string, unknown>;
-  const startedAt = record['startedAt'];
-  if (
-    record['pass'] !== pass ||
-    typeof startedAt !== 'string' ||
-    !Number.isFinite(Date.parse(startedAt))
-  )
-    throw new Error('The value job read-back pass start file is invalid.');
-  return { startedAt: Date.parse(startedAt) };
-}
-
-/** Read one kept pass file of the read-back (review round 1, R3). */
+/** Read the entries of one kept pass file of the read-back (review round 1, R3). */
 function verifyPassOf(
   value: unknown,
   pass: number,
   unknownKeys: ReadonlySet<string>,
-): { readonly completedAt: number; readonly entries: readonly JobItem[] } {
+): readonly JobItem[] {
   if (value === null || typeof value !== 'object' || Array.isArray(value))
     throw new Error('The value job read-back pass file is invalid.');
   const record = value as Record<string, unknown>;
@@ -931,7 +886,7 @@ function verifyPassOf(
       throw new Error('The value job read-back pass file is invalid.');
     parsed.push({ [key]: item });
   }
-  return { completedAt: Date.parse(completedAt), entries: parsed };
+  return parsed;
 }
 
 /**
@@ -1125,13 +1080,8 @@ function arraysOf(
   return arrays;
 }
 
-/**
- * A 404 of a write or a read settles Failed `not-found`. It removes no user (Ruling 5).
- */
-function notFound(
-  user: UserWriteUser,
-  verifiedBy: 'write-response' | 'read-back' | null,
-): UserWriteResult {
+/** A 404 of a write settles Failed `not-found`. It removes no user (Ruling 5). */
+function notFound(user: UserWriteUser): UserWriteResult {
   return {
     ordinal: user.ordinal,
     outcome: 'failed',
@@ -1139,49 +1089,45 @@ function notFound(
     reason: userAttributeFailureText('not-found'),
     googleStatus: 404,
     googleReason: 'notFound',
-    verifiedBy,
+    verifiedBy: 'write-response',
     observed: null,
   };
 }
 
-/** One Unknown result, with the evidence of the answer that proved nothing (B section 7.3). */
+/** One Unknown result of a write that no answer proved (B section 7.3). */
 function unknownOf(
   user: UserWriteUser,
   failure: string,
-  reason: string | null,
   googleStatus: number | null,
-  verifiedBy: 'write-response' | 'read-back' | null,
 ): UserWriteResult {
   return {
     ordinal: user.ordinal,
     outcome: 'unknown',
     failure,
-    reason,
+    reason: null,
     googleStatus,
     googleReason: null,
-    verifiedBy,
+    verifiedBy: null,
     observed: null,
   };
 }
 
 /**
- * One part failure of a write answer or a read-back (B section 7.3). Any failure after a transient
- * retry may follow an applied request, and an unreadable or aborted answer proves nothing, so those
- * outcomes stay Unknown for the read-back. A first-attempt refusal is definitive: 404 names a
- * missing user, `quota` names the exhausted budget, and every other status carries its Google
- * reason. A read-back failure always proves nothing (C10). An Unknown part with status 0 got no
- * HTTP answer, so it reads `network-failure` and never a refusal of Google (Users S4-W3). A token
- * failure has status 0 too, and it keeps its own code.
+ * One part failure of a write answer (B section 7.3). Any failure after a transient retry may
+ * follow an applied request. A status of 500 or above, an unreadable answer, and an aborted answer
+ * prove nothing. Those outcomes stay Unknown for the read-back. A first-attempt refusal is
+ * definitive: 404 names a missing user, `quota` names the exhausted budget, and every other status
+ * carries its Google reason. An Unknown part with status 0 got no HTTP answer, so it reads
+ * `network-failure` and never a refusal of Google (Users S4-W3). A token failure has status 0 too,
+ * and it keeps its own code.
  */
 function classifyFailure(
   user: UserWriteUser,
   failed: BatchFailure,
-  verifiedBy: 'write-response' | 'read-back',
   partFailure: (failed: BatchFailure) => string = partFailureCode,
 ): UserWriteResult {
-  const reason = verifiedBy === 'read-back' ? 'verification-failed' : null;
   const ambiguous =
-    verifiedBy === 'read-back' ||
+    failed.status >= 500 ||
     failed.kind === 'invalid-response' ||
     failed.kind === 'transient' ||
     failed.kind === 'aborted' ||
@@ -1194,13 +1140,13 @@ function classifyFailure(
         failed.status === 0 && failed.kind !== 'auth'
           ? 'network-failure'
           : jobFailure(partFailure(failed)),
-      reason,
+      reason: null,
       googleStatus: failed.status === 0 ? null : failed.status,
       googleReason: failed.reason,
-      verifiedBy,
+      verifiedBy: 'write-response',
       observed: null,
     };
-  if (failed.kind === 'not-found') return notFound(user, verifiedBy);
+  if (failed.kind === 'not-found') return notFound(user);
   return {
     ordinal: user.ordinal,
     outcome: 'failed',
@@ -1208,7 +1154,7 @@ function classifyFailure(
     reason: failed.reason,
     googleStatus: failed.status === 0 ? null : failed.status,
     googleReason: failed.reason,
-    verifiedBy,
+    verifiedBy: 'write-response',
     observed: null,
   };
 }
@@ -1225,20 +1171,15 @@ function classifyPart<
   part: UserWritePartAnswer<Answer> | undefined,
   options: Options,
 ): UserWriteResult {
-  if (part === undefined)
-    return unknownOf(user, 'invalid-response', null, null, null);
+  if (part === undefined) return unknownOf(user, 'invalid-response', null);
   const failed = part.failed;
   if (failed !== undefined)
-    return classifyFailure(
-      user,
-      failed,
-      'write-response',
-      operation.partFailure,
-    );
+    return classifyFailure(user, failed, operation.partFailure);
   const observation = part.observation;
-  // A 2xx answer that carries no user resource proves no value (C11).
-  if (observation === undefined)
-    return unknownOf(user, 'invalid-response', null, 200, null);
+  // An answer alone proves no change, and one without a user resource proves no value (C11). The
+  // errors branch of `finalize` takes this entry, so the rule holds before the read-back starts.
+  if (observation === undefined || !operation.answerProves?.(options))
+    return unknownOf(user, 'invalid-response', 200);
   return operation.compare(user, observation, options, 'write-response');
 }
 
