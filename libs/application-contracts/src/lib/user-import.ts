@@ -183,6 +183,8 @@ const orgUnitChange = z
 const attributeChange = z.strictObject({
   type: z.literal('attribute'),
   attribute: userAttributeKeySchema,
+  /** The display name of the category cache, without the category. The key tells two equal names
+   * apart. */
   label: userAttributeFieldSchema.shape.displayName,
   /**
    * Each stored value is JSON, also one that breaks a rule of the value editor. A list entry
