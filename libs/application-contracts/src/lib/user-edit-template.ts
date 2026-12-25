@@ -12,6 +12,7 @@ import {
   editCanonicalText,
   editChecksumIsWellFormed,
   editLaterLines,
+  editLineStart,
   editRowChecksum,
   editSplitRuns,
   editStartsFormula,
@@ -210,16 +211,16 @@ function needsGuard(cell: string, kind: UserEditCellKind): boolean {
  * each line end of a cell, so a later line can stand in the User ID column (the record, "A planted
  * line"). A person who can edit one user can plant such a line in a value or in a name.
  *
- * A comma starts the next cell of a line. A cell names a user with `ID-`, or with a formula: Excel
- * turned `=2:2` into the User ID of row 2. A program can drop the spaces, tabs, and quotes before
- * it.
+ * A comma or a tab starts the next cell of a line, and a split at `;` keeps both in the first cell. A
+ * cell names a user with `ID-`, or with a formula: Excel turned `=2:2` into the User ID of row 2. A
+ * program can drop the spaces, tabs, and quotes before it.
  *
  * The first line of a cell stays editable, because it never starts a row. A split puts it into the
  * User ID column only when a person moved that column, and the header match refuses such a file.
  */
 export function canNameAnotherUser(cell: string): boolean {
   return editLaterLines(cell)
-    .flatMap((line) => line.split(','))
+    .flatMap((line) => [...line.split(/[,\t]/), editLineStart(line)])
     .map((part) => part.replace(/^[\s"']+/, ''))
     .some(
       (part) =>

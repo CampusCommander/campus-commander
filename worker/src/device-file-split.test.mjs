@@ -19,7 +19,9 @@ import {
 import { exportPath, uploadPath } from '@campus/job-files';
 import {
   inUsAscii,
+  libreOfficeRecord,
   ordinaryTexts,
+  quotedFormulas,
   readFile,
   refusedTexts,
   runningCells,
@@ -493,7 +495,7 @@ const columnOf = (file, header) => {
   return rows.map((cells) => cells[headers.indexOf(header)]);
 };
 
-for (const [name, location, user] of [
+for (const [name, location, user, cell = '[read only]'] of [
   ...splitFormulas,
   // The guard of a device cell read the first cell of a later line, and a report read no later line.
   ['on a later line', 'x\n=HYPERLINK(A2&A3)\ny', 'none'],
@@ -507,6 +509,7 @@ for (const [name, location, user] of [
     'Loaner bag\n-HYPERLINK(A2)\nBack in cart 4',
     'none',
   ],
+  ...quotedFormulas.map((row) => [...row, deviceEditEscapeCell(row[1])]),
 ])
   for (const [title, options] of Object.entries(files))
     test(`Excel runs no formula ${name} in the ${title} of devices`, async () => {
@@ -521,12 +524,13 @@ for (const [name, location, user] of [
       assert.deepEqual(runningCells(file.slice(1)), []);
       assert.deepEqual(columnOf(file, 'Annotated location'), [
         ...['Room 12', 'Room 12', 'Room 12'],
-        '[read only]',
+        cell,
       ]);
       // The cell with one line stays, because the quotes around it hold.
       assert.equal(columnOf(file, 'Annotated user')[3], user);
       // The same cells without the rule run the formula, so this test can fail.
-      assert.ok(runningCells(csvRecordText(['x', location, user, 'x'])).length);
+      const older = ['x', `\t${location}`, user, 'x'];
+      assert.ok(runningCells(libreOfficeRecord(older)).length);
     });
 
 test('ordinary device values with a semicolon, a comma, or two lines stay in both files', async () => {
@@ -555,6 +559,8 @@ test('10,000 random devices with separators and formulas read as unchanged, and 
     ...[';', ';', ',', ',', '"', '\n', '\n', '\r', '\r\n', ' ', '\t', "'"],
     ...['=HYPERLINK(A2&A3)', '+HYPERLINK(A2)', '-HYPERLINK(A2)'],
     ...['@HYPERLINK(A2)', 'x y', 'Room 4', '- charger missing', '+1 555 0100'],
+    // These parts complete a formula only when a split joins them.
+    ...['+', '- charger /', '+5', ',5', '&CONCAT(A:A);', '&HYPERLINK(A2&A3)'],
   ];
   const text = () =>
     Array.from({ length: pick([0, 1, 2, 3, 4, 5, 6]) }, () => pick(parts)).join(
@@ -589,7 +595,7 @@ test('10,000 random devices with separators and formulas read as unchanged, and 
     .filter((cell) => cell !== '[read only]').length;
   assert.ok(stays > 70000, String(stays));
   const plain = rows.map((row) =>
-    csvRecordText(['x', ...texts.map((column) => row[column]), 'x']),
+    libreOfficeRecord(['x', ...texts.map((column) => row[column]), 'x']),
   );
   assert.ok(runningCells(plain.join('')).length > 5000);
 });

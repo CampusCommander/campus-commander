@@ -156,14 +156,57 @@ test('a split runs a formula behind a semicolon, and behind a last line that ope
       holds(true, [`x;${part}`, `x;y;${part};z`, `x\ny;${part}\nz`]);
     }
   // Only quotes stand between the closing quote and the last separator or the last line end.
-  for (const end of ['\n', '\r', '\r\n', '\nx,', '\rx;', '\nx,y,', '\n,'])
+  for (const end of [
+    ...['\n', '\r', '\r\n', '\nx,', '\rx;', '\nx,y,', '\n,', '\n\t', '\nx\t'],
+  ])
     holds(true, [`Room 4${end}`, `Room 4${end}"`, `Room 4${end}""`]);
   holds(false, ordinaryTexts);
   // A phone number and a number with a sign are no formula.
   holds(false, ['x; +1 (555) 010-0100', 'x;-0.5', 'x;-1.5e-7', 'x;', ';#1']);
   // The guard covers the start of a cell, and a cell with one line keeps its quotes.
-  holds(false, ['=A2', '=A2;x', '', 'x,', 'x;', 'x,"', '"', 'x,=A2,y']);
+  holds(false, ['=A2', '=A2;x', '', 'x,', 'x;', 'x,"', '"', 'x,=A2,y', 'x\t']);
   // Excel opened no quote behind another character, or on a line in the middle.
-  holds(false, ['x\n ', 'x\n\t', 'x\ny, ', "x\n'", 'x\n"y', 'x\ny,"z']);
-  holds(false, ['\nx', 'x\n\ny', 'x\ny,\nz', 'x\ny;\nz', 'x\n"\nz']);
+  holds(false, ['x\n ', 'x\ny, ', "x\n'", 'x\n"y', 'x\ny,"z', 'x\ny\tz']);
+  holds(false, [
+    '\nx',
+    'x\n\ny',
+    'x\ny,\nz',
+    'x\ny;\nz',
+    'x\n"\nz',
+    'x\n\t\ny',
+  ]);
+});
+
+test('a split joins the last part of a cell to the next cell when an operator ends it', () => {
+  const holds = (expected, cells) => {
+    for (const cell of cells)
+      assert.equal(rules.editSplitRuns(cell), expected, JSON.stringify(cell));
+  };
+  for (const start of [';', '\n', '\r', '; ', '\n\t', ';"', "\n'", 'y;x\n'])
+    for (const last of ['+', '-', '+ ', '-5+', '+5 / ', '-(', '+(5)-', '-----'])
+      holds(true, [`x${start}${last}`]);
+  // On the last line of a device cell, words can stand behind the sign.
+  holds(true, ['x\n- a /', 'x\n- a -', "x\n- a'", 'x\n- a, b -', 'x\n+5,(']);
+  // The closing quote of the cell ends each of these formulas: `+5","` is no formula.
+  holds(false, ['x;+5', 'x; +(5)', 'x;+5. ', 'x\n-0.5', 'x;-1e5', 'x\n+5\t5']);
+  holds(false, ['x\n- a', 'x\n- a ', 'x\n- \u5b66', 'x\n- Cafe\u0301']);
+  // Only the last part meets the next cell, and the first part never starts a cell.
+  holds(false, ['x;+;y', 'x;+;', 'x\n+\ny', 'x\r-\ry', '+', 'x +', 'x,+']);
+  holds(false, ['x;+5;y-', 'x;-5;+5', 'x\n+5\ny-', 'x\n+5\r-5']);
+});
+
+test('a later line starts a formula up to its first semicolon, also across a comma', () => {
+  // With a decimal comma, `5,5` is one number.
+  for (const line of ['+5,5&A2', '-,5&A2', ' "+5,5&A2', '=A2, x', '+1-555,&A2'])
+    for (const rest of ['', ';', ';y', ';=A2'])
+      assert.equal(rules.editLineStart(line + rest), line);
+  for (const line of [
+    ...['x,=A2', '', 'x;=A2', ';=A2', '+5', '+5;=A2', '-0.5;x,y'],
+    // Excel reads no formula with a space between two digits.
+    ...['+1 555 0100, ask for Ana', '+1 555,5&A2', ' "-1.5 5&A2', '+(1)2  3,x'],
+  ])
+    assert.equal(rules.editLineStart(line), '', line);
+  // A space in another place ends no number.
+  for (const line of ['+ 1,5&A2', '+1 ,5&A2', '+1 (5),5&A2', '+x 1 5&A2'])
+    assert.equal(rules.editLineStart(line), line);
 });

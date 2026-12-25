@@ -788,12 +788,20 @@ test('a value that a split can run as a formula leaves as read only, also in a r
   for (const value of [
     ...splitFormulas.map(([, text]) => text),
     ...refusedTexts,
+    // A dash line with an operator behind its last word joins the next cell.
+    ...['Loaner bag\n- charger -', 'Loaner bag\n- charger /'],
   ])
     holds(value, '[read only]');
   for (const value of ordinaryTexts) holds(value, value);
   // The text import runs a formula in each cell of a later line, not only in the first one.
   for (const line of [
     ...['=A2', '+A2', '@A2', ' "=A2', 'x y,=A2', 'x y, "=A2,z', 'x y;+A2'],
+    // Tab can end a cell too.
+    ...['x y\t=A2', 'x y\t"+A2\tz'],
+    // At `;` alone, the line is one cell up to its first `;`, so a comma stands inside the formula.
+    ...['+5,5&A2', '- charger,OFFSET(A2,1,0)', '- charger,A2'],
+    // The cost of that rule: a comma between two numbers with a sign.
+    '-0.5, +1 555 0100',
     // With a minus sign: a cell, a function, another sheet, and a program.
     ...[
       '-A2',
@@ -815,6 +823,8 @@ test('a value that a split can run as a formula leaves as read only, also in a r
     ],
     // A look-alike comma, a look-alike sign, and a look-alike line end before the cell.
     ...['x y\uff0c=A2', 'x y,\uff1dA2', '- x\u2028A2'],
+    // An apostrophe behind a space opens the name of a sheet, also in the next cell.
+    ...["- x 's", "- 's", "- x's 's"],
   ])
     for (const value of [between(line), `x y\r${line}`, `\n${line}\nx y`])
       holds(value, '[read only]');
@@ -823,13 +833,16 @@ test('a value that a split can run as a formula leaves as read only, also in a r
     ...['- charger missing', '- charger', '- charger missing; cable ok'],
     ...['  - charger missing', '- 2 keys', '- room 12', "- it's broken"],
     ...['- w/o case, hinge ok', '- hinge-side crack.', '- Cafe\u0301'],
-    ...['- \u5b66', '-0.5, +1 555 0100'],
+    ...['- \u5b66', '- charger missing, screen cracked', "- the kids' bag"],
+    ...["- the 90's bag", "- Cafe\u0301's bag", '- charger\tcable'],
   ])
     holds(between(line), between(line));
   // No import reads a report, so it keeps a line that names a device.
-  const named = between('device-9,,,DISABLED,x');
-  assert.equal(deviceReportFileValue(named), named);
-  assert.equal(deviceEditFileValue(named), '[read only]');
+  const reported = ['device-9,,,DISABLED,x', '+1 555 0100, ask for Ana'];
+  for (const line of reported.map(between)) {
+    assert.equal(deviceReportFileValue(line), line);
+    assert.equal(deviceEditFileValue(line), '[read only]');
+  }
 });
 
 test('a look-alike character at any place of a planted line counts as its ASCII character', () => {

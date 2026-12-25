@@ -58,11 +58,30 @@ export function editStartsFormula(part: string): boolean {
 }
 
 /**
- * A last line that is empty or ends with a comma or a semicolon, with quotes of the value behind it.
+ * A last line that is empty or ends with a comma, a semicolon, or a tab, with quotes behind it.
  * The text import of Excel starts a new row at that line, so the closing quote of the cell opens a
  * quote there. The next cells of the row then stand outside their quotes.
  */
-const OPENS_QUOTE = /[\n\r](?:[^\n\r]*[,;])?"*$/;
+const OPENS_QUOTE = /[\n\r](?:[^\n\r]*[,;\t])?"*$/;
+
+/**
+ * A last part that starts with a sign and ends with an operator. A split at `;` does not end a cell at
+ * the comma, so the next cell of the row completes the formula: `x, y;+` and `&CONCAT(A:A);y, z` give
+ * `+","&CONCAT(A:A)`. Behind a letter, a digit, or a bracket the quote of the cell ends each formula.
+ */
+const RUNS_ON = /[;\n\r][\s"']*[+-](?:[^;\n\r]*[^\p{L}\p{M}\d).\s;])?\s*$/u;
+
+/** A number with a space between two digits. No program reads it as the start of a formula. */
+const SPACED_NUMBER = /^[\s"']*[+-][\d().+/-]*\d\s+\d/;
+
+/**
+ * The start of a later line up to its first `;`, or an empty text when it can start no formula. A split
+ * at `;` starts a new row at each line end and keeps the commas, so `+5,5&A2` is one formula there.
+ */
+export function editLineStart(line: string): string {
+  const [start] = line.split(';');
+  return editStartsFormula(start) && !SPACED_NUMBER.test(start) ? start : '';
+}
 
 /**
  * Whether a split of the row runs a formula that stands in this cell, or in a cell behind it (the
@@ -70,11 +89,14 @@ const OPENS_QUOTE = /[\n\r](?:[^\n\r]*[,;])?"*$/;
  *
  * - Excel splits a CSV file at `;` in a Windows region with that list separator. A guard stands at
  *   the start of the cell, so a formula behind a `;` has none.
+ * - The last part of the cell starts a formula, and the next cell of the row completes it.
  * - The last line of the cell opens a quote.
  */
 export function editSplitRuns(cell: string): boolean {
   return (
-    OPENS_QUOTE.test(cell) || cell.split(';').slice(1).some(editStartsFormula)
+    OPENS_QUOTE.test(cell) ||
+    RUNS_ON.test(cell) ||
+    cell.split(';').slice(1).some(editStartsFormula)
   );
 }
 

@@ -17,9 +17,14 @@ import {
   userReportCellText,
   userReportHeaders,
 } from './user-export.ts';
-import { csvTextBytes } from './csv.ts';
+import { csvRecordText, csvTextBytes } from './csv.ts';
 import { DEVICE_IMPORT_ROW_LIMIT } from './device-import.ts';
-import { excelRecord, savedFile, savedText } from './spreadsheet.fixture.mjs';
+import {
+  excelRecord,
+  libreOfficeRecord,
+  savedFile,
+  savedText,
+} from './spreadsheet.fixture.mjs';
 import { userEditColumns, userEditGuardCell } from './user-edit-template.ts';
 import { userRowSchema, userSortFieldSchema } from './users.ts';
 
@@ -362,13 +367,10 @@ const limitRow = (name, ...values) => [
   ...values,
   `1.${'x'.repeat(22)}`,
 ];
-/**
- * The bytes of a row as Excel saves it, with its guards and without its record end. The export of a
- * row with a guard tab has fewer bytes, because Excel adds quotes there.
- */
-const rowBytes = (cells) =>
+/** The bytes of a row in the file, with its guards and without its record end. */
+const rowBytes = (cells, record = csvRecordText) =>
   csvTextBytes(
-    excelRecord(
+    record(
       cells.map((cell, index) =>
         userEditGuardCell(cell, limitColumns[index].kind),
       ),
@@ -376,22 +378,32 @@ const rowBytes = (cells) =>
   ) - 2;
 const limited = (cells) => userEditRowWithinLimit(limitColumns, cells);
 
-test('a line of 65,534 bytes stays whole after a save in Excel, and one byte more takes the longest attribute cell', () => {
+test('a line of 65,534 bytes stays whole, and one byte more takes the longest attribute cell', () => {
   assert.equal(USER_EDIT_LINE_MAX_BYTES, 65_534);
-  // The model of the save gives the bytes of the files that Excel saved.
-  for (const name of ['every-form', 'signs-below-header', 'line-feed-at-end'])
-    assert.equal(
-      savedFile(`${name}/excel-utf8.csv`).map(excelRecord).join(''),
-      savedText(`${name}/excel-utf8.csv`).slice(1),
-      name,
-    );
-  // A guard counts with the quotes of Excel, and a cell with own quotes gets no more. A separator in
+  // The model of each program gives the bytes of the files that it saved.
+  const saved = [
+    ...['every-form', 'more-texts', 'signs-below-header', 'line-feed-at-end'],
+  ];
+  for (const name of saved)
+    for (const [file, record] of [
+      ['excel-utf8', excelRecord],
+      ['libreoffice', libreOfficeRecord],
+    ])
+      assert.equal(
+        savedFile(`${name}/${file}.csv`).map(record).join(''),
+        savedText(`${name}/${file}.csv`).slice(1),
+        `${name} ${file}`,
+      );
+  // The quotes around a guard and around a `;` count, and a cell has one pair at most. A separator in
   // quotes, a doubled quote, and a letter of three bytes count too.
-  const values = ['Room 12', 'Lee, "Ana" 2', '\u5b66'.repeat(9_000)];
+  const values = ['Room 12', 'Lee, "Ana" 2', `Mon; ${'\u5b66'.repeat(9_000)}`];
   const space = 65_534 - rowBytes(limitRow('', ...values));
   const whole = limitRow('n'.repeat(space), ...values);
   assert.equal(rowBytes(whole), 65_534);
   assert.deepEqual(limited(whole), whole);
+  // A save adds no byte. Excel drops the quotes around the `;`, and LibreOffice those of the guard too.
+  assert.equal(rowBytes(whole, excelRecord), 65_532);
+  assert.equal(rowBytes(whole, libreOfficeRecord), 65_530);
   const long = limitRow('n'.repeat(space + 1), ...values);
   assert.deepEqual(
     limited(long),

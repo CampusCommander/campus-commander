@@ -19,6 +19,7 @@ import {
   editCanonicalText,
   editChecksumIsWellFormed,
   editLaterLines,
+  editLineStart,
   editRowChecksum,
   editSplitRuns,
   editStartsFormula,
@@ -418,9 +419,11 @@ const NAMES_DEVICE = new RegExp(
 /**
  * A part of a line that starts with a minus sign and holds words, for example `- charger missing`.
  * Excel reads the words as names and shows `#NAME?`. A cell name has a letter before a digit, and a
- * function, another sheet, and a program need a sign that is not in this form.
+ * function, another sheet, and a program need a sign that is not in this form. An apostrophe stands
+ * behind a letter or a digit only, because another one opens the name of a sheet.
  */
-const DASH_WORDS = /^[\s"']*-(?!.*\p{L}\d)[\p{L}\p{M}\d\s.'/-]*$/u;
+const DASH_WORDS =
+  /^[\s"']*-(?!.*\p{L}\d)(?:[\p{L}\p{M}\d\s.,/-]|(?<=[\p{L}\p{M}\d])')*$/u;
 
 /** The later lines of a value. A look-alike line end can also stand inside a formula. */
 function laterLines(value: string): string[] {
@@ -438,7 +441,7 @@ function laterLines(value: string): string[] {
 export function deviceReportFileValue(value: string): string {
   return editSplitRuns(value) ||
     laterLines(value)
-      .flatMap((line) => line.split(/[,;]/))
+      .flatMap((line) => [...line.split(/[,;\t]/), editLineStart(line)])
       .some((part) => editStartsFormula(part) && !DASH_WORDS.test(part))
     ? EDIT_READ_ONLY_TOKEN
     : value;

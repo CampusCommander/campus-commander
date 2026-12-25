@@ -322,13 +322,9 @@ export function userReportHeaders({
  */
 export const USER_EDIT_LINE_MAX_BYTES = 65_534;
 
-/**
- * The bytes of each line of a cell, as Excel saves the cell. It writes quotes around each cell with a
- * tab, and the export writes none there.
- */
+/** The bytes of each line of a cell, as the file holds the cell. A save in Excel adds no byte. */
 function lineBytes(cell: string): number[] {
-  const text = csvCellText(cell);
-  return (text === cell && cell.includes('\t') ? `"${text}"` : text)
+  return csvCellText(cell)
     .split(/[\r\n]/)
     .map((line) => csvTextBytes(line));
 }

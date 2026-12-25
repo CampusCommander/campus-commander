@@ -4,7 +4,7 @@
  * each function here with the files that the programs saved.
  */
 import { readFileSync } from 'node:fs';
-import { createCsvReader, csvCellText, csvRecordText } from './csv.ts';
+import { createCsvReader } from './csv.ts';
 
 /** The folder of the saved files of the record. */
 export const folder = new URL(
@@ -21,15 +21,20 @@ export const savedText = (name) =>
     readFileSync(new URL(name, folder)),
   );
 export const savedFile = (name) => readFile(savedText(name));
-/** One record as Excel saves it: it writes quotes around each cell with a tab too. */
-export const excelRecord = (cells) =>
+/** One record with quotes around each cell that holds one of these signs. */
+const recordWith = (signs) => (cells) =>
   `${cells
     .map((cell) =>
-      cell.includes('\t')
-        ? `"${cell.replaceAll('"', '""')}"`
-        : csvCellText(cell),
+      signs.test(cell) ? `"${cell.replaceAll('"', '""')}"` : cell,
     )
     .join(',')}\r\n`;
+/** One record as Excel saves it. It writes no quotes around a `;`. */
+export const excelRecord = recordWith(/[",\r\n\t]/);
+/**
+ * One record as LibreOffice saves it. It writes no quotes around a `;` or a tab. The export wrote this
+ * form before its rule for these two signs.
+ */
+export const libreOfficeRecord = recordWith(/[",\r\n]/);
 
 /** Each character that LibreOffice writes as another ASCII character in US-ASCII. */
 export const [lookAlikes, asciiCells] = ['source', 'libreoffice-us-ascii'].map(
@@ -42,7 +47,7 @@ export const asciiOf = new Map(
 export const inUsAscii = (content) =>
   readFile(content)
     .map((cells) =>
-      csvRecordText(
+      libreOfficeRecord(
         cells.map((cell) =>
           cell.replace(/\P{ASCII}/gu, (character) =>
             // U+F100 becomes a NUL, and Excel drops it.
@@ -84,9 +89,8 @@ export const textImport = (content, separators = ',', quote = '"') => {
 
 const formula = '=HYPERLINK(A2&A3)';
 /**
- * A value, and the value of a later cell of the same row. Excel ran the formula in the four files
- * before their rule, and its cell showed texts of two other rows (the record, "A formula behind a
- * split").
+ * A value, and the value of a later cell of the same row. Excel ran the formula before the rule for
+ * the value, and its cell showed texts of other rows (the record, "A formula behind a split").
  */
 export const splitFormulas = [
   ['behind a semicolon', `x;${formula};y`, 'none'],
@@ -101,23 +105,58 @@ export const splitFormulas = [
     'Room 4\nnear the door;',
     `Art,${formula},x`,
   ],
+  ['behind a last line that ends with a tab', 'x y\nz w\t', `Art,${formula},x`],
+  ['behind a tab on a later line', `x y\nz\t${formula}\ty\nend w`, 'none'],
+  [
+    'behind a number with a decimal comma on a later line',
+    'Loaner bag\n+5,5&HYPERLINK(A2&A3)\nBack in cart',
+    'none',
+  ],
+  // The next cell completes the formula of the last part: `+","&CONCAT(A:A)`.
+  [
+    'that a sign behind a semicolon joins to the next cell',
+    'Room, near the door;+',
+    '&CONCAT(A:A);y, z',
+  ],
+  [
+    'that a sign on the last line joins to the next cell',
+    'Room\n+',
+    '&CONCAT(B:B);y, z',
+  ],
+];
+/** Two more formulas that ran. Their values stay, because the quotes around the cells stop them. */
+export const quotedFormulas = [
+  ['behind the guard tab', formula, 'none'],
+  ['that a decimal comma joins to the next cell', 'Mon;+5', '&CONCAT(A:A);y'],
 ];
 /** Values with a `;`, a comma, or two lines that stay in each file. */
 export const ordinaryTexts = [
-  ...['Mon; Tue', '+1 555 0100; +1 555 0101', 'Room 4, near the door'],
-  'Room 4\nnear the door',
+  ...['Mon; Tue', '+1 555 0100; +1 555 0101', '+15550100; +15550101'],
+  ...['Room 4, near the door', 'Room 4\nnear the door'],
 ];
 /** The accepted cost of the rule: ordinary values that leave as `[read only]`. */
-export const refusedTexts = ['Room 4; @front desk', 'Bus 7; -late'];
+export const refusedTexts = [
+  ...['Room 4; @front desk', 'Bus 7; -late', 'Blood type; +', 'Math; -'],
+  ...['Grade\n+', 'Repaired\n-----', 'Call\n+15550100, ask for Ana\nBack'],
+];
+/**
+ * A cell that runs a planted call. A sign starts the formula, and Excel keeps a cell with a space or a
+ * tab before it as text. An operator ends each number, word, and quoted text before the call. A comma
+ * counts as an operator, so `5,5&` and `,5&` cover a decimal comma. The name of another sheet is not a
+ * part of this model.
+ */
+const RUNNING =
+  /^[=+\-@][\s+\-@(,]*(?:(?:"(?:[^"]|"")*"|\d[\d.]*|\p{L}[\p{L}\d. ]*)[\s)]*[&+\-*/^=<>,(][\s&+\-*/^=<>,(]*)*(?:HYPERLINK|CONCAT)\(/u;
 /**
  * The planted formulas that stand at the start of a cell after a split of a file: at `;` alone, as
- * in a region with that list separator, and in the text import at the comma and at both signs.
+ * in a region with that list separator, and in the text import at the comma, at both signs, and at
+ * the comma and Tab.
  */
 export const runningCells = (content) =>
-  [';', ',', ',;'].flatMap((separators) =>
+  [';', ',', ',;', ',\t'].flatMap((separators) =>
     textImport(content, separators)
       .flat()
-      .filter((cell) => /^[=+\-@]HYPERLINK\(/.test(cell)),
+      .filter((cell) => RUNNING.test(cell)),
   );
 
 /** A seeded generator, so each run builds the same values. */

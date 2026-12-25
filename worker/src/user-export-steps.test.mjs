@@ -12,7 +12,6 @@ import { after, before, test } from 'node:test';
 import { inspect } from 'node:util';
 import {
   createCsvReader,
-  csvRecordText,
   csvTextBytes,
   matchUserEditHeaders,
   USER_REPORT_FIELD_IDS,
@@ -37,8 +36,9 @@ import {
 import { JobStepFrame } from './job-steps.ts';
 import { userExportJobTypes } from './user-export-steps.ts';
 import {
-  excelRecord,
+  libreOfficeRecord,
   ordinaryTexts,
+  quotedFormulas,
   refusedTexts,
   runningCells,
   splitFormulas,
@@ -612,14 +612,14 @@ test('the edit file holds each cell form, with its guard and without a value', a
   await assertUnchanged(text, options.categories, users);
 });
 
-test('a row of 65,534 bytes stays whole after a save in Excel, and one byte more takes its longest attribute alone', async () => {
+test('a row of 65,534 bytes stays whole, and one byte more takes its longest attribute alone', async () => {
   const names = ['A', 'B', 'C', 'D', 'E'];
   const categories = [category('S', ...names.map((name) => field(name)))];
   /** Five values. The second one is the longest, and the last one has `rest` letters. */
   const values = (rest) =>
     [16_000, 16_001, 16_000, 15_000, rest].map((size) => 'x'.repeat(size));
   const exported = async (row) => {
-    // The unit path holds a digit, so its guard counts, and so do the quotes that Excel adds to it.
+    // The unit path holds a digit, so its guard and its quotes count.
     const users = [
       userRow(1, {
         org_unit_path: '/Students/Grade 9',
@@ -632,7 +632,7 @@ test('a row of 65,534 bytes stays whole after a save in Excel, and one byte more
     const text = await run.complete();
     await assertUnchanged(text, categories, users);
     return {
-      bytes: csvTextBytes(excelRecord(recordsOf(text)[1])) - 2,
+      bytes: csvTextBytes(text.split('\r\n')[1]),
       attributes: recordsOf(text)[1].slice(6, 11),
     };
   };
@@ -666,6 +666,8 @@ const hostileParts = [
   ...['[read only]', '[clear]', ' [CLEAR] ', '__proto__', 'constructor'],
   ...['004521', '1E+05', '2.0045E+13', '12/24/2026', 'MAR1', 'TRUE', 'false'],
   ...['\u{1F600}', '\u5b66', 'Caf\u00e9', 'Cafe\u0301', '\uf100', '\ufffe'],
+  // These parts complete a formula only when a split joins them.
+  ...[';+', '\n+', ';+5', '\n+5,5', '&CONCAT(A:A);', '&HYPERLINK(A:A)'],
   ...['North', 'x'.repeat(500)],
 ];
 /** Texts near the limit of one cell. A row with several of them passes the limit of one line. */
@@ -725,10 +727,7 @@ test('10,000 random users with hostile values read as unchanged', async () => {
   const run = await startExport({ users, options: edit(...categories) });
   const file = await run.complete();
   const records = await assertUnchanged(file, categories, users);
-  // Excel adds quotes in its save, and no line passes the limit there.
-  const longest = records
-    .map(excelRecord)
-    .join('')
+  const longest = file
     .split(/[\r\n]/)
     .reduce((most, line) => Math.max(most, csvTextBytes(line)), 0);
   assert.ok(longest <= 65_534, `A line has ${longest} bytes.`);
@@ -997,26 +996,33 @@ const columnOf = ([headers, ...records], label) => {
   return records.map((cells) => cells[at].replace(/^\t/, ''));
 };
 
-for (const [name, first, next] of splitFormulas)
+for (const [name, first, next, cell = '[read only]'] of [
+  ...splitFormulas,
+  ...quotedFormulas.map((row) => [...row, row[1]]),
+])
   for (const [title, options] of Object.entries(bothFiles))
     test(`Excel runs no formula ${name} in the ${title} of users`, async () => {
       const users = [
         ...[1, 2, 3].map((number) => userRow(number)),
         userRow(4, {
           full_name: first,
-          custom_schemas: { Info: { Note: next } },
+          custom_schemas: { Info: { Room: first, Note: next } },
         }),
       ];
       const text = await (await startExport({ users, options })).complete();
       assert.deepEqual(runningCells(text.slice(1)), []);
-      assert.deepEqual(columnOf(recordsOf(text), 'Name'), [
-        ...['Ana Lee', 'Ana Lee', 'Ana Lee'],
-        '[read only]',
-      ]);
+      const records = recordsOf(text);
+      // Other cells stand between the name and the note, and the room stands beside the note.
+      for (const [label, other] of [
+        ['Name', 'Ana Lee'],
+        ['Room', ''],
+      ])
+        assert.deepEqual(columnOf(records, label), [other, other, other, cell]);
       // The cell with one line stays, because the quotes around it hold.
-      assert.equal(columnOf(recordsOf(text), 'Note')[3], next);
+      assert.equal(columnOf(records, 'Note')[3], next);
       // The same cells without the rule run the formula, so this test can fail.
-      assert.ok(runningCells(csvRecordText(['x', first, next, 'x'])).length);
+      const older = ['x', `\t${first}`, next, 'x'];
+      assert.ok(runningCells(libreOfficeRecord(older)).length);
     });
 
 test('ordinary user values with a semicolon, a comma, or two lines stay in both files', async () => {

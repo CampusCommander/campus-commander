@@ -113,6 +113,9 @@ const writeFile = (columns, rows) => {
     ...guarded.map((cells) => writer.row(cells)),
   ].join('');
 };
+/** A source file of the record as the export writes it today, with quotes around a tab and a `;`. */
+const withTodaysQuotes = (name) =>
+  `\ufeff${savedFile(name).map(csvRecordText).join('')}`;
 /** The cells of one user without their guard, in column order. */
 const exportRow = async (columns, schemas, user = {}) => {
   const row = {
@@ -634,8 +637,10 @@ test('a cell with a later line that can name another user leaves as read only', 
       ' =A2',
       '=1+1',
     ],
-    // A comma starts the next cell of the split row.
-    ...['x,ID-5', 'x, =A2'],
+    // A comma starts the next cell of the split row, and Tab can start one too.
+    ...['x,ID-5', 'x, =A2', 'x\tID-5', 'x\t=A2,y'],
+    // At `;`, the line is one cell with its commas. The cost: a number with a sign, a comma, and a text.
+    ...['+5,5&A2', '+5,5&A2;y', '+1-555-0100, ask for Ana', '+1,Art'],
   ];
   for (const line of lines) {
     assert.equal(write(list, ['Chess', line]), '[read only]', line);
@@ -646,8 +651,13 @@ test('a cell with a later line that can name another user leaves as read only', 
     assert.equal(write(list, [line, 'Chess']), `${line}\nChess`);
   }
   // A phone number, a number with a sign, and `ID-` inside a text name no user.
-  for (const line of ['+1 (555) 010-0100', '-0.5', 'COVID-19', 'Old ID-5'])
+  for (const line of [
+    ...['+1 (555) 010-0100', '+1 555 0100, ask for Ana', '-0.5', 'COVID-19'],
+    ...['Old ID-5', 'Mon\tTue'],
+  ]) {
     assert.equal(write(list, ['Chess', line]), `Chess\n${line}`);
+    assert.equal(write(list, ['Chess', line, 'Art']), `Chess\n${line}\nArt`);
+  }
   const decimals = attribute('DOUBLE', { multiValued: true });
   assert.equal(write(decimals, [0.5, -3.1, -1.5e-7]), '0.5\n-3.1\n-1.5e-7');
 });
@@ -1394,7 +1404,7 @@ const plantedFiles = {
  * `planted-lines/` has one line, and the cases of `look-alikes/` are ordinary text.
  */
 const openCases = {
-  'planted-lines': 'phone phone-hyphens one-line',
+  'planted-lines': 'phone one-line',
   'look-alikes': 'bullet dash curly-quotes minus-sign',
 };
 
@@ -1587,7 +1597,7 @@ test('LibreOffice splits a file at a sign in every line, so no header of an expo
   ];
   assert.equal(
     writeFile(columns, rows),
-    savedText('signs-below-header/source.csv'),
+    withTodaysQuotes('signs-below-header/source.csv'),
   );
   const kept = Array(6).fill(keep);
   for (const name of userFiles.filter((file) => file.startsWith('signs-below')))
@@ -1733,7 +1743,7 @@ test('Excel reads the guard tab of an .ods file as a space, and the unedited fil
   );
   assert.equal(
     writeFile(columns, rows),
-    savedText('guard-as-a-space/source.csv'),
+    withTodaysQuotes('guard-as-a-space/source.csv'),
   );
   // The named limit is the third user. Excel also reads the tab of a value as a space. It drops
   // more spaces when LibreOffice wrote the .ods file.
@@ -1873,8 +1883,9 @@ test('a planted line with a look-alike character at any place leaves as read onl
   assert.equal(asciiOf.size, 251);
   assert.ok(count > 200, String(count));
   // Both forms of a cell count. A wide comma ends the signed number in the second form only.
-  assert.equal(userEditGuardCell('Art\n+1\uff0cA2'), '[read only]');
-  assert.equal(userEditGuardCell('Art\n+1,Art'), '\tArt\n+1,Art');
+  const phone = 'Art\n+1 555 0100';
+  assert.equal(userEditGuardCell(`${phone}\uff0cA2`), '[read only]');
+  assert.equal(userEditGuardCell(`${phone},Art`), `\t${phone},Art`);
   // An ordinary later line stays editable. LibreOffice writes the bullet and the dash as a hyphen.
   for (const line of [
     '\u2022 Art',
