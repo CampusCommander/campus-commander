@@ -57,6 +57,7 @@ The expected numbers come from `deployment/evidence/scale-domain-seed-2026-12-25
 ## Real accounts
 
 PostgreSQL and Redis hold their data in memory. The teardown removes the containers and the run folder.
+When the run is killed, a supervisor removes them after some seconds.
 The check saves no screenshot, trace, or video. An error names its step, a status, and a code.
 After a live run, `docker ps -a --filter label=cc.card=<card id>` must print no container.
 

@@ -291,7 +291,9 @@ async function runSyncs({ step, api, gate }) {
       const seconds = round((performance.now() - from) / 1000);
       const requests = requestsBetween(before, await gate.counts());
       const { status, failure, userCount } = sync;
-      syncs.push({ seconds, status, failure, userCount, requests });
+      if (status !== 'ready')
+        throw new CheckError(`the sync ended as ${status}, code ${failure}`);
+      syncs.push({ seconds, status, userCount, requests });
       ({ customerId } = sync);
     });
   return { syncs, customerId };
@@ -587,10 +589,8 @@ async function checkScaleApp({
     memory.enter('sync');
     const { syncs, customerId } = await runSyncs({ step, api, gate });
     memory.enter('other');
-    for (const [index, { status, userCount }] of syncs.entries()) {
-      compare(`sync ${index + 1} status`, status, 'ready');
+    for (const [index, { userCount }] of syncs.entries())
       compare(`sync ${index + 1} users`, userCount, expected.users);
-    }
 
     const rows = await step('read all rows', () =>
       readAll('primaryEmail', 1000),
