@@ -91,16 +91,18 @@ A 412, a 401, and a 403 that names no quota stop the command.
 After each stop, read `outside.differences` in the output.
 A number above 0 there has the meaning of `outside-differs`, also with another outcome.
 
-| Outcome                                                                              | Cause                                                      | Next step                                             |
-| ------------------------------------------------------------------------------------ | ---------------------------------------------------------- | ----------------------------------------------------- |
-| `outside-differs`                                                                    | An account, a unit, or a category outside the root differs | Report the counts to the owner. Run no other command. |
-| `root-holds-another-user`, `root-holds-another-unit`, or `test-address-outside-root` | Somebody moved or renamed an account or a unit             | Report it. A person corrects it in the Admin console. |
-| `client-users-refused`, `client-units-refused`, or `client-schemas-refused`          | Google gave no token for the scope of this collection      | Report it. The delegation needs the scope.            |
-| `address-in-use`                                                                     | Google keeps the address of a deleted user                 | Start the seed again later.                           |
-| `http-412` for `delete unit`                                                         | Google still counts a deleted user in the unit             | Start the remove again later.                         |
-| `http-412` for `create category`                                                     | Google holds the category, but no list showed it yet       | Start the seed again.                                 |
-| `user-list-not-complete`                                                             | The user list did not show all users in 30 minutes         | Start the seed again.                                 |
-| `no-baseline`                                                                        | The fingerprint file is missing                            | Report it. A new seed writes a new fingerprint.       |
+| Outcome                                                                                                              | Cause                                                      | Next step                                             |
+| -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- | ----------------------------------------------------- |
+| `outside-differs`                                                                                                    | An account, a unit, or a category outside the root differs | Report the counts to the owner. Run no other command. |
+| `root-holds-another-user`, `root-holds-another-unit`, or `test-address-outside-root`                                 | Somebody moved or renamed an account or a unit             | Report it. A person corrects it in the Admin console. |
+| `client-users-refused`, `client-units-refused`, or `client-schemas-refused`                                          | Google gave no token for the scope of this collection      | Start the command again. Report a second refusal.     |
+| `address-in-use`                                                                                                     | Google keeps the address of a deleted user                 | Start the seed again later.                           |
+| `http-412` for `delete unit`                                                                                         | Google still counts a deleted user in the unit             | Start the remove again later.                         |
+| `http-412` for `create category`                                                                                     | Google holds the category, but no list showed it yet       | Start the seed again.                                 |
+| `user-list-not-complete`, or an outcome that ends with `-not-shown`                                                  | A list of Google showed an old state for 30 minutes        | Start the command again.                              |
+| `quota-time-limit`, or an outcome that ends with `-failed`                                                           | Google refused a request for 15 minutes, or 8 times        | Start the command again later.                        |
+| `wrong-root`, `wrong-domain`, `root-not-found`, `subject-not-outside`, `user-list-incomplete`, or `category-differs` | A check before the first write failed                      | Compare the arguments with the card. Report it.       |
+| `no-baseline`                                                                                                        | The fingerprint file is missing                            | Report it. A new seed writes a new fingerprint.       |
 
 After `outside-differs`, only the owner decides whether the difference is correct.
 After his yes, delete the fingerprint file. The next seed writes a new one.
