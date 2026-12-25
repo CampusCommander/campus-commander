@@ -22,7 +22,7 @@ import {
   runCheck,
   runScript,
 } from './user-account-live.mjs';
-import { answerShape, userUrl } from './user-clear-live.mjs';
+import { answerShape, isOk, userUrl } from './user-clear-live.mjs';
 import {
   UNKNOWN_USER,
   allowsOpened,
@@ -224,6 +224,8 @@ export const passwordCheck = (make = random) => ({
               url: userUrl(baseUrl, state.first.id),
               data: resetBody(newSecret(state, make.strong), false),
             },
+            // The app also calls an answer without this ID unknown.
+            (result) => isOk(result) && result.body?.id === state.first.id,
           ],
         ]
       : [],
