@@ -344,7 +344,7 @@ test('a split of an export with hostile values never names another device', asyn
           quote,
         );
         assert.ok(split.length > 2500, String(split.length));
-        // A diff of two long lists takes gigabytes, so a failure names the first difference only.
+        // A diff of two long lists needs much memory, so a failure names the first difference only.
         const named = split.filter(names).map(([cell]) => cell);
         const first = named.findIndex((cell, index) => cell !== owners[index]);
         assert.ok(isDeepStrictEqual(named, owners), named[first]);
