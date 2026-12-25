@@ -590,6 +590,7 @@ it('ignores a held seen 403 of the previous person', async () => {
 });
 
 it('leaves no stale state after a 401 seen answer and a new sign-in', async () => {
+  vi.useFakeTimers();
   const session = signal<ReturnType<typeof sessionFor> | null>(
     sessionFor(maya),
   );
@@ -611,7 +612,8 @@ it('leaves no stale state after a 401 seen answer and a new sign-in', async () =
   TestBed.tick();
   heldSeen[0](new Response(null, { status: 401 }));
   await seen;
-  await vi.waitFor(() => expect(store.loaded()).toBe(true));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(store.loaded()).toBe(true);
   expect(store.runningCount()).toBe(0);
 
   // The interrupted request left no pending state. A later opening sends again.
@@ -623,11 +625,10 @@ it('leaves no stale state after a 401 seen answer and a new sign-in', async () =
   expect(heldSeen).toHaveLength(2);
   heldSeen[1](Response.json({ seenAt: '2026-10-19T12:01:00.000Z' }));
   await again;
-  await vi.waitFor(() =>
-    expect(
-      requestMock.mock.calls.filter(([path]) => path === '/api/jobs/activity'),
-    ).toHaveLength(reads + 1),
-  );
+  await vi.advanceTimersByTimeAsync(250);
+  expect(
+    requestMock.mock.calls.filter(([path]) => path === '/api/jobs/activity'),
+  ).toHaveLength(reads + 1);
 });
 
 it('clears the summary and the indicators on a 403 answer', async () => {

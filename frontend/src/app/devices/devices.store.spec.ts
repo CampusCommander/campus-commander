@@ -2544,6 +2544,17 @@ describe('a native reconnect of the Devices stream', () => {
 
 describe('a failed post-open read', () => {
   const failed = () => Response.json({}, { status: 503 });
+  /** The wait before the store retries a failed status read. */
+  const retryDelay = 500;
+
+  // The fake clock drives the retry. On the real clock, one stall of the processor covers the
+  // retry and the time limit of the wait, and the test fails.
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
   /** A store whose stream dropped while a sync ran. `failNext()` breaks the next status read. */
   async function dropped(current: () => object) {
@@ -2560,8 +2571,7 @@ describe('a failed post-open read', () => {
         Response.json({ freshness: { stale: 0, refreshing: false } }),
     });
     const store = setup(request);
-    // Long enough for the test to read the failed state before the retry answers.
-    store.statusRetryDelay = 500;
+    store.statusRetryDelay = retryDelay;
     const opened = streams(store);
     await store.init();
     opened[0].open();
@@ -2572,7 +2582,8 @@ describe('a failed post-open read', () => {
     });
     const before = store.revision();
     opened[0].fail(2);
-    await vi.waitFor(() => expect(opened).toHaveLength(2));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opened).toHaveLength(2);
     return { request, store, opened, before, failNext: () => (failures = 1) };
   }
 
@@ -2586,12 +2597,12 @@ describe('a failed post-open read', () => {
       sync: state('ready', { observedAt: LATER }),
     });
     // The failed read answers, and the frames wait for its retry.
-    await vi.waitFor(() =>
-      expect(store.error()).toBe('Device inventory status is unavailable.'),
-    );
+    await vi.advanceTimersByTimeAsync(retryDelay - 1);
+    expect(store.error()).toBe('Device inventory status is unavailable.');
     expect(store.sync()?.status).toBe('running');
     // The retry answers, and the held frame applies.
-    await vi.waitFor(() => expect(store.sync()?.observedAt).toBe(LATER));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.sync()?.observedAt).toBe(LATER);
   });
 
   it('retries the failed read of the open (G5)', async () => {
@@ -2601,14 +2612,13 @@ describe('a failed post-open read', () => {
     const reads = statusReads(request);
     failNext();
     opened[1].open();
-    await vi.waitFor(() =>
-      expect(store.error()).toBe('Device inventory status is unavailable.'),
-    );
+    await vi.advanceTimersByTimeAsync(retryDelay - 1);
+    expect(store.error()).toBe('Device inventory status is unavailable.');
+    expect(statusReads(request)).toBe(reads + 1);
     // The store retries the read, and the retry answers.
-    await vi.waitFor(() =>
-      expect(statusReads(request)).toBeGreaterThan(reads + 1),
-    );
-    await vi.waitFor(() => expect(store.error()).toBe(''));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(statusReads(request)).toBeGreaterThan(reads + 1);
+    expect(store.error()).toBe('');
   });
 
   it('compares the retry against the status from before the drop (G5)', async () => {
@@ -2616,30 +2626,42 @@ describe('a failed post-open read', () => {
     const { store, opened, before, failNext } = await dropped(() => current);
     failNext();
     opened[1].open();
-    await vi.waitFor(() =>
-      expect(store.error()).toBe('Device inventory status is unavailable.'),
-    );
+    await vi.advanceTimersByTimeAsync(retryDelay - 1);
+    expect(store.error()).toBe('Device inventory status is unavailable.');
     // The retry answers a finished sync. The baseline is the status from before the drop.
     current = state('ready', { observedAt: LATER });
-    await vi.waitFor(() => expect(store.revision()).toBe(before + 1));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.revision()).toBe(before + 1);
     expect(store.sync()?.status).toBe('ready');
     // The next reconnect compares against the answer of this open.
     opened[1].fail(2);
-    await vi.waitFor(() => expect(opened).toHaveLength(3));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opened).toHaveLength(3);
     opened[2].open();
-    await vi.waitFor(() => expect(store.sync()?.observedAt).toBe(LATER));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.sync()?.observedAt).toBe(LATER);
     expect(store.revision()).toBe(before + 1);
   });
 });
 
 describe('a failed read of the post-open reconcile', () => {
   const failed = () => Response.json({}, { status: 503 });
+  /** The wait before the store retries a failed status read. */
+  const retryDelay = 500;
+
+  // The fake clock drives the retry, as in the tests of the failed post-open read.
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
   /**
    * A store whose stream dropped while a sync ran. Read `failAt` answers 503.
    * The admission and the first open read the status, so the replacement open reads third.
    */
-  async function dropped(failAt: number, delay = 500) {
+  async function dropped(failAt: number) {
     let reads = 0;
     let current: object = running(null);
     const request = routes({
@@ -2651,8 +2673,7 @@ describe('a failed read of the post-open reconcile', () => {
         Response.json({ freshness: { stale: 0, refreshing: false } }),
     });
     const store = setup(request);
-    // Long enough for the test to read the failed state before the retry answers.
-    store.statusRetryDelay = delay;
+    store.statusRetryDelay = retryDelay;
     const opened = streams(store);
     await store.init();
     opened[0].open();
@@ -2663,7 +2684,8 @@ describe('a failed read of the post-open reconcile', () => {
     });
     const before = store.revision();
     opened[0].fail(2);
-    await vi.waitFor(() => expect(opened).toHaveLength(2));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opened).toHaveLength(2);
     return {
       request,
       store,
@@ -2683,26 +2705,24 @@ describe('a failed read of the post-open reconcile', () => {
       entityType: 'device',
       sync: state('ready', { observedAt: LATER }),
     });
-    await vi.waitFor(() =>
-      expect(store.error()).toBe('Device inventory status is unavailable.'),
-    );
+    await vi.advanceTimersByTimeAsync(retryDelay - 1);
+    expect(store.error()).toBe('Device inventory status is unavailable.');
     expect(store.sync()?.observedAt).not.toBe(LATER);
     // The retry answers, and the held frame applies.
-    await vi.waitFor(() => expect(store.sync()?.observedAt).toBe(LATER), {
-      timeout: 2000,
-    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.sync()?.observedAt).toBe(LATER);
   });
 
   it('retries the failed read of the reconcile without another open (G5)', async () => {
-    const { store, opened, reads } = await dropped(4, 50);
+    const { store, opened, reads } = await dropped(4);
     opened[1].open();
-    await vi.waitFor(() =>
-      expect(store.error()).toBe('Device inventory status is unavailable.'),
-    );
+    await vi.advanceTimersByTimeAsync(retryDelay - 1);
+    expect(store.error()).toBe('Device inventory status is unavailable.');
     const before = reads();
     // The retry reads the status and then reconciles again.
-    await vi.waitFor(() => expect(reads()).toBe(before + 2), { timeout: 2000 });
-    await vi.waitFor(() => expect(store.error()).toBe(''), { timeout: 2000 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reads()).toBe(before + 2);
+    expect(store.error()).toBe('');
     expect(opened).toHaveLength(2);
   });
 
@@ -2720,7 +2740,7 @@ describe('a failed read of the post-open reconcile', () => {
         Response.json({ freshness: { stale: 0, refreshing: false } }),
     });
     const store = setup(request);
-    store.statusRetryDelay = 500;
+    store.statusRetryDelay = retryDelay;
     const opened = streams(store);
     await store.init();
     opened[0].open();
@@ -2738,32 +2758,30 @@ describe('a failed read of the post-open reconcile', () => {
       sync: state('ready', { observedAt: LATER }),
     });
     // The reconcile read fails, and the frame waits for its retry.
-    await vi.waitFor(() =>
-      expect(store.error()).toBe('Device inventory status is unavailable.'),
-    );
+    await vi.advanceTimersByTimeAsync(retryDelay - 1);
+    expect(store.error()).toBe('Device inventory status is unavailable.');
     expect(store.sync()?.observedAt).not.toBe(LATER);
-    await vi.waitFor(() => expect(store.sync()?.observedAt).toBe(LATER), {
-      timeout: 2000,
-    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.sync()?.observedAt).toBe(LATER);
   });
 
   it('compares the retry against the status from before the drop (G5)', async () => {
     const { store, opened, before, answer } = await dropped(4);
     opened[1].open();
-    await vi.waitFor(() =>
-      expect(store.error()).toBe('Device inventory status is unavailable.'),
-    );
+    await vi.advanceTimersByTimeAsync(retryDelay - 1);
+    expect(store.error()).toBe('Device inventory status is unavailable.');
     // The retry answers a finished sync. The baseline is the status from before the drop.
     answer(state('ready', { observedAt: LATER }));
-    await vi.waitFor(() => expect(store.revision()).toBe(before + 1), {
-      timeout: 2000,
-    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.revision()).toBe(before + 1);
     expect(store.sync()?.status).toBe('ready');
     // The next reconnect compares against the answer of this open.
     opened[1].fail(2);
-    await vi.waitFor(() => expect(opened).toHaveLength(3));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opened).toHaveLength(3);
     opened[2].open();
-    await vi.waitFor(() => expect(store.sync()?.observedAt).toBe(LATER));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.sync()?.observedAt).toBe(LATER);
     expect(store.revision()).toBe(before + 1);
   });
 });

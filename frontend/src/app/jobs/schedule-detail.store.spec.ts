@@ -6,7 +6,7 @@ import type {
   JobScheduleBody,
   JobTarget,
 } from '@campus/application-contracts';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { AuthStore } from '../auth.store';
 import {
   ScheduleDetailStore,
@@ -215,6 +215,9 @@ function setup(
   });
   const store = TestBed.inject(ScheduleDetailStore);
   store.eventSource = () => stream as unknown as JobEventSource;
+  // A failed read retries every 5 s until the page leaves the store. Later spec files share
+  // this worker, so a retry loop that stays runs inside their fake clocks.
+  onTestFinished(() => store.leave());
   return { store, stream, requestMock, session };
 }
 

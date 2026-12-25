@@ -24,6 +24,36 @@ The users 1 to 5 hold the special names: accents, an apostrophe, a hyphen, and 4
 The users 1 and 2 have the same name.
 Each user has a random password. The script never prints, returns, or stores it.
 
+## State after the live run of 2026-12-25
+
+The full district stands in the domain, and later tests use it.
+The last `verify` counted 2,000 test users in 40 units, and 50 of these users are suspended.
+It counted 12 accounts and 209 units outside the test root, with 0 differences.
+The fingerprint file of this run is stored outside Git.
+Copy it to `dist/google-proof/` before a command in another checkout.
+
+**Do not run `remove` before the script changes.**
+Google refuses the delete of a unit that holds a recently deleted user. A purge of such a user takes up to 30 days.
+Source, read on 2026-12-25: [Move, rename, or delete an organizational unit](https://knowledge.workspace.google.com/admin/users/advanced/move-rename-or-delete-an-organizational-unit).
+A later change moves each test user to the test root before the delete.
+
+Two answers of Google differ from the expected ones:
+
+- Google refused the delete of the unit of the 5 deleted users with `http-412`, twice in 12 minutes. The lists showed no user in the unit.
+  So `remove` with 5 users deleted the users, but it did not pass.
+  The delete of a unit and the delete of the category are not proven on the real domain.
+- Google accepted the addresses of the 5 deleted users again after 20 minutes. The outcome `address-in-use` did not occur.
+
+After a review, the run went on with `verify`, `seed` with 2000 users, and `verify`. These three commands passed.
+
+| Measurement                                          | Result                                   |
+| ---------------------------------------------------- | ---------------------------------------- |
+| Create 2,000 users, one at a time                    | 2,208 seconds, 1.1 seconds for each user |
+| From the last create until the list showed all users | 17 seconds                               |
+| `seed` with 2000 users, from start to end            | 39 minutes, 2,060 requests               |
+| `verify` with 2,012 accounts                         | 4.2 seconds, 7 requests                  |
+| Quota answers and lost answers in all 7 commands     | 0                                        |
+
 ## Before a run
 
 - The delegation of the domain needs the scopes `admin.directory.user`, `admin.directory.orgunit`, and `admin.directory.userschema`.
@@ -67,6 +97,7 @@ Start a stopped command again to continue it.
 5. Run `verify` again.
 
 Continue only after a command that passed.
+On 2026-12-25 step 2 did not pass. Read the [state after that run](#state-after-the-live-run-of-2026-12-25) before a new run.
 
 ## Rules
 
@@ -98,7 +129,8 @@ The value `null` means that the command compared nothing. Run `verify` to compar
 | `root-holds-another-user`, `root-holds-another-unit`, or `test-address-outside-root`                                 | Somebody moved or renamed an account or a unit             | Report it. A person corrects it in the Admin console. |
 | `client-users-refused`, `client-units-refused`, or `client-schemas-refused`                                          | Google gave no token for the scope of this collection      | Start the command again. Report a second refusal.     |
 | `address-in-use`                                                                                                     | Google keeps the address of a deleted user                 | Start the seed again later.                           |
-| `http-412` for `delete unit`                                                                                         | Google still counts a deleted user in the unit             | Start the remove again later.                         |
+| `http-412` for `delete unit`                                                                                         | Google keeps a deleted user in the unit for up to 30 days  | Start the remove again after this time.               |
+| An outcome that starts with `refused-`                                                                               | Somebody changed a test user or a unit during a `remove`   | Report it.                                            |
 | `http-412` for `create category`                                                                                     | Google holds the category, but no list showed it yet       | Start the seed again.                                 |
 | `user-list-not-complete`, or an outcome that ends with `-not-shown`                                                  | A list of Google showed an old state for 30 minutes        | Start the command again.                              |
 | `quota-time-limit`, or an outcome that ends with `-failed`                                                           | Google refused a request for 15 minutes, or 8 times        | Start the command again later.                        |
