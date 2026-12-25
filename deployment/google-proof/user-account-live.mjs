@@ -745,6 +745,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
       shows(restored),
       { limitMs: 3 * SHOW_LIMIT_MS, holdMs: FINAL_HOLD_MS },
     );
+    const heldUntil = clock();
     const gone = await observe(
       'category read',
       'schemas',
@@ -768,6 +769,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
       const account = await observe('later read', 'user', readAccount, isOk, {
         limitMs: SHOW_LIMIT_MS,
       });
+      const afterSeconds = seconds(clock() - heldUntil);
       const category = await observe(
         'later category read',
         'schemas',
@@ -776,10 +778,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
         { limitMs: SHOW_LIMIT_MS },
       );
       const later = look(account, category);
-      evidence.finalRead.later = {
-        ...later.record,
-        afterSeconds: LATER_READ_MS / 1000,
-      };
+      evidence.finalRead.later = { ...later.record, afterSeconds };
       parts.push({
         ...later.proven,
         'later read': account.done && category.done,
@@ -1080,12 +1079,14 @@ export async function main(check, args = process.argv.slice(2), options = {}) {
   if (status !== 'passed') process.exitCode = 1;
 }
 
-/** Run a script from the command line. A JSON error repeats a part of the key file. */
+/**
+ * Run the script that the command line names. The message of a JSON error repeats a part of the
+ * key file, so only the code is printed.
+ */
 export async function runScript(scriptUrl, check) {
   if (!process.argv[1] || scriptUrl !== pathToFileURL(process.argv[1]).href)
     return;
   await main(check).catch((error) => {
-    // So only the code is printed.
     console.error(`The check failed: ${failureCode(error)}`);
     process.exitCode = 1;
   });

@@ -97,7 +97,7 @@ export const thrownFault = () =>
  * A fake Directory with its own clock. `fault(number, call)` names the fault of a write:
  * `lost` and `thrown` apply the write and lose its answer, `late` applies it `lateMs` after the
  * answer is lost, `dropped` loses the request, `ignored` confirms a change that it never stores,
- * `hang` never answers, and a number refuses the write with that status.
+ * `hang` never answers, and a number refuses the write with that status and with `reason`.
  * `readFault(call, written, now)` fails a read, `lagMs` delays each read, `delayMs(number, call)`
  * delays the reads of one write, `view(user, written, now)` changes what a read shows, and
  * `staleUser` always reads the account before the run.
@@ -231,7 +231,8 @@ export function createDirectory(options = {}) {
     if (fault === 'late')
       late.push({ at: now + (options.lateMs ?? 5000), call });
     if (fault === 'late' || fault === 'dropped') throw lostAnswer();
-    if (Number.isInteger(fault)) throw httpError(fault, 'writeFault');
+    if (Number.isInteger(fault))
+      throw httpError(fault, options.reason ?? 'writeFault');
     const lose = { lost: lostAnswer, thrown: thrownFault }[fault];
     if (lose === undefined)
       return apply(call, fault, options.delayMs?.(number, call));

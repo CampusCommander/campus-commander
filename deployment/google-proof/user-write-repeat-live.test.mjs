@@ -390,20 +390,29 @@ test('a read that goes back to the old state is counted, and the hold starts aga
 test('a 403, a 412, and a 429 end the run at a write and at a read', async (t) => {
   for (const status of [403, 412, 429]) {
     const atWrite = await run(t, {
+      // An error can name the user. The evidence never does.
+      reason: `quota of ${TEST_USER}`,
       fault: (number) => number === FIRST_WRITE.C && status,
     });
     assert.equal(atWrite.evidence.outcome, `http-${status}`);
-    assert.deepEqual(atWrite.evidence.stoppedBy, {
+    assert.deepEqual(atWrite.written.stoppedBy, {
       at: 'C-1-suspend',
       request: 'write',
       httpStatus: status,
-      errorReason: 'writeFault',
+      errorReason: 'quota of test-user@example.org',
     });
     assertRestored(atWrite, `write ${status}`);
     // The next write is the first call of the restore.
     assert.equal(cycleOf(atWrite.evidence, 'C', 1)[0].httpStatus, status);
     assert.deepEqual(atWrite.directory.writes[FIRST_WRITE.C].data, off);
     assert.equal(atWrite.directory.writes.length, FIRST_WRITE.C + 3);
+
+    const atUpdate = await run(t, {
+      fault: (number) => number === FIRST_WRITE.F && status,
+    });
+    assert.equal(atUpdate.evidence.outcome, `http-${status}`);
+    assert.equal(atUpdate.evidence.stoppedBy.at, 'F-1-refused update');
+    assertRestored(atUpdate, `update ${status}`);
 
     for (const name of ['A', 'F']) {
       let failed = 0;
@@ -503,28 +512,31 @@ test('the run starts no cycle of the series A to E after 75 minutes', async (t) 
   assert.ok(durationMs < 2 * 60 * 60_000);
 });
 
+/** Clients with a token that ends after `lifeMs`. The first `failures` renewals fail. */
+const expiringClients = (lifeMs, failures = 0) => {
+  let renewals = 0;
+  return ({ request, clock }) => ({
+    clientFor: async (scope) => {
+      const since = clock();
+      if (since > 0 && (renewals += 1) <= failures)
+        throw new Error('credential-rejected');
+      return {
+        request: async (call) => {
+          if (clock() - since < lifeMs) return await request(scope, call);
+          throw Object.assign(new Error('expired'), {
+            response: { status: 401, data: {} },
+          });
+        },
+      };
+    },
+  });
+};
+
 test('a client renews its token, and a failed renewal keeps the client', async (t) => {
-  const opened = [];
+  // The first renewal of each of the three clients fails.
   const result = await run(t, {
     delayMs: (number) => (number < 82 ? 55_000 : 0),
-    run: ({ request, clock }) => ({
-      clientFor: async (scope) => {
-        const since = clock();
-        opened.push(since);
-        // The first renewal of each client fails.
-        if (since > 0 && opened.filter((at) => at > 0).length <= 3)
-          throw new Error('credential-rejected');
-        return {
-          request: async (call) => {
-            // A token lasts one hour.
-            if (clock() - since < 3_600_000) return await request(scope, call);
-            throw Object.assign(new Error('expired'), {
-              response: { status: 401, data: {} },
-            });
-          },
-        };
-      },
-    }),
+    run: expiringClients(3_600_000, 3),
   });
   assert.equal(result.evidence.status, 'passed');
   assertRestored(result, 'renewed');
@@ -534,6 +546,19 @@ test('a client renews its token, and a failed renewal keeps the client', async (
     .flatMap(({ writes }) => writes)
     .filter((entry) => entry.failedReads > 0);
   assert.deepEqual(failed, []);
+});
+
+test('the restore renews a client that ended in the last cycle', async (t) => {
+  // Cycle 14 starts at minute 28, before the renewal. Its second write never shows, and the token
+  // ends at minute 40, in the reads after the second request.
+  const result = await run(t, {
+    delayMs: (number) => (number < 29 ? 55_000 : 0),
+    fault: (number) => [29, 30].includes(number) && 'ignored',
+    run: expiringClients(2_400_000),
+  });
+  assert.equal(result.evidence.outcome, 'A-14-reactivate-without-read');
+  assertRestored(result, 'renewed in the restore');
+  assert.equal(result.evidence.cleanup[0].httpStatus, 200);
 });
 
 test('the evidence of each complete cycle is in the file before the next cycle', async (t) => {
