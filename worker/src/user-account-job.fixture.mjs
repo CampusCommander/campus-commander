@@ -495,7 +495,8 @@ export async function startAccountRun(
     },
     maximumBytes,
   );
-  const call = (step, extra, signal = AbortSignal.timeout(5_000)) =>
+  // The limit only ends a call that hangs. A slow computer needs seconds for 251 users.
+  const call = (step, extra, signal = AbortSignal.timeout(60_000)) =>
     frame.run({ step, customerId, jobId, correlationId, ...extra }, signal);
   const { executionId } = await call('begin', {
     kestraExecutionId: `kestra-${randomUUID()}`,
