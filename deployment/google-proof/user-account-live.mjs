@@ -77,7 +77,7 @@ const ROUND_WAIT_MS = 60_000;
 /** A token lasts one hour. */
 const CLIENT_AGE_MS = 30 * 60_000;
 
-function holdsOnly(value, keys) {
+export function holdsOnly(value, keys) {
   return (
     value !== null &&
     typeof value === 'object' &&
@@ -144,9 +144,16 @@ export async function within(promise, timeoutMs) {
 /**
  * One guarded request with its own time limit. Every request of this check leaves here.
  * A lost answer, a thrown fault, and the time limit become a result without a status.
+ * Another script brings its own guard.
  */
-export async function send(client, request, target, timeoutMs) {
-  requireRequest(request, target);
+export async function send(
+  client,
+  request,
+  target,
+  timeoutMs,
+  guard = requireRequest,
+) {
+  guard(request, target);
   try {
     return await within(perform(client, request, timeoutMs), timeoutMs);
   } catch (error) {
@@ -1141,10 +1148,10 @@ export async function main(check, args = process.argv.slice(2), options = {}) {
  * Run the script that the command line names. The message of a JSON error repeats a part of the
  * key file, so only the code is printed.
  */
-export async function runScript(scriptUrl, check) {
+export async function runScript(scriptUrl, check, run = main) {
   if (!process.argv[1] || scriptUrl !== pathToFileURL(process.argv[1]).href)
     return;
-  await main(check).catch((error) => {
+  await run(check).catch((error) => {
     console.error(`The check failed: ${failureCode(error)}`);
     process.exitCode = 1;
   });
