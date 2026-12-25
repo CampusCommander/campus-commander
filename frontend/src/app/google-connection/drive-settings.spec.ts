@@ -1,5 +1,5 @@
 import { signal } from '@angular/core';
-import { TestBed } from '@angular/core/testing';
+import { type ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { vi } from 'vitest';
 import { GOOGLE_HEALTH_RECOVERY } from '@campus/application-contracts';
@@ -27,6 +27,15 @@ function type(element: HTMLElement, name: string, value: string) {
   const field = formInput(element, name);
   field.value = value;
   field.dispatchEvent(new Event('input'));
+}
+/**
+ * The read answered and the fields hold its values. NgModel writes a new field in a microtask
+ * after the view renders, and that write replaces a value that a test typed before it.
+ */
+async function fieldsReady(fixture: ComponentFixture<DriveSettings>) {
+  await vi.waitFor(() => expect(fixture.componentInstance.loaded()).toBe(true));
+  fixture.detectChanges();
+  await fixture.whenStable();
 }
 const connection = {
   customerId: 'C0123456',
@@ -168,8 +177,7 @@ it('saves both fields and then runs the drive-files check', async () => {
   );
   const { fixture, element, check, results } = await mount(request);
   const component = fixture.componentInstance;
-  await vi.waitFor(() => expect(component.loaded()).toBe(true));
-  fixture.detectChanges();
+  await fieldsReady(fixture);
   component.pickerApiKey.set(key);
   component.projectNumber.set(number);
   fixture.detectChanges();
@@ -199,9 +207,8 @@ it('saves both fields and then runs the drive-files check', async () => {
 
 it('refuses a short key and a project number that is not digits', async () => {
   const request = vi.fn(async () => Response.json({ drive: null }));
-  const { fixture, component, element } = await mount(request);
-  await vi.waitFor(() => expect(component.loaded()).toBe(true));
-  fixture.detectChanges();
+  const { fixture, element } = await mount(request);
+  await fieldsReady(fixture);
   const keyField = element.querySelector<HTMLInputElement>(
     'input[name="pickerApiKey"]',
   )!;
@@ -231,9 +238,8 @@ it('refuses a short key and a project number that is not digits', async () => {
 
 it('accepts a 39-character key with a hyphen and an underscore (state 14)', async () => {
   const request = vi.fn(async () => Response.json({ drive: null }));
-  const { fixture, component, element } = await mount(request);
-  await vi.waitFor(() => expect(component.loaded()).toBe(true));
-  fixture.detectChanges();
+  const { fixture, element } = await mount(request);
+  await fieldsReady(fixture);
   const field = formInput(element, 'pickerApiKey');
   const pattern = field.getAttribute('pattern') ?? '';
   // HTML compiles `pattern` with the `v` flag, so the class must be valid in that mode.
@@ -362,8 +368,7 @@ it('keeps the draft through a failed recovery read before an empty read', async 
       : Response.json({ drive: null });
   });
   const { fixture, component, element } = await mount(request);
-  await vi.waitFor(() => expect(component.loaded()).toBe(true));
-  fixture.detectChanges();
+  await fieldsReady(fixture);
   type(element, 'pickerApiKey', key);
   type(element, 'projectNumber', number);
   fixture.detectChanges();
@@ -385,8 +390,7 @@ it('keeps the draft through a failed recovery read before an empty read', async 
   expect(element.querySelector('input[name="pickerApiKey"]')).toBeNull();
   readFails = false;
   formButton(element, 'Refresh Drive settings').click();
-  await vi.waitFor(() => expect(component.loaded()).toBe(true));
-  fixture.detectChanges();
+  await fieldsReady(fixture);
   expect(component.saved()).toBeNull();
   expect(component.uncertain()).toBe(false);
   expect(formInput(element, 'pickerApiKey').value).toBe(key);
@@ -409,8 +413,7 @@ it('keeps the draft through a failed recovery read when earlier settings were st
         });
   });
   const { fixture, component, element } = await mount(request);
-  await vi.waitFor(() => expect(component.loaded()).toBe(true));
-  fixture.detectChanges();
+  await fieldsReady(fixture);
   expect(formInput(element, 'pickerApiKey').value).toBe(storedKey);
   expect(formInput(element, 'projectNumber').value).toBe(storedNumber);
   type(element, 'pickerApiKey', key);
@@ -433,8 +436,7 @@ it('keeps the draft through a failed recovery read when earlier settings were st
   // A read that returns the earlier saved values must not replace the draft.
   readFails = false;
   formButton(element, 'Refresh Drive settings').click();
-  await vi.waitFor(() => expect(component.loaded()).toBe(true));
-  fixture.detectChanges();
+  await fieldsReady(fixture);
   expect(component.saved()).toEqual({
     pickerApiKey: storedKey,
     projectNumber: storedNumber,
@@ -465,8 +467,7 @@ it('fills the form from the settings of a new session after a lost answer', asyn
     csrfToken: token(),
   });
   const { fixture, component, element } = await mount(request, { session });
-  await vi.waitFor(() => expect(component.loaded()).toBe(true));
-  fixture.detectChanges();
+  await fieldsReady(fixture);
   type(element, 'pickerApiKey', key);
   type(element, 'projectNumber', number);
   fixture.detectChanges();
@@ -575,11 +576,10 @@ it('does not show the Drive form to a person without connection:manage', async (
   const request = vi.fn(async () =>
     Response.json({ drive: { pickerApiKey: key, projectNumber: number } }),
   );
-  const { fixture, component, element } = await mount(request, {
+  const { fixture, element } = await mount(request, {
     canManage: false,
   });
-  await vi.waitFor(() => expect(component.loaded()).toBe(true));
-  fixture.detectChanges();
+  await fieldsReady(fixture);
   expect(element.querySelector('input[name="pickerApiKey"]')).toBeNull();
   expect(element.textContent).toContain(
     'A platform administrator with Manage Google credentials access must change the Drive settings.',

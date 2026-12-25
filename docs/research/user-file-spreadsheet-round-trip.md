@@ -1,6 +1,6 @@
 # What Excel and LibreOffice do to the user file
 
-Status: measured record, 2026-12-24. Card S5-P1. Card S5-B1 added each section from "A planted line" to "An export after a plain save".
+Status: measured record, 2026-12-24. Card S5-P1. Card S5-B1 added each section from "A planted line" to "An export after a plain save". Card S5-W1 added "A long line" and the rule of a report.
 Source: [Users S5 design](../superpowers/specs/2026-12-24-user-export-import-design.md), section 2 and row S5-P1 of section 16.
 
 This record answers the four open facts of that section. It changes no product code. Card S5-B1 fixes the cell forms from it.
@@ -291,8 +291,36 @@ Both folders hold the same two users, in the units `/Students` and `/Staff`. Eac
 | `signs-below-header/`  | With the keys alone, for example `[School.Guardian]`                                                                     | `44`                             | The same bytes, also after the second save.                                                                                          |
 
 - **One rule covers each sign.** A label with a tab, `;`, `:`, `|`, `\`, or `/` stays out of its header. Quotes around a header do not help, because LibreOffice removes them in the first save.
-- A split at the spaces breaks fixed headers, for example `User ID`. The header match then refuses the file.
+- A split at the spaces breaks `User ID` only when the comma splits too. The header match then refuses the file. A split at the spaces alone leaves the header line whole, so the import accepts the file. "A long line" shows that damage.
 - **A person can bring the sign back.** An own column `Notes/Remarks` split the file at the next open in LibreOffice. Each value behind the unit moved by one column, and no header was blank. With the own column behind Checksum, the Checksum cell of each row held the value of an attribute. With the own column before Checksum, each row looked like an edited row. These files are not in the repository.
+
+**A report follows the same rule.** The security review of card S5-W1 measured this case, and card S5-W1 repeated it with the same program versions and the same regional setting. Each row of a report holds one guard tab when each user has a sign-in time. The first form of the report guarded its headers too, so the header `2-step verification` put one tab into the header line.
+
+| Report                                                                                                                | With a guard on each header                                                                                                        | With the rule                                                           |
+| --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| 1,000 users with a sign-in time, in the default columns                                                               | LibreOffice took comma and tab, `44/9`. `Last sign-in` was blank for each user, and the times stood in a column without a heading. | `44`. Each cell stayed the same in two saves.                           |
+| Five such users, and one without a sign-in time. His name is `=HYPERLINK(B2&B3)`, so his row holds one guard tab too. | `44/9`. The guard was gone after one save. Excel then ran the formula, and its cell showed the addresses of two other users.       | `44`. Each cell stayed the same in two saves, and Excel ran no formula. |
+| Five users in `/Staff`, with the label `Parent/Guardian`                                                              | LibreOffice took comma and `/`, `44/47`. `Organization unit` was blank, and the unit stood under `Parent`.                         | `44`. Each cell stayed the same in two saves.                           |
+
+- **The rule.** No header of a report takes a guard. A label leaves as its key, for example `[Family.Contact]`, when it starts with `=`, `+`, `-`, `@`, `#`, or `sep=`. The same holds for a label with a tab, `;`, `:`, `|`, `\`, `/`, a line end, or a dropped character. Each other header shows the label of the grid, also `2-step verification`, and each of its spaces leaves as a no-break space (U+00A0).
+- **The directive `sep=`.** Excel reads `sep=` at the start of the first header as a directive, and it ignores spaces and letter case there. It then splits each line at the tabs and not at the commas, so each guard is gone. The security review of card S5-W1 found this case. Five users had the first label `Sep = Student ID`, and one of them had the title `=HYPERLINK(B2&B3)`. Excel ran the title at the first open, and its cell showed the values of two other users. LibreOffice kept each cell of that file. With the key in place of the label, Excel ran no formula, also after two saves in LibreOffice.
+  - The review tried 422 first headers, and the rule covers each one that Excel took. Card S5-W1 tried 1,436 other headers that the rule leaves unchanged, in 1,841 files, and Excel took none of them.
+  - In a report with one column, the label `sep=~` made `~` the separator in both programs, and Excel dropped the header line.
+- **The space.** LibreOffice counts a plain space, and it does not count a no-break space. An earlier form of the report had plain spaces in its header line. With five users and the columns Name and Primary email, each line held one space. LibreOffice then took comma and space, `44/32`. Each name stood in two cells, and each address stood under a wrong heading. With no-break spaces LibreOffice took the comma alone, `44`, and each cell stayed the same in two saves.
+  - **Ordinary reports split.** The default columns split in the same way for 25 users in `/High School/Grade 9` without 2-step verification. Such a split needs two words in each name, so it damages small reports most. With two words in 95 % of all names, each name of a report has two words in 77 % of the reports with 5 users. The share is 28 % with 25 users, and below 0.01 % with 200 users.
+  - **A formula ran after such a split.** The guard tab stands at the start of a cell, so it does not cover a formula behind a space. After one save, the row of the user `Sam =HYPERLINK(B2&B3)` was `⇥Sam,=HYPERLINK(B2&B3),sam.roe@example.org,Active`, and Excel ran the formula. `⇥` is the guard tab. The labels `␣=HYPERLINK(A2&A3)` and `Room =HYPERLINK(A2&A3)` ran in the same way. With no-break spaces, Excel ran none of the three.
+- **The cost.**
+  - A script or a lookup that types `Primary email` with a plain space does not find the header. The rule accepts this cost, because a plain space puts the values of an ordinary report under wrong headings. The headers of the edit file keep their plain spaces, because the import reads them.
+  - A label that is a number, a date, or `true` takes no guard, so a save changes that header. Excel wrote `004521` as `4521`, `MAR1` as `1-Mar`, and `2026-12-24` as `12/24/2026`. No value of a user changed.
+- **A report with one column.** Such a file holds no comma outside quotes, so LibreOffice splits it at another sign. In a report of 20 student IDs it took the guard tab, `9`, and the saved file held `4521` in place of `004521`. In a report of 20 names it took the space, `32`, and each name stood in two cells. The export has no guard against this damage.
+  - **A formula ran after such a save.** The saved file has another separator, so LibreOffice drops the quotes around a cell with a comma. Excel then splits the line at that comma. The security review of card S5-W1 found this case, and card S5-W1 repeated it. One of five users had the name `Lee,=HYPERLINK(A2&A3)`. After one save Excel ran the formula, and its cell showed the names of two other users. The label `Room,=HYPERLINK(A2&A3)` ran in the same way.
+  - **The rule.** In a report with one column, a cell with a formula behind a comma leaves as `[read only]`. Such a label leaves as its key. With the rule, Excel ran no formula in both reports, also after two saves.
+  - **The cost.** The reader of this report does not see that value. A report with a second column shows it.
+  - **The accepted limit: plain arithmetic.** A value such as `x,-1+1` stays in the report, because the guard allows this form for phone numbers. After one save Excel showed `x` and `0`. Such a formula reads no other cell.
+  - **The limit: a second save.** The rule covers one save in LibreOffice. The second open split the line at the comma and at the guard tab. After that save Excel ran the value `=HYPERLINK(A2&A3),x`. In a value with a comma, a formula behind a tab, `;`, `:`, `|`, a space, `\`, or `/` ran in the same way.
+- **The accepted limit: an older character set.** LibreOffice saved the label `ｓｅｐ＝x` as `sep=x` in Windows-1252, and Excel then ran the title. In US-ASCII it wrote each no-break space as a plain space. The next open in LibreOffice split the names again, and after that save Excel ran the formula behind a space. See "A look-alike character". The export has no guard against this limit.
+
+These files are not in the repository.
 
 ## A long cell
 
@@ -314,6 +342,33 @@ Excel counts the UTF-8 bytes and the UTF-16 units of a cell. LibreOffice counts 
 - **One rule covers each of these cells.** An attribute cell leaves as `[read only]` above 16,384 characters or above 32,768 bytes. The same holds for a cell with two or more lines when one line has more than 16,367 units. The guard tab counts. A cell within these limits never has 32,759 units. The design names the limit of 16,384 characters only.
 - **The test.** 4,023 users held texts and lists close to each limit, for example of `学`, emoji, quotes, and line feeds. The rule left 862 of these cells editable. None of them changed in a save in Excel and in two saves in LibreOffice. These files are not in the repository.
 - **The limit: a long header.** Excel saves a header above 32,768 bytes blank. That needs a display name of more than 10,000 characters, and the user contract allows 200.
+- **A report cell has a wider limit.** No import reads a report, so its rule covers only the cells that Excel cuts. A report cell above 32,758 units, with its guard, leaves as `[read only]`. The security review of card S5-W1 found the reason, and card S5-W1 repeated it. A list of 70 values repeated `x,=HYPERLINK(B2&B3),`, with 500 characters in each value. Excel cut the cell at the first open, and it ran the formulas behind the cut. With the rule it ran none.
+  - **The cost.** The reader does not see such a list. Google allows 50 values of 500 characters. They pass the limit only with characters of two units, such as emoji, and only when Google counts an emoji as one character. Nobody measured how Google counts.
+  - **The limit: a cell with two or more lines.** LibreOffice adds a line feed to a line with 16,368 units or more. A list of 32,757 units held one line end, so the save made it longer. Excel then cut the cell, and it ran a formula of the next cell.
+
+## A long line
+
+The security review of card S5-B1 measured this case with the same program versions and the same regional setting.
+
+LibreOffice cuts each line at 65,534 bytes before it counts the signs of "A sign in every line". The parts of a longer line hold other counts of commas. The space can then win alone.
+
+The review exported three users. One of them had five attributes with 16,000 letters each. This table shows the two other users.
+
+| User     | Exported            | After a plain save in LibreOffice |
+| -------- | ------------------- | --------------------------------- |
+| Leo Diaz | `Room 0012 North`   | `Room 12 North`                   |
+| Leo Diaz | `+44 020 7946 0958` | `+44 20 7946 0958`                |
+| Mia Chen | `Room 0044 South`   | `Room 44 South`                   |
+| Mia Chen | `+44 020 7946 0321` | `+44 20 7946 0321`                |
+
+- **What the damage does.** The header line stays whole, so the import reads each changed number as a new value of another user. Excel kept each value.
+- **One rule covers each row.** No line of a row has more than 65,534 UTF-8 bytes, with its quotes, separators, and guards. While a line is longer, the longest attribute cell of the row leaves as `[read only]`. The checksum covers the cells as the file holds them.
+- **A line is a line of text.** A list ends a line after each value, so a row with long lists can hold more bytes. The review exported 14 users with 40 long cells each, with lists and quotes. With this rule, each cell and each checksum survived two saves in LibreOffice. A lone carriage return ends a line too. In the security review of card S5-W1, a row of 76,103 bytes with a carriage return in the name kept the comma, and no cell of another user changed.
+- **The limit: the header line.** The rule covers no header, because the import needs each key. The header line passes 65,534 bytes when each of 100 attributes has a header of 654 bytes or more. The user contract allows such labels and names.
+- **The limit: a save in Excel.** Excel writes quotes around each guarded cell, so a line within the limit can pass it. An edit file of three users had a line of 65,476 bytes, and 65,572 bytes after such a save. LibreOffice then took the space, `32`, and its save changed 151 cells. The header match accepts that file. A report with a line of 65,534 bytes split in the same way, and Excel then ran a formula. LibreOffice alone changed neither file.
+- **A report follows the same rule.** The security review of card S5-W1 found this case, and card S5-W1 repeated it. One user had a list of 50 values, with at most 500 characters in each value. His line had 69,154 bytes, and LibreOffice took the space as the only separator. After one save Excel ran a formula in the title of that user, and its cell showed the addresses of two other users. With the rule, LibreOffice took the comma, `44`. Excel ran no formula, also after two saves.
+  - **The cost.** A report shows `[read only]` for a list whose line is too long, for example 50 values of 500 `学`.
+  - **The limit: the header line of a report.** The rule covers no header line. A report of 103 columns had a header line of 77,905 bytes, from labels of 200 characters. LibreOffice took the space, `32`. After that save Excel ran a formula, and its cell was blank.
 
 ## An export after a plain save
 

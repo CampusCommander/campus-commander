@@ -139,6 +139,11 @@ const maximumJournalBytes = 1_048_576;
  * PostgreSQL, so no batch call holds a higher one.
  */
 const closingAttempt = 2_147_483_647;
+/**
+ * One poll call of a user write job starts no new batch after this time (Users S4-W5). A job can
+ * hold 100,000 users, and the flow ends a call after one hour.
+ */
+const maximumUserPollMs = 600_000;
 /** The read faults of a job file that a repeated `finalize` can clear. */
 const passingReadFaults: ReadonlySet<string> = new Set([
   'EMFILE',
@@ -693,10 +698,10 @@ export class JobStepFrame implements JobStepRunner {
       );
     }
     // The poll step runs in the job flow, outside the batch pool (card 6b ruling 2), so `steps`
-    // answers the batched steps only and the flow reads the poll step from `pollStep`.
-    const batched = definition.steps.filter(
-      (step) => step !== definition.pollStep,
-    );
+    // answers the batched steps before it only, and the flow reads the poll step from `pollStep`.
+    // A step behind it runs in the poll call that ends its batch (Users S4-W5).
+    const { pollStep } = definition;
+    const batched = definition.steps.filter((step) => step !== pollStep);
     // The state call follows every file write, so a refused file starts no step (guard G7). A
     // single step starts with its own call, so the phase of a running execution names the step
     // that runs now (slice 9a scope item 8).
@@ -709,12 +714,13 @@ export class JobStepFrame implements JobStepRunner {
       ]);
     return {
       batches: plan.counts.map((_, index) => index),
-      steps: batched,
+      steps:
+        pollStep === undefined
+          ? batched
+          : batched.slice(0, definition.steps.indexOf(pollStep)),
       tail,
       after,
-      ...(definition.pollStep === undefined
-        ? {}
-        : { pollStep: definition.pollStep }),
+      ...(pollStep === undefined ? {} : { pollStep }),
     };
   }
 
@@ -760,23 +766,13 @@ export class JobStepFrame implements JobStepRunner {
     const handler = definition.handlers[request.step];
     if (!handler) throw new JobStepError(409, 'step-unknown');
     const stepView = view.steps.find((entry) => entry.name === request.step);
-    const context: JobStepContext = {
-      jobId: request.jobId,
-      executionId: request.executionId,
-      customerId: request.customerId,
-      correlationId: request.correlationId,
-      step: request.step,
-      batch: request.batch,
-      attempt: request.attempt,
-      batchCount: stepView?.batchCount ?? 0,
-      displayId: job.displayId,
-      options: config.options,
-      store: this.options.store,
-      batchSize: config.batchSize,
-      result: (step) => this.resultFile(request, step, request.batch),
+    const context = this.batchContext(
+      request,
+      job,
+      config,
+      stepView?.batchCount ?? 0,
       signal,
-      log: (message) => this.log(request, message),
-    };
+    );
     if ('rounds' in handler)
       return await this.externalBatch(
         request,
@@ -797,6 +793,33 @@ export class JobStepFrame implements JobStepRunner {
     if ('poll' in handler) throw new JobStepError(409, 'step-unknown');
     if (!('apply' in handler)) throw new JobStepError(409, 'step-unknown');
     return await this.cacheBatch(request, definition, handler, context, config);
+  }
+
+  /** What the handler of one batch call receives. */
+  private batchContext(
+    request: JobStepBatchRequest,
+    job: JobRow,
+    config: JobConfig,
+    batchCount: number,
+    signal: AbortSignal,
+  ): JobStepContext {
+    return {
+      jobId: request.jobId,
+      executionId: request.executionId,
+      customerId: request.customerId,
+      correlationId: request.correlationId,
+      step: request.step,
+      batch: request.batch,
+      attempt: request.attempt,
+      batchCount,
+      displayId: job.displayId,
+      options: config.options,
+      store: this.options.store,
+      batchSize: config.batchSize,
+      result: (step) => this.resultFile(request, step, request.batch),
+      signal,
+      log: (message) => this.log(request, message),
+    };
   }
 
   /**
@@ -2142,6 +2165,44 @@ export class JobStepFrame implements JobStepRunner {
     // step again: the at-least-once HTTP call can arrive after the step row turned terminal but
     // before `finalize` ran. The retried round writes nothing (card 6b ruling 7).
     const stepView = view.steps.find((entry) => entry.name === step);
+    // One path round per loop round, and the attempt rises with the round and the retry (guard G8).
+    const pathRound = request.round + 1;
+    const attempt = request.round * 10 + request.attempt;
+    let done = true;
+    let earliest: number | null = null;
+    let unknownWait = false;
+    // The steps behind the poll step belong to a batch that ended its polls (Users S4-W5). The job
+    // flow calls no batch step after its loop, so the poll call runs them, in workflow order. A
+    // finished batch answers its record, so each later round repeats a lost write only.
+    const behind = definition.steps.slice(definition.steps.indexOf(step) + 1);
+    const finishBehind = async (batch: number): Promise<void> => {
+      for (const name of behind) {
+        // `finalize` ends a step after each of its batches landed.
+        const row = view.steps.find((entry) => entry.name === name);
+        if (row !== undefined && terminalStepStatuses.has(row.status)) continue;
+        const later = definition.handlers[name];
+        if (!later || !('apply' in later))
+          throw new JobStepError(409, 'step-unknown');
+        const own: JobStepBatchRequest = {
+          ...request,
+          step: name as JobBatchedStepName,
+          batch,
+          attempt,
+        };
+        const { outcome } = await this.cacheBatch(
+          own,
+          definition,
+          later,
+          this.batchContext(own, job, config, counts.length, signal),
+          config,
+        );
+        if (outcome !== 'stale') continue;
+        // A higher attempt owns this write, so this call cannot answer done.
+        done = false;
+        unknownWait = true;
+        return;
+      }
+    };
     if (stepView !== undefined && terminalStepStatuses.has(stepView.status)) {
       if (view.status === 'awaiting-devices')
         await this.state('cc.set_job_execution_awaiting', [
@@ -2149,7 +2210,8 @@ export class JobStepFrame implements JobStepRunner {
           request.executionId,
           false,
         ]);
-      return { done: true, waitSeconds: 0 };
+      for (const batch of counts.keys()) await finishBehind(batch);
+      return { done, waitSeconds: done ? 0 : 1 };
     }
     // The first poll starts the poll step, which creates one batch row per issue batch. A repeat
     // start of the same list answers running and writes nothing (040 start_job_execution_step).
@@ -2159,13 +2221,18 @@ export class JobStepFrame implements JobStepRunner {
       step,
       counts,
     ]);
-    // One path round per loop round, and the attempt rises with the round and the retry (guard G8).
-    const pathRound = request.round + 1;
-    const attempt = request.round * 10 + request.attempt;
-    let done = true;
-    let earliest: number | null = null;
-    let unknownWait = false;
+    const clock = (): number => (this.options.now?.() ?? new Date()).getTime();
+    const started = clock();
     for (let batch = 0; batch < counts.length; batch += 1) {
+      if (
+        definition.userWrite === true &&
+        clock() - started >= maximumUserPollMs
+      ) {
+        // The batches that this call leaves out can be due now, so the next round waits for nothing.
+        done = false;
+        earliest = started;
+        break;
+      }
       const batchRequest: JobStepBatchRequest = {
         ...request,
         batch,
@@ -2174,7 +2241,10 @@ export class JobStepFrame implements JobStepRunner {
       // The claim fence of this batch (design 4.3). A live duplicate of the same attempt answers
       // 409 `step-busy`; a call of the released attempt takes the claim back (review round 1, R3).
       const claim = await this.claim(batchRequest);
-      if (recordedAnswer(claim)) continue;
+      if (recordedAnswer(claim)) {
+        await finishBehind(batch);
+        continue;
+      }
       if (claim['outcome'] === 'stale') {
         // A higher attempt owns the batch. This round wrote nothing for it and cannot answer done.
         done = false;
@@ -2222,7 +2292,7 @@ export class JobStepFrame implements JobStepRunner {
           if (finished === 'stale') {
             done = false;
             unknownWait = true;
-          }
+          } else await finishBehind(batch);
           continue;
         }
         let canonical: JobStepArrays;
@@ -2240,14 +2310,17 @@ export class JobStepFrame implements JobStepRunner {
             batch,
             canonical,
           );
-          if (repaired === 'done') continue;
+          if (repaired === 'done') {
+            await finishBehind(batch);
+            continue;
+          }
           if (repaired === 'stale') {
             done = false;
             unknownWait = true;
             continue;
           }
         } else {
-          const state = await this.pollState(
+          const { state, recorded } = await this.pollState(
             request,
             step,
             handler.input,
@@ -2255,22 +2328,22 @@ export class JobStepFrame implements JobStepRunner {
             pathRound,
           );
           const context: JobPollContext = {
-            jobId: request.jobId,
-            executionId: request.executionId,
-            customerId: request.customerId,
-            correlationId: request.correlationId,
-            step,
-            batch,
-            attempt,
-            batchCount: counts.length,
-            displayId: job.displayId,
-            options: config.options,
-            signal,
+            ...this.batchContext(
+              batchRequest,
+              job,
+              config,
+              counts.length,
+              signal,
+            ),
             round: request.round,
-            result: (earlier) => this.resultFile(request, earlier, batch),
-            log: (message) => this.log(request, message),
+            items: () => this.batchItems(batchRequest, definition),
           };
-          const next = await handler.poll(state, context);
+          // A recorded round without a waiting item ended the batch, and its final file never
+          // landed. This round writes that file and starts no new poll.
+          const next =
+            recorded && (state.issued ?? []).length === 0
+              ? state
+              : await handler.poll(state, context);
           // The answer covers every entity ID of its input exactly once, as the verify step does.
           if (!sameEntityIds(state, next))
             throw new JobStepError(409, 'step-output-mismatch');
@@ -2304,7 +2377,7 @@ export class JobStepFrame implements JobStepRunner {
           if (finished === 'stale') {
             done = false;
             unknownWait = true;
-          }
+          } else await finishBehind(batch);
           continue;
         }
         done = false;
@@ -2327,7 +2400,8 @@ export class JobStepFrame implements JobStepRunner {
     }
     // The execution waits for its devices while an `issued` item exists, and runs again before the
     // answer `done` (guard G7). The read above names the live status, so each call moves one way.
-    if (!done && view.status === 'running')
+    // A user write job waits for Google and for no device, so its status stays `running`.
+    if (!done && view.status === 'running' && definition.userWrite !== true)
       await this.state('cc.set_job_execution_awaiting', [
         request.customerId,
         request.executionId,
@@ -2339,23 +2413,28 @@ export class JobStepFrame implements JobStepRunner {
         request.executionId,
         false,
       ]);
-    const now = (this.options.now?.() ?? new Date()).getTime();
     const waitSeconds = done
       ? 0
       : earliest === null
         ? 1
-        : Math.max(unknownWait ? 1 : 0, Math.ceil((earliest - now) / 1_000));
+        : Math.max(
+            unknownWait ? 1 : 0,
+            Math.ceil((earliest - clock()) / 1_000),
+          );
     return { done, waitSeconds };
   }
 
-  /** The newest recorded poll state of one batch below this round, else the issue input file. */
+  /**
+   * The newest recorded poll state of one batch below this round, else the issue input file.
+   * `recorded` tells the two apart, because only a round file can end the batch.
+   */
   private async pollState(
     request: JobStepPollRequest,
     step: JobStepName,
     inputStep: JobStepName,
     batch: number,
     pathRound: number,
-  ): Promise<JobStepArrays> {
+  ): Promise<{ state: JobStepArrays; recorded: boolean }> {
     // Each loop round writes at most one round file per batch, so the newest file below this round
     // is the highest round that exists (design 5.5, ruling Q8). The current round is read by its
     // caller before it runs a handler, so the scan stops below it.
@@ -2368,7 +2447,7 @@ export class JobStepFrame implements JobStepRunner {
         round,
       );
       if (await this.options.store.exists(path))
-        return await this.readArrays(path);
+        return { state: await this.readArrays(path), recorded: true };
     }
     const inputPath = batchResultsPath(
       request.jobId,
@@ -2378,7 +2457,7 @@ export class JobStepFrame implements JobStepRunner {
     );
     if (!(await this.options.store.exists(inputPath)))
       throw new JobStepError(409, 'step-input-missing');
-    return await this.readArrays(inputPath);
+    return { state: await this.readArrays(inputPath), recorded: false };
   }
 
   /**
@@ -3589,15 +3668,9 @@ export class JobStepFrame implements JobStepRunner {
       batch,
       items,
     );
-    // The poll row holds the claim attempt of its last round: `round * 10 + attempt`. The frame
-    // does not know the Kestra round, so the row names the newest round to read.
-    const pollRow = await this.batchState(request, pollStep, batch);
-    const newestRound =
-      pollRow?.attempt === null || pollRow?.attempt === undefined
-        ? 0
-        : Math.floor(Number(pollRow.attempt) / 10) + 1;
     let recorded: JobStepArrays | null = null;
-    for (let round = newestRound; round >= 1 && recorded === null; round -= 1)
+    const newest = await this.lastPollRound(request, pollStep, batch);
+    for (let round = newest; round >= 1 && recorded === null; round -= 1)
       recorded = await this.recordedArrays(request, pollStep, batch, round);
     if (recorded !== null)
       return { arrays: settlePolled(recorded, batchItems, cancelRequested) };
@@ -3686,9 +3759,10 @@ export class JobStepFrame implements JobStepRunner {
 
   /**
    * The outcome of each user of one user write batch on the errors branch (Users S4-W3), from the
-   * records that the batch left: its final files, its round files, and its send/answer journal. A
-   * user takes the first record that proves an outcome. A user that a record names without a proof
-   * is Unknown, because its request can have left. A user that no record names never left.
+   * records that the batch left: its final files, the newest round file of its read-back, its send
+   * round files, and its send/answer journal. A user takes the first record that proves an outcome.
+   * A user that a record names without a proof is Unknown, because its request can have left. A
+   * user that no record names never left.
    */
   private async userWriteOutcomes(
     request: JobStepFinalizeRequest,
@@ -3716,22 +3790,38 @@ export class JobStepFrame implements JobStepRunner {
     const take = async (
       path: string,
       group: readonly JobItem[],
-    ): Promise<void> => {
+    ): Promise<boolean> => {
       const file = await this.recordAt(request, path, () =>
         this.readArrays(path),
       );
-      if (file === undefined) return;
+      if (file === undefined) return false;
       name(group);
       if (
-        file !== null &&
-        sameEntityIds({ success: [...group], failure: [] }, file)
+        file === null ||
+        !sameEntityIds({ success: [...group], failure: [] }, file)
       )
-        recordArrays(proven, provenArrays(file));
+        return false;
+      recordArrays(proven, provenArrays(file));
+      return true;
     };
     await take(
       batchResultsPath(jobId, executionId, definition.resultStep, batch),
       users,
     );
+    if (proven.size < users.length && definition.pollStep !== undefined) {
+      // One failed round ends the read-back of each batch, so a match of an earlier read stands in
+      // the newest round file only (Users S4-W5). A user that still waits there has no proof.
+      const pollStep = definition.pollStep;
+      let round = await this.lastPollRound(request, pollStep, batch);
+      while (
+        round >= 1 &&
+        !(await take(
+          batchResultsRoundPath(jobId, executionId, pollStep, batch, round),
+          users,
+        ))
+      )
+        round -= 1;
+    }
     if (proven.size < users.length) {
       await this.closeSends(request, step, batch);
       await take(batchResultsPath(jobId, executionId, step, batch), users);
@@ -3857,6 +3947,22 @@ export class JobStepFrame implements JobStepRunner {
       this.log(request, `record unreadable path=${path} cause=${cause}`);
       return null;
     }
+  }
+
+  /**
+   * The newest round that a poll batch can have recorded, or 0 before its first round. The frame of
+   * `finalize` does not know the Kestra round, and the poll row holds the claim attempt of its last
+   * round: `round * 10 + attempt`.
+   */
+  private async lastPollRound(
+    request: JobStepFinalizeRequest,
+    pollStep: JobStepName,
+    batch: number,
+  ): Promise<number> {
+    const row = await this.batchState(request, pollStep, batch);
+    return row === null || row.attempt === null
+      ? 0
+      : Math.floor(row.attempt / 10) + 1;
   }
 
   /** The batch row of one step, for the newest-round lookup of the errors branch (review R2). */

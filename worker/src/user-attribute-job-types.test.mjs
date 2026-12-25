@@ -43,8 +43,6 @@ const executionId = '22222222-2222-4222-8222-222222222222';
 const customerId = 'C0123456';
 const correlationId = '33333333-3333-4333-8333-333333333333';
 const stamp = new Date('2026-12-15T10:00:00.000Z');
-/** The automatic pass bound of the read-back (Ruling 4). */
-const READ_BACK_PASSES = 3;
 
 const readyConnection = {
   outcome: 'ready',
@@ -421,6 +419,20 @@ function frameDatabase(options) {
           return { outcome: 'busy' };
         return { outcome: 'stale' };
       }
+      case 'record_job_execution_poll_round': {
+        const execution = executionOf(values[0], values[1]);
+        const entry = batchOf(execution, values[2], values[3]);
+        if (!entry) throw refuse();
+        if (['succeeded', 'failed', 'cancelled'].includes(entry.status))
+          return { outcome: 'done' };
+        if (entry.status !== 'running' || entry.attempt !== values[4])
+          return { outcome: 'stale' };
+        if (values[5] + values[6] > entry.itemCount) throw refuse();
+        entry.successCount = values[5];
+        entry.failureCount = values[6];
+        writes += 1;
+        return { outcome: 'running', publication: { revision: writes } };
+      }
       case 'finish_job_execution_batch': {
         const execution = executionOf(values[0], values[1]);
         const entry = batchOf(execution, values[2], values[3]);
@@ -632,7 +644,9 @@ async function frameScenario(over = {}) {
     jobId: scenarioJobId,
     database,
     clock,
+    /** Each wait of the job flow between two poll rounds, and the next round. */
     sleeps,
+    round: 0,
     items: over.items ?? [item('u1'), item('u2')],
     writer: over.writer ?? writerOf(),
     reader: over.reader ?? readerOf(),
@@ -646,13 +660,6 @@ async function frameScenario(over = {}) {
     reader: result.reader,
     cache: result.cache,
     now: () => new Date(clock.now),
-    sleep:
-      over.sleep ??
-      (async (milliseconds) => {
-        sleeps.push(milliseconds);
-        clock.now = new Date(clock.now.getTime() + milliseconds);
-        return true;
-      }),
     writeTimeoutMilliseconds: 60_000,
     readTimeoutMilliseconds: 25_000,
   };
@@ -732,26 +739,39 @@ async function frameStep(
   );
 }
 
-async function frameStepWithSignal(
-  scenario,
-  executionId,
-  step,
-  signal,
-  batch = 0,
-  attempt = 0,
-) {
-  return await scenario.frame.run(
-    {
-      step,
-      customerId,
-      jobId: scenario.jobId,
-      correlationId,
-      executionId,
-      batch,
-      attempt,
-    },
-    signal,
-  );
+/**
+ * Run the poll rounds of the read-back as the job flow does, and answer the counts of its batch.
+ * Each answered wait moves the clock. A call after a failed round goes on with that round.
+ */
+async function frameReadBack(scenario, executionId, signal = frameSignal()) {
+  for (;;) {
+    const { done, waitSeconds } = await scenario.frame.run(
+      {
+        step: 'verifyApiData',
+        customerId,
+        jobId: scenario.jobId,
+        correlationId,
+        executionId,
+        round: scenario.round,
+        attempt: 0,
+      },
+      signal,
+    );
+    scenario.round += 1;
+    if (done) return frameBatch(scenario, executionId, 'verifyApiData');
+    scenario.sleeps.push(waitSeconds * 1000);
+    scenario.clock.now = new Date(
+      scenario.clock.now.getTime() + waitSeconds * 1000,
+    );
+  }
+}
+
+/** The outcome and the counts of one finished batch row. */
+function frameBatch(scenario, executionId, step) {
+  const { status, successCount, failureCount } = scenario.database
+    .execution(executionId)
+    .batches.get(`${step}:0`);
+  return { outcome: status, successCount, failureCount };
 }
 
 const frameResultFile = (scenario, executionId, step, batch = 0) =>
@@ -802,21 +822,21 @@ test('real frame: a value write completes through updateApiData, verifyApiData, 
   });
   // G1: the API data step writes Google only. No cache call happens here.
   assert.equal(scenario.database.applyCalls.length, 0);
-  assert.deepEqual(await frameStep(scenario, executionId, 'verifyApiData'), {
+  assert.deepEqual(await frameReadBack(scenario, executionId), {
     outcome: 'succeeded',
     successCount: 2,
     failureCount: 0,
   });
-  // G1: the read-back makes no cache call.
   assert.deepEqual(
     scenario.reader.calls.map((call) => call.userIds),
     [['u1', 'u2']],
   );
-  assert.equal(scenario.database.applyCalls.length, 0);
-  assert.deepEqual(
-    await frameStep(scenario, executionId, 'updateEntityCache'),
-    { outcome: 'succeeded', successCount: 2, failureCount: 0 },
-  );
+  // G1: the cache step runs in the round that ends the read-back, and it alone writes the cache.
+  assert.deepEqual(frameBatch(scenario, executionId, 'updateEntityCache'), {
+    outcome: 'succeeded',
+    successCount: 2,
+    failureCount: 0,
+  });
   const summary = await frameStep(scenario, executionId, 'finalize');
   assert.equal(summary.status, 'completed');
   assert.equal(summary.successCount, 2);
@@ -1022,7 +1042,8 @@ test('R2: a cancel before a retried sibling envelope keeps settled answers', asy
   assert.equal(failures.get('u1').fallback, 'invalid-response');
   assert.equal(failures.get('u2').error, 'not-found');
   assert.equal(failures.get('u3').error, 'unknown');
-  assert.equal(failures.get('u3').fallback, 'request-failed');
+  // An Unknown user names no refusal of Google (Users S4-W5).
+  assert.equal(failures.get('u3').fallback, 'invalid-response');
   const journal = [];
   for (let round = 2; round <= 4; round += 1) {
     if (
@@ -1213,8 +1234,7 @@ test('real frame: a changed connection sends nothing to Google and applies no ca
   assert.equal(scenario.writer.calls.length, 0);
   assert.equal(scenario.credential.opens.length, 0);
   assert.equal(scenario.database.count('read_job_step_connection'), 1);
-  await frameStep(scenario, executionId, 'verifyApiData');
-  await frameStep(scenario, executionId, 'updateEntityCache');
+  await frameReadBack(scenario, executionId);
   assert.equal(scenario.database.applyCalls.length, 0);
   assert.deepEqual(scenario.cache.calls, []);
   const summary = await frameStep(scenario, executionId, 'finalize');
@@ -1263,7 +1283,7 @@ test('S4-W3: a connection that changes before the read-back leaves a sent user U
   assert.deepEqual([u2.error, u2.fallback], ['unknown', 'invalid-response']);
   assert.equal(Object.hasOwn(u2, 'observed'), false);
   scenario.database.connection.ready = false;
-  await frameStep(scenario, executionId, 'verifyApiData');
+  await frameReadBack(scenario, executionId);
   assert.deepEqual(
     await frameResultFile(scenario, executionId, 'verifyApiData'),
     sent,
@@ -1271,7 +1291,6 @@ test('S4-W3: a connection that changes before the read-back leaves a sent user U
   );
   assert.equal(scenario.reader.calls.length, 0);
   assert.equal(scenario.credential.opens.length, 1, 'only the first account');
-  await frameStep(scenario, executionId, 'updateEntityCache');
   const summary = await frameStep(scenario, executionId, 'finalize');
   assert.deepEqual(
     [summary.status, summary.successCount, summary.failureCount],
@@ -1302,7 +1321,7 @@ test('S4-W3: a connection that changes between two read-back passes keeps what t
   });
   const executionId = await startFrameRun(scenario);
   await frameStep(scenario, executionId, 'updateApiData');
-  await frameStep(scenario, executionId, 'verifyApiData');
+  await frameReadBack(scenario, executionId);
   const { success, failure } = await frameResultFile(
     scenario,
     executionId,
@@ -1318,7 +1337,6 @@ test('S4-W3: a connection that changes between two read-back passes keeps what t
   );
   assert.equal(scenario.reader.calls.length, 1, 'one pass reads');
   assert.equal(scenario.credential.opens.length, 2, 'only the first account');
-  await frameStep(scenario, executionId, 'updateEntityCache');
   const summary = await frameStep(scenario, executionId, 'finalize');
   assert.deepEqual(
     [summary.status, summary.successCount, summary.failureCount],
@@ -1350,7 +1368,7 @@ test('G17: a Google 404 records not-found and the cache applies only successes',
   assert.equal(update.failure[0].u1.verifiedBy, 'write-response');
   assert.equal(update.failure[1].u2.error, 'unknown');
   // The 404 is settled, so the verify step reads only the other user back.
-  assert.deepEqual(await frameStep(scenario, executionId, 'verifyApiData'), {
+  assert.deepEqual(await frameReadBack(scenario, executionId), {
     outcome: 'succeeded',
     successCount: 1,
     failureCount: 1,
@@ -1359,10 +1377,11 @@ test('G17: a Google 404 records not-found and the cache applies only successes',
     scenario.reader.calls.map((call) => call.userIds),
     [['u2']],
   );
-  assert.deepEqual(
-    await frameStep(scenario, executionId, 'updateEntityCache'),
-    { outcome: 'succeeded', successCount: 1, failureCount: 1 },
-  );
+  assert.deepEqual(frameBatch(scenario, executionId, 'updateEntityCache'), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 1,
+  });
   assert.equal(scenario.database.applyCalls.length, 1);
   assert.deepEqual(
     scenario.database.applyCalls[0].payload.map((entry) => entry.userId),
@@ -1396,7 +1415,7 @@ test('real frame: verifyApiData waits 40 seconds and reads back each user withou
     successCount: 0,
     failureCount: 2,
   });
-  assert.deepEqual(await frameStep(scenario, executionId, 'verifyApiData'), {
+  assert.deepEqual(await frameReadBack(scenario, executionId), {
     outcome: 'succeeded',
     successCount: 2,
     failureCount: 0,
@@ -1412,7 +1431,6 @@ test('real frame: verifyApiData waits 40 seconds and reads back each user withou
   const readBack = verify.success.find((entry) => entry.u1 !== undefined);
   assert.equal(readBack.u1.outcome, 'succeeded');
   assert.equal(readBack.u1.verifiedBy, 'read-back');
-  await frameStep(scenario, executionId, 'updateEntityCache');
   assert.equal(scenario.database.applyCalls.length, 1);
   assert.deepEqual(
     scenario.database.applyCalls[0].payload.map((entry) => entry.userId).sort(),
@@ -1454,14 +1472,13 @@ test('real frame: verifyApiData stops after three passes and keeps the unknown r
   });
   const executionId = await startFrameRun(scenario);
   await frameStep(scenario, executionId, 'updateApiData');
-  const verify = await frameStep(scenario, executionId, 'verifyApiData');
+  const verify = await frameReadBack(scenario, executionId);
   assert.equal(verify.failureCount, 1);
   assert.equal(scenario.reader.calls.length, 3);
   assert.deepEqual(scenario.sleeps, [40_000, 20_000, 30_000]);
   const file = await frameResultFile(scenario, executionId, 'verifyApiData');
   assert.equal(file.failure[0].u1.error, 'unknown');
   assert.equal(file.failure[0].u1.verifiedBy, 'read-back');
-  await frameStep(scenario, executionId, 'updateEntityCache');
   assert.equal(scenario.database.applyCalls.length, 0);
   assert.deepEqual(scenario.cache.calls, []);
 });
@@ -1513,13 +1530,6 @@ test('real frame: verifyApiData reads unknown users in chunks of 250', async () 
     reader: scenario.reader,
     cache: scenario.cache,
     now: () => new Date(scenario.clock.now),
-    sleep: async (milliseconds) => {
-      scenario.sleeps.push(milliseconds);
-      scenario.clock.now = new Date(
-        scenario.clock.now.getTime() + milliseconds,
-      );
-      return true;
-    },
     writeTimeoutMilliseconds: 60_000,
     readTimeoutMilliseconds: 25_000,
   };
@@ -1535,7 +1545,7 @@ test('real frame: verifyApiData reads unknown users in chunks of 250', async () 
   // 251 users in rounds of 250: two write calls, then one read-back pass in chunks of 250 and 1.
   const update = await frameStep(scenario, executionId, 'updateApiData');
   assert.equal(update.successCount + update.failureCount, 251);
-  const verify = await frameStep(scenario, executionId, 'verifyApiData');
+  const verify = await frameReadBack(scenario, executionId);
   assert.deepEqual(verify, {
     outcome: 'succeeded',
     successCount: 251,
@@ -1575,6 +1585,7 @@ test('the type definition names its steps, result step, and recorded outcome ste
     'verifyApiData',
     'updateEntityCache',
   ]);
+  assert.equal(definition.pollStep, 'verifyApiData');
   assert.equal(definition.resultStep, 'verifyApiData');
   assert.equal(definition.recordedOutcomeStep, 'updateApiData');
   assert.equal(definition.userWrite, true);
@@ -1814,7 +1825,7 @@ test('R1: accepted attribute names including constructor and __proto__ survive t
   assert.equal(Object.prototype.__proto__, null);
   assert.equal(Object.getPrototypeOf(sent), Object.prototype);
   // One read proves each of these names.
-  assert.deepEqual(await frameStep(scenario, executionId, 'verifyApiData'), {
+  assert.deepEqual(await frameReadBack(scenario, executionId), {
     outcome: 'succeeded',
     successCount: 1,
     failureCount: 0,
@@ -1875,7 +1886,7 @@ test('R1: a requested value missing from the Google answer is never certified', 
   assert.equal(update.failure[0].u1.error, 'unknown');
   assert.equal(update.success.length, 0);
   // The read-back answers the same partial observation, so the user never certifies success.
-  await frameStep(scenario, executionId, 'verifyApiData');
+  await frameReadBack(scenario, executionId);
   const verify = await frameResultFile(scenario, executionId, 'verifyApiData');
   assert.deepEqual(verify.success, []);
   assert.equal(verify.failure[0].u1.error, 'unknown');
@@ -1918,40 +1929,30 @@ test('R1: an inherited name in the observed body is never a matching value', asy
   });
   const update = await frameResultFile(scenario, executionId, 'updateApiData');
   assert.equal(update.failure[0].u1.error, 'unknown');
-  await frameStep(scenario, executionId, 'verifyApiData');
+  await frameReadBack(scenario, executionId);
   const verify = await frameResultFile(scenario, executionId, 'verifyApiData');
   assert.deepEqual(verify.success, []);
   assert.equal(verify.failure[0].u1.error, 'unknown');
   assert.equal(verify.failure[0].u1.reason, 'value-differs');
 });
 
-test('R2: an abort during the read-back delay releases the claim without a result and the retry reads back', async () => {
-  let sleeping;
-  const sleepStarted = new Promise((resolve) => {
-    sleeping = resolve;
-  });
-  let block = true;
+test('R2: an abort during the read-back releases the claim without a result and the retry reads back', async () => {
+  const controller = new AbortController();
   const scenario = await frameScenario({
     writer: writerOf({ writeValues: failureBatch('u1', transientFailure) }),
-    sleep: (milliseconds, signal) => {
-      scenario.sleeps.push(milliseconds);
-      if (block) {
-        return new Promise((resolve) => {
-          sleeping();
-          if (signal.aborted) {
-            resolve(false);
-            return;
-          }
-          signal.addEventListener('abort', () => resolve(false), {
-            once: true,
-          });
-        });
-      }
-      scenario.clock.now = new Date(
-        scenario.clock.now.getTime() + milliseconds,
-      );
-      return Promise.resolve(true);
-    },
+    reader: readerOf({
+      valueReads: (userIds) => {
+        // The worker stops during the first read. A later abort changes nothing.
+        controller.abort();
+        return {
+          values: new Map(
+            userIds.map((id) => [id, { StudentInfo: { Homeroom: 'B12' } }]),
+          ),
+          missing: [],
+          failed: new Map(),
+        };
+      },
+    }),
   });
   const executionId = await startFrameRun(scenario);
   assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
@@ -1959,16 +1960,10 @@ test('R2: an abort during the read-back delay releases the claim without a resul
     successCount: 0,
     failureCount: 2,
   });
-  const controller = new AbortController();
-  const interrupted = frameStepWithSignal(
-    scenario,
-    executionId,
-    'verifyApiData',
-    controller.signal,
+  await assert.rejects(
+    frameReadBack(scenario, executionId, controller.signal),
+    /job-step-unavailable/,
   );
-  await sleepStarted;
-  controller.abort();
-  await assert.rejects(interrupted, /job-step-unavailable/);
   // The interruption published no canonical result and released the batch claim.
   const canonical = batchResultsPath(
     scenario.jobId,
@@ -1979,41 +1974,30 @@ test('R2: an abort during the read-back delay releases the claim without a resul
   assert.equal(await scenario.store.exists(canonical), false);
   assert.equal(
     await scenario.store.exists(
-      batchResultsRoundPath(scenario.jobId, executionId, 'verifyApiData', 0, 1),
+      batchResultsRoundPath(scenario.jobId, executionId, 'verifyApiData', 0, 2),
     ),
     false,
   );
-  // An aborted delay dispatches nothing, so it consumes no pass budget.
-  assert.equal(
-    await scenario.store.exists(
-      batchResultsRoundPath(
-        scenario.jobId,
-        executionId,
-        'verifyApiData',
-        0,
-        READ_BACK_PASSES + 1,
-      ),
-    ),
-    false,
-  );
-  assert.equal(scenario.reader.calls.length, 0);
-  assert.equal(scenario.database.count('release_job_execution_batch'), 1);
   const entry = scenario.database
     .execution(executionId)
     .batches.get('verifyApiData:0');
   assert.equal(entry.status, 'running');
-  assert.equal(entry.releasedAttempt, 0);
+  assert.equal(entry.releasedAttempt, 10);
   // The retry of the same attempt performs the read-back and publishes the result.
-  block = false;
-  assert.deepEqual(await frameStep(scenario, executionId, 'verifyApiData'), {
+  assert.deepEqual(await frameReadBack(scenario, executionId), {
     outcome: 'succeeded',
     successCount: 2,
     failureCount: 0,
   });
-  // The aborted delay moved no clock, so the retry waits for the same second 40.
-  assert.deepEqual(scenario.sleeps, [40_000, 40_000]);
-  assert.equal(scenario.reader.calls.length, 1);
-  assert.deepEqual(scenario.reader.calls[0].userIds, ['u1', 'u2']);
+  // The retry starts no wait again.
+  assert.deepEqual(scenario.sleeps, [40_000]);
+  assert.deepEqual(
+    scenario.reader.calls.map((call) => call.userIds),
+    [
+      ['u1', 'u2'],
+      ['u1', 'u2'],
+    ],
+  );
   assert.equal(await scenario.store.exists(canonical), true);
   const verify = await frameResultFile(scenario, executionId, 'verifyApiData');
   const readBack = verify.success.find((entry) => entry.u1 !== undefined);
@@ -2021,480 +2005,96 @@ test('R2: an abort during the read-back delay releases the claim without a resul
   assert.equal(readBack.u1.verifiedBy, 'read-back');
 });
 
-test('R3: a final publication failure keeps the three-pass budget and settled siblings across retries', async () => {
-  let refusePublication = true;
-  const scenario = await frameScenario({
-    items: [item('u1'), item('u2')],
-    options: optionsOf({ rowCount: 2 }),
-    writer: writerOf({
-      writeValues: (writes) => ({
-        succeeded: new Map(),
-        failed: new Map(
-          writes.map((write) => [write.userId, { ...transientFailure }]),
-        ),
+test('R3: a refused round file or final file repeats its round and keeps settled siblings', async () => {
+  const roundFile = (number) =>
+    `/verifyApiData/batchResults0.round${number}.json`;
+  const finalFile = '/verifyApiData/batchResults0.json';
+  const both = ['u1', 'u2'];
+  // The reads at seconds 40, 60, and 90 write the round files 2, 3, and 4. Each case names the
+  // refused writes in order and the users of each read. A round without its file reads again.
+  const cases = [
+    [[finalFile], [both, ['u2'], ['u2']]],
+    [[roundFile(4)], [both, ['u2'], ['u2'], ['u2']]],
+    [[roundFile(2)], [both, both, ['u2'], ['u2']]],
+    [
+      [roundFile(2), finalFile],
+      [both, both, ['u2'], ['u2']],
+    ],
+    [
+      [roundFile(2), roundFile(2)],
+      [both, both, both, ['u2'], ['u2']],
+    ],
+  ];
+  for (const [refused, reads] of cases) {
+    const remaining = [...refused];
+    const scenario = await frameScenario({
+      writer: writerOf({
+        writeValues: (writes) => ({
+          succeeded: new Map(),
+          failed: new Map(
+            writes.map((write) => [write.userId, { ...transientFailure }]),
+          ),
+        }),
       }),
-    }),
-    reader: readerOf({
-      valueReads: (userIds) => {
-        const values = new Map();
-        const failed = new Map();
-        for (const userId of userIds) {
-          if (userId === 'u1')
-            values.set(userId, { StudentInfo: { Homeroom: 'B12' } });
-          else
-            failed.set(userId, {
-              ...transientFailure,
-              status: 503,
-              reason: 'unavailable',
-            });
-        }
-        return { values, missing: [], failed };
-      },
-    }),
-    storeWrap: (store) => ({
-      ...store,
-      writeJson: async (path, value, maxBytes) => {
-        if (
-          refusePublication &&
-          path.endsWith('/verifyApiData/batchResults0.json')
-        ) {
-          refusePublication = false;
-          throw new Error('The verification result could not be published.');
-        }
-        return store.writeJson(path, value, maxBytes);
-      },
-    }),
-  });
-  const executionId = await startFrameRun(scenario);
-  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
-    outcome: 'succeeded',
-    successCount: 0,
-    failureCount: 2,
-  });
-  await assert.rejects(
-    frameStep(scenario, executionId, 'verifyApiData'),
-    /job-step-unavailable/,
-  );
-  // Three automatic passes ran; each kept its pass file and no canonical result landed.
-  assert.equal(scenario.reader.calls.length, 3);
-  assert.deepEqual(
-    scenario.reader.calls.map((call) => call.userIds),
-    [['u1', 'u2'], ['u2'], ['u2']],
-  );
-  assert.deepEqual(scenario.sleeps, [40_000, 20_000, 30_000]);
-  for (const pass of [1, 2, 3])
-    assert.equal(
-      await scenario.store.exists(
-        batchResultsRoundPath(
-          scenario.jobId,
-          executionId,
-          'verifyApiData',
-          0,
-          pass,
-        ),
-      ),
-      true,
-    );
-  const canonical = batchResultsPath(
-    scenario.jobId,
-    executionId,
-    'verifyApiData',
-    0,
-  );
-  assert.equal(await scenario.store.exists(canonical), false);
-  // The replay reads nothing more and keeps the sibling that pass 1 settled.
-  assert.deepEqual(await frameStep(scenario, executionId, 'verifyApiData'), {
-    outcome: 'succeeded',
-    successCount: 1,
-    failureCount: 1,
-  });
-  assert.equal(scenario.reader.calls.length, 3);
-  assert.equal(scenario.sleeps.length, 3);
-  assert.equal(await scenario.store.exists(canonical), true);
-  const verify = await frameResultFile(scenario, executionId, 'verifyApiData');
-  const settled = verify.success.find((entry) => entry.u1 !== undefined);
-  assert.equal(settled.u1.outcome, 'succeeded');
-  assert.equal(settled.u1.verifiedBy, 'read-back');
-  assert.deepEqual(settled.u1.observed, { StudentInfo: { Homeroom: 'B12' } });
-  const unresolved = verify.failure.find((entry) => entry.u2 !== undefined);
-  assert.equal(unresolved.u2.error, 'unknown');
-  assert.equal(unresolved.u2.verifiedBy, 'read-back');
-});
-
-/** One scenario whose read-back refuses the result checkpoint of one pass once. */
-function checkpointRefusalScenario(refusedPass) {
-  let refuseCheckpoint = true;
-  return frameScenario({
-    items: [item('u1'), item('u2')],
-    options: optionsOf({ rowCount: 2 }),
-    writer: writerOf({
-      writeValues: (writes) => ({
-        succeeded: new Map(),
-        failed: new Map(
-          writes.map((write) => [write.userId, { ...transientFailure }]),
-        ),
+      reader: readerOf({
+        valueReads: (userIds) => ({
+          values: new Map(
+            userIds
+              .filter((userId) => userId === 'u1')
+              .map((id) => [id, { StudentInfo: { Homeroom: 'B12' } }]),
+          ),
+          missing: [],
+          failed: new Map([['u2', transientFailure]]),
+        }),
       }),
-    }),
-    reader: readerOf({
-      valueReads: (userIds) => {
-        const values = new Map();
-        const failed = new Map();
-        for (const userId of userIds) {
-          if (userId === 'u1')
-            values.set(userId, { StudentInfo: { Homeroom: 'B12' } });
-          else
-            failed.set(userId, {
-              ...transientFailure,
-              status: 503,
-              reason: 'unavailable',
-            });
-        }
-        return { values, missing: [], failed };
-      },
-    }),
-    storeWrap: (store) => ({
-      ...store,
-      writeJson: async (path, value, maxBytes) => {
-        if (
-          refuseCheckpoint &&
-          path.endsWith(`/verifyApiData/batchResults0.round${refusedPass}.json`)
-        ) {
-          refuseCheckpoint = false;
-          throw new Error(
-            'The verification pass checkpoint could not be kept.',
-          );
-        }
-        return store.writeJson(path, value, maxBytes);
-      },
-    }),
-  });
-}
-
-/** The dispatch record of one pass keeps the consumed budget before the Google read. */
-async function assertPassStartKept(scenario, executionId, pass) {
-  const record = await scenario.store.readJson(
-    batchResultsRoundPath(
+      storeWrap: (store) => ({
+        ...store,
+        writeJson: async (path, value, maxBytes) => {
+          if (remaining.length > 0 && path.endsWith(remaining[0]))
+            throw new Error(`The write to ${remaining.shift()} was refused.`);
+          return store.writeJson(path, value, maxBytes);
+        },
+      }),
+    });
+    const executionId = await startFrameRun(scenario);
+    await frameStep(scenario, executionId, 'updateApiData');
+    const canonical = batchResultsPath(
       scenario.jobId,
       executionId,
       'verifyApiData',
       0,
-      READ_BACK_PASSES + pass,
-    ),
-    1_000_000,
-  );
-  assert.equal(record.pass, pass);
-  assert.equal(Number.isFinite(Date.parse(record.startedAt)), true);
-}
-
-test('R3: a refused final pass checkpoint consumes the pass and the replay reads no fourth pass', async () => {
-  const scenario = await checkpointRefusalScenario(3);
-  const executionId = await startFrameRun(scenario);
-  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
-    outcome: 'succeeded',
-    successCount: 0,
-    failureCount: 2,
-  });
-  await assert.rejects(
-    frameStep(scenario, executionId, 'verifyApiData'),
-    /job-step-unavailable/,
-  );
-  // Three passes dispatched. The third kept its dispatch record and no result checkpoint.
-  assert.equal(scenario.reader.calls.length, 3);
-  assert.deepEqual(
-    scenario.reader.calls.map((call) => call.userIds),
-    [['u1', 'u2'], ['u2'], ['u2']],
-  );
-  assert.equal(scenario.sleeps.length, 3);
-  for (const pass of [1, 2])
-    assert.equal(
-      await scenario.store.exists(
-        batchResultsRoundPath(
-          scenario.jobId,
-          executionId,
-          'verifyApiData',
-          0,
-          pass,
-        ),
-      ),
-      true,
     );
-  assert.equal(
-    await scenario.store.exists(
-      batchResultsRoundPath(scenario.jobId, executionId, 'verifyApiData', 0, 3),
-    ),
-    false,
-  );
-  const canonical = batchResultsPath(
-    scenario.jobId,
-    executionId,
-    'verifyApiData',
-    0,
-  );
-  assert.equal(await scenario.store.exists(canonical), false);
-  // The replay counts the consumed third pass: no fourth read and no fourth wait.
-  assert.deepEqual(await frameStep(scenario, executionId, 'verifyApiData'), {
-    outcome: 'succeeded',
-    successCount: 1,
-    failureCount: 1,
-  });
-  assert.equal(scenario.reader.calls.length, 3);
-  assert.equal(scenario.sleeps.length, 3);
-  for (const pass of [1, 2, 3])
-    await assertPassStartKept(scenario, executionId, pass);
-  assert.equal(await scenario.store.exists(canonical), true);
-  const verify = await frameResultFile(scenario, executionId, 'verifyApiData');
-  const settled = verify.success.find((entry) => entry.u1 !== undefined);
-  assert.equal(settled.u1.outcome, 'succeeded');
-  assert.equal(settled.u1.verifiedBy, 'read-back');
-  assert.deepEqual(settled.u1.observed, { StudentInfo: { Homeroom: 'B12' } });
-  const unresolved = verify.failure.find((entry) => entry.u2 !== undefined);
-  assert.equal(unresolved.u2.error, 'unknown');
-  assert.equal(unresolved.u2.verifiedBy, 'read-back');
-});
-
-test('R3: a refused early pass checkpoint keeps the remaining passes and the three-pass budget', async () => {
-  const scenario = await checkpointRefusalScenario(1);
-  const executionId = await startFrameRun(scenario);
-  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
-    outcome: 'succeeded',
-    successCount: 0,
-    failureCount: 2,
-  });
-  await assert.rejects(
-    frameStep(scenario, executionId, 'verifyApiData'),
-    /job-step-unavailable/,
-  );
-  assert.equal(scenario.reader.calls.length, 1);
-  assert.equal(scenario.sleeps.length, 1);
-  assert.equal(
-    await scenario.store.exists(
-      batchResultsRoundPath(scenario.jobId, executionId, 'verifyApiData', 0, 1),
-    ),
-    false,
-  );
-  // The replay spends only the two remaining passes and settles the sibling from pass 2.
-  assert.deepEqual(await frameStep(scenario, executionId, 'verifyApiData'), {
-    outcome: 'succeeded',
-    successCount: 1,
-    failureCount: 1,
-  });
-  assert.equal(scenario.reader.calls.length, 3);
-  assert.deepEqual(
-    scenario.reader.calls.map((call) => call.userIds),
-    [['u1', 'u2'], ['u1', 'u2'], ['u2']],
-  );
-  assert.equal(scenario.sleeps.length, 3);
-  for (const pass of [1, 2, 3])
-    await assertPassStartKept(scenario, executionId, pass);
-  const canonical = batchResultsPath(
-    scenario.jobId,
-    executionId,
-    'verifyApiData',
-    0,
-  );
-  assert.equal(await scenario.store.exists(canonical), true);
-  const verify = await frameResultFile(scenario, executionId, 'verifyApiData');
-  const settled = verify.success.find((entry) => entry.u1 !== undefined);
-  assert.equal(settled.u1.outcome, 'succeeded');
-  assert.equal(settled.u1.verifiedBy, 'read-back');
-  const unresolved = verify.failure.find((entry) => entry.u2 !== undefined);
-  assert.equal(unresolved.u2.error, 'unknown');
-  assert.equal(unresolved.u2.verifiedBy, 'read-back');
-});
-
-/** One two-unknown-user scenario that refuses the named writes in order, then allows all. */
-function recoveryScenario(refusePaths) {
-  const remaining = [...refusePaths];
-  return frameScenario({
-    items: [item('u1'), item('u2')],
-    options: optionsOf({ rowCount: 2 }),
-    writer: writerOf({
-      writeValues: (writes) => ({
-        succeeded: new Map(),
-        failed: new Map(
-          writes.map((write) => [write.userId, { ...transientFailure }]),
-        ),
-      }),
-    }),
-    reader: readerOf({
-      valueReads: (userIds) => {
-        const values = new Map();
-        const failed = new Map();
-        for (const userId of userIds) {
-          if (userId === 'u1')
-            values.set(userId, { StudentInfo: { Homeroom: 'B12' } });
-          else
-            failed.set(userId, {
-              ...transientFailure,
-              status: 503,
-              reason: 'unavailable',
-            });
-        }
-        return { values, missing: [], failed };
-      },
-    }),
-    storeWrap: (store) => ({
-      ...store,
-      writeJson: async (path, value, maxBytes) => {
-        const suffix = remaining[0];
-        if (suffix !== undefined && path.endsWith(suffix)) {
-          remaining.shift();
-          throw new Error(`The write to ${suffix} was refused.`);
-        }
-        return store.writeJson(path, value, maxBytes);
-      },
-    }),
-  });
-}
-
-test('R3: a missing early checkpoint keeps later settlements and finishes after publication recovers', async () => {
-  const scenario = await recoveryScenario([
-    '/verifyApiData/batchResults0.round1.json',
-    '/verifyApiData/batchResults0.json',
-  ]);
-  const executionId = await startFrameRun(scenario);
-  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
-    outcome: 'succeeded',
-    successCount: 0,
-    failureCount: 2,
-  });
-  await assert.rejects(
-    frameStep(scenario, executionId, 'verifyApiData'),
-    /job-step-unavailable/,
-  );
-  // The replay spends passes 2 and 3 and keeps pass 2's settlement of u1.
-  await assert.rejects(
-    frameStep(scenario, executionId, 'verifyApiData'),
-    /job-step-unavailable/,
-  );
-  assert.equal(scenario.reader.calls.length, 3);
-  assert.deepEqual(
-    scenario.reader.calls.map((call) => call.userIds),
-    [['u1', 'u2'], ['u1', 'u2'], ['u2']],
-  );
-  assert.equal(scenario.sleeps.length, 3);
-  assert.equal(
-    await scenario.store.exists(
-      batchResultsRoundPath(scenario.jobId, executionId, 'verifyApiData', 0, 1),
-    ),
-    false,
-  );
-  for (const pass of [2, 3])
-    assert.equal(
-      await scenario.store.exists(
-        batchResultsRoundPath(
-          scenario.jobId,
-          executionId,
-          'verifyApiData',
-          0,
-          pass,
-        ),
-      ),
-      true,
+    for (const path of refused) {
+      await assert.rejects(
+        frameReadBack(scenario, executionId),
+        /job-step-unavailable/,
+        path,
+      );
+      assert.equal(await scenario.store.exists(canonical), false, path);
+    }
+    // Storage is back.
+    assert.deepEqual(await frameReadBack(scenario, executionId), {
+      outcome: 'succeeded',
+      successCount: 1,
+      failureCount: 1,
+    });
+    assert.deepEqual(
+      scenario.reader.calls.map((call) => call.userIds),
+      reads,
     );
-  for (const pass of [1, 2, 3])
-    await assertPassStartKept(scenario, executionId, pass);
-  const canonical = batchResultsPath(
-    scenario.jobId,
-    executionId,
-    'verifyApiData',
-    0,
-  );
-  assert.equal(await scenario.store.exists(canonical), false);
-  // Storage is back: the replay recovers the kept checkpoints across the missing first one.
-  assert.deepEqual(await frameStep(scenario, executionId, 'verifyApiData'), {
-    outcome: 'succeeded',
-    successCount: 1,
-    failureCount: 1,
-  });
-  assert.equal(scenario.reader.calls.length, 3);
-  assert.equal(scenario.sleeps.length, 3);
-  assert.equal(await scenario.store.exists(canonical), true);
-  const verify = await frameResultFile(scenario, executionId, 'verifyApiData');
-  const settled = verify.success.find((entry) => entry.u1 !== undefined);
-  assert.equal(settled.u1.outcome, 'succeeded');
-  assert.equal(settled.u1.verifiedBy, 'read-back');
-  assert.deepEqual(settled.u1.observed, { StudentInfo: { Homeroom: 'B12' } });
-  const unresolved = verify.failure.find((entry) => entry.u2 !== undefined);
-  assert.equal(unresolved.u2.error, 'unknown');
-  assert.equal(unresolved.u2.verifiedBy, 'read-back');
-});
-
-test('R3: consecutive early checkpoint refusals keep the third pass and recover', async () => {
-  const scenario = await recoveryScenario([
-    '/verifyApiData/batchResults0.round1.json',
-    '/verifyApiData/batchResults0.round2.json',
-  ]);
-  const executionId = await startFrameRun(scenario);
-  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
-    outcome: 'succeeded',
-    successCount: 0,
-    failureCount: 2,
-  });
-  await assert.rejects(
-    frameStep(scenario, executionId, 'verifyApiData'),
-    /job-step-unavailable/,
-  );
-  assert.equal(scenario.reader.calls.length, 1);
-  // The retry spends pass 2 and refuses its checkpoint.
-  await assert.rejects(
-    frameStep(scenario, executionId, 'verifyApiData'),
-    /job-step-unavailable/,
-  );
-  assert.equal(scenario.reader.calls.length, 2);
-  assert.deepEqual(
-    scenario.reader.calls.map((call) => call.userIds),
-    [
-      ['u1', 'u2'],
-      ['u1', 'u2'],
-    ],
-  );
-  assert.equal(scenario.sleeps.length, 2);
-  for (const pass of [1, 2])
-    assert.equal(
-      await scenario.store.exists(
-        batchResultsRoundPath(
-          scenario.jobId,
-          executionId,
-          'verifyApiData',
-          0,
-          pass,
-        ),
-      ),
-      false,
+    assert.deepEqual(scenario.sleeps, [40_000, 20_000, 30_000]);
+    assert.equal(scenario.writer.calls.length, 1);
+    const verify = await frameResultFile(
+      scenario,
+      executionId,
+      'verifyApiData',
     );
-  // Storage is back: the third allowed pass runs once and settles the user.
-  assert.deepEqual(await frameStep(scenario, executionId, 'verifyApiData'), {
-    outcome: 'succeeded',
-    successCount: 1,
-    failureCount: 1,
-  });
-  assert.equal(scenario.reader.calls.length, 3);
-  assert.deepEqual(
-    scenario.reader.calls.map((call) => call.userIds),
-    [
-      ['u1', 'u2'],
-      ['u1', 'u2'],
-      ['u1', 'u2'],
-    ],
-  );
-  assert.equal(scenario.sleeps.length, 3);
-  for (const pass of [1, 2, 3])
-    await assertPassStartKept(scenario, executionId, pass);
-  const canonical = batchResultsPath(
-    scenario.jobId,
-    executionId,
-    'verifyApiData',
-    0,
-  );
-  assert.equal(await scenario.store.exists(canonical), true);
-  const verify = await frameResultFile(scenario, executionId, 'verifyApiData');
-  const settled = verify.success.find((entry) => entry.u1 !== undefined);
-  assert.equal(settled.u1.outcome, 'succeeded');
-  assert.equal(settled.u1.verifiedBy, 'read-back');
-  const unresolved = verify.failure.find((entry) => entry.u2 !== undefined);
-  assert.equal(unresolved.u2.error, 'unknown');
-  assert.equal(unresolved.u2.verifiedBy, 'read-back');
+    const [{ u1 }] = verify.success;
+    assert.deepEqual([u1.outcome, u1.verifiedBy], ['succeeded', 'read-back']);
+    assert.deepEqual(u1.observed, { StudentInfo: { Homeroom: 'B12' } });
+    const [{ u2 }] = verify.failure;
+    assert.deepEqual([u2.error, u2.verifiedBy], ['unknown', 'read-back']);
+  }
 });
 
 test('OU access: the user value item actions name the entity and both user sources', () => {

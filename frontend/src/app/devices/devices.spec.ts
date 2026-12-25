@@ -1,8 +1,16 @@
+import { Location } from '@angular/common';
 import { Component, computed, input, output, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
-import { Router, provideRouter } from '@angular/router';
+import {
+  NavigationCancel,
+  NavigationStart,
+  Router,
+  provideRouter,
+} from '@angular/router';
+import { RouterTestingHarness } from '@angular/router/testing';
 import { MatMenuTrigger } from '@angular/material/menu';
+import { filter, take } from 'rxjs';
 import { vi } from 'vitest';
 import type {
   DeviceFleetStatus,
@@ -33,6 +41,7 @@ import {
   REPORT_PERMISSION_MESSAGE,
 } from './device-export-messages';
 import { DeviceFilter } from './device-filter';
+import { DeviceExportImportStore } from './device-export-import.store';
 import { DeviceGrid } from './device-grid';
 import { DeviceGridDraftStore } from './device-grid-draft.store';
 import { PENDING_VIEW_LINE, DevicesPage } from './devices';
@@ -41,6 +50,10 @@ import { FleetStatusStore } from '../fleet-status/fleet-status.store';
 import { DeviceWriteAccessStore } from './device-write-access.store';
 import { GoogleHealthStore } from '../google-connection/health.store';
 import { AuthStore } from '../auth.store';
+
+/** Another page of the app, for a test that leaves the Devices page. */
+@Component({ template: '' })
+class OtherPage {}
 
 @Component({
   selector: 'app-device-grid',
@@ -1952,4 +1965,234 @@ it('lands a second link after the first and drops each parameter', async () => {
     ]),
   );
   await vi.waitFor(() => expect(router.url).not.toContain('filters='));
+});
+
+describe('a spent parameter beside another navigation', () => {
+  /** Lets the timers, the router, and the page answer. */
+  async function flush(): Promise<void> {
+    for (let index = 0; index < 20; index += 1)
+      await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  /** Adds a page that opens only when the answer runs. */
+  function slowPage(router: Router): () => void {
+    const gate = deferred<boolean>();
+    router.resetConfig([
+      { path: 'devices', children: [] },
+      { path: 'jobs', canActivate: [() => gate.promise], children: [] },
+    ]);
+    return () => gate.resolve(true);
+  }
+
+  it.each([
+    ['the same link', filtersUrl(batteryLink), '/devices'],
+    [
+      'a link that keeps the filters',
+      `${filtersUrl(batteryLink)}&view=all`,
+      '/devices?view=all',
+    ],
+  ])(
+    'drops the parameter when %s cancels its removal',
+    async (_, next, end) => {
+      const { store, router } = setup({ sync: ready() });
+      const cancelled: string[] = [];
+      router.events.subscribe((event) => {
+        if (event instanceof NavigationCancel) cancelled.push(event.url);
+      });
+      // The next link arrives while the navigation that drops the parameter runs.
+      router.events
+        .pipe(
+          filter(
+            (event) =>
+              event instanceof NavigationStart && event.url === '/devices',
+          ),
+          take(1),
+        )
+        .subscribe(() => queueMicrotask(() => void router.navigateByUrl(next)));
+      await router.navigateByUrl(filtersUrl(batteryLink));
+      await flush();
+      expect(cancelled).toContain('/devices');
+      expect(store.setPredicates).toHaveBeenCalledTimes(1);
+      expect(router.url).toBe(end);
+    },
+  );
+
+  it('lets the person leave when the count answers on the way', async () => {
+    const { store, router, fleet } = setup({ sync: ready() });
+    const count = deferred<void>();
+    fleet.init = vi.fn(async () => {
+      await count.promise;
+      fleet.answer.set(studentsAnswer());
+    });
+    const open = slowPage(router);
+    await router.navigateByUrl(filtersUrl(subtreeLink));
+    const left = router.navigateByUrl('/jobs');
+    count.resolve();
+    await flush();
+    expect(store.setPredicates).toHaveBeenCalledTimes(1);
+    open();
+    expect(await left).toBe(true);
+    await flush();
+    expect(router.url).toBe('/jobs');
+  });
+
+  it('lets the person leave when the export dialog closes on the way', async () => {
+    const { router, fixture } = setup({ sync: ready() });
+    const openJob = vi
+      .spyOn(TestBed.inject(DeviceExportImportStore), 'openJob')
+      .mockReturnValue();
+    const open = slowPage(router);
+    await router.navigateByUrl('/devices?job=EXP-001');
+    expect(openJob).toHaveBeenCalledWith('EXP-001');
+    const left = router.navigateByUrl('/jobs');
+    fixture.debugElement
+      .query(By.css('app-device-export-import-dialog'))
+      .triggerEventHandler('closed');
+    await flush();
+    open();
+    expect(await left).toBe(true);
+    await flush();
+    expect(router.url).toBe('/jobs');
+  });
+
+  it('drops the job of a closed export dialog and keeps the other parameters', async () => {
+    const { router, fixture } = setup({ sync: ready() });
+    const openJob = vi
+      .spyOn(TestBed.inject(DeviceExportImportStore), 'openJob')
+      .mockReturnValue();
+    await router.navigateByUrl('/devices?job=EXP-001&view=all');
+    fixture.debugElement
+      .query(By.css('app-device-export-import-dialog'))
+      .triggerEventHandler('closed');
+    await flush();
+    expect(router.url).toBe('/devices?view=all');
+    // The same row opens the dialog again (R3).
+    await router.navigateByUrl('/devices?job=EXP-001');
+    expect(openJob).toHaveBeenCalledTimes(2);
+  });
+
+  /**
+   * The page beside a second page that opens only when `open` runs. A router outlet shows
+   * them, so a navigation destroys the page that it leaves.
+   */
+  async function besideSlowPage() {
+    const { store, router, fleet, fixture } = setup({ sync: ready() });
+    fixture.destroy();
+    store.leave.mockClear();
+    store.setPredicates.mockImplementation((next: DevicePredicate[]) =>
+      store.predicates.set(next),
+    );
+    const openJob = vi
+      .spyOn(TestBed.inject(DeviceExportImportStore), 'openJob')
+      .mockReturnValue();
+    const count = deferred<void>();
+    fleet.init = vi.fn(async () => {
+      await count.promise;
+      fleet.answer.set(studentsAnswer());
+    });
+    const gate = deferred<boolean>();
+    let slow = false;
+    router.resetConfig([
+      { path: 'devices', component: DevicesPage },
+      {
+        path: 'jobs',
+        canActivate: [() => !slow || gate.promise],
+        component: OtherPage,
+      },
+    ]);
+    router.setUpLocationChangeListener();
+    const harness = await RouterTestingHarness.create('/jobs');
+    return {
+      store,
+      router,
+      openJob,
+      location: TestBed.inject(Location),
+      open: () => gate.resolve(true),
+      hold: () => (slow = true),
+      answerCount: () => count.resolve(),
+      clearFilters: () =>
+        [...harness.fixture.nativeElement.querySelectorAll('button')]
+          .find((button) => button.textContent.trim() === 'Clear filters')
+          .click(),
+      closeDialog: () =>
+        harness.fixture.debugElement
+          .query(By.css('app-device-export-import-dialog'))
+          .triggerEventHandler('closed'),
+    };
+  }
+
+  type SlowPage = Awaited<ReturnType<typeof besideSlowPage>>;
+  /** How the person leaves, the URL that the browser shows on the way, and how they return. */
+  const departures: [
+    string,
+    string,
+    (page: SlowPage) => unknown,
+    (page: SlowPage) => void,
+  ][] = [
+    [
+      'a link',
+      '/devices?view=all',
+      (page) => page.router.navigateByUrl('/jobs'),
+      (page) => page.location.back(),
+    ],
+    [
+      'browser Back',
+      '/jobs',
+      (page) => page.location.back(),
+      (page) => page.location.forward(),
+    ],
+  ];
+
+  it.each(departures)(
+    'keeps the cleared chips when the person left by %s and returns',
+    async (_, shown, leave, comeBack) => {
+      const page = await besideSlowPage();
+      await page.router.navigateByUrl(`${filtersUrl(subtreeLink)}&view=all`);
+      await flush();
+      page.hold();
+      void leave(page);
+      await flush();
+      page.answerCount();
+      await flush();
+      expect(page.store.predicates()).toHaveLength(1);
+      expect(page.location.path()).toBe(shown);
+      page.clearFilters();
+      page.open();
+      await flush();
+      expect(page.router.url).toBe('/jobs');
+      expect(page.store.leave).toHaveBeenCalledTimes(1);
+      comeBack(page);
+      await flush();
+      expect(page.router.url).toBe('/devices?view=all');
+      expect(page.location.path()).toBe('/devices?view=all');
+      expect(page.store.predicates()).toEqual([]);
+    },
+  );
+
+  it.each(departures)(
+    'keeps the export dialog closed when the person left by %s and returns',
+    async (_, shown, leave, comeBack) => {
+      const page = await besideSlowPage();
+      await page.router.navigateByUrl('/devices?job=EXP-001&view=all');
+      await flush();
+      page.hold();
+      void leave(page);
+      await flush();
+      page.closeDialog();
+      expect(page.location.path()).toBe(shown);
+      page.open();
+      await flush();
+      expect(page.router.url).toBe('/jobs');
+      expect(page.store.leave).toHaveBeenCalledTimes(1);
+      comeBack(page);
+      await flush();
+      expect(page.router.url).toBe('/devices?view=all');
+      expect(page.location.path()).toBe('/devices?view=all');
+      expect(page.openJob).toHaveBeenCalledTimes(1);
+      // The same row opens the dialog again (R3).
+      await page.router.navigateByUrl('/devices?job=EXP-001');
+      await flush();
+      expect(page.openJob).toHaveBeenCalledTimes(2);
+    },
+  );
 });
