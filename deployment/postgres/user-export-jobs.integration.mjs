@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { ASSET_ACTIONS } from '../../libs/application-contracts/src/lib/access.ts';
 import { ROLE_DEFINITIONS } from '../operations/seed-access.mjs';
 import { clearAccessRows } from './access-cleanup.mjs';
@@ -103,6 +104,11 @@ export async function qualifyUserExportJobs({
   );
   const setActive = (value) =>
     admin('UPDATE cc.google_connection SET active=$1', [value]);
+  // A rolled back job keeps its display number, so the suite gives the numbers back at its end.
+  const numbers = await admin(
+    `SELECT format('%I.%I',schemaname,sequencename) AS name,last_value AS last FROM pg_sequences
+      WHERE schemaname='cc' AND sequencename LIKE 'job\\_number\\_%'`,
+  );
 
   /**
    * The OUs of the person `picker`. A holds the three permissions, B holds no User Export, C holds
@@ -269,6 +275,8 @@ export async function qualifyUserExportJobs({
       [[RIGHT], [A, C]],
       [['users:read'], [D]],
     );
+    // Another person holds the three permissions in each OU. No answer for `picker` uses those rows.
+    await person([], [RIGHTS, [A, B, C, D, H]]);
     for (const [name, path] of [
       ['a1', A],
       ['a2', A],
@@ -645,7 +653,11 @@ export async function qualifyUserExportJobs({
         );
         const job = randomUUID();
         const answer = await create(picker, users, { job });
-        assert.deepEqual(answer.users, users);
+        // A failing `deepEqual` builds a diff of both lists, and this size takes some 80 GB for it.
+        assert.ok(
+          isDeepStrictEqual(answer.users, users),
+          'The job holds each user in grid order.',
+        );
         assert.deepEqual(bare(answer).receipt, receipt(50_000, 0));
         assert.equal(Object.keys(answer.recorded).length, 50_000);
         assert.equal((await jobRow(job)).count, 50_000);
@@ -1056,6 +1068,11 @@ export async function qualifyUserExportJobs({
     );
   } finally {
     await setActive(active);
+    for (const { name, last } of numbers)
+      await admin(
+        'SELECT setval($1::regclass,COALESCE($2::bigint,1),$2::bigint IS NOT NULL)',
+        [name, last],
+      );
     await admin('DELETE FROM cc.users WHERE user_id LIKE $1', [`${user('')}%`]);
     await clearAccessRows(admin, made);
     await admin('DELETE FROM cc.org_units WHERE org_unit_id=ANY($1)', [

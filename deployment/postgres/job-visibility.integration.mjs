@@ -1507,7 +1507,7 @@ export async function qualifyJobVisibility({
     );
 
     await check(
-      'S3B3 after a finish adds a Jones path the Smith viewer loses the job, its export file, and its schedule',
+      'S3B3 after a finish adds a Jones path the Smith viewer loses the job, its export file, and its schedule, and job access alone gives no file (S5-B2)',
       async () => {
         const exportJob = await createJob(
           requester,
