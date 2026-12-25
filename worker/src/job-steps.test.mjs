@@ -82,6 +82,7 @@ import {
   googleError,
   startAccountRun,
 } from './user-account-job.fixture.mjs';
+import { untimed } from './user-write-read-back.fixture.mjs';
 import {
   BatchServiceError,
   GoogleBatchService,
@@ -10978,14 +10979,14 @@ const stoppedUsers = [
 ];
 /** The outcome of each stopped user: `succeeded`, or the code of its failure entry. */
 const stoppedOutcomes = {
-  done: 'succeeded',
+  done: 'unknown',
   refused: 'permission-denied',
   lost: 'unknown',
   outside: 'skipped',
   silent: 'unknown',
-  answered: 'succeeded',
+  answered: 'unknown',
   denied: 'permission-denied',
-  bare: 'succeeded',
+  bare: 'unknown',
   waiting: 'interrupted',
 };
 
@@ -11012,8 +11013,13 @@ async function userWrite(family, userIds, options, start = {}) {
 }
 
 /** Run `updateApiData` as Kestra does: three times, and each call fails after its requests left. */
-async function stoppedWrite(family, userIds = stoppedUsers, roundSize = 4) {
-  const run = await userWrite(family, userIds, { roundSize });
+async function stoppedWrite(
+  family,
+  userIds = stoppedUsers,
+  roundSize = 4,
+  start = {},
+) {
+  const run = await userWrite(family, userIds, { roundSize }, start);
   run.refuseWrites(
     (path, value) =>
       path.endsWith('/batchResults0.round2.json') ||
@@ -11070,29 +11076,128 @@ const lostAnswer = {
   outcome: 'unknown',
   fallback: 'network-failure',
 };
+/** The rows of the audit index. */
+const indexOf = (run) =>
+  run.database
+    .valuesOf('record_entity_jobs')
+    .flatMap(([, , rows]) => JSON.parse(rows));
+/** What the change report reads for each index row: its outcome, and if a new value is missing. */
+async function reportOf(run) {
+  const time = new Date().toISOString();
+  const report = await changeReportJobTypes()[1].handlers[
+    'readEntityChanges'
+  ].sendRound(
+    indexOf(run).map(({ itemKey, outcome, batch }, row) => ({
+      [row]: {
+        jobId: run.jobId,
+        executionId: run.executionId,
+        displayId: 'UAC-001',
+        type: run.definition.type,
+        itemKey,
+        batch,
+        outcome,
+        recordedAt: time,
+        begunAt: time,
+        actorId: null,
+      },
+    })),
+    { store: run.store },
+  );
+  return report.success.map((entry, row) => [
+    entry[row].outcome,
+    Object.values(entry[row].after).some(
+      ({ state }) => state === 'unavailable',
+    ),
+  ]);
+}
+
+test('S4-W3: an answer that proves its change stays Succeeded on the errors branch', async () => {
+  // The answer of Google proves this one field action (Users S4-W4).
+  const run = await stoppedWrite(
+    'account',
+    ['done', 'refused', 'answered', 'denied', 'waiting'],
+    2,
+    { action: 'require-password-change' },
+  );
+  const [{ done }] = (await slotOf(run, 1)).success;
+  const { answer } = await slotOf(run, await answerSlot(run, 'answered'));
+  assert.deepEqual(await run.finalize({ failed: true }), {
+    status: 'failed',
+    successCount: 2,
+    failureCount: 3,
+  });
+  const merged = await mergedOf(run);
+  // One success comes from its round file, and the other one from its journal record.
+  assert.deepEqual(merged.done, done);
+  assert.deepEqual(merged.answered, answer.value);
+  for (const { outcome, observed } of [merged.done, merged.answered])
+    assert.deepEqual(
+      [outcome, observed],
+      ['succeeded', { changePasswordAtNextLogin: true }],
+    );
+});
 
 for (const family of ['account', 'value']) {
-  test(`S4-W3 ${family}: a success of a completed round is Succeeded with its observed state`, async () => {
+  test(`S4-W4 ${family}: the errors branch leaves each user with a 2xx answer Unknown`, async () => {
     const run = await stoppedWrite(family);
-    const { success } = await slotOf(run, 1);
-    assert.deepEqual(
-      success.map((entry) => Object.keys(entry)[0]),
-      ['done'],
-    );
+    const { success, failure } = await slotOf(run, 1);
+    assert.deepEqual(success, []);
+    const { answer } = await slotOf(run, await answerSlot(run, 'answered'));
     await run.finalize({ failed: true });
-    const { done } = await mergedOf(run);
-    assert.deepEqual(done, success[0].done);
-    assert.deepEqual(
-      done.observed,
-      family === 'account'
-        ? {
-            suspended: true,
-            suspensionReason: 'ADMIN',
-            orgUnitPath: '/Schools/A',
-          }
-        : { StudentInfo: { Homeroom: 'B12' } },
-    );
+    const { done, answered, bare } = await mergedOf(run);
+    assert.deepEqual(done, Object.assign({}, ...failure).done);
+    assert.deepEqual(answered, answer.value);
+    for (const entry of [done, answered, bare])
+      assert.deepEqual(untimed(entry), {
+        outcome: 'unknown',
+        error: 'unknown',
+        fallback: 'invalid-response',
+        googleStatus: 200,
+      });
   });
+
+  for (const moment of ['before the read-back', 'during the wait'])
+    test(`S4-W4 ${family}: a cancel ${moment} keeps the read-back of its batch, and a batch that did not send reads Cancelled`, async () => {
+      const run = await userWrite(
+        family,
+        ['done', 'lost', 'waiting'],
+        {},
+        { job: { jobId: randomUUID(), customerId: 'C0123456', batchSize: 2 } },
+      );
+      const cancel = () => {
+        run.database.execution.cancelRequested = true;
+      };
+      const [send, ...others] = run.definition.steps;
+      await run.step(send);
+      if (moment === 'during the wait') run.state.duringWait = cancel;
+      else cancel();
+      for (const step of others) await run.step(step);
+      for (const step of run.definition.steps)
+        await run.step(step, { batch: 1 });
+      assert.deepEqual(run.sleeps, [40_000], 'the cancel shortens no wait');
+      assert.deepEqual(await run.finalize(), {
+        status: 'cancelled',
+        successCount: 2,
+        failureCount: 1,
+      });
+      assert.deepEqual(await outcomesOf(run), {
+        done: 'succeeded',
+        lost: 'succeeded',
+        waiting: 'cancelled',
+      });
+      const { done, lost } = await mergedOf(run);
+      assert.deepEqual(
+        [done.verifiedBy, lost.verifiedBy],
+        ['read-back', 'read-back'],
+      );
+      // The value job repeats a lost request inside one call, so this names each user once.
+      for (const parts of [run.directory.patches(), run.directory.reads()])
+        assert.deepEqual(
+          [...new Set(parts.map((part) => part.key))],
+          ['done', 'lost'],
+        );
+      assert.deepEqual(run.events[1].event.ids, ['done', 'lost']);
+    });
 
   test(`S4-W3 ${family}: a definite failure and a skip of a completed round keep their entries`, async () => {
     const run = await stoppedWrite(family);
@@ -11169,7 +11274,7 @@ for (const family of ['account', 'value']) {
         },
       },
     });
-    // The write answer gives the first code, and each read-back gives it again.
+    // The write answer gives the code, and each read-back keeps it.
     for (const step of ['updateApiData', 'verifyApiData']) {
       await run.step(step);
       const entries = await run.entries(step);
@@ -11231,12 +11336,12 @@ for (const family of ['account', 'value']) {
     const { round, answer } = recorded.bare;
     await replaceFile(slotPath(run, await answerSlot(run, 'bare')), {
       round,
-      answer: { ...answer, value: { ...answer.value, observed: undefined } },
+      answer: { ...answer, value: { outcome: 'succeeded' } },
     });
     await run.finalize({ failed: true });
     const { answered, denied, bare } = await mergedOf(run);
     assert.deepEqual(answered, recorded.answered.answer.value);
-    assert.equal(answered.outcome, 'succeeded');
+    assert.equal(answered.fallback, 'invalid-response');
     assert.deepEqual(denied, recorded.denied.answer.value);
     assert.equal(denied.error, 'permission-denied');
     assert.deepEqual(bare, lostAnswer);
@@ -11268,9 +11373,9 @@ for (const family of ['account', 'value']) {
       for (const run of [first, mixed]) {
         run.database.execution.cancelRequested = cancelRequested;
         const { status } = await run.finalize({ failed: true });
-        assert.equal(status, run === mixed ? 'needs-review' : 'failed');
+        assert.equal(status, 'needs-review');
         const { done, waiting } = await mergedOf(run);
-        assert.equal(done.outcome, 'succeeded');
+        assert.equal(done.outcome, 'unknown');
         assert.deepEqual(waiting, { error });
         assert.equal(
           run.directory.patches().some((part) => part.key === 'waiting'),
@@ -11284,25 +11389,24 @@ for (const family of ['account', 'value']) {
     const run = await stoppedWrite(family);
     assert.deepEqual(await run.finalize({ failed: true }), {
       status: 'needs-review',
-      successCount: 3,
-      failureCount: 6,
+      successCount: 0,
+      failureCount: 9,
     });
     assert.deepEqual(await outcomesOf(run), stoppedOutcomes);
     assert.equal((await run.results()).status, 'needs-review');
     const [, , ...summary] = run.database.valuesOf('finalize_job_execution')[0];
-    // The last four values: one skipped, no cancelled, two unknown, and no expired user.
+    // The last four values: one skipped, no cancelled, five unknown, and no expired user.
     assert.deepEqual(summary, [
       'needs-review',
-      3,
-      6,
+      0,
+      9,
       'request-failed',
       1,
       0,
-      2,
+      5,
       0,
     ]);
-    const [[, , rows]] = run.database.valuesOf('record_entity_jobs');
-    const index = JSON.parse(rows);
+    const index = indexOf(run);
     // The index keeps an outcome that is not a failure. Every other code is a failed user.
     assert.deepEqual(
       Object.fromEntries(index.map((row) => [row.entityId, row.outcome])),
@@ -11316,46 +11420,17 @@ for (const family of ['account', 'value']) {
       ),
     );
     // The change report reads the merged entry of each index row.
-    const time = new Date().toISOString();
-    const report = await changeReportJobTypes()[1].handlers[
-      'readEntityChanges'
-    ].sendRound(
-      index.map(({ itemKey, outcome, batch }, row) => ({
-        [row]: {
-          jobId: run.jobId,
-          executionId: run.executionId,
-          displayId: 'UAC-001',
-          type: run.definition.type,
-          itemKey,
-          batch,
-          outcome,
-          recordedAt: time,
-          begunAt: time,
-          actorId: null,
-        },
-      })),
-      { store: run.store },
-    );
     assert.deepEqual(
-      report.success.map((entry, row) => [
-        entry[row].outcome,
-        Object.values(entry[row].after).some(
-          ({ state }) => state === 'unavailable',
-        ),
-      ]),
-      index.map(({ outcome }) => [outcome, outcome !== 'succeeded']),
+      await reportOf(run),
+      index.map(({ outcome }) => [outcome, true]),
     );
   });
 
   test(`S4-W3 ${family}: a batch without an Unknown user stays Failed`, async () => {
-    const run = await stoppedWrite(
-      family,
-      ['done', 'refused', 'answered', 'denied', 'waiting'],
-      2,
-    );
+    const run = await stoppedWrite(family, ['refused', 'denied', 'waiting'], 1);
     assert.deepEqual(await run.finalize({ failed: true }), {
       status: 'failed',
-      successCount: 2,
+      successCount: 0,
       failureCount: 3,
     });
   });
@@ -11368,8 +11443,8 @@ for (const family of ['account', 'value']) {
     await replaceFile(slotPath(run, 1), '{');
     assert.deepEqual(await run.finalize({ failed: true }), {
       status: 'needs-review',
-      successCount: 1,
-      failureCount: 3,
+      successCount: 0,
+      failureCount: 4,
     });
     assert.deepEqual(await mergedOf(run), entries);
   });
@@ -11392,17 +11467,22 @@ for (const family of ['account', 'value']) {
     await assert.rejects(run.step('updateApiData', { batch: 1 }));
     assert.deepEqual(await run.finalize({ failed: true }), {
       status: 'needs-review',
-      successCount: 3,
-      failureCount: 2,
+      successCount: 2,
+      failureCount: 3,
     });
+    // Only the read-back file of batch 0 proves a success.
     assert.deepEqual(await outcomesOf(run), {
       done: 'succeeded',
       lost: 'succeeded',
-      answered: 'succeeded',
+      answered: 'unknown',
       silent: 'unknown',
       waiting: 'interrupted',
     });
     assert.equal((await mergedOf(run)).lost.verifiedBy, 'read-back');
+    assert.deepEqual(
+      await reportOf(run),
+      indexOf(run).map(({ outcome }) => [outcome, outcome !== 'succeeded']),
+    );
   });
 
   test(`S4-W3 ${family}: a repeated finalize gives the same file and reaches neither Google nor the cache`, async () => {
@@ -11431,8 +11511,8 @@ for (const family of ['account', 'value']) {
     for (let repeat = 0; repeat < 2; repeat += 1) {
       assert.deepEqual(await run.finalize({ failed: true }), {
         status: 'needs-review',
-        successCount: 3,
-        failureCount: 6,
+        successCount: 0,
+        failureCount: 9,
       });
       assert.equal(await readFile(path, 'utf8'), bytes);
     }
@@ -11456,9 +11536,12 @@ for (const family of ['account', 'value']) {
       arrays[kind].push({ outside: entry });
       await replaceFile(slotPath(run, 1), arrays);
     };
-    /** Replace the journal record that holds the answer of one user. */
+    /**
+     * Replace the journal record that holds the answer of one user. The default user has a recorded
+     * refusal, so a case fails when that record still counts.
+     */
     const answerRecord =
-      (change, userId = 'answered') =>
+      (change, userId = 'denied') =>
       async (run) => {
         const slot = await answerSlot(run, userId);
         await replaceFile(
@@ -11480,7 +11563,8 @@ for (const family of ['account', 'value']) {
       for (const [index, record] of records.entries())
         await replaceFile(slotPath(run, slot + index), record);
     };
-    const resend = { round: 1, attempt: 2, sent: ['answered'] };
+    const resend = { round: 1, attempt: 2, sent: ['denied'] };
+    const proven = { outcome: 'succeeded', observed: {} };
     const cases = [
       [
         'a round file that is no JSON',
@@ -11489,13 +11573,11 @@ for (const family of ['account', 'value']) {
       ],
       [
         'a round file of other users',
-        async (run) => {
-          const [{ done }] = (await slotOf(run, 1)).success;
-          await replaceFile(slotPath(run, 1), {
-            success: [{ stranger: done }, { waiting: done }],
+        (run) =>
+          replaceFile(slotPath(run, 1), {
+            success: [{ stranger: proven }, { waiting: proven }],
             failure: [],
-          });
-        },
+          }),
         ['outside'],
       ],
       ...[
@@ -11519,7 +11601,7 @@ for (const family of ['account', 'value']) {
       [
         'a journal record of another shape',
         answerRecord({ round: 1 }),
-        ['answered', 'waiting'],
+        ['denied', 'waiting'],
       ],
       // A foreign record stands in the place of the send of `silent`, so that send is lost.
       ...[
@@ -11538,12 +11620,12 @@ for (const family of ['account', 'value']) {
       [
         'a journal answer with a foreign code',
         answerValue({ outcome: 'failed', error: 'no-such-code' }),
-        ['answered'],
+        ['denied'],
       ],
       [
         'a journal answer of a user that never left',
         answerValue({ error: 'skipped', reason: 'permission-changed' }),
-        ['answered'],
+        ['denied'],
       ],
       [
         'a journal answer in the round of other users',
@@ -11551,12 +11633,12 @@ for (const family of ['account', 'value']) {
           round: 0,
           answer: { ...answer, deviceId: 'waiting' },
         })),
-        ['answered', 'waiting'],
+        ['denied', 'waiting'],
       ],
       [
         'an answer that is older than the last send',
         (run) => append(run, resend),
-        ['answered'],
+        ['denied'],
       ],
       [
         'a late answer of an older attempt than the last send',
@@ -11564,9 +11646,9 @@ for (const family of ['account', 'value']) {
           append(
             run,
             resend,
-            await slotOf(run, await answerSlot(run, 'answered')),
+            await slotOf(run, await answerSlot(run, 'denied')),
           ),
-        ['answered'],
+        ['denied'],
       ],
       [
         'a folder in the place of a journal record',
@@ -11574,12 +11656,12 @@ for (const family of ['account', 'value']) {
           const path = join(
             location,
             'jobs',
-            slotPath(run, await answerSlot(run, 'answered')),
+            slotPath(run, await answerSlot(run, 'denied')),
           );
           await rm(path);
           await mkdir(path);
         },
-        ['answered', 'waiting'],
+        ['denied', 'waiting'],
       ],
       [
         'round and journal records that nobody can open',
@@ -11665,7 +11747,7 @@ for (const family of ['account', 'value']) {
     };
     await run.finalize({ failed: true });
     assert.deepEqual(await outcomesOf(run), {
-      first: 'succeeded',
+      first: 'unknown',
       second: 'interrupted',
     });
     assert.deepEqual(
@@ -11685,6 +11767,49 @@ for (const family of ['account', 'value']) {
       assert.equal((await run.finalize({ failed: true })).status, 'failed');
       assert.deepEqual(await outcomesOf(run), { done: 'interrupted' });
     }
+  });
+
+  test(`S4-W3 ${family}: a batch of one round that stops after its request left reads Unknown`, async () => {
+    const run = await userWrite(family, ['done', 'silent'], { roundSize: 250 });
+    // The journal holds the send alone: no answer record, no round file, and no final file lands.
+    run.refuseWrites(
+      (path, value) =>
+        /\/batchResults0(\.round1)?\.json$/.test(path) ||
+        value.answer !== undefined,
+    );
+    for (let repeat = 0; repeat < 3; repeat += 1)
+      await assert.rejects(run.step('updateApiData'), {
+        message: 'job-step-unavailable',
+      });
+    const summary = await run.finalize({ failed: true });
+    assert.equal(summary.status, 'needs-review');
+    assert.deepEqual(await mergedOf(run), {
+      done: lostAnswer,
+      silent: lostAnswer,
+    });
+  });
+
+  test(`S4-W3 ${family}: a finalize that cannot end the sends of a batch ends no job`, async () => {
+    const run = await stoppedWrite(family);
+    const { query } = run.database;
+    run.database.query = async (text, values) => {
+      if (
+        !text.includes('claim_job_execution_batch') ||
+        values[4] !== 2_147_483_647
+      )
+        return await query(text, values);
+      run.database.query = query;
+      throw Object.assign(new Error('connection lost'), { code: '08006' });
+    };
+    await assert.rejects(run.finalize({ failed: true }), {
+      message: 'job-step-unavailable',
+    });
+    assert.equal(
+      await run.store.exists(resultsPath(run.jobId, run.executionId)),
+      false,
+    );
+    await run.finalize({ failed: true });
+    assert.deepEqual(await outcomesOf(run), stoppedOutcomes);
   });
 }
 
