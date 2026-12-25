@@ -30,8 +30,8 @@ const BT: AssetAction[] = [
 const catalog: AccessPermissionCatalog = {
   areas: [
     { area: 'devices', actions: ASSET_ACTIONS.slice(0, 8) },
-    { area: 'users', actions: ASSET_ACTIONS.slice(8, 13) },
-    { area: 'jobs', actions: ASSET_ACTIONS.slice(13) },
+    { area: 'users', actions: ASSET_ACTIONS.slice(8, 14) },
+    { area: 'jobs', actions: ASSET_ACTIONS.slice(14) },
   ].map(({ area, actions }) => ({
     area: area as 'devices' | 'users' | 'jobs',
     permissions: actions.map((action) => ({
@@ -48,7 +48,7 @@ const baseRows = () => [
     roleId: IDS.superAdmin,
     name: 'Asset Super Admin',
     builtin: 'asset-super-admin',
-    permissionCount: 15,
+    permissionCount: 16,
     assignmentCount: 1,
     revision: 1,
   },
@@ -56,7 +56,7 @@ const baseRows = () => [
     roleId: IDS.platform,
     name: 'Platform Admin',
     builtin: 'platform-admin',
-    permissionCount: 15,
+    permissionCount: 16,
     assignmentCount: 2,
     revision: 1,
   },
@@ -192,7 +192,7 @@ it('renders built-in rows as plain text and Platform Admin as All', async () => 
   expect(platform.querySelector('button')).toBeNull();
   expect(superAdmin.querySelector('button')).toBeNull();
   expect(platform.querySelectorAll('td')[2].textContent?.trim()).toBe('All');
-  expect(superAdmin.querySelectorAll('td')[2].textContent?.trim()).toBe('15');
+  expect(superAdmin.querySelectorAll('td')[2].textContent?.trim()).toBe('16');
   expect(platform.querySelectorAll('td')[1].textContent?.trim()).toBe(
     'Built-in',
   );

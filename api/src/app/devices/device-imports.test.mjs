@@ -2422,6 +2422,7 @@ const scopedCoverage = [
   'users:write',
   'users:bulk-actions',
   'users:reset-password',
+  'users:export',
   'users:schema-manage',
   'jobs:read',
   'jobs:manage',

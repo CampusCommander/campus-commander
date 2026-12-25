@@ -513,6 +513,7 @@ export async function qualifyUserAttributePreviewRoutes({
       'users:write',
       'users:bulk-actions',
       'users:reset-password',
+      'users:export',
       'users:schema-manage',
     ]) {
       const row = await one('SELECT cc.asset_coverage($1,$2,$3) AS coverage', [
