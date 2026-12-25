@@ -450,8 +450,12 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
     this.done = true;
   }
 
-  protected close(): void {
-    if (this.done) return;
+  /**
+   * Close the dialog. A new step can put the scrim or another button under the pointer. The second
+   * click of a double click was meant for the step before, so it closes nothing.
+   */
+  protected close(click?: MouseEvent): void {
+    if (this.done || (click?.detail ?? 0) > 1) return;
     this.done = true;
     this.closed.emit();
   }

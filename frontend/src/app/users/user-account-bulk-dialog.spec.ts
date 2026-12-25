@@ -1281,3 +1281,24 @@ describe('the keyboard', () => {
     expect(view.closed).toHaveBeenCalledOnce();
   });
 });
+
+it.each([
+  ['the scrim', '.picker-scrim'],
+  ['the head button', '.export-tools button:last-child'],
+  ['the button of the step', '.export-actions button'],
+])(
+  'closes on a click on %s, and not on the second click of a double click',
+  async (_, selector) => {
+    const { open } = setup();
+    const view = open('suspend');
+    await view.review();
+    const click = (detail: number) =>
+      view.root
+        .querySelector(selector)!
+        .dispatchEvent(new MouseEvent('click', { detail }));
+    click(2);
+    expect(view.closed).not.toHaveBeenCalled();
+    click(1);
+    expect(view.closed).toHaveBeenCalledOnce();
+  },
+);

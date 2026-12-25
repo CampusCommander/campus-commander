@@ -1063,6 +1063,49 @@ test.describe('one job', () => {
     expect(campus.jobs).toHaveLength(1);
   });
 
+  /** Click twice as a hand does: the next step is on screen when the second click arrives. */
+  async function clickTwice(page: Page, target: Locator, next: Locator) {
+    const box = (await target.boundingBox())!;
+    await page.mouse.click(box.x + box.width - 12, box.y + box.height / 2);
+    await expect(next).toBeFocused();
+    await settle(page);
+    await page.mouse.down({ clickCount: 2 });
+    await page.mouse.up({ clickCount: 2 });
+  }
+
+  for (const width of [1440, 320])
+    for (const [name, submit, word] of [
+      ['Suspend', 'Suspend 20 users', 'SUSPEND'],
+      ['Reactivate', 'Reactivate 2 users', null],
+      ['Sign out', 'Sign out 22 users', 'SIGN OUT'],
+      ['Require password change', 'Require password change for 22 users', null],
+    ] as const)
+      test(`stays on screen after slow double clicks: ${name} at ${width}`, async ({
+        page,
+      }) => {
+        const campus = await openUsers(page);
+        campus.running = true;
+        await page.setViewportSize({ width, height: 800 });
+        const dialog = await review(page, name);
+        if (word) {
+          await clickTwice(
+            page,
+            button(dialog, 'Continue to confirmation'),
+            step(dialog, submit),
+          );
+          await dialog.getByRole('textbox').fill(word);
+        }
+        await clickTwice(
+          page,
+          button(dialog, submit),
+          step(dialog, 'Saving to Google…'),
+        );
+        campus.running = false;
+        await expect(step(dialog, 'Results')).toBeFocused();
+        expect(campus.of('confirm')).toHaveLength(1);
+        expect(campus.jobs).toHaveLength(1);
+      });
+
   for (const after of [503, 'drop', 'broken'] as const)
     test(`comes from Retry after an unclear answer (${after})`, async ({
       page,

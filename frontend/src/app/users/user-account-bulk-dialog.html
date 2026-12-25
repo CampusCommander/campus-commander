@@ -1,4 +1,4 @@
-<div class="picker-scrim" aria-hidden="true" (click)="close()"></div>
+<div class="picker-scrim" aria-hidden="true" (click)="close($event)"></div>
 <div class="picker-wrap">
   <section
     class="export-dialog"
@@ -42,7 +42,7 @@
           mat-icon-button
           type="button"
           aria-label="Close"
-          (click)="close()"
+          (click)="close($event)"
         >
           <span class="material-symbols-outlined" aria-hidden="true"
             >close</span
@@ -394,7 +394,7 @@
         executedLine() }}}</span
       >
       @switch (step()) { @case ('review') {
-      <button mat-button type="button" (click)="close()">
+      <button mat-button type="button" (click)="close($event)">
         {{ BULK_CANCEL_LABEL }}
       </button>
       <button
@@ -419,21 +419,21 @@
         {{ submitLabel() }}
       </button>
       } @case ('results') {
-      <button mat-flat-button type="button" (click)="close()">
+      <button mat-flat-button type="button" (click)="close($event)">
         {{ BULK_DONE_LABEL }}
       </button>
       } @case ('error') { @switch (problem()?.action) { @case ('retry') {
-      <button mat-button type="button" (click)="close()">Close</button>
+      <button mat-button type="button" (click)="close($event)">Close</button>
       <button mat-flat-button type="button" (click)="retry()">
         {{ ATTRIBUTE_RETRY_ROWS_LABEL }}
       </button>
       } @case ('job') {
       <a mat-stroked-button [routerLink]="['/jobs', displayId()]">View job</a>
-      <button mat-flat-button type="button" (click)="close()">
+      <button mat-flat-button type="button" (click)="close($event)">
         {{ BULK_DONE_LABEL }}
       </button>
       } @default {
-      <button mat-button type="button" (click)="close()">
+      <button mat-button type="button" (click)="close($event)">
         {{ BULK_CANCEL_LABEL }}
       </button>
       @if (problem()?.action === 'again') {
@@ -441,11 +441,11 @@
         {{ ACCOUNT_TRY_AGAIN_LABEL }}
       </button>
       } } } } @case ('preparing') {
-      <button mat-button type="button" (click)="close()">
+      <button mat-button type="button" (click)="close($event)">
         {{ BULK_CANCEL_LABEL }}
       </button>
       } @default {
-      <button mat-button type="button" (click)="close()">Close</button>
+      <button mat-button type="button" (click)="close($event)">Close</button>
       } }
     </div>
   </section>
