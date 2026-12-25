@@ -79,18 +79,28 @@ const ONE_PART =
   /^--(batch_[0-9a-f-]{36})\r\nContent-Type: application\/http\r\nContent-ID: <cc-1>\r\n\r\n([A-Z]+) (\/[!-~]+)\r\n(?:Content-Type: application\/json; charset=UTF-8\r\n\r\n([^\r\n]+))?\r\n--\1--\r\n$/;
 
 /**
- * The request that a Google client sends. A batch gives the request of its one part. A direct
+ * The request that a Google client sends. A batch gives the request of its one part, and only when
+ * its options are exactly the options that `batch.ts` sends. gaxios also reads a method, a header,
+ * a query, and `data` in place of the body, so one more option can carry another request. A direct
  * request with a header or a raw body gives none, because the guard does not read them.
  */
 export function sentRequest(options) {
   if (options.url !== BATCH_URL)
     return options.headers || options.body ? {} : options;
   const part = ONE_PART.exec(options.body);
-  const type = `multipart/mixed; boundary=${part?.[1]}`;
-  if (part === null || options.headers?.['content-type'] !== type) return {};
+  const form = {
+    url: BATCH_URL,
+    method: 'POST',
+    headers: { 'content-type': `multipart/mixed; boundary=${part?.[1]}` },
+    body: part?.[0],
+    responseType: 'text',
+  };
+  if (part === null || !isDeepStrictEqual(options, form)) return {};
   const [, , method, path, json] = part;
-  const url = `${new URL(DIRECTORY).origin}${path}`;
-  return { method, url, data: json && JSON.parse(json) };
+  const data = json && JSON.parse(json);
+  // The parser keeps the last of two equal names, so the text must be the one that the app writes.
+  if (json && JSON.stringify(data) !== json) return {};
+  return { method, url: `${new URL(DIRECTORY).origin}${path}`, data };
 }
 
 /**
@@ -103,7 +113,13 @@ export function sentRequest(options) {
 export function allowsSignOutRequest(request, target) {
   const { method, url, data, params } = request;
   const { baseUrl, testUser, subject, state } = target;
-  const isRead = method === 'GET' && url !== `${baseUrl}/users`;
+  // Google reads `$httpMethod` in a query as the method, so no read has a name of this form.
+  const isRead =
+    method === 'GET' &&
+    url !== `${baseUrl}/users` &&
+    ![...new URLSearchParams(params).keys()].some((name) =>
+      name.startsWith('$'),
+    );
   if (isRead && allowsRequest(request, target)) return true;
   const { first, unknownIsFree } = state;
   if (accountRefusal({ httpStatus: 200, body: first }, target) !== null)

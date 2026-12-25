@@ -298,6 +298,9 @@ test('each neighbor of signOut is refused', () => {
       headers: { 'x-http-method-override': 'DELETE' },
     },
     { method: 'POST', url: `${own}/signOut`, body: '{}' },
+    // Google reads another method from a query name that starts with a dollar sign.
+    { method: 'GET', url: byAddress, params: { $httpMethod: 'DELETE' } },
+    { method: 'GET', url: byAddress, params: '$httpMethod=DELETE' },
   ])
     refuses(request, JSON.stringify(request));
 });
@@ -338,6 +341,14 @@ test('a batch passes with one part in the form of the app only', () => {
   };
   const good = batchOf([part]);
   requireRequest(sentRequest(good), targetOf());
+  const write = batchOf([
+    {
+      method: 'PATCH',
+      path: part.path.replace('/signOut', ''),
+      body: { suspended: false },
+    },
+  ]);
+  requireRequest(sentRequest(write), targetOf());
   for (const [label, options] of [
     ['a second part', batchOf([part, second])],
     ['a second part before it', batchOf([second, part])],
@@ -351,6 +362,24 @@ test('a batch passes with one part in the form of the app only', () => {
     [
       'another boundary in the header',
       { ...good, headers: { 'content-type': 'multipart/mixed; boundary=x' } },
+    ],
+    // Google reads a method also from a header and from a query, and gaxios sends `data` in
+    // place of `body`.
+    ['another outer method', { ...good, method: 'DELETE' }],
+    [
+      'an outer header',
+      {
+        ...good,
+        headers: { ...good.headers, 'x-http-method-override': 'DELETE' },
+      },
+    ],
+    ['an outer query', { ...good, params: { $httpMethod: 'DELETE' } }],
+    ['data beside the body', { ...good, data: batchOf([second]).body }],
+    ['another response type', { ...good, responseType: 'stream' }],
+    ['a body that is no text', { ...good, body: new String(good.body) }],
+    [
+      'a name twice in the body of the part',
+      { ...write, body: write.body.replace('{', '{"suspended":true,') },
     ],
   ])
     refuses(options, label);
