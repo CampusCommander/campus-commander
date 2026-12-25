@@ -37,7 +37,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     { AuthGuard },
     { AuthService },
     { ApplicationExceptionFilter, securityHeaders },
-    { JobFileNotFoundError, batchPath, batchResultsPath, jobConfigPath },
+    { JobFileNotFoundError, batchPath, jobConfigPath, resultsPath },
   ] = await Promise.all([
     load('api/src/app/jobs/jobs.ts'),
     load('api/src/app/devices/device-events.ts'),
@@ -1534,7 +1534,9 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             batch: 0,
             users: configUsers,
           },
-          [batchResultsPath(jobId, executionId, 'verifyApiData', 0)]: {
+          [resultsPath(jobId, executionId)]: {
+            jobId,
+            executionId,
             success: [{ 'j4-value-a': { outcome: 'succeeded' } }],
             failure: [
               {

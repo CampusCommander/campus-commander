@@ -4319,8 +4319,10 @@ test('a typed UAT page reads its rows and outcomes from the job files', async (t
     1024 * 1024,
   );
   await realStore.writeJson(
-    batchResultsPath(jobId, EXECUTION_ID, 'verifyApiData', 0),
+    resultsPath(jobId, EXECUTION_ID),
     {
+      jobId,
+      executionId: EXECUTION_ID,
       success: [{ 'user-a': { outcome: 'succeeded' } }],
       failure: [
         {
@@ -4330,15 +4332,6 @@ test('a typed UAT page reads its rows and outcomes from the job files', async (t
             googleReason: 'notFound',
           },
         },
-      ],
-    },
-    1024 * 1024,
-  );
-  await realStore.writeJson(
-    batchResultsPath(jobId, EXECUTION_ID, 'updateApiData', 1),
-    {
-      success: [],
-      failure: [
         {
           'user-c': {
             outcome: 'unknown',
@@ -4652,8 +4645,10 @@ test('a typed UAT page keeps mixed-case field order and labels', async (t) => {
     1024 * 1024,
   );
   await store.writeJson(
-    batchResultsPath(jobId, EXECUTION_ID, 'verifyApiData', 0),
+    resultsPath(jobId, EXECUTION_ID),
     {
+      jobId,
+      executionId: EXECUTION_ID,
       success: [{ 'user-a': { outcome: 'succeeded' } }],
       failure: [
         {
@@ -4817,8 +4812,10 @@ test('a typed UAT page keeps mixed-case schema order and cursor pages', async (t
     1024 * 1024,
   );
   await store.writeJson(
-    batchResultsPath(jobId, EXECUTION_ID, 'verifyApiData', 0),
+    resultsPath(jobId, EXECUTION_ID),
     {
+      jobId,
+      executionId: EXECUTION_ID,
       success: [{ 'user-a': { outcome: 'succeeded' } }],
       failure: [
         {
