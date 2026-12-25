@@ -47,6 +47,8 @@ test(
       const origin = `http://127.0.0.1:${port}`;
       const startup = await fetch(`${origin}/api`);
       assert.equal(startup.status, 200);
+      // `main.ts` installs its middleware as one list, so this header stands for the whole list.
+      assert.equal(startup.headers.get('x-content-type-options'), 'nosniff');
       assert.deepEqual(await startup.json(), {
         message: 'Campus Commander API started',
       });

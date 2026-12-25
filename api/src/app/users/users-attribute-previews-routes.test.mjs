@@ -237,9 +237,9 @@ before(async () => {
   ]);
   const { UsersController } = controllerModule;
   const { UsersService } = serviceModule;
-  const { ApplicationExceptionFilter, securityHeaders } = securityModule;
+  const { ApplicationExceptionFilter } = securityModule;
   const { AuthGuard } = guardModule;
-  const { previewBodyParser, previewBodyError } = bodyModule;
+  const { requestMiddleware } = bodyModule;
   UserPreviewFiles = filesModule.UserPreviewFiles;
   userCategoryJobId = plansModule.userCategoryJobId;
   authorizeCoverageAction = authzModule.authorizeCoverage;
@@ -530,9 +530,7 @@ before(async () => {
     })
     .compile();
   app = moduleRef.createNestApplication({ logger: false });
-  app.use(securityHeaders);
-  app.use(previewBodyParser);
-  app.use(previewBodyError);
+  app.use(...requestMiddleware);
   app.useGlobalFilters(new ApplicationExceptionFilter());
   await app.listen(0, '127.0.0.1');
   const address = app.getHttpServer().address();
