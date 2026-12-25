@@ -222,7 +222,7 @@
           </button>
           }
         </mat-menu>
-        @if (canSetAttributes()) {
+        @if (canBulkAct()) {
         <button
           mat-stroked-button
           type="button"
@@ -250,6 +250,15 @@
           <button mat-menu-item type="button" (click)="openSetAttributes()">
             {{ BULK_SET_ATTRIBUTES_LABEL }}
           </button>
+          @for (entry of accountMenu; track entry.action) {
+          <button
+            mat-menu-item
+            type="button"
+            (click)="openAccountAction(entry.action)"
+          >
+            {{ entry.label }}
+          </button>
+          }
         </mat-menu>
         }
       </div>
@@ -404,6 +413,14 @@
     (accepted)="reviewAccepted($event)"
     (scopeChanged)="reviewScopeChanged($event)"
     (closed)="reviewOpen() ? closeReview() : closeBulk()"
+  />
+  } @if (accountAction(); as action) {
+  <app-user-account-bulk-dialog
+    [action]="action"
+    [selection]="bulkSelection()"
+    [selected]="selectedCount()"
+    (accepted)="followAccountJob($event)"
+    (closed)="closeBulk()"
   />
   }
 </div>
