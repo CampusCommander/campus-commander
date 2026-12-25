@@ -2657,6 +2657,18 @@ describe('the Users Fleet Status landing (design section 8.4)', () => {
     expect(router.url).toContain('filters=');
   });
 
+  /** Opens the next link while the navigation that drops the parameter runs. */
+  function openDuringRemoval(router: Router, next: string): void {
+    router.events
+      .pipe(
+        filter(
+          (event) => event instanceof NavigationStart && event.url === '/users',
+        ),
+        take(1),
+      )
+      .subscribe(() => queueMicrotask(() => void router.navigateByUrl(next)));
+  }
+
   it.each([
     ['a newer link', filtersUrl(staffLink), [statusLink, staffLink], '/users'],
     ['the same link', filtersUrl(statusLink), [statusLink], '/users'],
@@ -2676,16 +2688,7 @@ describe('the Users Fleet Status landing (design section 8.4)', () => {
       router.events.subscribe((event) => {
         if (event instanceof NavigationCancel) cancelled.push(event.url);
       });
-      // The next link arrives while the navigation that drops the parameter runs.
-      router.events
-        .pipe(
-          filter(
-            (event) =>
-              event instanceof NavigationStart && event.url === '/users',
-          ),
-          take(1),
-        )
-        .subscribe(() => queueMicrotask(() => void router.navigateByUrl(next)));
+      openDuringRemoval(router, next);
       await router.navigateByUrl(filtersUrl(statusLink));
       await flush();
       expect(cancelled).toContain('/users');
@@ -2724,11 +2727,40 @@ describe('the Users Fleet Status landing (design section 8.4)', () => {
     };
   }
 
+  it('keeps a newer link in the URL until its count answers', async () => {
+    const { store, router, answerCount } = besideSlowPage();
+    openDuringRemoval(router, filtersUrl(subtreeLink));
+    await router.navigateByUrl(filtersUrl(statusLink));
+    await flush();
+    expect(store.setPredicates.mock.calls).toEqual([[statusLink]]);
+    expect(router.parseUrl(router.url).queryParams).toEqual({
+      filters: JSON.stringify(subtreeLink),
+    });
+    answerCount();
+    await flush();
+    expect(store.setPredicates).toHaveBeenCalledTimes(2);
+    expect(router.url).toBe('/users');
+  });
+
+  it('lands a link that replaces a pending navigation', async () => {
+    const page = besideSlowPage();
+    await page.router.navigateByUrl('/users');
+    page.hold();
+    const left = page.router.navigateByUrl('/fleet-status');
+    await page.router.navigateByUrl(filtersUrl(statusLink));
+    page.open();
+    expect(await left).toBe(false);
+    await flush();
+    expect(page.store.setPredicates.mock.calls).toEqual([[statusLink]]);
+    expect(page.router.url).toBe('/users');
+  });
+
   it('lets the person leave when the count answers on the way', async () => {
     const page = besideSlowPage();
     await page.router.navigateByUrl(filtersUrl(subtreeLink));
     page.hold();
     const left = page.router.navigateByUrl('/fleet-status');
+    const navigate = vi.spyOn(page.router, 'navigate');
     page.answerCount();
     await flush();
     expect(page.store.setPredicates).toHaveBeenCalledTimes(1);
@@ -2736,6 +2768,8 @@ describe('the Users Fleet Status landing (design section 8.4)', () => {
     expect(await left).toBe(true);
     await flush();
     expect(page.router.url).toBe('/fleet-status');
+    // The parameter left with the page, so nothing is there to remove.
+    expect(navigate).not.toHaveBeenCalled();
   });
 
   it('lets browser Back end when the count answers on the way', async () => {
