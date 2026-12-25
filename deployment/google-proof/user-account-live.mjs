@@ -9,7 +9,7 @@
  * A `finally` block restores the user and removes the category, also after a lost answer, a thrown
  * error, and a stop signal. The evidence under deployment/evidence/ holds no tenant value.
  */
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rename, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { validateServiceAccount } from '@campus/google-connection';
 import {
@@ -63,7 +63,15 @@ const READ_BACK_FIELDS =
 const CAN_DIFFER = ['suspensionReason', 'lastLoginTime', 'etag'];
 const SHOW_LIMIT_MS = 60_000;
 const WINDOW_MS = 15_000;
+/** One live run read an old state for 60 seconds, so the final read holds longer. */
+const FINAL_HOLD_MS = 65_000;
+/** A lost write can land after its request, so one more read leaves this long after the hold. */
+const LATER_READ_MS = 180_000;
 const RESTORE_ROUNDS = 3;
+/** The API counts a limit per minute, and a break of the network outlasts a second. */
+const ROUND_WAIT_MS = 60_000;
+/** A token lasts one hour. */
+const CLIENT_AGE_MS = 30 * 60_000;
 
 function holdsOnly(value, keys) {
   return (
@@ -113,25 +121,29 @@ export function requireRequest(request, { baseUrl, testUser, subject }) {
     });
 }
 
+/** The result of a promise. Its own time limit ends the wait with the code `timeout`. */
+async function within(promise, timeoutMs) {
+  let timer;
+  const limit = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(halt('timeout')), timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * One guarded request with its own time limit. Every request of this check leaves here.
  * A lost answer, a thrown fault, and the time limit become a result without a status.
  */
 export async function send(client, request, target, timeoutMs) {
   requireRequest(request, target);
-  let timer;
-  const limit = new Promise((resolve) => {
-    timer = setTimeout(
-      () => resolve({ httpStatus: null, errorReason: 'timeout' }),
-      timeoutMs,
-    );
-  });
   try {
-    return await Promise.race([perform(client, request, timeoutMs), limit]);
+    return await within(perform(client, request, timeoutMs), timeoutMs);
   } catch (error) {
     return { httpStatus: null, errorReason: failureCode(error) };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -244,7 +256,7 @@ const limitations = [
 ];
 
 /** A planned end of the steps. The code becomes the outcome of the evidence. */
-function halt(code) {
+export function halt(code) {
   return Object.assign(new Error(code), { code });
 }
 
@@ -269,16 +281,35 @@ export function stopOnSignals(events = process) {
   return controller.signal;
 }
 
-/** The evidence file of a run, named by the UTC date of the run. */
-function evidencePath(recordedAt) {
-  return `deployment/evidence/user-account-live-${recordedAt.slice(0, 10)}.json`;
+/** The evidence file of a run, named by the check and by the UTC date of the run. */
+function evidencePath(check, recordedAt) {
+  return `deployment/evidence/${check.name}-live-${recordedAt.slice(0, 10)}.json`;
 }
 
 /**
- * Run both parts, restore the user, and write the sanitized evidence.
+ * The first check. Another check brings its own object with `steps`, and it shares each stop,
+ * the request guard, the sanitizer, and the restore of `runCheck`.
+ */
+export const accountCheck = {
+  name: 'user-account',
+  usage,
+  scopes: SCOPES,
+  limitations,
+  /** The parts of the evidence that only this check writes. */
+  sections: () => ({
+    findings: {},
+    orgUnits: null,
+    userPaths: null,
+    steps: [],
+  }),
+  summarize: (evidence) => ({ findings: findingsOf(evidence) }),
+};
+
+/**
+ * Run the steps of a check, restore the user, and write the sanitized evidence.
  * The options replace the transport, the clock, and the output in the unit test.
  */
-export async function runCheck(credential, options = {}) {
+export async function runCheck(credential, options = {}, check = accountCheck) {
   const { testUser, stopSignal } = options;
   const { subject } = credential;
   if (typeof testUser !== 'string' || !testUser.includes('@'))
@@ -294,7 +325,7 @@ export async function runCheck(credential, options = {}) {
   const cleanupTimeoutMs = options.cleanupTimeoutMs ?? 20_000;
   const startedAt = clock();
   const recordedAt = new Date(startedAt).toISOString();
-  const output = options.output ?? evidencePath(recordedAt);
+  const output = options.output ?? evidencePath(check, recordedAt);
   const baseUrl = options.baseUrl ?? DIRECTORY;
   const target = { baseUrl, testUser, subject };
   const user = userUrl(baseUrl, testUser);
@@ -309,8 +340,9 @@ export async function runCheck(credential, options = {}) {
 
   const evidence = {
     schemaVersion: 1,
-    check: 'user-account',
-    status: 'failed',
+    check: check.name,
+    // A killed process leaves this status in the file.
+    status: 'unfinished',
     outcome: null,
     recordedAt,
     sourceRevision: revision(),
@@ -320,20 +352,18 @@ export async function runCheck(credential, options = {}) {
     testUser: TEST_USER_PLACEHOLDER,
     clientId: CLIENT_ID_PLACEHOLDER,
     category: CATEGORY,
-    scopes: Object.values(SCOPES),
-    command: usage.replace('Usage: ', ''),
-    findings: {},
-    orgUnits: null,
-    userPaths: null,
-    steps: [],
+    scopes: Object.values(check.scopes),
+    command: check.usage.replace('Usage: ', ''),
+    ...check.sections(),
     accountComparison: { afterLastStep: null, afterRestore: null },
     cleanup: [],
     finalRead: null,
     restored: null,
-    limitations,
+    limitations: check.limitations,
     durationMs: 0,
   };
   const clients = {};
+  const clientSince = {};
   const state = {
     /** The first read of the user. It stays in memory. */
     first: null,
@@ -348,6 +378,18 @@ export async function runCheck(credential, options = {}) {
     categoryWritten: false,
   };
 
+  /** One single-scope client for each kind of request, with its own time limit. */
+  const openClient = async (name) => {
+    const opened = clientFor(check.scopes[name]);
+    clients[name] = await within(opened, cleanupTimeoutMs);
+    clientSince[name] = clock();
+  };
+  /** Replace each old client. A failure keeps the client, because its token can still work. */
+  const renewClients = async () => {
+    for (const name of Object.keys(clients))
+      if (clock() - clientSince[name] >= CLIENT_AGE_MS)
+        await openClient(name).catch(() => undefined);
+  };
   const stopIfAsked = () => {
     if (stopSignal?.aborted) throw stopSignal.reason;
   };
@@ -360,27 +402,54 @@ export async function runCheck(credential, options = {}) {
     stopIfAsked();
     return await send(clients[client], request, target, stepTimeoutMs);
   };
+  /** One write on the test user. A flag turns true before the request leaves. */
+  const write = async (method, data) => {
+    stopIfAsked();
+    state.userWritten = true;
+    state.valuesWritten ||= 'customSchemas' in data;
+    return await ask('user', { method, url: user, data });
+  };
+  const readBack = (fields = READ_BACK_FIELDS) =>
+    ask('user', { ...readAccount, params: { projection: 'full', fields } });
   const absent = (result) => result.httpStatus === 404;
   const shows = (data) => (result) =>
     isOk(result) && Object.values(holdsState(result.body, data)).every(Boolean);
 
   /**
-   * Read at once, then each second, until the state shows without a break for `holdMs` or the
-   * limit ends. A failed read shows nothing.
+   * Read at once, then after each pause, until the state shows without a break for `holdMs` and
+   * `minMs` is over, or the limit ends. A failed read shows nothing. When `shown` answers null, a
+   * read proves neither state: it keeps the hold, and it ends the watch only `graceMs` after the
+   * limit.
    */
-  const watch = async (read, shown, { limitMs, holdMs = 0, wait }) => {
+  const watch = async (
+    read,
+    shown,
+    { limitMs, holdMs = 0, minMs = 0, graceMs = 0, pauseMs = () => 1000, wait },
+  ) => {
     const start = clock();
     const bodies = [];
+    const times = [];
+    const proofs = [];
     let shownAt = null;
     for (let reads = 1; ; reads += 1) {
       const result = await read();
       const elapsed = clock() - start;
-      if (isOk(result)) bodies.push(result.body);
-      shownAt = shown(result) ? (shownAt ?? elapsed) : null;
-      const done = shownAt !== null && elapsed - shownAt >= holdMs;
-      if (done || elapsed >= limitMs)
-        return { done, shownAt, reads, bodies, httpStatus: result.httpStatus };
-      await wait(1000);
+      const proof = shown(result);
+      if (isOk(result)) {
+        bodies.push(result.body);
+        times.push(elapsed);
+        proofs.push(proof);
+      }
+      if (proof !== null) shownAt = proof ? (shownAt ?? elapsed) : null;
+      const heldMs = proof && shownAt !== null ? elapsed - shownAt : null;
+      const done = heldMs !== null && heldMs >= holdMs && elapsed >= minMs;
+      const ended = elapsed >= limitMs + (proof === null ? graceMs : 0);
+      if (done || ended) {
+        const { httpStatus } = result;
+        const good = { bodies, times, proofs };
+        return { done, shownAt, heldMs, reads, ...good, httpStatus };
+      }
+      await wait(pauseMs(elapsed));
     }
   };
 
@@ -402,11 +471,8 @@ export async function runCheck(credential, options = {}) {
     data,
     { needed = false, probe = false } = {},
   ) => {
-    stopIfAsked();
     const before = state.now;
-    state.userWritten = true;
-    state.valuesWritten ||= 'customSchemas' in data;
-    const result = await ask('user', { method, url: user, data });
+    const result = await write(method, data);
     const entry = {
       step: number,
       action: method === 'PUT' ? 'users.update' : 'users.patch',
@@ -431,11 +497,7 @@ export async function runCheck(credential, options = {}) {
 
     const change = isOk(result) && !probe;
     const seen = await watch(
-      () =>
-        ask('user', {
-          ...readAccount,
-          params: { projection: 'full', fields: READ_BACK_FIELDS },
-        }),
+      () => readBack(),
       change ? shows(data) : () => false,
       { limitMs: change ? SHOW_LIMIT_MS : WINDOW_MS, wait: pause },
     );
@@ -492,15 +554,15 @@ export async function runCheck(credential, options = {}) {
     };
   };
 
-  const runSteps = async () => {
+  /** Create the clients and read the units. It reads only. */
+  const openUnits = async () => {
     if (testUser.toLowerCase() === subject.toLowerCase())
       throw halt('user-is-delegated-subject');
-    for (const [name, scope] of Object.entries(SCOPES))
-      clients[name] = await clientFor(scope).catch(() => {
+    for (const name of Object.keys(check.scopes))
+      await openClient(name).catch(() => {
         throw halt(`client-${name}-refused`);
       });
 
-    // Part A. It reads only.
     const listed = await ask('units', {
       method: 'GET',
       url: `${baseUrl}/customer/my_customer/orgunits`,
@@ -521,9 +583,10 @@ export async function runCheck(credential, options = {}) {
       entriesWithoutParent: roots.length,
       rootWithoutParent: roots.some((unit) => unit.orgUnitPath === '/'),
     });
-    evidence.userPaths = await readUserPaths();
+  };
 
-    // Part B. Each stop comes before the first write.
+  /** Read the account and insert the category. Each stop comes before the first write. */
+  const openAccount = async () => {
     const first = await ask('user', readAccount);
     const refusal = accountRefusal(first, target);
     if (refusal !== null) throw halt(refusal);
@@ -562,6 +625,14 @@ export async function runCheck(credential, options = {}) {
       wait: pause,
     });
     if (!created.done) throw halt('category-not-shown');
+  };
+
+  /** The steps of the first check. Part A reads only, and part B writes. */
+  const runSteps = async () => {
+    await openUnits();
+    evidence.userPaths = await readUserPaths();
+    await openAccount();
+    const firstUnit = state.first.orgUnitPath;
 
     await step(1, 'PATCH', { suspended: true }, { needed: true });
     await step(2, 'PATCH', { suspended: true });
@@ -611,51 +682,112 @@ export async function runCheck(credential, options = {}) {
         state.first,
         last.body,
       );
-    evidence.outcome = 'completed';
   };
 
-  /** Read the restored state for 15 seconds. Return each part that the reads do not prove. */
+  /** Record one part of the restore with its seconds, so no wait stays without a record. */
+  const timed = async (entry, work) => {
+    const start = clock();
+    evidence.cleanup.push(entry);
+    const result = await work(entry);
+    entry.seconds = seconds(clock() - start);
+    return result;
+  };
+
+  /**
+   * Read the restored state for more than 60 seconds, and once more 3 minutes later. Return each
+   * part that the reads do not prove. The later read ends at its first answer, because a second
+   * answer can come from an older copy.
+   */
   const readRestored = async () => {
-    const read = (client, request) => () =>
-      send(clients[client], request, target, cleanupTimeoutMs);
     const restored = {
       suspended: false,
       orgUnitPath: state.first.orgUnitPath,
       ...valuesBody(null, null),
     };
-    const seen = await watch(read('user', readAccount), shows(restored), {
-      limitMs: SHOW_LIMIT_MS + WINDOW_MS,
-      holdMs: WINDOW_MS,
-      wait: sleep,
-    });
-    const gone = await watch(read('schemas', readCategory), absent, {
-      limitMs: SHOW_LIMIT_MS,
-      wait: sleep,
-    });
-    const last = seen.bodies.at(-1);
-    const holds = holdsState(last, restored);
-    const empty = ATTRIBUTES.every((name) => holds[name]);
-    // An unread account is unknown, so it records null.
-    evidence.finalRead = {
-      httpStatus: seen.httpStatus,
-      active: last ? holds.suspended : null,
-      unit: last ? unitName(last.orgUnitPath) : null,
-      holdsValue: last ? !empty : null,
-      heldForSeconds: seen.done ? WINDOW_MS / 1000 : 0,
-      categoryHttpStatus: gone.httpStatus,
+    const observe = (wait, client, request, shown, limits) =>
+      timed({ wait }, async (entry) => {
+        const read = () =>
+          send(clients[client], request, target, cleanupTimeoutMs);
+        const seen = await watch(read, shown, { ...limits, wait: sleep });
+        entry.reads = seen.reads;
+        entry.shownAfterSeconds = seconds(seen.shownAt);
+        return seen;
+      });
+    /** The parts that one look at the account and at the category proves, and its record. */
+    const look = (seen, category) => {
+      const last = seen.bodies.at(-1);
+      const holds = holdsState(last, restored);
+      const values = ATTRIBUTES.every((name) => holds[name]);
+      evidence.accountComparison.afterRestore = last
+        ? accountComparison(state.first, last)
+        : null;
+      return {
+        proven: {
+          status: holds.suspended,
+          unit: holds.orgUnitPath,
+          values,
+          category: absent(category),
+        },
+        // An unread account is unknown, so it records null.
+        record: {
+          httpStatus: seen.httpStatus,
+          active: last ? holds.suspended : null,
+          unit: last ? unitName(last.orgUnitPath) : null,
+          holdsValue: last ? !values : null,
+          categoryHttpStatus: category.httpStatus,
+        },
+      };
     };
-    evidence.accountComparison.afterRestore = last
-      ? accountComparison(state.first, last)
-      : null;
-    return Object.entries({
-      status: holds.suspended,
-      unit: holds.orgUnitPath,
-      values: empty,
-      category: gone.done,
-      'final read': seen.done,
-    })
-      .filter(([, proven]) => !proven)
-      .map(([part]) => part);
+
+    const hold = await observe(
+      'final read',
+      'user',
+      readAccount,
+      shows(restored),
+      { limitMs: 3 * SHOW_LIMIT_MS, holdMs: FINAL_HOLD_MS },
+    );
+    const heldUntil = clock();
+    const gone = await observe(
+      'category read',
+      'schemas',
+      readCategory,
+      absent,
+      {
+        limitMs: SHOW_LIMIT_MS,
+      },
+    );
+    const now = look(hold, gone);
+    evidence.finalRead = {
+      ...now.record,
+      heldForSeconds: hold.done ? seconds(hold.heldMs) : 0,
+      later: null,
+    };
+    const parts = [{ ...now.proven, 'final read': hold.done }];
+    if (hold.done && gone.done) {
+      await timed({ wait: 'before the later read' }, () =>
+        sleep(LATER_READ_MS),
+      );
+      const account = await observe('later read', 'user', readAccount, isOk, {
+        limitMs: SHOW_LIMIT_MS,
+      });
+      const afterSeconds = seconds(clock() - heldUntil);
+      const category = await observe(
+        'later category read',
+        'schemas',
+        readCategory,
+        (result) => isOk(result) || absent(result),
+        { limitMs: SHOW_LIMIT_MS },
+      );
+      const later = look(account, category);
+      evidence.finalRead.later = { ...later.record, afterSeconds };
+      parts.push({
+        ...later.proven,
+        'later read': account.done && category.done,
+      });
+    }
+    return parts.flatMap((part) =>
+      Object.keys(part).filter((name) => !part[name]),
+    );
   };
 
   /**
@@ -665,27 +797,25 @@ export async function runCheck(credential, options = {}) {
    * an accepted call.
    */
   const restore = async () => {
-    const repair = async (part, client, request, accepts = isOk) => {
-      const result = await send(
-        clients[client],
-        request,
-        target,
-        cleanupTimeoutMs,
-      ).catch((error) => ({
-        httpStatus: null,
-        errorReason: failureCode(error),
-      }));
-      evidence.cleanup.push({
-        part,
-        method: request.method,
-        httpStatus: result.httpStatus,
-        errorReason: result.errorReason ?? null,
+    const repair = (part, client, request, accepts = isOk) =>
+      timed({ part, method: request.method }, async (entry) => {
+        const result = await send(
+          clients[client],
+          request,
+          target,
+          cleanupTimeoutMs,
+        ).catch((error) => ({
+          httpStatus: null,
+          errorReason: failureCode(error),
+        }));
+        entry.httpStatus = result.httpStatus;
+        entry.errorReason = result.errorReason ?? null;
+        return accepts(result);
       });
-      return accepts(result);
-    };
     const change = (method, data) => ({ method, url: user, data });
     let removed = !state.categoryWritten;
     for (let round = 1; ; round += 1) {
+      await renewClients();
       const accepted = {};
       if (state.userWritten) {
         accepted.status = await repair(
@@ -716,12 +846,45 @@ export async function runCheck(credential, options = {}) {
         // A lost insert can land after a delete that found nothing, so the next round deletes again.
         removed = !open.includes('category');
       }
-      await sleep(1000);
+      await timed({ wait: 'before the next round' }, () =>
+        sleep(ROUND_WAIT_MS),
+      );
     }
   };
 
+  /** Write the sanitized evidence. The rename leaves a whole file when the process is killed. */
+  const save = async () => {
+    Object.assign(evidence, check.summarize(evidence));
+    evidence.durationMs = clock() - startedAt;
+    const safe = sanitize(evidence, {
+      subject,
+      testUser,
+      clientId: credential.serviceAccount.client_id,
+      user: state.first,
+      unitPaths: state.unitPaths,
+    });
+    await writeFile(`${output}.part`, `${JSON.stringify(safe, null, 2)}\n`);
+    await rename(`${output}.part`, output);
+    return safe;
+  };
+
   try {
-    await runSteps();
+    await (check.steps ?? runSteps)({
+      clock,
+      evidence,
+      openAccount,
+      openUnits,
+      pause,
+      readBack,
+      renewClients,
+      save,
+      shows,
+      startedAt,
+      state,
+      watch,
+      write,
+    });
+    evidence.outcome = 'completed';
   } catch (error) {
     evidence.outcome = failureCode(error);
   } finally {
@@ -735,18 +898,8 @@ export async function runCheck(credential, options = {}) {
     }
   }
 
-  evidence.findings = findingsOf(evidence);
   evidence.status = verdict(evidence);
-  evidence.durationMs = clock() - startedAt;
-  const safe = sanitize(evidence, {
-    subject,
-    testUser,
-    clientId: credential.serviceAccount.client_id,
-    user: state.first,
-    unitPaths: state.unitPaths,
-  });
-  await writeFile(output, `${JSON.stringify(safe, null, 2)}\n`);
-  return safe;
+  return await save();
 }
 
 /** The answer to each question of the check. A question without an answer names its reason. */
@@ -897,10 +1050,14 @@ function verdict(evidence) {
     : 'failed';
 }
 
-async function main() {
-  const [keyPath, subject, clientId, testUser] = process.argv.slice(2);
+/**
+ * The command line of a check. The exit code is 0 only for a passed run.
+ * The unit test passes its own arguments and options.
+ */
+export async function main(check, args = process.argv.slice(2), options = {}) {
+  const [keyPath, subject, clientId, testUser] = args;
   if (!testUser) {
-    console.error(usage);
+    console.error(check.usage);
     process.exitCode = 2;
     return;
   }
@@ -909,17 +1066,31 @@ async function main() {
     JSON.parse(await readFile(keyPath, 'utf8')),
     clientId,
   );
-  const { status, outcome, findings, cleanup, finalRead, recordedAt } =
-    await runCheck({ subject, serviceAccount }, { testUser, stopSignal });
-  const printed = { status, outcome, findings, cleanup, finalRead };
+  const evidence = await runCheck(
+    { subject, serviceAccount },
+    { ...options, testUser, stopSignal },
+    check,
+  );
+  const { status, outcome, findings, tables, cleanup, finalRead } = evidence;
+  const printed = { status, outcome, findings, tables, cleanup, finalRead };
   console.log(JSON.stringify(printed, null, 2));
-  console.log(`Evidence written to ${evidencePath(recordedAt)}`);
+  console.log(
+    `Evidence written to ${evidencePath(check, evidence.recordedAt)}`,
+  );
   if (status !== 'passed') process.exitCode = 1;
 }
 
-// The message of a JSON error repeats a part of the key file, so only the code is printed.
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
-  await main().catch((error) => {
+/**
+ * Run the script that the command line names. The message of a JSON error repeats a part of the
+ * key file, so only the code is printed.
+ */
+export async function runScript(scriptUrl, check) {
+  if (!process.argv[1] || scriptUrl !== pathToFileURL(process.argv[1]).href)
+    return;
+  await main(check).catch((error) => {
     console.error(`The check failed: ${failureCode(error)}`);
     process.exitCode = 1;
   });
+}
+
+await runScript(import.meta.url, accountCheck);

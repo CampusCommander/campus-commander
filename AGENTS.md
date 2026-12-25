@@ -46,6 +46,7 @@ An Education domain and populated entity collections are not prerequisites for s
 Empty collections are valid observations. Record actual results without inventing entity coverage or minimum-role qualification.
 Use currently authorized scopes. Additional scopes require their corresponding Google configuration before testing dependent APIs.
 This authorization does not permit DWD revocation or key disablement. Tests may change anything on demo-user except delete it. They never change spencer@easton-consulting.com.
+Tests may also use `opensourceteacher.ca`. They may create, change, and delete made-up users and org units inside the org unit `campus-commander-root`, and one custom attribute category for tests. They never change anything else there.
 See [the credential record](docs/portfolio/phase-3-google-credentials.md) for the current scopes and limitations.
 
 ## Docker cleanup — owner direction, 2026-12-13

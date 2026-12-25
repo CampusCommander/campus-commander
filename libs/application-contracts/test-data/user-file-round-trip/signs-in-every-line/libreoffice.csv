@@ -1,0 +1,3 @@
+﻿User ID,Name,Primary email,Current status,New status,Organization unit,Homeroom [School.Homeroom],Parent,Guardian [School.Guardian],Pickup, gate [School.Pickup],Shirt,Jacket [School.Shirt],Shoes, boots [School.Shoes],Share,Folder [School.Share],Checksum
+ID-1001,Ana Lee,ana.lee@example.org,ACTIVE,,,Students,Rivera,Kim Lee,Gate, north,Small,Large,Red, blue,Home,Ana,1.gLY0QlO_Ew1OHjawJZ0-sA
+ID-1002,Leo Diaz,leo.diaz@example.org,ACTIVE,,,Staff,Patel,Eva Diaz,Gate, south,Medium,Medium,Black, grey,Home,Leo,1.LLDazW2ugMZUXz3YEDzYlg

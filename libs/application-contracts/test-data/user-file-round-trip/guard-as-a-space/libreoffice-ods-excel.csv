@@ -1,0 +1,7 @@
+﻿User ID,Name,Primary email,Current status,New status,Organization unit,Student ID [School.Student_ID],Badge [School.Badge],Clubs [School.Clubs],Phone [School.Phone],Birthday [School.Birthday],Account [School.Account],Balance [School.Balance],Note [School.Note],Checksum
+ID-1001,Ana Lee, ana.lee1@example.org,ACTIVE,, /Students/Grade 9, 004521, ID-1234," Team 7
+Art", +1 555 0100, 2010-04-02, 123456789012, -3.1,  =NOW(),1.qwsGFRstY0OucvgBXQnCAw
+ID-1002,Leo Diaz,leo.diaz@example.org,ACTIVE,,/Staff, MAR1, TRUE,"Chess
+Robotics", (555) 0101,,9,0.5, =1+1,1.A5uqUW4cTuhrvrsuFr9q0Q
+ID-1003,Mia Chen,mia.chen@example.org,ACTIVE,,/Staff, A 1,Blue,"Eva Diaz
+Kim Lee",,,,, North,1.5iNeoyQYy1epjJLHDn9h9w
