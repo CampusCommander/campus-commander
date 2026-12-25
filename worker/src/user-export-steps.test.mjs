@@ -773,7 +773,7 @@ test('14 attributes give 21 columns for editing, and a report gives the eight co
     'Organization unit',
     'Status',
     'Last sign-in',
-    '\t2-step verification',
+    '2-step verification',
     'Grade level',
     'Homeroom · Student_Data',
   ]);
@@ -793,15 +793,39 @@ test('14 attributes give 21 columns for editing, and a report gives the eight co
   assert.equal(match.ok, false);
 });
 
-test('a report guards each cell with the kind of its column, and each header', async () => {
+test('the header line of the grid columns holds no tab, also when each row holds one', async () => {
+  // LibreOffice splits a file at each sign that stands equally often in every line. Each user has a
+  // sign-in time with a guard tab, so a tab in the header line splits each row at that guard.
+  const run = await startExport({
+    users: [1, 2, 3].map((number) => userRow(number)),
+    options: {
+      purpose: 'report',
+      columns: stateColumns.slice(0, 6),
+      categories: [],
+    },
+  });
+  const [header, ...rows] = (await run.complete()).split('\r\n').slice(0, -1);
+  assert.equal(
+    header,
+    '\ufeffName,Primary email,Organization unit,Status,Last sign-in,2-step verification',
+  );
+  assert.deepEqual(
+    rows.map((row) => row.split('\t').length - 1),
+    [1, 1, 1],
+  );
+});
+
+test('a report guards each cell with the kind of its column, and an unsafe label leaves as its key', async () => {
   const labels = [
     '=1+1',
     'Tab\there',
     `Line\nID-${idOf(2)}`,
     'Room 12',
     'Homeroom',
+    'Parent/Guardian',
+    'a;b',
   ];
-  const types = ['INT64', 'DOUBLE', 'STRING', 'STRING', 'STRING'];
+  const types = ['INT64', 'DOUBLE'];
   const reported = category(
     'Data',
     ...labels.map((displayName, index) =>
@@ -835,11 +859,13 @@ test('a report guards each cell with the kind of its column, and each header', a
   });
   const [headers, cells] = recordsOf(await run.complete());
   assert.deepEqual(headers.slice(7), [
-    '\t=1+1',
-    'Tab\there',
-    '[read only]',
-    '\tRoom 12',
+    '[Data.F0]',
+    '[Data.F1]',
+    '[Data.F2]',
+    'Room 12',
     'Homeroom · Data',
+    '[Data.F5]',
+    '[Data.F6]',
   ]);
   assert.deepEqual(cells, [
     '\t=HYPERLINK("https://example.org")',
@@ -854,7 +880,7 @@ test('a report guards each cell with the kind of its column, and each header', a
     '\t123456789012',
     '\t42',
     '\t-1+1',
-    '',
+    ...['', '', ''],
   ]);
 });
 

@@ -10,6 +10,7 @@ import {
 import {
   USER_EDIT_READ_ONLY_TOKEN,
   userEditGuardCell,
+  userEditLabelIsSafe,
   type UserEditColumn,
 } from './user-edit-template';
 import {
@@ -33,8 +34,9 @@ import {
  *
  * An edit export writes the template of `user-edit-template.ts`. A report writes the visible grid
  * columns. This module holds the request, the receipt, the job options, the file names, the line
- * limit of the edit file, and the headers and cells of a report. A cell and a header here have no
- * guard. The export worker writes them with `userEditGuardCell`.
+ * limit of the edit file, and the headers and cells of a report. A report cell here has no guard, and
+ * the export worker writes it with `userEditGuardCell`. A header takes none.
+ * "The record" is `docs/research/user-file-spreadsheet-round-trip.md`.
  */
 
 const count = z.number().int().min(0);
@@ -271,13 +273,25 @@ export const userExportJobOptionsSchema = z
   );
 export type UserExportJobOptions = z.infer<typeof userExportJobOptionsSchema>;
 
-/** The headers of a report, in column order. The options hold each attribute of a column. */
+/**
+ * The headers of a report, in column order. The options hold each attribute of a column.
+ *
+ * A header takes no guard. A report holds a guard tab in each row when each user has a sign-in time.
+ * With a tab in the header line too, LibreOffice splits each line at the tabs, and each guard is gone
+ * (the record, "A sign in every line"). So an unsafe label leaves as its key, for example
+ * `[Family.Contact]`, as in the edit file. Each other header stays as the grid shows it.
+ */
 export function userReportHeaders({
   columns,
   categories,
 }: Pick<UserExportJobOptions, 'columns' | 'categories'>): string[] {
   const labels = reportLabels(categories);
-  return columns.map((column) => labels.get(column) ?? column);
+  return columns.map((column) => {
+    const label = labels.get(column) ?? column;
+    return userEditLabelIsSafe(label)
+      ? label
+      : `[${column.slice('attr:'.length)}]`;
+  });
 }
 
 /**

@@ -145,16 +145,21 @@ export function userEditColumns(
 const HEADER_SPLIT = /[\t;:|\\/\n\r]/;
 
 /**
- * The header of an attribute. A label that starts a formula, or that holds a sign at which a line
- * splits or a character that a program drops, stays out of it. A header takes no guard, so such a
- * label has no safe form.
+ * Whether a header can hold a label. A header takes no guard, so a label has no safe form when it
+ * starts a formula, or when it holds a sign at which a line splits or a character that a program
+ * drops. The edit file and the report then write the key of the attribute instead.
  */
-function attributeHeader(label: string, key: string): string {
-  return isConvertedStart(label) ||
+export function userEditLabelIsSafe(label: string): boolean {
+  return !(
+    isConvertedStart(label) ||
     HEADER_SPLIT.test(label) ||
     EDIT_DROPPED_CHARACTER.test(label)
-    ? `[${key}]`
-    : `${label} [${key}]`;
+  );
+}
+
+/** The header of an attribute: its label and its key, or the key alone. */
+function attributeHeader(label: string, key: string): string {
+  return userEditLabelIsSafe(label) ? `${label} [${key}]` : `[${key}]`;
 }
 
 /** Whether a program converts a text because of its first character (the record, answer 5). */

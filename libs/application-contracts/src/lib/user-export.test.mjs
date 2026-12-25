@@ -280,6 +280,38 @@ test('a report header has the label of the grid, and a repeated name adds its ca
   );
 });
 
+test('a report header takes no guard, so an unsafe label leaves as its key', () => {
+  const header = (displayName) =>
+    userReportHeaders({
+      columns: ['attr:Family.Contact'],
+      categories: [category('Family', 'Family', field('Contact', displayName))],
+    })[0];
+  for (const label of ['=1+1', '+1', '-1', '@a', '#N/A', '\tTab', '\rLine'])
+    assert.equal(header(label), '[Family.Contact]', JSON.stringify(label));
+  for (const sign of ['\t', ';', ':', '|', '\\', '/', '\n', '\r'])
+    assert.equal(header(`a${sign}b`), '[Family.Contact]', JSON.stringify(sign));
+  // A program drops the first character of these labels.
+  for (const label of ['\0=1+1', '\u0001=1+1'])
+    assert.equal(header(label), '[Family.Contact]', JSON.stringify(label));
+  for (const label of ['2-step', 'Room 12', '004521', 'TRUE', 'Lee, Ana'])
+    assert.equal(header(label), label);
+  assert.deepEqual(
+    userReportHeaders({ columns: USER_REPORT_FIELD_IDS, categories: [] }),
+    USER_REPORT_FIELD_IDS.map((id) => USER_REPORT_FIELD_LABELS[id]),
+  );
+  // A repeated name adds its category, so the name of the category counts too.
+  assert.deepEqual(
+    userReportHeaders({
+      columns: ['attr:Family.Contact', 'attr:Bus.Contact'],
+      categories: [
+        category('Family', 'Parent/Guardian', field('Contact')),
+        category('Bus', 'Bus', field('Contact')),
+      ],
+    }),
+    ['[Family.Contact]', 'Contact · Bus'],
+  );
+});
+
 /** The columns of an edit file with the attributes `A`, `B`, and `C`. */
 const limitColumns = userEditColumns([
   category('S', 'S', field('A'), field('B'), field('C')),

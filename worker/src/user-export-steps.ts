@@ -194,15 +194,16 @@ function optionsOf(
 }
 
 /**
- * The header row. The headers of the edit file take no guard, because the import matches them and
- * `userEditColumns` keeps each unsafe label out. A report header is a label of the account, so it
- * takes the guard of a cell.
+ * The header row. No header takes a guard, in both purposes. With a tab in the header line, LibreOffice
+ * can split each row at its guards (`docs/research/user-file-spreadsheet-round-trip.md`, "A sign in
+ * every line"). `userEditColumns` and `userReportHeaders` write the key of an attribute instead of a
+ * label that is unsafe without a guard.
  */
 function headersOf(options: Readonly<Record<string, unknown>>): string[] {
   const job = optionsOf(options);
   return job.purpose === 'edit'
     ? userEditColumns(job.categories).map(({ header }) => header)
-    : userReportHeaders(job).map((header) => userEditGuardCell(header));
+    : userReportHeaders(job);
 }
 
 /** The function that renders one user for the purpose of the job. */
