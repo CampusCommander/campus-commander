@@ -782,14 +782,19 @@ One file rule decides who gets the file of an export.
 The read permission is User Read for a user export and Device Read for a device export.
 
 - Each person needs job access and the read permission.
-- The requester needs the read permission in one OrgUnit or more. A run of the requester holds only what that person read.
-  A schedule of another person runs a device export with the access of that other person.
-  The requester gets the file of that run too. A user export takes no schedule.
+- The requester gets the file of an own run with the read permission in one OrgUnit or more.
+  An own run holds only what the requester read.
+- A schedule of another person runs a device export with the access of that other person.
+  The requester then needs the read permission for every target OrgUnit of the job.
+  A run of a system schedule follows the same rule. A user export takes no schedule.
 - Each other person needs the read permission for every target OrgUnit of the job.
   Several access assignments together can give it.
-- A job without target OrgUnits admits another person only with the read permission for the whole domain.
+- A job without target OrgUnits needs the read permission for the whole domain.
+  The requester of an own run does not need it.
 - Audit alone shows the job and gives no file.
 - A refused person gets the same answer as for an unknown job.
+- The job page shows the name and the facts of the file to each person who sees the job.
+  It shows Download CSV only to a person who gets the file.
 
 The file rule is an [engineering default of S5](user-management.md#s5-engineering-defaults). The owner can change it.
 
