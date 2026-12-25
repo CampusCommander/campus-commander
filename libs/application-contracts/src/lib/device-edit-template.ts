@@ -8,35 +8,46 @@ import {
   type DeviceUpdateChange,
   type DeviceUpdateField,
 } from './devices';
-import { CSV_MAX_CELL_LENGTH } from './csv';
+import {
+  EDIT_CLEAR_TOKEN,
+  EDIT_IMPORT_MODE_DEFAULT,
+  editCanonicalText,
+  editChecksumIsWellFormed,
+  editRowChecksum,
+  FORMULA_START,
+  isEditClearToken,
+  matchEditHeaders,
+  type EditHeaderMapping,
+  type EditHeaderMatch,
+  type EditHeaderMatchResult,
+  type EditImportMode,
+} from './edit-template-rules';
 
 /**
  * The edit template of the batch update workflow
  * (`docs/research/batch-update-export-import-technical-design.md`, sections 6.4 and 7.1 to 8.5).
  *
- * This module holds no I/O. It defines the columns, the import modes, the status codes, the field
- * cell intents, the formula escape, the canonical values, and the row checksum. The export, the
+ * This module holds no I/O. It defines the columns, the status codes, the field cell intents, the
+ * formula escape, and the values of the row checksum. The rules that the user file shares stand in
+ * `edit-template-rules.ts`, and this module exports them under their device names. The export, the
  * import, and the validation job read these rules from here. No other module copies them.
  */
 
+export {
+  EDIT_CLEAR_TOKEN as DEVICE_EDIT_CLEAR_TOKEN,
+  EDIT_DUPLICATE_HEADER_REFUSAL_MAX_LENGTH as DEVICE_EDIT_DUPLICATE_HEADER_REFUSAL_MAX_LENGTH,
+  EDIT_IMPORT_MODE_DEFAULT as DEVICE_IMPORT_MODE_DEFAULT,
+  EDIT_IMPORT_MODE_LABELS as DEVICE_IMPORT_MODE_LABELS,
+  EDIT_IMPORT_MODES as DEVICE_IMPORT_MODES,
+  EDIT_UNKNOWN_HEADER_WARNING_MAX_LENGTH as DEVICE_EDIT_UNKNOWN_HEADER_WARNING_MAX_LENGTH,
+  editCanonicalText as deviceEditCanonicalValue,
+  editImportModeSchema as deviceImportModeSchema,
+  type EditImportMode as DeviceImportMode,
+  type EditUnknownHeader as DeviceEditUnknownHeader,
+} from './edit-template-rules';
+
 /** The template schema version (section 8.1). A checksum cell carries it before the dot. */
 export const DEVICE_EDIT_TEMPLATE_SCHEMA_VERSION = 1;
-
-/** The two import modes of section 8.5, in sheet order. */
-export const DEVICE_IMPORT_MODES = ['sync-changes', 'sync-all-rows'] as const;
-export const deviceImportModeSchema = z.enum(DEVICE_IMPORT_MODES);
-export type DeviceImportMode = z.infer<typeof deviceImportModeSchema>;
-
-/** The label of each import mode. Sync changes starts selected (section 8.5). */
-export const DEVICE_IMPORT_MODE_LABELS: Readonly<
-  Record<DeviceImportMode, string>
-> = Object.freeze({
-  'sync-changes': 'Sync changes',
-  'sync-all-rows': 'Sync all rows',
-});
-
-/** The default import mode of the import sheet (section 8.5). */
-export const DEVICE_IMPORT_MODE_DEFAULT: DeviceImportMode = 'sync-changes';
 
 /** The key of each template column, in template order (section 7.1). */
 export const DEVICE_EDIT_TEMPLATE_COLUMN_KEYS = [
@@ -286,18 +297,11 @@ export function deviceEditStatusCellIntent(
   return { ok: false, reason: statusCellRefusal(value) };
 }
 
-/** The clear token of section 7.3, in the canonical form that the checksum hashes. */
-export const DEVICE_EDIT_CLEAR_TOKEN = '[clear]';
-
 /** The intent of one field cell (section 7.3). */
 export type DeviceEditFieldCellIntent =
   | { intent: 'keep' }
   | { intent: 'clear' }
   | { intent: 'assign'; value: string };
-
-function isClearToken(cell: string | null): boolean {
-  return cellText(cell).trim().toLowerCase() === DEVICE_EDIT_CLEAR_TOKEN;
-}
 
 /**
  * The intent of one field cell (section 7.3). An empty cell, or one that holds spaces only, keeps
@@ -308,7 +312,7 @@ export function deviceEditFieldCellIntent(
   cell: string,
 ): DeviceEditFieldCellIntent {
   if (cell.trim() === '') return { intent: 'keep' };
-  if (isClearToken(cell)) return { intent: 'clear' };
+  if (isEditClearToken(cell)) return { intent: 'clear' };
   return { intent: 'assign', value: cell };
 }
 
@@ -319,10 +323,11 @@ export type DeviceEditFieldCellResult =
 /**
  * The refusal of a clear of Asset tag or Organization unit (section 7.3). The schema refuses both
  * clears, so the module names what the person writes instead. Every other field keeps the schema
- * message.
+ * message. The user template refuses a clear of its Organization unit with the same text.
  */
-const DEVICE_EDIT_CLEAR_REFUSALS: Readonly<
-  Partial<Record<DeviceUpdateField, string>>
+export const DEVICE_EDIT_CLEAR_REFUSALS: Readonly<
+  Record<'annotatedAssetId' | 'orgUnitPath', string> &
+    Partial<Record<DeviceUpdateField, string>>
 > = Object.freeze({
   annotatedAssetId:
     'Asset tag cannot be cleared. Write a new tag, or leave the cell blank to keep the current tag.',
@@ -369,9 +374,6 @@ export function deviceEditFieldChange(
   };
 }
 
-/** The characters that a spreadsheet reads as the start of a formula (section 6.4). */
-const FORMULA_START = /^[=+\-@\t\r]/;
-
 /**
  * The cell that the export writes (section 6.4). A value that starts a formula gets one leading
  * tab, so the spreadsheet stores text. The row checksum covers the value without that tab.
@@ -391,28 +393,11 @@ export function deviceEditUnescapeCell(cell: string): string {
 }
 
 /**
- * The text of one cell. A null cell is empty text (section 8.2), so a stored device field that
- * Google leaves unset needs no conversion at the call site.
- */
-function cellText(cell: string | null): string {
-  return cell ?? '';
-}
-
-/**
- * The canonical text of one cell (section 8.2). A null cell, an empty cell, and a spaces-only
- * cell become empty text. CRLF and CR become LF. The text is NFC. Spaces inside a value stay.
- */
-export function deviceEditCanonicalValue(cell: string | null): string {
-  const value = cellText(cell).replace(/\r\n?/g, '\n');
-  return value.trim() === '' ? '' : value.normalize('NFC');
-}
-
-/**
  * The canonical Status cell (section 8.2). Outer spaces are removed and the letter case stays.
  * The clear token has no meaning in this column, so its text stays.
  */
 export function deviceEditCanonicalStatusCell(cell: string | null): string {
-  return deviceEditCanonicalValue(cell).trim();
+  return editCanonicalText(cell).trim();
 }
 
 /**
@@ -424,8 +409,8 @@ export function deviceEditCanonicalFieldValue(
   field: DeviceUpdateField,
   cell: string | null,
 ): string {
-  if (isClearToken(cell)) return DEVICE_EDIT_CLEAR_TOKEN;
-  const value = deviceEditCanonicalValue(cell);
+  if (isEditClearToken(cell)) return EDIT_CLEAR_TOKEN;
+  const value = editCanonicalText(cell);
   return field === 'orgUnitPath' ? value.toLowerCase() : value;
 }
 
@@ -463,7 +448,7 @@ export function deviceEditRowChecksumValues(
 ): DeviceEditRowChecksumValues {
   return [
     DEVICE_EDIT_TEMPLATE_SCHEMA_VERSION,
-    deviceEditCanonicalValue(row.deviceId),
+    editCanonicalText(row.deviceId),
     deviceEditCanonicalStatusCell(row.status),
     deviceEditCanonicalFieldValue('annotatedAssetId', row.annotatedAssetId),
     deviceEditCanonicalFieldValue('annotatedLocation', row.annotatedLocation),
@@ -473,29 +458,6 @@ export function deviceEditRowChecksumValues(
   ];
 }
 
-const BASE64URL_ALPHABET =
-  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-
-/**
- * Encode bytes as base64url without padding (RFC 4648 section 5). The module imports no Node
- * built-in, because the frontend bundles this library.
- */
-function base64Url(bytes: Uint8Array): string {
-  let text = '';
-  for (let index = 0; index < bytes.length; index += 3) {
-    const first = bytes[index];
-    const second = bytes[index + 1];
-    const third = bytes[index + 2];
-    text += BASE64URL_ALPHABET[first >> 2];
-    text += BASE64URL_ALPHABET[((first & 0x03) << 4) | ((second ?? 0) >> 4)];
-    if (second === undefined) break;
-    text += BASE64URL_ALPHABET[((second & 0x0f) << 2) | ((third ?? 0) >> 6)];
-    if (third === undefined) break;
-    text += BASE64URL_ALPHABET[third & 0x3f];
-  }
-  return text;
-}
-
 /**
  * The row checksum of section 8.1: the schema version, a dot, and the first 16 digest bytes of the
  * canonical values as 22 base64url characters. The digest needs no key. It detects edits.
@@ -503,164 +465,33 @@ function base64Url(bytes: Uint8Array): string {
 export async function deviceEditRowChecksum(
   row: DeviceEditRowCells,
 ): Promise<string> {
-  const input = JSON.stringify(deviceEditRowChecksumValues(row));
-  const digest = await globalThis.crypto.subtle.digest(
-    'SHA-256',
-    new TextEncoder().encode(input),
-  );
-  return `${DEVICE_EDIT_TEMPLATE_SCHEMA_VERSION}.${base64Url(
-    new Uint8Array(digest).subarray(0, 16),
-  )}`;
+  return await editRowChecksum(deviceEditRowChecksumValues(row));
 }
-
-/** The payload length of a checksum cell: 16 digest bytes as 22 base64url characters. */
-const CHECKSUM_PAYLOAD_LENGTH = 22;
 
 /**
  * Section 8.3: a malformed checksum cell makes its row a candidate row. The cell carries the
  * schema version, a dot, and 22 base64url characters.
  */
 export function deviceEditChecksumIsWellFormed(cell: string): boolean {
-  const prefix = `${DEVICE_EDIT_TEMPLATE_SCHEMA_VERSION}.`;
-  if (!cell.startsWith(prefix)) return false;
-  const payload = cell.slice(prefix.length);
-  return (
-    payload.length === CHECKSUM_PAYLOAD_LENGTH &&
-    [...payload].every((character) => BASE64URL_ALPHABET.includes(character))
-  );
+  return editChecksumIsWellFormed(DEVICE_EDIT_TEMPLATE_SCHEMA_VERSION, cell);
 }
 
 /** One template column and its index in the file header row. */
-export interface DeviceEditHeaderMapping {
-  key: DeviceEditColumnKey;
-  /** The header text of the template column. */
-  header: string;
-  /** The 0-based index of the column in the file header row. */
-  index: number;
-}
-
-/** One file header that matches no template column. */
-export interface DeviceEditUnknownHeader {
-  header: string;
-  index: number;
-}
+export type DeviceEditHeaderMapping = EditHeaderMapping<DeviceEditColumnKey>;
 
 /** The header mapping of one file (section 7.2). */
-export interface DeviceEditHeaderMatch {
-  /** Each template column and its file index, in template order. */
-  columns: readonly DeviceEditHeaderMapping[];
-  /** Each file header that matches no template column. */
-  unknown: readonly DeviceEditUnknownHeader[];
-  /** One warning for each unknown column. The report lists them. */
-  warnings: readonly string[];
-}
+export type DeviceEditHeaderMatch = EditHeaderMatch<DeviceEditColumnKey>;
 
 export type DeviceEditHeaderMatchResult =
-  | { ok: true; match: DeviceEditHeaderMatch }
-  | { ok: false; reason: string };
-
-function normalizeHeader(header: string): string {
-  return header.trim().toLowerCase();
-}
-
-function listNames(names: readonly string[]): string {
-  if (names.length === 1) return names[0];
-  if (names.length === 2) return `${names[0]} and ${names[1]}`;
-  return `${names.slice(0, -1).join(', ')}, and ${names.at(-1)}`;
-}
+  EditHeaderMatchResult<DeviceEditColumnKey>;
 
 /**
- * The longest warning that an unknown file column produces. The warning repeats the whole header
- * cell, which the CSV reader limits to `CSV_MAX_CELL_LENGTH` code points. The fixed words add 54
- * characters.
- */
-export const DEVICE_EDIT_UNKNOWN_HEADER_WARNING_MAX_LENGTH =
-  'The column "" is unknown. It stays out of every write.'.length +
-  CSV_MAX_CELL_LENGTH;
-
-/**
- * The longest refusal that a duplicate file header produces. The refusal repeats the whole label
- * of the first column and both 1-based positions. Each position holds 10 digits at most, the
- * length of the largest JavaScript array index.
- */
-export const DEVICE_EDIT_DUPLICATE_HEADER_REFUSAL_MAX_LENGTH =
-  'The file holds two "" columns, at positions  and . Remove one.'.length +
-  CSV_MAX_CELL_LENGTH +
-  20;
-
-function duplicateHeaderReason(
-  label: string,
-  first: number,
-  second: number,
-): string {
-  return `The file holds two "${label}" columns, at positions ${first + 1} and ${
-    second + 1
-  }. Remove one.`;
-}
-
-/**
- * Match the headers of a file to the template columns (section 7.2). Matching ignores outer
- * spaces and letter case. A missing column refuses the file and names the column. A duplicate
- * header refuses the file, whether it names a template column or an unknown one. An unknown
- * column stays out of the mapping and returns a warning. Checksum is optional in Sync all rows
- * only.
+ * Match the headers of a file to the template columns (section 7.2). The rules stand at
+ * `matchEditHeaders`.
  */
 export function matchDeviceEditHeaders(
   headers: readonly string[],
-  mode: DeviceImportMode = DEVICE_IMPORT_MODE_DEFAULT,
+  mode: EditImportMode = EDIT_IMPORT_MODE_DEFAULT,
 ): DeviceEditHeaderMatchResult {
-  const columnsByHeader = new Map<string, DeviceEditColumn>();
-  for (const column of DEVICE_EDIT_TEMPLATE_COLUMNS)
-    columnsByHeader.set(normalizeHeader(column.header), column);
-  const indexes = new Map<DeviceEditColumnKey, number>();
-  const unknown: DeviceEditUnknownHeader[] = [];
-  const warnings: string[] = [];
-  // Duplicate detection covers every header name, known or unknown, before the unknown branch.
-  const seenHeaders = new Map<string, { index: number; label: string }>();
-  for (const [index, header] of headers.entries()) {
-    const name = normalizeHeader(header);
-    const seen = seenHeaders.get(name);
-    if (seen !== undefined)
-      return {
-        ok: false,
-        reason: duplicateHeaderReason(seen.label, seen.index, index),
-      };
-    const column = columnsByHeader.get(name);
-    seenHeaders.set(name, {
-      index,
-      label: column === undefined ? header.trim() : column.header,
-    });
-    if (column === undefined) {
-      unknown.push({ header, index });
-      warnings.push(
-        `The column "${header}" is unknown. It stays out of every write.`,
-      );
-      continue;
-    }
-    indexes.set(column.key, index);
-  }
-  const required = DEVICE_EDIT_TEMPLATE_COLUMNS.filter(
-    (column) => mode !== 'sync-all-rows' || column.key !== 'checksum',
-  );
-  const missing = required.filter((column) => !indexes.has(column.key));
-  if (missing.length > 0) {
-    const names = listNames(missing.map((column) => column.header));
-    const missingColumns =
-      missing.length === 1
-        ? `The file is missing the ${names} column.`
-        : `The file is missing the ${names} columns.`;
-    // Sync changes reads every row checksum, so a missing Checksum column names that mode. Sync
-    // all rows ignores the column, so its file never reaches this branch.
-    const checksumNote = missing.some((column) => column.key === 'checksum')
-      ? ' Sync changes needs the Checksum column. Sync all rows ignores it.'
-      : '';
-    return { ok: false, reason: `${missingColumns}${checksumNote}` };
-  }
-  const columns: DeviceEditHeaderMapping[] = [];
-  for (const column of DEVICE_EDIT_TEMPLATE_COLUMNS) {
-    const index = indexes.get(column.key);
-    if (index === undefined) continue;
-    columns.push({ key: column.key, header: column.header, index });
-  }
-  return { ok: true, match: { columns, unknown, warnings } };
+  return matchEditHeaders(headers, DEVICE_EDIT_TEMPLATE_COLUMNS, mode);
 }

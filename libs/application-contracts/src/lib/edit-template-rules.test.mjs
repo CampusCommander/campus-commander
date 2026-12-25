@@ -1,0 +1,134 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import test from 'node:test';
+import * as device from './device-edit-template.ts';
+import * as rules from './edit-template-rules.ts';
+
+const columns = [
+  { key: 'id', header: 'Row ID' },
+  { key: 'note', header: 'Note' },
+  { key: 'checksum', header: 'Checksum' },
+];
+const match = (headers, mode = 'sync-changes', nameOf) =>
+  rules.matchEditHeaders(headers, columns, mode, nameOf);
+
+test('the device module exports the shared rules, so each rule stands once', () => {
+  for (const [deviceName, name] of [
+    ['DEVICE_IMPORT_MODES', 'EDIT_IMPORT_MODES'],
+    ['DEVICE_IMPORT_MODE_LABELS', 'EDIT_IMPORT_MODE_LABELS'],
+    ['DEVICE_IMPORT_MODE_DEFAULT', 'EDIT_IMPORT_MODE_DEFAULT'],
+    ['deviceImportModeSchema', 'editImportModeSchema'],
+    ['DEVICE_EDIT_CLEAR_TOKEN', 'EDIT_CLEAR_TOKEN'],
+    ['deviceEditCanonicalValue', 'editCanonicalText'],
+    [
+      'DEVICE_EDIT_UNKNOWN_HEADER_WARNING_MAX_LENGTH',
+      'EDIT_UNKNOWN_HEADER_WARNING_MAX_LENGTH',
+    ],
+    [
+      'DEVICE_EDIT_DUPLICATE_HEADER_REFUSAL_MAX_LENGTH',
+      'EDIT_DUPLICATE_HEADER_REFUSAL_MAX_LENGTH',
+    ],
+  ]) {
+    assert.notEqual(rules[name], undefined, name);
+    assert.equal(device[deviceName], rules[name], deviceName);
+  }
+});
+
+test('the header match maps each column list in any order, letter case, and padding', () => {
+  assert.deepEqual(match([' checksum ', 'Grade', 'NOTE', 'row id']), {
+    ok: true,
+    match: {
+      columns: [
+        { key: 'id', header: 'Row ID', index: 3 },
+        { key: 'note', header: 'Note', index: 2 },
+        { key: 'checksum', header: 'Checksum', index: 0 },
+      ],
+      unknown: [{ header: 'Grade', index: 1 }],
+      warnings: ['The column "Grade" is unknown. It stays out of every write.'],
+    },
+  });
+});
+
+test('the header match refuses a missing column and two equal headers', () => {
+  const reason = (headers, mode) => {
+    const result = match(headers, mode);
+    assert.equal(result.ok, false);
+    return result.reason;
+  };
+  assert.equal(
+    reason(['Note', 'Checksum']),
+    'The file is missing the Row ID column.',
+  );
+  assert.equal(
+    reason(['Row ID']),
+    'The file is missing the Note and Checksum columns. Sync changes needs the Checksum column. Sync all rows ignores it.',
+  );
+  assert.equal(
+    reason(['Row ID'], 'sync-all-rows'),
+    'The file is missing the Note column.',
+  );
+  assert.equal(match(['Row ID', 'Note'], 'sync-all-rows').ok, true);
+  assert.equal(
+    reason(['Row ID', 'Note', 'Checksum', ' note ']),
+    'The file holds two "Note" columns, at positions 2 and 4. Remove one.',
+  );
+  assert.equal(
+    reason(['Row ID', 'Grade', 'Note', 'Checksum', 'GRADE']),
+    'The file holds two "Grade" columns, at positions 2 and 5. Remove one.',
+  );
+});
+
+test('a template gives a header its own name, and two headers with one name are duplicates', () => {
+  const nameOf = (header) => /<(.+)>/.exec(header)?.[1] ?? null;
+  const headers = ['Row ID', 'Note', 'Checksum'];
+  assert.equal(
+    match([...headers, 'A <x>', 'B <x>'], 'sync-changes', nameOf).reason,
+    'The file holds two "A <x>" columns, at positions 4 and 5. Remove one.',
+  );
+  // An own name keeps its letter case, and each other header follows the common rule.
+  const apart = match([...headers, 'A <x>', 'A <X>'], 'sync-changes', nameOf);
+  assert.deepEqual(
+    apart.match.unknown.map((column) => column.index),
+    [3, 4],
+  );
+});
+
+test('the checksum holds the version and 16 digest bytes of the values', async () => {
+  const lists = [
+    [1],
+    [2, 'user', ['Student_Data.Student_ID', '004521']],
+    [1, 'Zo\u00eb', '\u{1F916}', '6" ruler, "x"\n', null],
+    ...Array.from({ length: 40 }, (_, index) => [1, `row ${index}`]),
+  ];
+  for (const values of lists) {
+    const digest = createHash('sha256')
+      .update(JSON.stringify(values), 'utf8')
+      .digest();
+    const checksum = await rules.editRowChecksum(values);
+    assert.equal(
+      checksum,
+      `${values[0]}.${digest.subarray(0, 16).toString('base64url')}`,
+    );
+    assert.equal(rules.editChecksumIsWellFormed(values[0], checksum), true);
+    assert.equal(rules.editChecksumIsWellFormed(3, checksum), false);
+  }
+  for (const payload of ['A'.repeat(21), 'A'.repeat(23), `${'A'.repeat(21)}+`])
+    assert.equal(rules.editChecksumIsWellFormed(1, `1.${payload}`), false);
+});
+
+test('the canonical text, the clear token, and the formula starts are the device rules', () => {
+  assert.equal(
+    rules.editCanonicalText('Cafe\u0301\r\nx\ry '),
+    'Caf\u00e9\nx\ny ',
+  );
+  for (const blank of [null, '', '  ', '\t\r\n'])
+    assert.equal(rules.editCanonicalText(blank), '');
+  for (const token of ['[clear]', ' [CLEAR] '])
+    assert.equal(rules.isEditClearToken(token), true);
+  for (const other of [null, '', '[ clear ]', 'clear'])
+    assert.equal(rules.isEditClearToken(other), false);
+  for (const start of ['=', '+', '-', '@', '\t', '\r'])
+    assert.equal(rules.FORMULA_START.test(`${start}a`), true, start);
+  for (const other of ['a=', ' =a', '#a', '1', ''])
+    assert.equal(rules.FORMULA_START.test(other), false, other);
+});

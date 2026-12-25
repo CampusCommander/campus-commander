@@ -1,0 +1,14 @@
+﻿User ID,Name,Primary email,Current status,New status,Organization unit,Note [School.Note],Checksum
+ID-1001,Ana Lee,ana.lee@example.org,ACTIVE,,/Students,"Blue
+",1.OQ-BUaVkIPpR4R7y9FDP4Q
+ID-1002,Leo Diaz,leo.diaz@example.org,ACTIVE,,/Students,"Blue
+
+",1.YmK0s8324lMPxW6b0rZ9lQ
+ID-1003,Mia Chen,mia.chen@example.org,ACTIVE,,/Students,"	sept2
+",1.x8mNJQnpKGqN9sgIOs49nw
+ID-1004,Sam Ortiz,sam.ortiz@example.org,ACTIVE,,/Students,"Blue
+Red",1.RI0XJl3CHlyRntJG0WD_Ig
+ID-1005,Eva Cole,eva.cole@example.org,ACTIVE,,/Students,"
+Blue",1.TZ_SewZsnfRz0kyvTNq2TQ
+ID-1006,Kim Park,kim.park@example.org,ACTIVE,,"/Students
+",Blue,1.B5Dr9MMcJVYdgZz4RpbA9w
