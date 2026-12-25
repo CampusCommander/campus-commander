@@ -12,12 +12,14 @@ import test from 'node:test';
 const MOCK_PACKAGE = '@campuscommander/admin-sdk-mock';
 /** The double of the batch transport. A production import would name it. */
 const BATCH_FAKE = 'batch-fake.mjs';
-/** The names that only a test file, or the double itself, may hold. */
-const DOUBLES = [MOCK_PACKAGE, BATCH_FAKE];
+/** The double of the transport under the Google client library. */
+const TRANSPORT_FAKE = 'transport-fake.mjs';
+/** The names that only a test file, or a double itself, may hold. */
+const DOUBLES = [MOCK_PACKAGE, BATCH_FAKE, TRANSPORT_FAKE];
 
-/** True when a file may name a double: a test file, or the double itself. */
+/** True when a file may name a double: a test file, or a double itself. */
 const mayNameDouble = (name) =>
-  name.endsWith('.test.mjs') || name === BATCH_FAKE;
+  name.endsWith('.test.mjs') || [BATCH_FAKE, TRANSPORT_FAKE].includes(name);
 
 /** The doubles that the text names. */
 function doublesNamed(text) {
@@ -54,7 +56,7 @@ test('no production source imports the Admin SDK mock', () => {
   assert.deepEqual(found, []);
 });
 
-test('the guard detects the mock and the batch fake in a production source', () => {
+test('the guard detects the mock and both fakes in a production source', () => {
   assert.deepEqual(
     doublesNamed(
       "import { startMock } from '@campuscommander/admin-sdk-mock';",
@@ -64,6 +66,10 @@ test('the guard detects the mock and the batch fake in a production source', () 
   assert.deepEqual(
     doublesNamed("import { fakeGoogle } from './batch-fake.mjs';"),
     [BATCH_FAKE],
+  );
+  assert.deepEqual(
+    doublesNamed("import { fakeGoogleTransport } from './transport-fake.mjs';"),
+    [TRANSPORT_FAKE],
   );
   assert.deepEqual(
     doublesNamed("import { GoogleDirectory } from './devices.ts';"),
