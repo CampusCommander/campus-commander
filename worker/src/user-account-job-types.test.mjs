@@ -1146,31 +1146,40 @@ test('S4-W5: a failed, a timed out, and an aborted read free their place', async
     limits.push(new AbortController());
     return limits.at(-1).signal;
   });
-  const worker = new AbortController();
   const lost = new Error('The read got no answer.');
-  // Four calls end in each way, so a place that stays taken stops each later call.
-  for (const [name, end] of Object.entries({
-    failed: () => undefined,
-    'timed out': () => limits.at(-1).abort(lost),
-    aborted: () => worker.abort(lost),
-  }))
-    for (const run of await dueRuns(4)) {
+  const next = { done: false, waitSeconds: 20 };
+  for (const [name, aborted, answer] of [
+    ['failed', false, next],
+    ['timed out', true, next],
+    ['aborted', true],
+    ['without a connection'],
+  ])
+    for (const run of await dueRuns(2)) {
+      const worker = new AbortController();
       const { writer } = run.directory;
+      let seen;
       writer.accountReads = writer.valueReads = async (...values) => {
-        end();
-        assert.equal(values.at(-1).aborted, name !== 'failed', name);
+        if (name === 'timed out') limits.at(-1).abort();
+        if (name === 'aborted') worker.abort();
+        seen = values.at(-1).aborted;
         throw lost;
       };
+      if (name === 'without a connection')
+        run.state.connection = () => {
+          throw lost;
+        };
       const round = run.round(0, { signal: worker.signal });
-      if (name === 'aborted') await assert.rejects(round, unavailable);
-      else
-        assert.deepEqual(await round, { done: false, waitSeconds: 20 }, name);
+      if (answer === undefined) await assert.rejects(round, unavailable, name);
+      else assert.deepEqual(await round, answer, name);
+      assert.equal(seen, aborted, name);
     }
 
-  // Four calls hold each place, and four calls leave the line before their connection read.
+  // Each place is free again. Four calls hold them, and four calls leave the line before their
+  // connection read.
   const holders = await dueRuns(4);
   const held = holdReads(holders);
   const rounds = await arrive(holders);
+  assert.deepEqual(held.started, [0, 1, 2, 3]);
   const started = limits.length;
   const stop = new AbortController();
   const inLine = await dueRuns(4);

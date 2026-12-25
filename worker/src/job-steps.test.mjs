@@ -11848,6 +11848,17 @@ function cacheWrites(run, refuse = () => false) {
   return written;
 }
 const roundLost = { message: 'job-step-unavailable' };
+/** Run `act` before the next call of one database function. */
+function beforeCall({ database }, name, act) {
+  const { query } = database;
+  database.query = async (text, values) => {
+    if (text.includes(`cc.${name}(`)) {
+      database.query = query;
+      await act();
+    }
+    return await query(text, values);
+  };
+}
 
 test('S4-W5: split of a user write job answers the send step alone', async () => {
   for (const family of writeFamilies) {
@@ -11973,6 +11984,33 @@ test('S4-W5: a lost cache write repeats, and the loop goes on until it lands', a
     ).status = 'succeeded';
     assert.deepEqual(await ended.round(1), done);
     assert.deepEqual(late, ['u1']);
+
+    // The final file landed and its finish call was lost.
+    const unfinished = await read(family, { u1: 1 });
+    const kept = cacheWrites(unfinished);
+    beforeCall(unfinished, 'finish_job_execution_batch', () => {
+      throw new Error('The database is not available.');
+    });
+    await assert.rejects(unfinished.round(1), roundLost);
+    assert.deepEqual(kept, []);
+    assert.deepEqual(await unfinished.round(1), done);
+    assert.deepEqual(kept, ['u1']);
+
+    // Another call of this round ends the batch meanwhile, and its cache write is lost.
+    const doubled = await read(family, { u1: 1 });
+    faults = 1;
+    const once = cacheWrites(doubled, () => (faults -= 1) >= 0);
+    let full = true;
+    doubled.refuseWrites(
+      (path) => full && path.endsWith('/verifyApiData/batchResults0.json'),
+    );
+    await assert.rejects(doubled.round(1), roundLost);
+    full = false;
+    beforeCall(doubled, 'record_job_execution_poll_round', () =>
+      assert.rejects(doubled.round(1), roundLost),
+    );
+    assert.deepEqual(await doubled.round(1), done);
+    assert.deepEqual(once, ['u1']);
 
     // A higher attempt owns the write, so this round cannot say that it landed.
     const owned = await read(family, { u1: 1 });
