@@ -145,13 +145,21 @@ export function userEditColumns(
 const HEADER_SPLIT = /[\t;:|\\/\n\r]/;
 
 /**
+ * The directive `sep=`. Excel reads it at the start of the first header, and it ignores spaces and
+ * letter case there. It then splits a report at the tabs and not at the commas, so each guard is gone
+ * (the record, "A sign in every line").
+ */
+const SEPARATOR_DIRECTIVE = /^ *s *e *p *=/i;
+
+/**
  * Whether a header can hold a label. A header takes no guard, so a label has no safe form when it
- * starts a formula, or when it holds a sign at which a line splits or a character that a program
- * drops. The edit file and the report then write the key of the attribute instead.
+ * starts a formula or a directive, or when it holds a sign at which a line splits or a character that
+ * a program drops. The edit file and the report then write the key of the attribute instead.
  */
 export function userEditLabelIsSafe(label: string): boolean {
   return !(
     isConvertedStart(label) ||
+    SEPARATOR_DIRECTIVE.test(label) ||
     HEADER_SPLIT.test(label) ||
     EDIT_DROPPED_CHARACTER.test(label)
   );
