@@ -480,3 +480,30 @@ test('without quotaTimeLimitMs a held send hook keeps the legacy round and Conte
   assert.equal(sends(google, 'a'), 1);
   assert.equal(sends(google, 'b'), 1);
 });
+
+test('S4-W5: quotaPartsLast keeps a success and a missing part behind the last quota part', async () => {
+  for (const quotaPartsLast of [true, undefined]) {
+    // The double answers its parts in reverse order: `q`, then `s`, and no part of `m`. The hint
+    // of `q` is longer than the limit, so this one answer ends the call.
+    const google = fakeGoogle(
+      perKey({ s: [ok('s')], m: [null], q: [quota(2)] }),
+    );
+    const { batch } = setup(() => 0);
+    const { succeeded, failed } = await batch.execute(
+      call(google, things('s', 'm', 'q'), {
+        quotaTimeLimitMs: 1_000,
+        quotaPartsLast,
+      }),
+    );
+    assert.equal(google.sent.length, 1);
+    assert.deepEqual([...succeeded.keys()], quotaPartsLast ? ['s'] : []);
+    assert.deepEqual(failed.get('q').attempts, { quota: 0, transient: 0 });
+    // The transient attempt tells the caller that no answer refused `m`.
+    assert.deepEqual(failed.get('m').attempts, {
+      quota: 0,
+      transient: quotaPartsLast ? 1 : 0,
+    });
+    for (const { kind, reason } of failed.values())
+      assert.deepEqual([kind, reason], ['quota', QUOTA_TIME_LIMIT_REASON]);
+  }
+});

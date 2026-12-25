@@ -663,6 +663,26 @@ export function importJobType(
         ? 'completed-with-errors'
         : 'completed';
     },
+    // The counts and the index read the kind of each line. Its current and its new value stay in
+    // the batchResults files.
+    keepItem: (item) => {
+      const { row, lines, warnings, read, observedAt } = valueOf(item);
+      return {
+        [deviceIdOf(item)]: {
+          row,
+          lines: (Array.isArray(lines) ? (lines as ChangeLine[]) : []).map(
+            ({ changeType, action, reason }) => ({
+              changeType,
+              action,
+              reason,
+            }),
+          ),
+          warnings,
+          read,
+          observedAt,
+        },
+      };
+    },
     // The row lines stay in the validateRows batchResults files, so results.json holds one small
     // entry per row (design 5.5, guard G19).
     resultItem: (item) => {

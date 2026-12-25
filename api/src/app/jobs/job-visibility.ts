@@ -56,6 +56,41 @@ export function jobInViewSql(alias = 'j'): string {
 }
 
 /**
+ * The file rule of one job row and one execution (user export design section 10, rulings R32 and
+ * R37 (a)). It decides the file route and the `canDownload` answer of the job page.
+ *
+ * `cc.job_file_visible` gives the requester each file of the job. A run reads with the access of its
+ * `run_subject`, so a run of another person can hold an entity outside the access of the requester.
+ * For such a run, the requester needs the read action for each target OrgUnit, as each other person
+ * does. A NULL `run_subject` is a system schedule and counts as another person.
+ *
+ * The first branch must stay the first one. It answers false for a disabled person and for an old
+ * permission version, and `cc.asset_coverage` raises an error for an old version.
+ */
+export function jobFileVisibleSql(options: {
+  actor: string;
+  version: string;
+  execution: string;
+  alias?: string;
+}): string {
+  const { actor, version, execution } = options;
+  const alias = options.alias ?? 'j';
+  const paths = `${alias}.target_org_unit_paths`;
+  const read = `(CASE ${alias}.entity_type WHEN 'user' THEN 'users:read' WHEN 'device' THEN 'devices:read' END)`;
+  return `(CASE
+    WHEN cc.job_file_visible(${actor},${version},${alias}.job_id) IS NOT TRUE THEN false
+    WHEN ${alias}.requested_by<>${actor} THEN true
+    WHEN ${execution} IS NULL OR EXISTS(SELECT 1 FROM cc.job_executions run
+      WHERE run.execution_id=${execution} AND run.run_subject=${actor}) THEN true
+    WHEN COALESCE(cardinality(${paths}),0)=0 THEN cc.asset_covers_domain(${actor},${version},${read})
+    ELSE cc.asset_coverage(${actor},${version},${read})='all' OR NOT EXISTS(
+      SELECT 1 FROM unnest(${paths}) AS target(path)
+      WHERE NOT EXISTS(SELECT 1 FROM cc.access_scope_paths s
+        WHERE s.principal_id=${actor} AND s.action=${read} AND s.org_unit_path=target.path))
+    END)`;
+}
+
+/**
  * The `canCancel` column of one job header row: the job has a type, and a viewer of `jobs:manage`
  * alone passes `cc.job_in_view` with the requester and the recorded paths (design 3.10 item 3,
  * card scope item 5). The job state does not matter. No request stops a password reset, so its job

@@ -15,6 +15,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { inspect } from 'node:util';
 import {
   DEVICE_EDIT_TEMPLATE_HEADERS,
   DEVICE_UPDATE_FIELD_LIMITS,
@@ -29,6 +30,7 @@ import {
   createJobFileStore,
   exportPath,
   jobConfigPath,
+  resultsPath,
 } from '@campus/job-files';
 import { JobStepFrame } from './job-steps.ts';
 import { GOOGLE_SHEET_TAB_TITLE } from '@campus/google-connection';
@@ -246,11 +248,10 @@ test('the type holds buildExport and the after steps of the format', () => {
     'aggregateDataset',
     'writeSheet',
   ]);
-  // The projection keeps the device ID only, so results.json holds no cells (guard G13).
-  assert.deepEqual(
-    definition.resultItem({ 'device-9': { cells: ['a', 'b'] } }),
-    { 'device-9': {} },
-  );
+  // The kept item holds the device ID only, so results.json holds no cells (guard G13).
+  assert.deepEqual(definition.keepItem({ 'device-9': { cells: ['a', 'b'] } }), {
+    'device-9': {},
+  });
 });
 
 test('buildExport renders the edit cells with the checksum and the escapes', async () => {
@@ -660,10 +661,9 @@ test('the outputs hold the export path, the size, and the Sheet URL', async () =
 
 test('results.json holds the exported device IDs without cells', async () => {
   const run = await harness();
-  assert.deepEqual(
-    run.definition.resultItem({ 'device-0': { cells: ['a'] } }),
-    { 'device-0': {} },
-  );
+  assert.deepEqual(run.definition.keepItem({ 'device-0': { cells: ['a'] } }), {
+    'device-0': {},
+  });
 });
 
 test('a refused aggregation stops the Sheet step before any Drive call', async () => {
@@ -1275,4 +1275,85 @@ test('OU access: a scheduled export of a scoped creator writes a file without th
   assert.doesNotMatch(text, /device-2/);
   assert.doesNotMatch(text, /serial-outside-2/);
   assert.doesNotMatch(text, /\/Schools\/Outside/);
+});
+
+test('finalize-memory: no hook of an ended device export receives a cell', async () => {
+  for (const failed of [false, true]) {
+    const job = {
+      jobId: randomUUID(),
+      customerId,
+      displayId,
+      type: 'deviceExport',
+      batchSize: 1,
+    };
+    const rows = ['device-1', 'device-2'].map((id) =>
+      deviceRow(id, { notes: 'Planted note' }),
+    );
+    const { database } = exportFrameDatabase(job, rows);
+    const store = await createJobFileStore({ location });
+    const [definition] = exportJobTypes({
+      database,
+      drive: fakeDrive().factory,
+      now,
+    });
+    const received = [];
+    const see =
+      (hook) =>
+      (...values) => {
+        received.push(inspect(values, { depth: null }));
+        return hook(...values);
+      };
+    Object.assign(definition, {
+      outputs: see(definition.outputs),
+      stepIndex: see(() => ({})),
+      status: see(() => 'completed'),
+      resultItem: see((item) => item),
+      finished: see(async () => undefined),
+      followUps: see(() => []),
+    });
+    const frame = new JobStepFrame({
+      database,
+      store,
+      types: new Map([[definition.type, definition]]),
+    });
+    await store.writeJson(
+      jobConfigPath(job.jobId),
+      {
+        ...job,
+        options: { purpose: 'edit', format: 'csv', columns: [] },
+        data: { devices: rows.map((row) => ({ [row.device_id]: {} })) },
+      },
+      1_000_000,
+    );
+    const { jobId } = job;
+    const correlationId = randomUUID();
+    const call = (step, extra) =>
+      frame.run(
+        { step, jobId, customerId, correlationId, ...extra },
+        AbortSignal.timeout(5_000),
+      );
+    const { executionId } = await call('begin', {
+      kestraExecutionId: randomUUID(),
+    });
+    await call('split', { executionId });
+    for (const batch of [0, 1])
+      await call('buildExport', { executionId, batch, attempt: 0 });
+    await call('aggregateDataset', { executionId, batch: 0, attempt: 0 });
+    await call('finalize', { executionId, ...(failed ? { failed } : {}) });
+    const [cells, results] = await Promise.all(
+      [
+        batchResultsPath(jobId, executionId, 'buildExport', 1),
+        resultsPath(jobId, executionId),
+      ].map(async (path) =>
+        JSON.stringify(await store.readJson(path, 1_000_000)),
+      ),
+    );
+    assert.match(cells, /Planted note/);
+    // The errors branch writes no index, and it asks for no status and no follow-up job.
+    assert.equal(received.length, failed ? 4 : 7);
+    for (const text of [...received, results]) {
+      assert.match(text, /device-1|device-2|completed/);
+      assert.doesNotMatch(text, /Planted note|cells/);
+    }
+  }
 });

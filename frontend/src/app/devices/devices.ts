@@ -56,6 +56,7 @@ import { DeviceOrgUnitTreeStore } from './device-org-unit-tree.store';
 import { deviceActionNote } from './device-action-messages';
 import { deviceDescriptor } from './device-descriptor';
 import { entityFreshnessBanner } from '../entity-kit/entity-freshness';
+import { spentParameter } from '../entity-kit/spent-parameter';
 import type { DeviceView } from './device-descriptor';
 import type { GridState } from 'ag-grid-community';
 import {
@@ -160,8 +161,12 @@ export class DevicesPage implements OnInit, OnDestroy {
   protected readonly captionActions = ['devices:read'] as const;
   /** The ?job= value that opened the dialog, so a repeat does not reopen it. */
   private openedJob: string | null = null;
+  /** Drops ?job= after its dialog closed (behavior 5). */
+  private readonly dropJob = spentParameter('job');
   /** The ?filters= value that this page expanded, so a repeat does not replace the chips again. */
   private landedFilters: string | null = null;
+  /** Drops ?filters= after its landing (design section 8.4). */
+  private readonly dropFilters = spentParameter('filters');
   /** The landing that may still change the chips. A newer link, a removal, or a leave ends it. */
   private landingToken = 0;
   /** The page has left, so no pending landing may change state or navigate. */
@@ -686,12 +691,7 @@ export class DevicesPage implements OnInit, OnDestroy {
     }
     this.store.setPredicates(predicates);
     // The landing parameter is spent. A later chip edit stays.
-    void this.router.navigate([], {
-      relativeTo: this.route,
-      queryParams: { filters: null },
-      queryParamsHandling: 'merge',
-      replaceUrl: true,
-    });
+    this.dropFilters(value);
   }
 
   protected refresh(): void {
@@ -779,13 +779,8 @@ export class DevicesPage implements OnInit, OnDestroy {
   protected exportClosed(): void {
     this.focusBulkActions();
     // The Activity link carries ?job=. Drop it, so the same row opens the dialog again.
-    if (!this.route.snapshot.queryParamMap.has('job')) return;
-    void this.router.navigate([], {
-      relativeTo: this.route,
-      queryParams: { job: null },
-      queryParamsHandling: 'merge',
-      replaceUrl: true,
-    });
+    const job = this.route.snapshot.queryParamMap.get('job');
+    if (job !== null) this.dropJob(job);
   }
 
   /** Closing a sheet returns focus to the Bulk Actions button. */

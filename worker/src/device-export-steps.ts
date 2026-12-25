@@ -239,7 +239,7 @@ export function exportJobTypes(
       outputs: exportOutputs,
       // The rendered cells stay in the buildExport batchResults files, so results.json holds the
       // device ID only (design 5.5, slice 9a scope item 3).
-      resultItem: (item) => ({ [deviceIdOf(item)]: {} }),
+      keepItem: (item) => ({ [deviceIdOf(item)]: {} }),
     },
   ];
 }

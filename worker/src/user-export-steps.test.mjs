@@ -341,7 +341,7 @@ async function startExport({
       call('buildExport', { executionId, batch, attempt: 0 }, signal),
     aggregate: () =>
       call('aggregateDataset', { executionId, batch: 0, attempt: 0 }),
-    finalize: () => call('finalize', { executionId }),
+    finalize: (extra) => call('finalize', { executionId, ...extra }),
     stepFile: (step, batch = 0) =>
       store.readJson(
         batchResultsPath(job.jobId, executionId, step, batch),
@@ -1377,6 +1377,40 @@ const plantedTexts = [
   /1999-03-04|1998-02-03|1987-06-05/,
   /739184650213|40718\.529|555 0147/,
 ];
+
+test('finalize-memory: no hook of an ended user export receives a cell', async () => {
+  for (const failed of [undefined, true]) {
+    const run = await startExport({
+      users: [1, 2].map((number) => userRow(number, planted)),
+      batchSize: 1,
+    });
+    const received = [];
+    const see =
+      (hook) =>
+      (...values) => {
+        received.push(inspect(values, { depth: null }));
+        return hook(...values);
+      };
+    Object.assign(run.definition, {
+      outputs: see(run.definition.outputs),
+      stepIndex: see(() => ({})),
+      status: see(() => 'completed'),
+      resultItem: see((item) => item),
+      finished: see(async () => undefined),
+      followUps: see(() => []),
+    });
+    for (const batch of [0, 1]) await run.build(batch);
+    await run.aggregate();
+    await run.finalize({ failed });
+    assert.match(JSON.stringify(await run.stepFile('buildExport')), /planted/i);
+    // The errors branch writes no index, and it asks for no status and no follow-up job.
+    assert.equal(received.length, failed ? 4 : 7);
+    for (const text of [...received, JSON.stringify(await run.results())]) {
+      assert.match(text, new RegExp(`${idOf(1)}|${idOf(2)}|completed`));
+      assert.doesNotMatch(text, /planted|cells/i);
+    }
+  }
+});
 
 test('no log line, no error, no answer, and no results.json holds a value of a user', async (context) => {
   const lines = [];

@@ -18,6 +18,7 @@ import {
   jobDisplayIdSchema,
   jobExportFileFormatSchema,
   jobExportPurposeSchema,
+  userExportFileName,
   type DeprovisionReason,
   type DeviceExportFormat,
   type JobAction,
@@ -150,6 +151,16 @@ export const JOB_TYPE_READS: Readonly<Record<string, JobTypeRead>> =
       singleSteps: Object.freeze(['aggregateDataset', 'writeSheet']),
       exportOutputs: true,
     }),
+    // Users S5-B3: a user export runs the same two steps for its CSV file. It writes no Sheet.
+    userExport: Object.freeze({
+      resultStep: 'buildExport',
+      phases: Object.freeze({
+        buildExport: 'write-rows',
+        aggregateDataset: 'prepare-download',
+      }),
+      singleSteps: Object.freeze(['aggregateDataset']),
+      exportOutputs: true,
+    }),
     // Slice 9b: the import validation reads its phases from its five steps, and its source kind
     // decides the first phase (drive-read for a Drive source, else header-check). The rows live in
     // the job files, so the import facts are attached from jobConfig and results.json.
@@ -278,6 +289,7 @@ export function executionPhase(
 ): JobPhase | null {
   if (
     input.action !== 'export-devices' &&
+    input.action !== 'export-users' &&
     input.action !== 'validate-device-import'
   )
     return null;
@@ -395,14 +407,21 @@ export interface ExecutionExportFile {
   sheetUrl: string | null;
 }
 
+/** True for the two job types that hold a purpose and write an export file. */
+export function isExportType(type: unknown): boolean {
+  return type === 'deviceExport' || type === 'userExport';
+}
+
 /**
  * Read the export options of one job from its jobConfig (design 5.3 and 5.7). The purpose and the
- * format name the file and the summary of the job. A missing file answers null, because a start
- * that wrote no config still holds a readable job; another read fault answers 503.
+ * format name the file and the summary of the job. A user export writes a CSV file only, so its
+ * options hold no format. A missing file answers null, because a start that wrote no config still
+ * holds a readable job; another read fault answers 503.
  */
 export async function readExecutionExportOptions(
   store: JobFileStore,
   jobId: string,
+  type: string,
 ): Promise<ExecutionExportOptions | null> {
   let document: unknown;
   try {
@@ -421,7 +440,10 @@ export async function readExecutionExportOptions(
     .object({
       options: z.object({
         purpose: jobExportPurposeSchema,
-        format: jobExportFileFormatSchema,
+        format:
+          type === 'userExport'
+            ? z.literal('csv').default('csv')
+            : jobExportFileFormatSchema,
       }),
     })
     .safeParse(document);
@@ -447,6 +469,7 @@ export async function readExecutionExportFile(
   status: string,
   options: ExecutionExportOptions | null,
   displayId: string,
+  type: string,
 ): Promise<ExecutionExportFile | null> {
   const optional =
     status === 'failed' || status === 'cancelled' || status === 'needs-review';
@@ -483,12 +506,12 @@ export async function readExecutionExportFile(
         throw new Error('The results file holds malformed export outputs.');
       if (options === null) return null;
       const outputs = block.data.outputs;
+      const id = jobDisplayIdSchema.parse(displayId);
       return {
-        name: deviceExportFileName(
-          options.purpose,
-          jobDisplayIdSchema.parse(displayId),
-          options.format,
-        ),
+        name:
+          type === 'userExport'
+            ? userExportFileName(options.purpose, id)
+            : deviceExportFileName(options.purpose, id, options.format),
         format: options.format,
         sizeBytes: outputs.sizeBytes,
         rows: outputs.rows,
@@ -579,12 +602,12 @@ export async function attachExecutionExportPurposes(
   rows: Record<string, unknown>[],
 ): Promise<void> {
   for (const row of rows) {
-    if (row['type'] !== 'deviceExport' || row['export_purpose'] != null)
-      continue;
+    if (!isExportType(row['type']) || row['export_purpose'] != null) continue;
     try {
       const options = await readExecutionExportOptions(
         store,
         String(row['job_id']),
+        String(row['type']),
       );
       if (options !== null) row['export_purpose'] = options.purpose;
     } catch {

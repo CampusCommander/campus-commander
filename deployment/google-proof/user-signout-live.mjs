@@ -30,6 +30,7 @@ import {
   accountRefusal,
   allowsRequest,
   halt,
+  readRequest,
   requireRequest,
   runCheck,
   runScript,
@@ -79,14 +80,22 @@ const ONE_PART =
   /^--(batch_[0-9a-f-]{36})\r\nContent-Type: application\/http\r\nContent-ID: <cc-1>\r\n\r\n([A-Z]+) (\/[!-~]+)\r\n(?:Content-Type: application\/json; charset=UTF-8\r\n\r\n([^\r\n]+))?\r\n--\1--\r\n$/;
 
 /**
- * The request that a Google client sends. A batch gives the request of its one part, and only when
- * its options are exactly the options that `batch.ts` sends. gaxios also reads a method, a header,
- * a query, and `data` in place of the body, so one more option can carry another request. A direct
- * request with a header or a raw body gives none, because the guard does not read them.
+ * The request of options that were read once. A batch gives the request of its one part, and only
+ * when its options are exactly the options that `batch.ts` sends. gaxios also reads a header, `data`
+ * in place of the body, a serializer, an adapter, and an agent, so one more option can carry another
+ * request. A direct request holds the four options that the guard compares, and two that change
+ * nothing in it: the time limit and `retry: false` of `perform`.
  */
-export function sentRequest(options) {
-  if (options.url !== BATCH_URL)
-    return options.headers || options.body ? {} : options;
+function requestOf(options) {
+  if (options.url !== BATCH_URL) {
+    const { method, url, data, params, ...others } = options;
+    const { timeout = 0, retry = false, ...unread } = others;
+    const isKnown =
+      typeof timeout === 'number' &&
+      retry === false &&
+      Object.keys(unread).length === 0;
+    return isKnown ? { method, url, data, params } : {};
+  }
   const part = ONE_PART.exec(options.body);
   const form = {
     url: BATCH_URL,
@@ -103,6 +112,15 @@ export function sentRequest(options) {
   return { method, url: `${new URL(DIRECTORY).origin}${path}`, data };
 }
 
+/** The request that a Google client sends. Options that no guard can read in full give an empty one. */
+export function sentRequest(options) {
+  try {
+    return requestOf(readRequest(options));
+  } catch {
+    return {};
+  }
+}
+
 /**
  * Whether a request passes: as one of three reads of the first check, which are the test user, the
  * category, and the units, or as one of the requests that `openedBy` and the restore name in full. A
@@ -113,13 +131,7 @@ export function sentRequest(options) {
 export function allowsOpened(request, target, openedBy) {
   const { method, url, data, params } = request;
   const { baseUrl, testUser, state } = target;
-  // Google reads `$httpMethod` in a query as the method, so no read has a name of this form.
-  const isRead =
-    method === 'GET' &&
-    url !== `${baseUrl}/users` &&
-    ![...new URLSearchParams(params).keys()].some((name) =>
-      name.startsWith('$'),
-    );
+  const isRead = method === 'GET' && url !== `${baseUrl}/users`;
   if (isRead && allowsRequest(request, target)) return true;
   const { first } = state;
   if (accountRefusal({ httpStatus: 200, body: first }, target) !== null)
@@ -200,24 +212,29 @@ export function openApp(target, stopIfAsked, limitMs = CALL_LIMIT_MS) {
   const calls = new AsyncLocalStorage();
   OAuth2Client.prototype.request = async function (options) {
     const call = calls.getStore();
+    let sent;
     try {
       if (call?.controller.signal.aborted) throw halt('call-ended');
       // The restore runs after a stop signal, so the signal ends a call of the app only.
       if (call) stopIfAsked();
-      requireRequest(sentRequest(options), target);
+      const read = readRequest(options);
+      requireRequest(sentRequest(read), target);
+      // The client writes its headers into the options, so it gets an open object of its own. Each
+      // value in it is the frozen one that the guard read.
+      sent = { ...read };
     } catch (error) {
       if (call) call.refusal ??= error;
       throw error;
     }
-    if (!call) return await request.call(this, options);
+    if (!call) return await request.call(this, sent);
     let answer = { httpStatus: null, errorReason: null };
     try {
-      const response = await request.call(this, options);
-      answer = answerOf(options, response);
+      const response = await request.call(this, sent);
+      answer = answerOf(sent, response);
       return response;
     } catch (error) {
       answer.errorReason = failureCode(error);
-      if (error.response) answer = answerOf(options, error.response);
+      if (error.response) answer = answerOf(sent, error.response);
       throw error;
     } finally {
       call.answers.push(answer);

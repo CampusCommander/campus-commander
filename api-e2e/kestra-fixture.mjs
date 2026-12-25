@@ -30,6 +30,8 @@ export function startWorkerContainer({
   extraCaCerts,
   // The in-process Google preload. A mock-backed run turns it off and trusts the CA.
   inProcessGoogle = false,
+  // The Docker options that give each Google name the address of the read gate.
+  googleHosts = [],
 }) {
   const repository = process.cwd();
   const artifacts = config.artifacts?.location;
@@ -40,6 +42,7 @@ export function startWorkerContainer({
     name,
     '--network',
     network,
+    ...googleHosts,
     '-p',
     '127.0.0.1::3001',
     '--user',
@@ -93,6 +96,7 @@ export async function startKestraFixture({
   // The in-process Google preload. A mock-backed run turns it off and trusts the CA.
   inProcessGoogle = config.phase === 3,
   extraCaCerts,
+  googleHosts,
   // A caller can end the run while this fixture still waits. `stopped` then
   // returns true, so the wait loops end instead of holding the process.
   stopped,
@@ -160,6 +164,7 @@ export async function startKestraFixture({
       environment,
       extraCaCerts,
       inProcessGoogle,
+      googleHosts,
     });
   // The worker writes its export and validation artifacts here.
   if (config.artifacts?.location)

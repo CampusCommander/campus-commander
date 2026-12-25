@@ -6,6 +6,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import {
+  batchPath,
   batchResultsPath,
   batchResultsRoundPath,
   createJobFileStore,
@@ -169,13 +170,14 @@ function jobDatabase({ jobId, customerId, batchSize, type, state }) {
   const batches = new Map();
   const publication = { revision: 1 };
   const stepOf = (name) => execution.steps.find((step) => step.name === name);
+  const refused = () => Object.assign(new Error('refused'), { code: '22023' });
   /** The batch row of one claim or send. An ended execution and a step that never ran refuse. */
   const runningBatch = (name, number) => {
     if (
       terminal.includes(execution.status) ||
       stepOf(name)?.status !== 'running'
     )
-      throw Object.assign(new Error('refused'), { code: '22023' });
+      throw refused();
     return batches.get(`${name}:${number}`);
   };
   const doneAnswer = (batch) => ({
@@ -200,8 +202,13 @@ function jobDatabase({ jobId, customerId, batchSize, type, state }) {
       steps: execution.steps.map((step) => ({ ...step })),
     }),
     start_job_execution_step([, , name, counts]) {
+      const step = stepOf(name);
+      // A repeat of a start answers running and keeps the rows. An ended step refuses it.
+      if (step.status === 'running')
+        return { outcome: 'running', statusChanged: false, publication: null };
+      if (step.status !== 'pending') throw refused();
       execution.status = 'running';
-      Object.assign(stepOf(name), {
+      Object.assign(step, {
         status: 'running',
         batchCount: counts.length,
         batchesDone: 0,
@@ -209,6 +216,19 @@ function jobDatabase({ jobId, customerId, batchSize, type, state }) {
       for (const batch of counts.keys())
         batches.set(`${name}:${batch}`, { status: 'pending', attempt: null });
       return { outcome: 'running', statusChanged: true, publication };
+    },
+    record_job_execution_poll_round([, , name, number, attempt, ...counts]) {
+      const batch = batches.get(`${name}:${number}`);
+      if (finished.includes(batch.status)) return doneAnswer(batch);
+      if (batch.status !== 'running' || batch.attempt !== attempt)
+        return { outcome: 'stale' };
+      const [successCount, failureCount] = counts;
+      Object.assign(batch, { successCount, failureCount });
+      return { outcome: 'running', successCount, failureCount, publication };
+    },
+    set_job_execution_awaiting([, , awaiting]) {
+      execution.status = awaiting ? 'awaiting-devices' : 'running';
+      return { outcome: execution.status, publication };
     },
     claim_job_execution_batch([, , name, number, attempt]) {
       const batch = runningBatch(name, number);
@@ -287,6 +307,11 @@ function jobDatabase({ jobId, customerId, batchSize, type, state }) {
             },
           ],
         };
+      if (text.includes('FROM cc.job_execution_batches')) {
+        const [, name, number] = values;
+        const batch = batches.get(`${name}:${number}`);
+        return { rows: batch === undefined ? [] : [{ ...batch }] };
+      }
       const name = /cc\.([a-z_]+)\(/.exec(text)[1];
       calls.push({ name, values });
       if (name === 'screen_job_batch_scope')
@@ -380,12 +405,38 @@ export const protectionRow = (userId, connectionAccount = false) => ({
 });
 
 /**
+ * Hold each read call of the runs until `release`. `started` names the run of each call in order,
+ * and `most` is the largest number of calls at the same time.
+ */
+export function holdReads(runs) {
+  const { promise, resolve: release } = Promise.withResolvers();
+  const held = { started: [], most: 0, release };
+  let active = 0;
+  for (const [index, { directory }] of runs.entries())
+    for (const name of ['accountReads', 'valueReads']) {
+      const read = directory.writer[name].bind(directory.writer);
+      directory.writer[name] = async (...values) => {
+        held.started.push(index);
+        active += 1;
+        held.most = Math.max(held.most, active);
+        try {
+          await promise;
+          return await read(...values);
+        } finally {
+          active -= 1;
+        }
+      };
+    }
+  return held;
+}
+
+/**
  * Start one job of `family` on `directory` in the folder `location` and split it. `state` holds the
  * answers that a test changes during the run: the users outside the scope, the protection rows, the
- * connection, the cache call, and `duringWait`, which runs at the start of each wait. The run uses
- * the clock of its directory. `recorded` names the recorded OU of a user. A run against
- * PostgreSQL passes its `job` of `cc.create_job` and its `database`. `split: false` leaves the job
- * as a failed `split` does.
+ * connection, the cache call, and `duringWait`, which runs at the start of each wait of the job
+ * flow. The run uses the clock of its directory. `recorded` names the recorded OU of a user. A run
+ * against PostgreSQL passes its `job` of `cc.create_job` and its `database`. `split: false` leaves
+ * the job as a failed `split` does.
  */
 export async function startAccountRun(
   location,
@@ -446,15 +497,6 @@ export async function startAccountRun(
         void events.push({ channel, event: JSON.parse(message) }),
     },
     now: () => new Date(clock.time),
-    sleep: async (milliseconds, signal) => {
-      sleeps.push(milliseconds);
-      const end = clock.time + milliseconds;
-      state.duringWait?.();
-      // As the production sleep does, a stopped wait answers false before its end.
-      if (signal.aborted) return false;
-      clock.time = end;
-      return true;
-    },
   });
   const frame = new JobStepFrame({
     database,
@@ -501,8 +543,10 @@ export async function startAccountRun(
   const { executionId } = await call('begin', {
     kestraExecutionId: `kestra-${randomUUID()}`,
   });
-  if (split) await call('split', { executionId });
+  const plan = split ? await call('split', { executionId }) : undefined;
   const read = (path) => store.readJson(path, maximumBytes);
+  /** The next round of the job flow. A failed round keeps its number, because Kestra repeats it. */
+  let nextRound = 0;
   const run = {
     jobId,
     executionId,
@@ -511,11 +555,50 @@ export async function startAccountRun(
     database,
     directory,
     store,
+    /** The answer of `split`. */
+    plan,
+    /** Each wait of the job flow between two poll rounds, in milliseconds. */
     sleeps,
     events,
     /** Run one batch step. `signal` stops it, as a stop of the worker does. */
     step: (step, { batch = 0, attempt = 0, signal } = {}) =>
       call(step, { executionId, batch, attempt }, signal),
+    /** Run one poll round of the read-back. */
+    round: (round, { attempt = 0, signal } = {}) =>
+      call('verifyApiData', { executionId, round, attempt }, signal),
+    /** Run the poll rounds of the job flow until `done`. Each answered wait moves the clock. */
+    async readBack({ signal } = {}) {
+      for (;;) {
+        const { done, waitSeconds } = await run.round(nextRound, { signal });
+        nextRound += 1;
+        if (done) return;
+        sleeps.push(waitSeconds * 1000);
+        const end = clock.time + waitSeconds * 1000;
+        state.duringWait?.();
+        clock.time = end;
+      }
+    },
+    /**
+     * Start `call`, and wait until its due read stands at the gate of the read-back calls. The
+     * answer holds the promise of the call, because a call in the line does not end.
+     */
+    async atGate(call) {
+      const { readJson } = store;
+      const items = batchPath(jobId, executionId, 'updateApiData', 0);
+      const due = Promise.withResolvers();
+      store.readJson = async (path, maximum) => {
+        const value = await readJson(path, maximum);
+        if (path === items) due.resolve();
+        return value;
+      };
+      const answer = call();
+      answer.catch(due.reject);
+      await due.promise;
+      store.readJson = readJson;
+      // The step reads its items last. No file and no timer stands between them and the read call.
+      await new Promise((resolve) => setImmediate(resolve));
+      return { answer };
+    },
     finalize: (extra) => call('finalize', { executionId, ...extra }),
     /** Refuse each job file that `refuses(path, value)` names, as a full volume does. */
     refuseWrites(refuses) {
@@ -528,9 +611,10 @@ export async function startAccountRun(
         return await writeJson(path, value, maximum);
       };
     },
-    /** Run each step of a one-batch job and answer the summary of `finalize`. */
+    /** Run a one-batch job as the job flow does, and answer the summary of `finalize`. */
     async complete() {
-      for (const step of definition.steps) await run.step(step);
+      await run.step('updateApiData');
+      await run.readBack();
       return await run.finalize();
     },
     /** The result entry of each user in one step file. */

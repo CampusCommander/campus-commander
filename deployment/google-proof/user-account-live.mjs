@@ -11,6 +11,7 @@
  */
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { validateServiceAccount } from '@campus/google-connection';
 import {
   CLIENT_ID_PLACEHOLDER,
@@ -130,6 +131,62 @@ export function requireRequest(request, target) {
     throw halt('request-refused');
 }
 
+/**
+ * A frozen copy of a value, with each property read once. A guard and the JSON text can read a
+ * getter, an inherited or a hidden property, a symbol key, a function such as `toJSON`, and an
+ * object of a class in two ways. So each of them ends the request.
+ */
+function plainCopy(value) {
+  const plainTypes = ['string', 'number', 'boolean', 'undefined'];
+  if (value === null || plainTypes.includes(typeof value)) return value;
+  const isList = Array.isArray(value);
+  const prototypes = isList ? [Array.prototype] : [Object.prototype, null];
+  if (!prototypes.includes(Object.getPrototypeOf(value)))
+    throw halt('request-refused');
+  const properties = Object.getOwnPropertyDescriptors(value);
+  // The length is the one hidden property of a plain list.
+  if (isList) delete properties.length;
+  const entries = Reflect.ownKeys(properties).map((key, index) => {
+    const property = properties[key];
+    if (
+      typeof key !== 'string' ||
+      !property.enumerable ||
+      !('value' in property) ||
+      // gaxios also drops `undefined` from a list, so it counts as a gap.
+      (isList && (key !== String(index) || property.value === undefined))
+    )
+      throw halt('request-refused');
+    return [key, plainCopy(property.value)];
+  });
+  return Object.freeze(
+    isList ? entries.map(([, one]) => one) : Object.fromEntries(entries),
+  );
+}
+
+/**
+ * One frozen copy of a request. The guard reads it and the client sends it, so nothing changes
+ * between the two. Not every guard reads a query, or a body beside a read or a delete. So only a
+ * read can have a query, and only a create or a change can have a body.
+ */
+export function readRequest(options) {
+  const request = plainCopy(options);
+  const { method, data, params } = request;
+  const queryNames = [...new URLSearchParams(params).keys()];
+  // The JSON text drops or changes some values, such as `undefined` and `NaN`.
+  const jsonBody = data && JSON.parse(JSON.stringify(data));
+  if (
+    // `allowed[method]` of `allowsRequest` finds the entry `GET` for the list `['GET']` too.
+    typeof method !== 'string' ||
+    // Google reads `$httpMethod` in a query as the method.
+    queryNames.some((name) => name.startsWith('$')) ||
+    (params !== undefined && method !== 'GET') ||
+    (data !== undefined && ['GET', 'DELETE'].includes(method)) ||
+    !isDeepStrictEqual(data, jsonBody)
+  )
+    throw halt('request-refused');
+  return request;
+}
+
 /** The result of a promise. Its own time limit ends the wait with the code `timeout`. */
 export async function within(promise, timeoutMs) {
   let timer;
@@ -155,9 +212,10 @@ export async function send(
   timeoutMs,
   guard = requireRequest,
 ) {
-  guard(request, target);
+  const sent = readRequest(request);
+  guard(sent, target);
   try {
-    return await within(perform(client, request, timeoutMs), timeoutMs);
+    return await within(perform(client, sent, timeoutMs), timeoutMs);
   } catch (error) {
     return { httpStatus: null, errorReason: failureCode(error) };
   }
@@ -920,9 +978,9 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
           'user',
           change('PATCH', { changePasswordAtNextLogin: false }),
         );
-      // A check can add writes of its own to the restore.
-      for (const [part, request] of check.repairs?.(target) ?? [])
-        accepted[part] = await repair(part, 'user', request);
+      // A check can add writes of its own to the restore, each with its own rule for the answer.
+      for (const [part, request, accepts] of check.repairs?.(target) ?? [])
+        accepted[part] = await repair(part, 'user', request, accepts);
       // The delete also drops the values (check L4), so an accepted delete covers this part.
       if (state.valuesWritten && !removed)
         await repair('values', 'user', change('PUT', valuesBody(null, null)));
@@ -991,10 +1049,13 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
   } finally {
     if (state.userWritten || state.categoryWritten) {
       const open = await restore().catch(() => ['restore']);
+      const note = open.includes('strong password')
+        ? ' The password of the test user is not known.'
+        : '';
       evidence.restored = open.length === 0;
       if (!evidence.restored)
         warn(
-          `RESTORE FAILED. Not proven: ${open.join(', ')}. Correct the test user and the category ${CATEGORY} by hand now.`,
+          `RESTORE FAILED. Not proven: ${open.join(', ')}.${note} Correct the test user and the category ${CATEGORY} by hand now.`,
         );
     }
   }

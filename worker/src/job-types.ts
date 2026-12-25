@@ -439,7 +439,8 @@ export interface JobPollStep {
   /**
    * Poll one batch. The answer holds every entity ID of the input exactly once, as the verify step
    * answers, and it keeps the items that still wait in the `issued` array. A due item reads Google;
-   * an item past its deadline settles without a read (guard G4).
+   * an item past its deadline settles without a read (guard G4). A recorded round without a waiting
+   * item ended its batch, so the frame never polls that state again.
    */
   poll(state: JobStepArrays, context: JobPollContext): Promise<JobStepArrays>;
 }
@@ -448,6 +449,11 @@ export interface JobPollStep {
 export interface JobPollContext extends JobStepContext {
   /** The zero-based round of the flow, so a handler can name its own schedule. */
   readonly round: number;
+  /**
+   * The batch items of the job, read on demand. A result entry holds no requested value, so a
+   * read-back compares with these (Users S4-W5).
+   */
+  items(): Promise<readonly JobItem[]>;
 }
 
 /** One batchResults file of one step, or null when that step wrote none. */
@@ -587,7 +593,8 @@ export interface JobTypeDefinition {
   ) => readonly JobStepName[];
   /**
    * The poll step of the type, when it holds one (design 6.2, ruling Q10). It runs in the job flow
-   * after every batch, so it is no member of the `steps` answer of `split` (card 6b ruling 2).
+   * after every batch, so it is no member of the `steps` answer of `split` (card 6b ruling 2). A
+   * cache step behind it runs in the poll call that ends its batch (Users S4-W5).
    */
   readonly pollStep?: JobStepName;
   /** The step whose batchResults files `finalize` concatenates into results.json. */
@@ -609,7 +616,9 @@ export interface JobTypeDefinition {
   /**
    * True for a user write family (Users S4-W3). On the errors branch, `finalize` then merges the
    * records that each batch of `recordedOutcomeStep` left. A request that left without a proven
-   * answer reads Unknown, and one Unknown user ends the job `needs-review`.
+   * answer reads Unknown, and one Unknown user ends the job `needs-review`. Its poll step reads
+   * users and no device, so the job never awaits devices, and one poll call has a time limit
+   * (Users S4-W5).
    */
   readonly userWrite?: true;
   /**
@@ -670,6 +679,12 @@ export interface JobTypeDefinition {
   followUps?(
     context: JobFollowUpsContext,
   ): Promise<readonly JobFollowUp[]> | readonly JobFollowUp[];
+  /**
+   * What `finalize` keeps of one success item of a result file. The answer holds the same ID.
+   * `finalize` holds the items of all batches in memory, so a type whose items hold large values
+   * sets this hook. `outputs`, `stepIndex`, `status`, and `resultItem` then receive the kept items.
+   */
+  keepItem?(item: JobItem): JobItem;
   /** Map one result item before `finalize` writes it (slice 9a scope item 1). */
   resultItem?(item: JobItem): JobItem;
   /**

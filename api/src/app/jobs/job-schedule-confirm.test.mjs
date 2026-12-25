@@ -451,7 +451,7 @@ test('resolveConfirmSchedule takes the effective customer zone and refuses an in
 
 test('assertScheduleAdmitted admits update, reboot, and export and refuses status and other commands', () => {
   // The registry holds the account type (S4-B4), and a schedule of it stays refused.
-  assert.equal(JOB_WORKFLOWS.get('userAccountAction'), 'job_execution');
+  assert.equal(JOB_WORKFLOWS.get('userAccountAction'), 'job_execution_poll');
   for (const [type, action] of [
     ['deviceUpdate', 'annotated-location'],
     ['deviceCommand', 'reboot'],
@@ -470,6 +470,9 @@ test('assertScheduleAdmitted admits update, reboot, and export and refuses statu
       action,
     ]),
     ['userPasswordReset', 'reset-password', 'reset-password'],
+    ['userExport', 'export-users', 'export-users'],
+    ['userImportValidate', 'sync-changes', 'sync-changes'],
+    ['userImportApply', 'import-changes', 'import-changes'],
   ]) {
     assert.throws(
       () => assertScheduleAdmitted(type, action),
