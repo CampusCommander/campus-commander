@@ -99,8 +99,9 @@ export const thrownFault = () =>
  * answer is lost, `dropped` loses the request, `ignored` confirms a change that it never stores,
  * `hang` never answers, and a number refuses the write with that status and with `reason`.
  * `readFault(call, written, now)` fails a read, `lagMs` delays each read, `delayMs(number, call)`
- * delays the reads of one write, `view(user, written, now)` changes what a read shows, and
- * `staleUser` always reads the account before the run.
+ * delays the reads of one write, `view(user, written, now)` changes what a read shows,
+ * `staleUser` always reads the account before the run, and `sameEtag` gives an answer the etag
+ * of the reads.
  */
 export function createDirectory(options = {}) {
   const units = options.units ?? ['/', FIRST_UNIT, OTHER_UNIT];
@@ -150,7 +151,10 @@ export function createDirectory(options = {}) {
     if (!isDeepStrictEqual(clone(user), clone(state.user)))
       user.etag = `etag-${writes.length}`;
     if (fault !== 'ignored') commit({ user }, delay);
-    return { status: 200, data: clone(user) };
+    const answer = clone(user);
+    // The live run showed it: an answer and a read of one state hold different etags.
+    if (!options.sameEtag) answer.etag = `answer-${answer.etag}`;
+    return { status: 200, data: answer };
   };
 
   const apply = (call, fault, delay) => {

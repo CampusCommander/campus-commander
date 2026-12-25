@@ -38,7 +38,6 @@ const off = { suspended: false };
 const value = (One) => ({ customSchemas: { [CATEGORY]: { One } } });
 /** The number of the first write of each series. Write 1 inserts the category. */
 const FIRST_WRITE = { A: 2, B: 82, C: 202, D: 242, E: 282, F: 322 };
-const RESTORE_WRITE = 327;
 
 const cycleOf = (evidence, name, number) =>
   evidence.series[name].cycles[number - 1].writes;
@@ -117,9 +116,11 @@ test('a complete run sends the cycles of the six series in order and restores th
     'suspend again': normal(0, null),
     reactivate: normal(40, 2),
   });
-  // An old copy shows the state before the cycle, which equals the last state of the cycle.
+  // The first two reads of a cycle show the active user from before it, so this time is no proof.
   assert.deepEqual(evidence.tables.C.all, normal(20, 0));
-  assert.equal(cycleOf(evidence, 'C', 1)[1].answerEtagAfterSeconds, 2);
+  // Each cycle of series C is read until second 60.
+  for (const { writes } of evidence.series.C.cycles)
+    assert.equal(writes[1].goodReads, 61);
   assert.deepEqual(evidence.tables.D.all, normal(40, 2));
   assert.deepEqual(evidence.tables.E.all, normal(40, 2));
   assert.deepEqual(evidence.tables.F, {
@@ -140,12 +141,11 @@ test('a complete run sends the cycles of the six series in order and restores th
       answerEtagChanged: true,
       firstShownAfterSeconds: 2,
       shownAfterSeconds: 2,
-      answerEtagAfterSeconds: 2,
       oldStateUntilSeconds: 1,
       goodReads: 3,
       failedReads: 0,
       readsBack: 0,
-      lastReadEtag: 'equal',
+      lastReadEtag: 'different',
     },
     {
       write: 'suspend again',
@@ -162,13 +162,12 @@ test('a complete run sends the cycles of the six series in order and restores th
       answerEtagChanged: true,
       firstShownAfterSeconds: 2,
       shownAfterSeconds: 2,
-      answerEtagAfterSeconds: 2,
       oldStateUntilSeconds: 1,
       // The last write of a cycle is read for 10 more seconds.
       goodReads: 13,
       failedReads: 0,
       readsBack: 0,
-      lastReadEtag: 'equal',
+      lastReadEtag: 'different',
     },
   ]);
 
@@ -226,6 +225,26 @@ test('a body that the guard refuses never leaves a series, and the restore runs'
     }
 });
 
+test('series C finds a lost Reactivate behind the copy from before the cycle', async (t) => {
+  // The reads show the first Suspend after 40 seconds, and Google never stores the Reactivate.
+  // Until then each read shows the active user from before the cycle.
+  const result = await run(t, {
+    delayMs: (number) => (number === FIRST_WRITE.C ? 40_000 : 0),
+    fault: (number) => number === FIRST_WRITE.C + 1 && 'ignored',
+  });
+  assert.equal(result.evidence.status, 'passed');
+  assertRestored(result, 'old copy');
+  const [, entry] = cycleOf(result.evidence, 'C', 1);
+  assert.equal(entry.answerHolds, true);
+  assert.equal(entry.firstShownAfterSeconds, 0);
+  assert.equal(entry.shownAfterSeconds, null);
+  assert.equal(entry.oldStateUntilSeconds, 360);
+  // The reads at second 40 to 60, and 30 later ones.
+  assert.equal(entry.readsBack, 51);
+  assert.equal(entry.secondRequest.shownAfterSeconds, 0);
+  assert.equal(result.evidence.tables.C.all.notShownIn60Seconds, 1);
+});
+
 test('a state that shows late has no second request', async (t) => {
   // Write 3 is the first Reactivate. Its state shows after 100 seconds.
   const result = await run(t, {
@@ -255,14 +274,16 @@ test('a state that shows late has no second request', async (t) => {
 
 test('a state that never shows gets the same request once, after 6 minutes of reads', async (t) => {
   // Google confirms write 3 and does not store it.
-  const result = await run(t, { fault: (number) => number === 3 && 'ignored' });
+  const result = await run(t, {
+    sameEtag: true,
+    fault: (number) => number === 3 && 'ignored',
+  });
   assert.equal(result.evidence.status, 'passed');
   assertRestored(result, 'lost');
   const [, entry] = cycleOf(result.evidence, 'A', 1);
   assert.equal(entry.httpStatus, 200);
   assert.equal(entry.answerHolds, true);
   assert.equal(entry.shownAfterSeconds, null);
-  assert.equal(entry.answerEtagAfterSeconds, null);
   assert.equal(entry.oldStateUntilSeconds, 360);
   assert.equal(entry.goodReads, 91);
   assert.equal(entry.lastReadEtag, 'different');

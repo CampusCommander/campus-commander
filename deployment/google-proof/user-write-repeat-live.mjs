@@ -58,7 +58,8 @@ const value = (write, number) => ({
 
 /**
  * The count and the cycle of each series. The next write leaves as soon as a read shows the
- * state. After a write `atOnce` it leaves at the answer, without a read.
+ * state. After a write `atOnce` it leaves at the answer, without a read. The user is active before
+ * a cycle of series C too, so an old copy can hide a lost Reactivate. `minMs` reads past it.
  */
 export const SERIES = {
   A: { count: 40, cycle: () => [suspend, reactivate] },
@@ -70,7 +71,11 @@ export const SERIES = {
       reactivate,
     ],
   },
-  C: { count: 20, cycle: () => [{ ...suspend, atOnce: true }, reactivate] },
+  C: {
+    count: 20,
+    minMs: SHOW_SECONDS * 1000,
+    cycle: () => [{ ...suspend, atOnce: true }, reactivate],
+  },
   D: {
     count: 20,
     cycle: ({ first, other }) => [
@@ -102,11 +107,12 @@ const limitations = [
   'A read can come from an old copy. A read that shows the old state does not prove that Google lost the change.',
   'Each time starts at the answer of a write and ends at the answer of a read. The check waits one second between two reads for 60 seconds, and then 10 seconds for 5 minutes.',
   'shownAfterSeconds is the first read after which no good read shows the old state again. firstShownAfterSeconds is the first read that shows the new state at all. The two differ when a read goes back to the old state.',
-  'The last write of a cycle is read for 10 more seconds after its state shows. Each other write ends at its first read, because the next write leaves at once.',
+  'The last write of a cycle is read for 10 more seconds after its state shows, and in series C until second 60. Each other write ends at its first read, because the next write leaves at once.',
   'A state counts as not shown in 60 seconds only when a good read at second 60 or later shows the old state. A failed read shows neither state. A write whose reads failed around second 60 counts as unclear.',
   'Each time of a table is an observed time by nearest rank. The table takes it from the confirmed writes whose state shows in 60 seconds.',
   'Series B waits until the first Suspend shows, as the failed run of 2026-12-24 did. The second Suspend of series B and the Suspend of series C have no read, because the next write leaves at the answer.',
-  'In series C the state before the cycle equals the last state of the cycle. An old copy then reads as the new state, and only answerEtagAfterSeconds tells the two apart.',
+  'In series C the state before the cycle equals the last state of the cycle. An old copy then reads as the new state, so a short time of series C proves nothing. The reads until second 60 find a lost Reactivate when the old copy ends before that.',
+  'lastReadEtag compares the last read with the answer. An answer and a read hold different fields, so their etags differ for one state too. The etag of a read follows the content, so it is no version number.',
   'The cycle with the third late case of a series runs to its end, because the next series starts from the first state of the user.',
   'The check writes only the status, the unit, and one CcLiveAccount value of that user. No body holds a password field. The evidence holds no etag.',
 ];
@@ -115,13 +121,11 @@ const limitations = [
 function describeReads({ bodies, times, proofs, reads, shownAt }, etag) {
   const first = proofs.indexOf(true);
   const old = proofs.lastIndexOf(false);
-  const same = bodies.findIndex((body) => body.etag === etag);
   const at = (index) => (index === -1 ? null : seconds(times[index]));
   const relation = bodies.at(-1)?.etag === etag ? 'equal' : 'different';
   return {
     firstShownAfterSeconds: at(first),
     shownAfterSeconds: seconds(shownAt),
-    answerEtagAfterSeconds: at(same),
     oldStateUntilSeconds: at(old),
     goodReads: bodies.length,
     failedReads: reads - bodies.length,
@@ -160,7 +164,7 @@ async function runSeries(tools) {
   };
 
   /** Send one request and read until its state shows. Return whether the last read shows it. */
-  const attempt = async (at, entry, { data, atOnce }, holdMs) => {
+  const attempt = async (at, entry, { data, atOnce }, limits) => {
     const result = await tools.write('PATCH', data);
     const etag = result.body?.etag;
     Object.assign(entry, {
@@ -174,16 +178,16 @@ async function runSeries(tools) {
     if (!isOk(result)) throw halt(`${at}-without-answer`);
     lastEtag = etag;
     if (atOnce) return true;
-    const seen = await watchUser(at, shows(data), { ...SHOW_WATCH, holdMs });
+    const seen = await watchUser(at, shows(data), { ...SHOW_WATCH, ...limits });
     Object.assign(entry, describeReads(seen, etag));
     requireRead(at, seen);
     return seen.shownAt !== null;
   };
   /** One change. When no read shows its state for 6 minutes, the same request leaves once more. */
-  const change = async (at, entry, item, holdMs) => {
-    if (await attempt(at, entry, item, holdMs)) return;
+  const change = async (at, entry, item, limits) => {
+    if (await attempt(at, entry, item, limits)) return;
     entry.secondRequest = {};
-    if (!(await attempt(at, entry.secondRequest, item, holdMs)))
+    if (!(await attempt(at, entry.secondRequest, item, limits)))
       throw halt(`${at}-not-shown`);
   };
   /** One update that Google must refuse. Each read is compared with the last read before it. */
@@ -209,7 +213,7 @@ async function runSeries(tools) {
     if (!kept(state.now)) throw halt(`${at}-changed`);
   };
 
-  for (const [name, { count, cycle }] of Object.entries(SERIES)) {
+  for (const [name, { count, minMs, cycle }] of Object.entries(SERIES)) {
     const series = evidence.series[name];
     const lateCases = () =>
       series.cycles.flatMap(({ writes }) => writes).filter(isLate).length;
@@ -228,8 +232,8 @@ async function runSeries(tools) {
         const entry = { write: item.write };
         writes.push(entry);
         const at = `${name}-${number}-${item.write}`;
-        const holdMs = item === items.at(-1) ? HOLD_MS : 0;
-        await (item.refused ? refuse : change)(at, entry, item, holdMs);
+        const limits = item === items.at(-1) ? { holdMs: HOLD_MS, minMs } : {};
+        await (item.refused ? refuse : change)(at, entry, item, limits);
       }
       if (lateCases() >= LATE_CASES) series.endedBy = 'three late cases';
       else if (number === count) series.endedBy = 'count';

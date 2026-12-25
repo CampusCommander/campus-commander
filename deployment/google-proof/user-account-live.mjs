@@ -416,14 +416,15 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
     isOk(result) && Object.values(holdsState(result.body, data)).every(Boolean);
 
   /**
-   * Read at once, then after each pause, until the state shows without a break for `holdMs` or
-   * the limit ends. A failed read shows nothing. When `shown` answers null, a read proves neither
-   * state: it keeps the hold, and it ends the watch only `graceMs` after the limit.
+   * Read at once, then after each pause, until the state shows without a break for `holdMs` and
+   * `minMs` is over, or the limit ends. A failed read shows nothing. When `shown` answers null, a
+   * read proves neither state: it keeps the hold, and it ends the watch only `graceMs` after the
+   * limit.
    */
   const watch = async (
     read,
     shown,
-    { limitMs, holdMs = 0, graceMs = 0, pauseMs = () => 1000, wait },
+    { limitMs, holdMs = 0, minMs = 0, graceMs = 0, pauseMs = () => 1000, wait },
   ) => {
     const start = clock();
     const bodies = [];
@@ -441,7 +442,7 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
       }
       if (proof !== null) shownAt = proof ? (shownAt ?? elapsed) : null;
       const heldMs = proof && shownAt !== null ? elapsed - shownAt : null;
-      const done = heldMs !== null && heldMs >= holdMs;
+      const done = heldMs !== null && heldMs >= holdMs && elapsed >= minMs;
       const ended = elapsed >= limitMs + (proof === null ? graceMs : 0);
       if (done || ended) {
         const { httpStatus } = result;
