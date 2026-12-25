@@ -79,9 +79,13 @@ export const REFUSED_ACCOUNTS = [
 
 export const clone = (value) =>
   value === undefined ? undefined : JSON.parse(JSON.stringify(value));
-export const httpError = (status, reason) =>
+export const httpError = (status, reason, retryAfter) =>
   Object.assign(new Error(`HTTP ${status}`), {
-    response: { status, data: { error: { errors: [{ reason }] } } },
+    response: {
+      status,
+      data: { error: { errors: [{ reason }] } },
+      headers: new Headers(retryAfter && { 'retry-after': retryAfter }),
+    },
   });
 const lostAnswer = () =>
   Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
@@ -97,9 +101,9 @@ export const thrownFault = () =>
  * A fake Directory with its own clock. `fault(number, call)` names the fault of a write:
  * `lost` and `thrown` apply the write and lose its answer, `late` applies it `lateMs` after the
  * answer is lost, `dropped` loses the request, `ignored` confirms a change that it never stores,
- * `hang` never answers, and a number refuses the write with that status and with `reason`. A pair
- * of a status and a reason does the same with its own reason.
- * `readFault(call, written, now)` fails a read, also with a pair or with `lost`. `lagMs` delays each
+ * `hang` never answers, and a number refuses the write with that status and with `reason`. A list
+ * of a status, a reason, and a Retry-After value does the same with its own values.
+ * `readFault(call, written, now)` fails a read, also with a list or with `lost`. `lagMs` delays each
  * read, `delayMs(number, call)` delays the reads of one write, `view(user, written, now)` changes
  * what a read shows, `staleUser` always reads the account before the run, and `sameEtag` gives an
  * answer the etag of the reads. `model` replaces the one account by another store.
@@ -243,8 +247,10 @@ export function createDirectory(options = {}) {
     if (fault === 'late')
       late.push({ at: now + (options.lateMs ?? 5000), call });
     if (fault === 'late' || fault === 'dropped') throw lostAnswer();
-    const [status, reason = options.reason ?? 'writeFault'] = [fault].flat();
-    if (Number.isInteger(status)) throw httpError(status, reason);
+    const [status, reason = options.reason ?? 'writeFault', retryAfter] = [
+      fault,
+    ].flat();
+    if (Number.isInteger(status)) throw httpError(status, reason, retryAfter);
     const lose = { lost: lostAnswer, thrown: thrownFault }[fault];
     if (lose === undefined)
       return apply(call, fault, options.delayMs?.(number, call));
