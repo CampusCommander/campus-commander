@@ -357,8 +357,9 @@ flowchart TD
 - UTF-8 with a byte order mark, a comma separator, CRLF record ends, and RFC 4180 quoting.
 - Quoted cells keep commas, quotes, and line feeds.
 - The writer streams into the artifact store. Memory stays bounded.
-- A cell that starts with `=`, `+`, `-`, `@`, a tab, or CR gets a leading tab. Import removes exactly that tab.
+- A cell that starts with `=`, `+`, `-`, `@`, a tab, or CR gets a leading tab, also behind spaces. Import removes exactly that tab, or one leading space in its place.
 - The row checksum covers the value without the added tab.
+- A cell that can name another device after a split leaves as `[read only]`. The [workflow record](../workflows/batch-update-export-import.md#a-split-file) holds the rule. It covers a Google Sheet too.
 - The download uses an authorized short-lived link. The file expires after 30 days.
 
 ### 6.5 Google Sheet
@@ -395,7 +396,7 @@ The importer calls `deviceUpdateChangeSchema`. It keeps no second copy of the fi
 - One schema module defines the headers, the roles, the field rules, the status codes, and the checksum fields.
 - The import instructions come from the same module.
 - The reason codes derive from `DEPROVISION_REASONS`, so the list matches the status preview.
-- Import matches columns by header name, in any order. Matching ignores outer spaces and letter case.
+- Import matches columns by header name. Device ID is the first column, and each other column can stand in any order. Matching ignores outer spaces and letter case.
 - Every template column is required, except Checksum in Sync all rows. A missing column refuses the file and names the column.
 - A duplicate header refuses the file.
 - An unknown column stays out of every write. The report lists it as a warning.
@@ -1127,7 +1128,7 @@ The reference product's files are not fixtures.
 ### Change detection and validation
 
 - An unedited export validates with every row unchanged and no proposed change.
-- Reordered rows and columns change no result.
+- Reordered rows change no result. Reordered columns behind Device ID change no result.
 - A context edit proposes nothing.
 - One edited field produces one proposed change with the current and new value.
 - A stale candidate device is read from Google before the comparison. A fresh device gets no new read.

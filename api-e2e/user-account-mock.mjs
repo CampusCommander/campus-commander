@@ -84,7 +84,8 @@ export async function qualifyUserAccountsOnMock({
         201,
       ),
     );
-    const deadline = Date.now() + 120_000;
+    // The worker runs on its real clock, and its last read-back can leave 90 seconds after the write.
+    const deadline = Date.now() + 240_000;
     for (;;) {
       const [job] = jobListSchema.parse(
         await api('GET', `/api/jobs?jobId=${displayId}&limit=1`),
@@ -125,6 +126,10 @@ export async function qualifyUserAccountsOnMock({
   ]) {
     const { job, rows } = await run(action, { userId: suspended });
     assert.equal(job.status, 'completed', JSON.stringify([job, rows]));
+    assert.ok(
+      Date.parse(job.finishedAt) - Date.parse(job.startedAt) >= 40_000,
+      `A read at second 40 or later proves the change: ${JSON.stringify(job)}`,
+    );
     assert.deepEqual(
       rows.map((row) => [
         ...[row.userId, row.outcome, row.failureText],
@@ -234,6 +239,35 @@ export async function qualifyUserAccountsOnMock({
   );
   assert.deepEqual(await signOuts(), counts, 'The check signed nobody out.');
   results.push('a health check passes for all 13 capabilities: pass');
+
+  // 6. A lost answer of a Suspend. The request ends after 10 seconds, and the mock applies the
+  // change at 15. The second fault delays nothing. Its count shows how many requests arrived.
+  for (const fault of [
+    { ms: 15_000, count: 1 },
+    { ms: 1, count: 10 },
+  ])
+    await addFault({
+      ...{ kind: 'hang', method: 'directory.users.patch' },
+      ...fault,
+    });
+  const late = await run('suspend', { userId: suspended });
+  const faults = await control(`${domain}/faults`);
+  await clearFaults();
+  assert.deepEqual(
+    [late.job.status, late.rows[0].outcome, late.rows[0].failureText],
+    ['completed', 'succeeded', null],
+    JSON.stringify(late),
+  );
+  assert.deepEqual(
+    faults.map((fault) => fault.remaining),
+    [0, 9],
+    'One request left, and it met the hang.',
+  );
+  assert.equal((await googleUser(suspended)).suspended, true);
+  assert.equal((await cachedUser(suspended)).suspended, true);
+  results.push(
+    'a lost Suspend answer reads Succeeded from the read-back, and the request never repeats: pass',
+  );
 
   // The cached flags show no role of these two users. Each one holds its role through a group.
   for (const userId of groupRoleUserIds) {

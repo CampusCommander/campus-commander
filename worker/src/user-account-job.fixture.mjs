@@ -48,14 +48,25 @@ export const googleError = (code, reason) => ({
  * and answers the stored user, and a GET answers the masked fields. The mask of a value job names
  * no field, so that GET answers the attribute values. A sign-out changes no field, counts for its
  * user, and answers 204 without a body. `answer(part, serve, round)` replaces one part answer, and
- * `outer(round)` replaces the answer of one whole request. With `ownToken`, the writer mints its
- * own token. The first argument is the module of the batch transport double.
+ * `outer(round, options)` replaces the answer of one whole request. `shows(userId, second)` names
+ * the state that a read shows at a second after the last write of its user: `old` for the state
+ * before the first write, the fields of a third state, or nothing for the new state. With
+ * `ownToken`, the writer mints its own token. The first argument is the module of the batch
+ * transport double.
  */
 export function accountDirectory(
   { fakeGoogle, testClock },
   userIds,
-  { answer, outer, ownToken = false, orgUnitPath = '/Schools/A' } = {},
+  { answer, outer, shows, ownToken = false, orgUnitPath = '/Schools/A' } = {},
 ) {
+  /** The clock of each run on this directory. Only the waits of a run and a test move it. */
+  const clock = { time: Date.now() };
+  /** The time of the last write request of each user, and the state before the first one. */
+  const writes = new Map();
+  const secondOf = (userId) =>
+    (clock.time - (writes.get(userId)?.time ?? clock.time)) / 1000;
+  /** The users that Google got a read for, by the second after their last write. */
+  const readsAt = new Map();
   const users = new Map(
     userIds.map((id) => [
       id,
@@ -88,18 +99,32 @@ export function accountDirectory(
       return { status: 200, body: { ...user } };
     }
     const fields = part.query.fields?.split(',') ?? ['customSchemas'];
+    const shown = shows?.(userId, secondOf(userId));
+    const state =
+      shown === 'old' ? writes.get(userId).before : { ...user, ...shown };
     return {
       status: 200,
       body: Object.fromEntries(
-        Object.entries(user).filter(([field]) => fields.includes(field)),
+        Object.entries(state).filter(([field]) => fields.includes(field)),
       ),
     };
   };
   const google = fakeGoogle(
-    (part, round) =>
-      answer === undefined
+    (part, round) => {
+      if (part.method === 'PATCH')
+        writes.set(part.key, {
+          time: clock.time,
+          // A repeated request carries the same values, so the first one holds the old state.
+          before: writes.get(part.key)?.before ?? { ...users.get(part.key) },
+        });
+      if (part.method === 'GET') {
+        const second = secondOf(part.key);
+        readsAt.set(second, (readsAt.get(second) ?? new Set()).add(part.key));
+      }
+      return answer === undefined
         ? serve(part)
-        : answer(part, () => serve(part), round),
+        : answer(part, () => serve(part), round);
+    },
     { outer },
   );
   class DirectoryBatch extends GoogleBatchService {
@@ -113,11 +138,17 @@ export function accountDirectory(
     google.sent.flat().filter((part) => part.method === method);
   return {
     users,
+    clock,
     sessionsEnded,
     /** The token count of every call. */
     tokens: () => google.state.mints,
     patches: () => parts('PATCH'),
     reads: () => parts('GET'),
+    /** The read users by second, such as `{ 40: ['u1', 'u2'], 60: ['u2'] }`. */
+    passes: () =>
+      Object.fromEntries(
+        [...readsAt].map(([second, ids]) => [second, [...ids].sort()]),
+      ),
     /** The user ID of each sign-out request, in order. */
     signOuts: () => parts('POST').map(signOutUser),
     writer: new GoogleUserWriter({ batch: new DirectoryBatch(testClock()) }),
@@ -351,7 +382,8 @@ export const protectionRow = (userId, connectionAccount = false) => ({
 /**
  * Start one job of `family` on `directory` in the folder `location` and split it. `state` holds the
  * answers that a test changes during the run: the users outside the scope, the protection rows, the
- * connection, and the cache call. `recorded` names the recorded OU of a user. A run against
+ * connection, the cache call, and `duringWait`, which runs at the start of each wait. The run uses
+ * the clock of its directory. `recorded` names the recorded OU of a user. A run against
  * PostgreSQL passes its `job` of `cc.create_job` and its `database`. `split: false` leaves the job
  * as a failed `split` does.
  */
@@ -391,7 +423,7 @@ export async function startAccountRun(
   };
   database ??= jobDatabase({ jobId, customerId, batchSize, type, state });
   const store = await createJobFileStore({ location });
-  const clock = { time: Date.now() };
+  const clock = directory.clock ?? { time: Date.now() };
   const sleeps = [];
   const events = [];
   const [definition] = jobTypes({
@@ -414,9 +446,13 @@ export async function startAccountRun(
         void events.push({ channel, event: JSON.parse(message) }),
     },
     now: () => new Date(clock.time),
-    sleep: async (milliseconds) => {
+    sleep: async (milliseconds, signal) => {
       sleeps.push(milliseconds);
-      clock.time += milliseconds;
+      const end = clock.time + milliseconds;
+      state.duringWait?.();
+      // As the production sleep does, a stopped wait answers false before its end.
+      if (signal.aborted) return false;
+      clock.time = end;
       return true;
     },
   });
@@ -459,11 +495,9 @@ export async function startAccountRun(
     },
     maximumBytes,
   );
-  const call = (step, extra) =>
-    frame.run(
-      { step, customerId, jobId, correlationId, ...extra },
-      AbortSignal.timeout(5_000),
-    );
+  // The limit only ends a call that hangs. A slow computer needs seconds for 251 users.
+  const call = (step, extra, signal = AbortSignal.timeout(60_000)) =>
+    frame.run({ step, customerId, jobId, correlationId, ...extra }, signal);
   const { executionId } = await call('begin', {
     kestraExecutionId: `kestra-${randomUUID()}`,
   });
@@ -479,9 +513,9 @@ export async function startAccountRun(
     store,
     sleeps,
     events,
-    /** Run one batch step. */
-    step: (step, { batch = 0, attempt = 0 } = {}) =>
-      call(step, { executionId, batch, attempt }),
+    /** Run one batch step. `signal` stops it, as a stop of the worker does. */
+    step: (step, { batch = 0, attempt = 0, signal } = {}) =>
+      call(step, { executionId, batch, attempt }, signal),
     finalize: (extra) => call('finalize', { executionId, ...extra }),
     /** Refuse each job file that `refuses(path, value)` names, as a full volume does. */
     refuseWrites(refuses) {

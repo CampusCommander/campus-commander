@@ -19,18 +19,16 @@ import {
   type UserWriteResult,
 } from './user-write-steps';
 
-export { READ_BACK_DELAY_SECONDS } from './user-write-steps';
-
 /**
  * The value write job type of the job execution design (sections 2.3, 4.6, 5.5, 6.2, 7.1 to 7.3,
  * 8, 10, and 14 slice 8b). The family has one type, `userAttributeUpdate`, and runs the steps
  * `updateApiData`, `verifyApiData`, and `updateEntityCache` in that order (Ruling 2).
  *
  * `updateApiData` sends one Google value write per round and never writes the EntityCache.
- * `verifyApiData` reads back `unknown` users only, 30 seconds after the last write answer, in
- * chunks of 250, for at most three passes. Only `updateEntityCache` calls
- * `cc.apply_user_attribute_job_values` (decision E, guard G1), and it moves the user query
- * generation and publishes one user `entity-batch` event after that call commits.
+ * `verifyApiData` reads each written user back, because an answer alone proves no value (Users
+ * S4-W4). Only `updateEntityCache` calls `cc.apply_user_attribute_job_values` (decision E, guard
+ * G1), and it moves the user query generation and publishes one user `entity-batch` event after
+ * that call commits.
  */
 
 /** The type key of the value job (design 7.2, Ruling 1). */
@@ -95,7 +93,7 @@ interface ValueJobItem {
   readonly rows: readonly ValueJobRow[];
 }
 
-/** One user settlement of one write answer or read-back (B section 7.3). */
+/** One user settlement of one read-back (B section 7.3). */
 export type UserValueResult = Omit<UserWriteResult, 'observed'> & {
   observed: UserCustomSchemas | null;
 };
@@ -114,21 +112,6 @@ function userAttributeItemActions(
   };
 }
 
-/** Compare one write answer or read-back of one user with the requested values. */
-function compareUserAnswer(
-  user: WorkUser,
-  observed: UserObservation | UserCustomSchemas,
-  fields: readonly WorkField[],
-  verifiedBy: 'write-response' | 'read-back',
-): UserValueResult {
-  // A write answer holds the user resource; a read-back holds its custom schemas alone.
-  const schemas =
-    verifiedBy === 'write-response'
-      ? ((observed as UserObservation).customSchemas ?? {})
-      : (observed as UserCustomSchemas);
-  return compareUser(user, schemas, fields, verifiedBy);
-}
-
 /** The value write job type definition (B1, Ruling 2). */
 export function userAttributeJobTypes(
   dependencies: UserAttributeJobDependencies,
@@ -141,8 +124,9 @@ export function userAttributeJobTypes(
   > = {
     options: userAttributeOptions,
     request: (item, ordinal) => workUserOf(itemOf(item), ordinal),
-    compare: (user, observed, options, verifiedBy) =>
-      compareUserAnswer(user, observed, options.fields, verifiedBy),
+    // Without `answerProves`, this family compares reads only. A read holds the custom schemas.
+    compare: (user, observed, options) =>
+      compareUser(user, observed as UserCustomSchemas, options.fields),
     cacheWrite: async (success, context) => {
       const options = userAttributeOptions(context.options);
       const covered = [
@@ -460,39 +444,25 @@ function workUserOf(item: ValueJobItem, ordinal: number): WorkUser {
 }
 
 /**
- * Compare the observed values of one user with the requested values (B sections 7.3 and 8.4). A
- * match settles Succeeded with `write-response` or `read-back`. A difference answers Unknown for a
- * write answer, because only a match proves the write (C11), and Failed `value-differs` for a read.
+ * Compare the values that a read shows for one user with the requested values (B section 8.4). A
+ * match settles Succeeded with `read-back`. A difference answers Unknown, because a later read can
+ * still show the change (Users S4-W4).
  */
 export function compareUser(
   user: WorkUser,
   observed: UserCustomSchemas,
   fields: readonly WorkField[],
-  verifiedBy: 'write-response' | 'read-back',
 ): UserValueResult {
   const differs = changedValues(user.customSchemas, observed, fields);
-  if (!differs) {
-    return {
-      ordinal: user.ordinal,
-      outcome: 'succeeded',
-      failure: null,
-      reason: null,
-      googleStatus: 200,
-      googleReason: null,
-      verifiedBy,
-      observed,
-    };
-  }
   return {
     ordinal: user.ordinal,
-    outcome: verifiedBy === 'write-response' ? 'unknown' : 'failed',
-    failure:
-      verifiedBy === 'write-response' ? 'invalid-response' : 'request-failed',
-    reason: verifiedBy === 'write-response' ? null : 'value-differs',
+    outcome: differs ? 'unknown' : 'succeeded',
+    failure: differs ? 'invalid-response' : null,
+    reason: null,
     googleStatus: 200,
     googleReason: null,
-    verifiedBy,
-    observed,
+    verifiedBy: 'read-back',
+    observed: differs ? null : observed,
   };
 }
 
