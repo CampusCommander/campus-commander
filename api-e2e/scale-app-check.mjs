@@ -45,7 +45,8 @@ const SYNC_LIMIT_MS = 30 * 60_000;
 const BY_UNIT = { sort: { field: 'orgUnitPath', direction: 'asc' } };
 
 const run = promisify(execFile);
-const docker = async (...args) => (await run('docker', args)).stdout.trim();
+export const docker = async (...args) =>
+  (await run('docker', args)).stdout.trim();
 const round = (value) => Number(value.toFixed(1));
 
 /** An error with a text of this file, which holds no value of a user. */

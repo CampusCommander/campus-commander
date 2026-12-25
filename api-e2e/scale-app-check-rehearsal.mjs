@@ -11,7 +11,7 @@ import {
   startAdminSdkMock,
 } from './admin-sdk-mock-fixture.mjs';
 import { addressOf } from './google-read-gate-fixture.mjs';
-import { CheckError, ROOT, bodyOf } from './scale-app-check.mjs';
+import { CheckError, ROOT, bodyOf, docker } from './scale-app-check.mjs';
 
 const { CATEGORY, personOf, unitsOf } = await import(
   '../deployment/google-proof/scale-domain.mjs'
@@ -241,14 +241,17 @@ export async function startRehearsal({ expected, ...stack }) {
     };
   };
 
-  /** Stop the gate. Then no app container may get an answer from a Google name. */
+  /**
+   * Stop the gate. Then no app container may get an answer from a Google name. The Docker calls do
+   * not block, because the edge server of the stack runs in this process.
+   */
   const stopGate = async ({ api, compare, customerId, gate, containers }) => {
-    stack.docker('stop', gate.name);
+    await docker('stop', '-t', '1', gate.name);
     const script =
       "Promise.all(process.argv.slice(1).map((name) => fetch('https://' + name).then(() => 'answer', (error) => error.cause?.code ?? 'error'))).then((all) => console.log([...new Set(all)].join()))";
     const found = {};
     for (const [name, container] of Object.entries(containers)) {
-      found[name] = stack.docker(
+      found[name] = await docker(
         ...['exec', container, 'node', '-e', script, ...MOCK_GOOGLE_HOSTS],
       );
       compare(`${name} without the gate`, /^E[A-Z]+$/.test(found[name]), true);
