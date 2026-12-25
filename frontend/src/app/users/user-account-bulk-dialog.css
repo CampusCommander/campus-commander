@@ -1,0 +1,118 @@
+/*
+ * The bulk dialog of the account actions (S4 states 03 to 05, 08, 09, and 20). The surface, the
+ * head, the counts, the panel, the table, the pager, and the help pane come from the stylesheets
+ * of the built dialogs. This file adds what those dialogs do not have. The measures are the
+ * rulings R9 to R14 of the S4 spacing review.
+ */
+.attribute-help {
+  flex: none;
+  margin-block-end: var(--cc-space-lg);
+}
+
+/* The heading of a step takes the focus, so the ring would only mark a heading. */
+.export-dialog:focus,
+.step h3:focus {
+  outline: none;
+}
+
+.wait {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 400;
+}
+
+.confirm-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cc-space-sm);
+}
+
+.confirm-text > * {
+  margin: 0;
+  max-width: none;
+}
+
+/* The floating label keeps the secondary color while the field has the focus (R14). */
+.phrase {
+  --mat-form-field-outlined-focus-label-text-color: var(--cc-text-secondary);
+}
+
+.meta-line.warn {
+  color: var(--cc-text-primary);
+}
+
+.change-line .aside {
+  color: var(--cc-text-secondary);
+  font-weight: 400;
+}
+
+/* The Google role under the name of a proposed administrator. */
+.row-warning {
+  display: flex;
+  align-items: center;
+  gap: var(--cc-space-xs);
+  color: var(--cc-status-warning-text);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.row-warning .material-symbols-outlined {
+  flex: none;
+  font-size: 16px;
+}
+
+/* The reason of a row takes the tone of its outcome, so Unknown never reads as Failed. */
+.report-table .outcome-reason.tone-warning {
+  color: var(--cc-status-warning-text);
+}
+
+.report-table .outcome-reason.tone-neutral {
+  color: var(--cc-text-secondary);
+}
+
+/* The columns of the approved tables: the review, then the results. The last column takes the
+   rest of the row. */
+.report-table.bulk.acct col:nth-child(1) {
+  width: 300px;
+}
+
+.report-table.bulk.acct col:nth-child(2) {
+  width: 260px;
+}
+
+.report-table.bulk.acct col:nth-child(3) {
+  width: 230px;
+}
+
+.report-table.bulk.acct.rs:not(.no-values) col:nth-child(1) {
+  width: 220px;
+}
+
+.report-table.bulk.acct.rs:not(.no-values) col:nth-child(2) {
+  width: 250px;
+}
+
+.report-table.bulk.acct.rs:not(.no-values) col:nth-child(3) {
+  width: 130px;
+}
+
+.report-table.bulk.acct.rs:not(.no-values) col:nth-child(4) {
+  width: 150px;
+}
+
+.report-table.bulk.acct col:last-child {
+  width: auto;
+}
+
+/* A page button without a page stays focusable, so it has no native disabled state. */
+.report-pager .pager-buttons .mat-mdc-button-disabled {
+  color: var(--cc-text-disabled);
+}
+
+/* A zoomed or low window scrolls the dialog body before the table loses its rows. */
+@media (min-width: 600px) and (max-height: 640px) {
+  .report-panel {
+    min-height: 240px;
+  }
+}

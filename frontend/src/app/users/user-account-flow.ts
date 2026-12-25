@@ -1,0 +1,221 @@
+import { Injectable, inject } from '@angular/core';
+import {
+  jobAccountRowsPageSchema,
+  userAccountJobReceiptSchema,
+  userAccountPreviewSchema,
+  userAccountTargetsPageSchema,
+  type JobAccountRowsPage,
+  type JobAccountRowView,
+  type JobDetail,
+  type UserAccountPreview,
+  type UserAccountTargetsPage,
+  type UserAccountTargetView,
+  type UserSelectionKey,
+} from '@campus/application-contracts';
+import { AuthStore } from '../auth.store';
+import {
+  ACCOUNT_ACTIONS,
+  type AccountBulkAction,
+  type AccountRefusal,
+} from './user-account-messages';
+import { BULK_PAGE_SIZE } from './user-attribute-bulk-flow';
+import {
+  USER_JOB_FOLLOW_READS,
+  UserAttributeEditFlow,
+} from './user-attribute-edit-flow';
+import { ATTRIBUTE_UNSETTLED_TEXT } from './user-attribute-edit-messages';
+
+/** One frozen preview of a bulk account action. */
+export type AccountPreview = UserAccountPreview & { action: AccountBulkAction };
+
+export type AccountAnswer<T> =
+  | { ok: true; value: T }
+  | { ok: false; refusal: AccountRefusal };
+
+/**
+ * The answer of one confirm. A null refusal is no clear answer, so a job can exist. A final
+ * refusal proves that this preview holds no job, also after an earlier confirm without a clear
+ * answer.
+ */
+export type AccountConfirmAnswer =
+  | { ok: true; displayId: string }
+  | { ok: false; refusal: AccountRefusal | null; final: boolean };
+
+/** The end of one followed job. */
+export type AccountJobEnd = JobDetail | 'running' | 'unreadable';
+
+/** The reasons of a 409 and a 422 answer (`api/src/app/users/user-account-previews.ts`). */
+const REFUSALS = new Map<unknown, AccountRefusal>([
+  ['selection-expired', 'selection-expired'],
+  ['nothing-selected', 'nothing-selected'],
+  ['selection-too-large', 'selection-too-large'],
+  ['scope-changed', 'scope-changed'],
+  // The session guard answers this before the route runs, when the new access did not load.
+  ['access-reloaded', 'scope-changed'],
+  ['preview-changed', 'preview-changed'],
+  ['connection-required', 'not-connected'],
+  ['connection-changed', 'not-connected'],
+  ['phrase-mismatch', 'phrase-mismatch'],
+  ['nothing-to-update', 'nothing-to-update'],
+]);
+
+/** The 409 reasons that the API answers only after it found no job of the preview. */
+const NO_JOB_REASONS: ReadonlySet<unknown> = new Set([
+  'preview-changed',
+  'connection-changed',
+]);
+
+interface RawAnswer {
+  /** The HTTP status, or 0 when no answer arrived. */
+  status: number;
+  body: unknown;
+}
+
+const reasonOf = ({ body }: RawAnswer): unknown =>
+  (body as { reason?: unknown } | null)?.reason;
+
+/** The refusal that one answer names, or null for an answer that names none. */
+function refusalOf(answer: RawAnswer): AccountRefusal | null {
+  const { status } = answer;
+  if (status === 401 || status === 403) return 'forbidden';
+  if (status === 404) return 'unavailable';
+  if (status === 410) return 'preview-expired';
+  if (status !== 409 && status !== 422) return null;
+  return (
+    REFUSALS.get(reasonOf(answer)) ?? (status === 422 ? 'unavailable' : null)
+  );
+}
+
+/** Whether one preview belongs to a bulk action that this app can show. */
+export function isAccountPreview(
+  preview: UserAccountPreview,
+): preview is AccountPreview {
+  return preview.source === 'selection' && preview.action in ACCOUNT_ACTIONS;
+}
+
+/**
+ * The requests of the bulk account actions (S4 design section 2). A preview request carries the
+ * grid key of the selection, never a user ID.
+ */
+@Injectable({ providedIn: 'root' })
+export class UserAccountFlow {
+  private readonly auth = inject(AuthStore);
+  private readonly jobs = inject(UserAttributeEditFlow);
+
+  /** `POST /api/users/account-previews`. S4-F2 passes the destination of Move to OU. */
+  async prepare(
+    { gridId, tabId }: UserSelectionKey,
+    action: AccountBulkAction,
+    destination: string | null = null,
+  ): Promise<AccountAnswer<AccountPreview>> {
+    const answer = await this.call('/api/users/account-previews', {
+      gridId,
+      tabId,
+      action,
+      destination,
+    });
+    const preview = ok(answer)
+      ? userAccountPreviewSchema.safeParse(answer.body)
+      : null;
+    // A preview of another action never reaches the review.
+    if (
+      preview?.success &&
+      isAccountPreview(preview.data) &&
+      preview.data.action === action
+    )
+      return { ok: true, value: preview.data };
+    return { ok: false, refusal: refusalOf(answer) ?? 'unavailable' };
+  }
+
+  /** One page of the frozen rows of a preview. */
+  async readTargets(
+    previewId: string,
+    view: UserAccountTargetView,
+    cursor: string | null,
+  ): Promise<AccountAnswer<UserAccountTargetsPage> | null> {
+    const answer = await this.call(
+      `/api/users/account-previews/${encodeURIComponent(previewId)}/targets?${pageQuery(view, cursor)}`,
+    );
+    const page = ok(answer)
+      ? userAccountTargetsPageSchema.safeParse(answer.body)
+      : null;
+    if (page?.success) return { ok: true, value: page.data };
+    const refusal = refusalOf(answer);
+    // Null is a read that can succeed again. The preview stays.
+    return refusal && { ok: false, refusal };
+  }
+
+  /** `POST .../{previewId}/confirm` with the digest and the typed word. */
+  async confirm(
+    { previewId, digest }: AccountPreview,
+    typedPhrase: string | null,
+  ): Promise<AccountConfirmAnswer> {
+    const answer = await this.call(
+      `/api/users/account-previews/${encodeURIComponent(previewId)}/confirm`,
+      { digest, typedPhrase },
+    );
+    if (ok(answer)) {
+      const receipt = userAccountJobReceiptSchema.safeParse(answer.body);
+      return receipt.success
+        ? { ok: true, displayId: receipt.data.displayId }
+        : { ok: false, refusal: null, final: false };
+    }
+    // The API looks for the job of this preview before it answers one of these.
+    const final =
+      answer.status === 410 ||
+      answer.status === 422 ||
+      (answer.status === 409 && NO_JOB_REASONS.has(reasonOf(answer)));
+    return { ok: false, refusal: refusalOf(answer), final };
+  }
+
+  /** One page of the job rows, or null when the read failed. */
+  async readRows(
+    displayId: string,
+    view: JobAccountRowView,
+    cursor: string | null,
+  ): Promise<JobAccountRowsPage | null> {
+    const answer = await this.call(
+      `/api/jobs/${encodeURIComponent(displayId)}/account-rows?${pageQuery(view, cursor)}`,
+    );
+    const page = ok(answer)
+      ? jobAccountRowsPageSchema.safeParse(answer.body)
+      : null;
+    return page?.success ? page.data : null;
+  }
+
+  /** Follow one job to its end, in the shared poll of each user write job. */
+  async follow(
+    displayId: string,
+    cancelled: () => boolean,
+  ): Promise<AccountJobEnd> {
+    const job = await this.jobs.waitForJob(
+      displayId,
+      USER_JOB_FOLLOW_READS,
+      1000,
+      cancelled,
+      'grid',
+    );
+    if (job.ok) return job.value;
+    return job.message === ATTRIBUTE_UNSETTLED_TEXT ? 'running' : 'unreadable';
+  }
+
+  private async call(path: string, body?: unknown): Promise<RawAnswer> {
+    try {
+      const response = await this.auth.request(path, body);
+      return {
+        status: response.status,
+        body: await response.json().catch(() => null),
+      };
+    } catch {
+      return { status: 0, body: null };
+    }
+  }
+}
+
+const ok = ({ status }: RawAnswer) => status >= 200 && status < 300;
+
+function pageQuery(view: string, cursor: string | null): URLSearchParams {
+  const query = new URLSearchParams({ view, limit: String(BULK_PAGE_SIZE) });
+  if (cursor) query.set('cursor', cursor);
+  return query;
+}
