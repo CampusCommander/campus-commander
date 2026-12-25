@@ -6,9 +6,9 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -111,6 +111,7 @@ test('guard: a test user, a test unit, and the category take their writes', () =
   admits(createUser());
   admits(deleteUser());
   admits(deleteUser({ suspended: true }));
+  admits(deleteUser({ archived: true }));
   admits(createUnit(ROOT, 'CC School 1'));
   admits(deleteUnit(`${ROOT}/CC School 1`));
   admits(createCategory());
@@ -168,6 +169,7 @@ test('guard: a test address outside the root takes no create and no delete', () 
     '/Real Staff',
     `/Real Staff${ROOT}/x`,
     `x${ROOT.slice(1)}/x`,
+    `/x${ROOT.slice(2)}/x`,
   ]) {
     refuses(createUser({ orgUnitPath }), 'unit');
     refuses(deleteUser({ orgUnitPath }), 'unit');
@@ -180,6 +182,7 @@ test('guard: the root itself takes no unit write', () => {
   refuses(deleteUnit(ROOT), 'unit');
   refuses(deleteUnit(ROOT.toUpperCase()), 'unit');
   refuses(createUnit('', 'campus-commander-root'), 'unit');
+  refuses(createUnit('', 'campus-commander-root/x'), 'unit');
   for (const method of ['PATCH', 'PUT'])
     for (const path of [ROOT, `${ROOT}/CC School 1`])
       refuses({ ...deleteUnit(path), method, data: { name: 'x' } }, 'kind');
@@ -289,7 +292,12 @@ test('guard: no administrator, alias, group, role, domain, or change request lea
     ['DELETE', schemas],
   ])
     refuses({ method, url, fresh, data: { suspended: true } }, 'kind');
-  for (const url of [`${BASE_URL}/groups`, `${user}/aliases`, `${units}/x`])
+  for (const url of [
+    `${BASE_URL}/groups`,
+    `${BASE_URL}/group/test-7`,
+    `${user}/aliases`,
+    `${units}/x`,
+  ])
     refuses({ method: 'GET', url }, 'read');
 });
 
@@ -337,6 +345,27 @@ test('the district has 40 units, 1,850 students, and 150 staff with made-up name
   const people = numbers(2000).map((number) => personOf(number, scope));
   const distinct = (values) => new Set(values).size;
   assert.equal(distinct(tree), 40);
+  assert.deepEqual(
+    [tree[1], tree[2], tree.at(-1)],
+    ['1/Staff', '1/Kindergarten', '4/Grade 7'].map(
+      (name) => `${ROOT}/CC School ${name}`,
+    ),
+  );
+  assert.deepEqual(people[4], {
+    primaryEmail: `cc-test-5@${DOMAIN}`,
+    name: { givenName: 'José', familyName: 'Ash-Birch' },
+    orgUnitPath: `${ROOT}/CC School 1`,
+    suspended: true,
+    customSchemas: {
+      CcScale: {
+        House: 'Red',
+        Locker: 5,
+        Joined: '2023-09-01',
+        Bus: true,
+        Clubs: [{ value: 'Chess' }, { value: 'Choir' }],
+      },
+    },
+  });
   assert.deepEqual(
     new Set(people.map((one) => one.orgUnitPath)),
     new Set(tree),
@@ -405,7 +434,7 @@ function assertOutsideKept({ domain, before }, label) {
     ...before.users.flatMap((one) => [
       one.id,
       one.primaryEmail,
-      ...one.aliases,
+      ...(one.aliases ?? []),
     ]),
     ...before.units.flatMap((one) =>
       one.orgUnitPath === ROOT
@@ -485,8 +514,10 @@ test('a seed against late lists, quota answers, and lost answers makes 2,000 tes
   const creates = sentTo(setup, 'POST', '/users');
   assert.ok(mostPerSecond(creates) < 10);
   assert.equal(mostPerSecond(sentTo(setup, 'POST', '/orgunits')), 1);
+  const lastUnit = sentTo(setup, 'POST', '/orgunits').at(-1);
+  assert.ok(creates[0].now - lastUnit.now >= 43_000, 'all units show first');
   assert.equal(domain.mostOpen(), 1, 'one request at a time');
-  for (const { scope: asked, path } of domain.calls)
+  for (const { scope: asked, method, path, params } of domain.calls) {
     assert.equal(
       asked,
       path.includes('/orgunits')
@@ -495,6 +526,9 @@ test('a seed against late lists, quota answers, and lost answers makes 2,000 tes
           ? SCHEMA_SCOPE
           : USER_SCOPE,
     );
+    if (method === 'GET' && path.includes('/users'))
+      assert.equal(params.projection, 'full');
+  }
 
   // Each password is random, and it stays in its one request.
   const passwords = creates.map(({ data }) => data.password);
@@ -509,6 +543,14 @@ test('a seed against late lists, quota answers, and lost answers makes 2,000 tes
   assert.ok(!passwords.some((password) => texts.includes(password)));
 
   assert.deepEqual(JSON.parse(written).runs, [result]);
+  assert.equal(
+    Object.keys(JSON.parse(written)).join(' '),
+    'schemaVersion check customerId subject clientId scopes command limitations runs',
+  );
+  assert.equal(
+    Object.keys(result).join(' '),
+    'command status outcome recordedAt sourceRevision nodeVersion limit counts outside requests quotaWaitMs createUsersSeconds untilListShowsAllSeconds stoppedBy durationMs',
+  );
   const { counts, outside, requests, untilListShowsAllSeconds } = result;
   assert.equal(counts.users, 2000);
   assert.equal(counts.units, 40);
@@ -537,6 +579,7 @@ test('a seed against late lists, quota answers, and lost answers makes 2,000 tes
   const again = await run('seed', 2000);
   assert.equal(again.status, 'passed');
   assert.equal(domain.writes.length, sentBefore, 'nothing is missing');
+  assert.equal(again.durationMs, 0, 'and nothing waits');
   assert.equal(again.untilListShowsAllSeconds, null);
 });
 
@@ -602,12 +645,31 @@ test('a stopped seed continues without a double user', async (t) => {
 
 test('the live order: five users and one unit, the remove, the check, the seed, the check', async (t) => {
   const setup = await setUp(t, { listLagMs: 40_000, unitLagMs: 5000 });
-  const { domain, run } = setup;
+  const { domain, run, files } = setup;
   const first = await run('seed', 5);
   assert.equal(first.status, 'passed');
   assert.equal(domain.testUsers().length, 5);
   assert.deepEqual(domain.testUnits(), [`${ROOT}/CC School 1`]);
   assert.ok(domain.categories().includes(CATEGORY));
+  assert.deepEqual(first.requests['create user'], {
+    sent: 5,
+    accepted: 5,
+    quotaAnswers: 0,
+    withoutAnswer: 0,
+  });
+  const [category, unit, user] = domain.writes;
+  assert.deepEqual(category.data, {
+    schemaName: 'CcScale',
+    displayName: 'CC scale',
+    fields: fields.map(({ fieldName, fieldType, multiValued = false }) => ({
+      fieldName,
+      fieldType,
+      displayName: `CC ${fieldName}`,
+      multiValued,
+      readAccessType: 'ADMINS_AND_SELF',
+    })),
+  });
+  assert.ok(user.now - unit.now >= 5000, 'the late list shows the unit first');
 
   assert.equal((await run('remove', 5)).status, 'passed');
   assert.deepEqual([...domain.testUsers(), ...domain.testUnits()], []);
@@ -624,6 +686,7 @@ test('the live order: five users and one unit, the remove, the check, the seed, 
     byCategory: { CcScale: 0 },
   });
   assert.equal(domain.writes.length, written, 'verify writes nothing');
+  assert.equal(empty.durationMs, 0, 'and waits for nothing');
 
   assert.equal((await run('seed', 200)).status, 'passed');
   const { status, counts, outside } = await run('verify');
@@ -640,6 +703,50 @@ test('the live order: five users and one unit, the remove, the check, the seed, 
     differences: none,
   });
   assertOutsideKept(setup, 'live order');
+  // Only a seed writes to the evidence file.
+  const { runs } = JSON.parse(await readFile(files.output, 'utf8'));
+  assert.deepEqual(
+    runs.map((one) => one.command),
+    ['seed', 'seed'],
+  );
+});
+
+test('test users that the app changed inside the root still count and still go', async (t) => {
+  // Google can also hold no category at all.
+  const { domain, run } = await setUp(t, { categories: [] });
+  await run('seed', 8);
+  const change = (number, values) =>
+    domain.change('users', `cc-test-${number}@${DOMAIN}`, values);
+  change(1, { orgUnitPath: ROOT, suspended: true });
+  change(2, {
+    orgUnitPath: `${ROOT}/CC School 2`,
+    customSchemas: undefined,
+  });
+  const { status, counts, outside } = await run('verify');
+  assert.equal(status, 'passed');
+  assert.equal(outside.categories, 0);
+  assert.deepEqual(counts, {
+    users: 8,
+    units: 2,
+    byUnit: { 'another unit': 1, '/CC School 1': 3, '/CC School 2': 4 },
+    byState: { active: 6, suspended: 2 },
+    byCategory: { CcScale: 7 },
+  });
+  assert.equal((await run('remove', 8)).status, 'passed');
+  assert.deepEqual(
+    [...domain.testUsers(), ...domain.testUnits(), ...domain.categories()],
+    [],
+  );
+});
+
+test('a remove keeps the units while the list still shows a deleted user', async (t) => {
+  const { domain, run, options } = await setUp(t);
+  await run('seed', 5);
+  await domain.sleep(3_600_000);
+  options.listLagMs = 3_600_000;
+  assert.equal((await run('remove', 5)).outcome, 'delete-user-not-shown');
+  assert.equal(domain.testUsers().length, 0);
+  assert.equal(domain.testUnits().length, 1);
 });
 
 test('a remove deletes no more users than its limit and keeps their units', async (t) => {
@@ -653,13 +760,24 @@ test('a remove deletes no more users than its limit and keeps their units', asyn
   assert.equal(domain.testUnits().length, 8);
   assert.ok(domain.categories().includes(CATEGORY));
 
-  // The list still shows the deleted users. The next remove meets faults, and it ends.
+  // The list still shows three users that are gone. They do not count as deleted.
+  const byAddress = (left, right) =>
+    left.primaryEmail < right.primaryEmail ? -1 : 1;
+  for (const { id } of domain.testUsers().sort(byAddress).slice(0, 3)) {
+    await domain.request('', { method: 'DELETE', url: `${users}/${id}` });
+    await domain.sleep(1000);
+  }
+  const next = await run('remove', 7);
+  assert.equal(next.requests['delete user'].accepted, 7);
+  assert.equal(domain.testUsers().length, 43);
+
   const faults = ['lost', 'late', 'dropped', 429, 503];
   options.fault = (number) => number % 5 === 0 && faults[(number / 5) % 5];
   assert.equal((await run('remove', 1000)).status, 'passed');
   assert.deepEqual([...domain.testUsers(), ...domain.testUnits()], []);
   assert.ok(!domain.categories().includes(CATEGORY));
   assert.ok(mostPerSecond(sentTo(setup, 'DELETE', '/users/')) <= 5);
+  assert.equal(mostPerSecond(sentTo(setup, 'DELETE', '/orgunits/')), 1);
   assertOutsideKept(setup, 'remove');
 });
 
@@ -680,6 +798,11 @@ test('a stopped remove continues', async (t) => {
       const first = await run('remove', 100, { stopSignal });
       assert.equal(first.status, 'failed', label);
       assert.equal(domain.writes.length, at, label);
+      // No request follows the open one, until the last look 65 seconds later.
+      const stoppedAt = domain.writes[at - 1].now;
+      const next = domain.calls.find(({ now }) => now > stoppedAt);
+      assert.ok(next.now - stoppedAt >= 65_000, label);
+      assert.deepEqual(first.outside.differences, none, label);
       assert.equal((await run('remove', 100)).status, 'passed', label);
       assert.deepEqual(
         [...domain.testUsers(), ...domain.testUnits()],
@@ -689,6 +812,52 @@ test('a stopped remove continues', async (t) => {
       assert.ok(!domain.categories().includes(CATEGORY), label);
       assertOutsideKept(setup, label);
     }
+});
+
+test('a stop signal in the read before a delete keeps the user', async (t) => {
+  const events = new EventEmitter();
+  let isRemove = false;
+  const { domain, run } = await setUp(t, {
+    readFault: ({ path }) => {
+      if (isRemove && /\/users\/./.test(path)) events.emit('SIGTERM');
+    },
+  });
+  await run('seed', 3);
+  isRemove = true;
+  const stopSignal = stopOnSignals(events);
+  const { outcome } = await run('remove', 3, { stopSignal });
+  assert.equal(outcome, 'stop-SIGTERM');
+  assert.equal(domain.testUsers().length, 3);
+});
+
+test('a stopped run shows a difference outside the root, and an unread domain proves nothing', async (t) => {
+  for (const [how, outcome] of [
+    ['signal', 'stop-SIGTERM'],
+    [412, 'http-412'],
+  ]) {
+    const events = new EventEmitter();
+    let setup = null;
+    setup = await setUp(t, {
+      fault: (number) => number === 5 && how === 412 && 412,
+      onWrite: (number) => {
+        if (number !== 5) return;
+        setup.domain.change('users', 'real-5', { suspended: true });
+        if (how === 'signal') events.emit('SIGTERM');
+      },
+    });
+    const stopSignal = stopOnSignals(events);
+    const result = await setup.run('seed', 5, { stopSignal });
+    assert.equal(result.outcome, outcome);
+    assert.deepEqual(result.outside.differences, { ...none, users: 1 });
+  }
+  // The first look of a later run finds no difference. A last look that fails takes this back.
+  const { domain, run, options } = await setUp(t);
+  await run('seed', 5);
+  const before = domain.writes.length;
+  options.readFault = (call, written) => written > before && 500;
+  const { status, outside } = await run('seed', 9);
+  assert.equal(status, 'failed');
+  assert.equal(outside.differences, null);
 });
 
 test('a wrong root, a wrong domain, and a strange root stop each command before its first write', async (t) => {
@@ -736,7 +905,16 @@ test('a wrong root, a wrong domain, and a strange root stop each command before 
       {},
       real({ aliases: [`cc-test-9@${DOMAIN}`] }),
     ],
-    ['user-list-incomplete', {}, real({ orgUnitPath: undefined })],
+    [
+      'test-address-outside-root',
+      {},
+      real({ nonEditableAliases: [`cc-test-9@${DOMAIN}`] }),
+    ],
+    ...['id', 'primaryEmail', 'orgUnitPath'].map((name) => [
+      'user-list-incomplete',
+      {},
+      real({ [name]: undefined }),
+    ]),
     [
       'root-holds-another-unit',
       {},
@@ -813,6 +991,21 @@ test('a real account that somebody moves into the root during a run keeps its st
     }
 });
 
+test('a real account that takes a test address as an alias during a seed ends it', async (t) => {
+  let setup = null;
+  // Write 4 creates the user 1. Google then refuses the user 5 and answers the real account.
+  const onWrite = (number) =>
+    number === 4 &&
+    setup.domain.change('users', 'real-5', {
+      aliases: [`cc-test-5@${DOMAIN}`],
+    });
+  setup = await setUp(t, { onWrite });
+  const { outcome } = await setup.run('seed', 6);
+  assert.equal(outcome, 'test-address-outside-root');
+  // Write 8 is the refused create, and the user 6 never leaves.
+  assert.equal(setup.domain.writes.length, 8);
+});
+
 test('a test user that somebody moves out or renames takes no delete', async (t) => {
   for (const [change, outcome] of [
     [{ orgUnitPath: '/Real Staff' }, 'refused-unit'],
@@ -881,7 +1074,14 @@ test('a real unit that somebody moves into the root stops each command', async (
 });
 
 test('a 412 and a 403 without a quota reason stop the run at each kind of request', async (t) => {
-  // The category, a unit, a user, a delete of a user, of a unit, and of the category.
+  const kinds = [
+    [1, 'create category'],
+    [2, 'create unit'],
+    [9, 'create user'],
+    [14, 'delete user'],
+    [17, 'delete unit'],
+    [18, 'delete category'],
+  ];
   for (const [fault, httpStatus] of [
     [412, 412],
     [[403, 'forbidden'], 403],
@@ -890,7 +1090,7 @@ test('a 412 and a 403 without a quota reason stop the run at each kind of reques
     [[403, 'backendError'], 403],
     [401, 401],
   ])
-    for (const at of [1, 2, 9, 14, 17, 18]) {
+    for (const [at, kind] of kinds) {
       const setup = await setUp(t, {
         fault: (number) => number === at && fault,
       });
@@ -901,6 +1101,7 @@ test('a 412 and a 403 without a quota reason stop the run at each kind of reques
       assert.equal(outcome, `http-${httpStatus}`, `write ${at}`);
       assert.equal(status, 'failed');
       assert.equal(stoppedBy.httpStatus, httpStatus);
+      assert.equal(stoppedBy.request, kind);
       assert.equal(domain.writes.length, at, 'no later write');
       assertOutsideKept(setup, `${httpStatus} at write ${at}`);
     }
@@ -954,6 +1155,19 @@ test('a seed gives the addresses that Google keeps half an hour, also when there
 });
 
 test('lost answers and old reads of single users make no double user', async (t) => {
+  // A read that shows the user makes a second create needless.
+  const prompt = await setUp(t, {
+    fault: (number) => ({ 5: 'lost', 6: 429 })[number],
+  });
+  const { status, requests } = await prompt.run('seed', 5);
+  assert.equal(status, 'passed');
+  assert.deepEqual(requests['create user'], {
+    sent: 6,
+    accepted: 4,
+    quotaAnswers: 1,
+    withoutAnswer: 1,
+  });
+
   const setup = await setUp(t, {
     readLagMs: 60_000,
     listLagMs: 60_000,
@@ -967,10 +1181,12 @@ test('lost answers and old reads of single users make no double user', async (t)
   assertOutsideKept(setup, 'old reads');
 });
 
-test('a run that outlasts a token takes a new one', async (t) => {
-  const { domain, run } = await setUp(t);
+test('a run that outlasts a token takes a new one, and a long remove still waits for a late list', async (t) => {
+  const { domain, run } = await setUp(t, { listLagMs: 90_000 });
+  let tokens = 0;
   const clientFor = async (asked) => {
     const since = domain.clock();
+    tokens += 1;
     return {
       request: async (options) => {
         if (domain.clock() - since >= 3_600_000)
@@ -979,10 +1195,17 @@ test('a run that outlasts a token takes a new one', async (t) => {
       },
     };
   };
-  const sleep = (ms) => domain.sleep(ms * 100);
+  const sleep = (ms) => domain.sleep(ms * 150);
   const result = await run('seed', 60, { clientFor, sleep });
   assert.equal(result.status, 'passed');
   assert.ok(result.durationMs > 3_600_000);
+  // The deletes take 37 minutes. The half an hour for the list starts after them.
+  const removed = await run('remove', 60, { clientFor, sleep });
+  assert.equal(removed.outcome, 'completed');
+  // A short run takes one token for each scope.
+  tokens = 0;
+  assert.equal((await run('seed', 5, { clientFor })).outcome, 'completed');
+  assert.equal(tokens, 3);
 });
 
 test('a create that Google refuses again and again stops the run', async (t) => {
@@ -1041,7 +1264,7 @@ test('a change outside the root during a run fails the run, also when an old lis
   assert.deepEqual(outside.differences, { ...none, units: 1 });
 });
 
-test('a sign-in of a real person and another order of a list are no difference', async (t) => {
+test('a sign-in, a new photo link, and another order of a list are no difference', async (t) => {
   const { domain, run } = await setUp(t);
   const emails = [{ address: 'a@example.org' }, { address: 'b@example.org' }];
   domain.change('users', 'real-5', { emails });
@@ -1049,9 +1272,15 @@ test('a sign-in of a real person and another order of a list are no difference',
   domain.change('users', 'real-5', {
     lastLoginTime: 'later',
     etag: 'other',
+    thumbnailPhotoUrl: 'other',
+    thumbnailPhotoEtag: 'other',
     emails: [...emails].reverse(),
   });
   assert.equal((await run('verify')).status, 'passed');
+  assert.equal(
+    fingerprint({ a: null, b: [1, 2] }),
+    fingerprint({ b: [2, 1], a: null }),
+  );
 });
 
 test('a verify and a remove need the fingerprint from before the first write', async (t) => {
@@ -1081,6 +1310,29 @@ test('a fingerprint file without its content stops each command', async (t) => {
       assert.equal(domain.writes.length, written);
       assert.equal(await readFile(files.baseline, 'utf8'), text, 'file kept');
     }
+  const { domain, run, files } = await setUp(t);
+  await run('seed', 5);
+  assert.equal((await stat(files.baseline)).mode & 0o777, 0o600);
+  await writeFile(files.baseline, '{');
+  assert.equal((await run('seed', 9)).outcome, 'SyntaxError');
+  assert.equal(await readFile(files.baseline, 'utf8'), '{', 'file kept');
+  assert.equal(domain.writes.length, 7);
+});
+
+test('the evidence and the fingerprint have the paths that the doc names', async (t) => {
+  const { run, files } = await setUp(t);
+  const here = process.cwd();
+  process.chdir(dirname(files.output));
+  try {
+    await run('seed', 5, { output: undefined, baseline: undefined });
+    for (const path of [
+      'deployment/evidence/scale-domain-seed-1970-01-01.json',
+      'dist/google-proof/scale-domain-outside.json',
+    ])
+      assert.ok(existsSync(path), path);
+  } finally {
+    process.chdir(here);
+  }
 });
 
 test('a token that Google refuses names its collection and stops before the first write', async (t) => {
@@ -1135,10 +1387,8 @@ test('no password, no real ID, address, or path reaches a file or the output', a
   assert.ok(texts.includes('admin@example.org'));
 });
 
-test('the command line prints the counts and sets the exit code', async (t) => {
-  const options = {};
-  const { before } = await setUp(t, options);
-  const command = (...values) =>
+test('the command line prints the counts, sets the exit code, and takes a stop signal', async (t) => {
+  const command = (options, ...values) =>
     runCommand(
       t,
       (check, [keyFile], passed) =>
@@ -1153,12 +1403,23 @@ test('the command line prints the counts and sets the exit code', async (t) => {
       null,
       options,
     );
-  const seeded = await command('seed', '5');
+  const options = {};
+  const { before } = await setUp(t, options);
+  const seeded = await command(options, 'seed', '5');
   assert.equal(seeded.exitCode, undefined);
   assert.equal(seeded.printed.counts.users, 5);
   assert.equal(seeded.printed.outside.users, before.users.length);
   // Each run of the command has its own folder, so this one finds no fingerprint.
-  assert.equal((await command('verify')).exitCode, 1);
+  assert.equal((await command(options, 'verify')).exitCode, 1);
+
+  const stopping = {
+    onWrite: (number) => number === 3 && process.emit('SIGTERM'),
+  };
+  await setUp(t, stopping);
+  const stopped = await command(stopping, 'seed', '5');
+  assert.equal(stopped.exitCode, 1);
+  assert.equal(stopped.printed.outcome, 'stop-SIGTERM');
+  assert.equal(stopped.directory.writes.length, 3);
 });
 
 test('the script prints the usage for a wrong command and no part of a broken key file', async (t) => {
@@ -1194,6 +1455,7 @@ test('the script prints the usage for a wrong command and no part of a broken ke
     ['seed'],
     ['remove'],
     ['seed', '0'],
+    ['seed', '2.5'],
     ['seed', '2001'],
     ['remove', 'all'],
   ]) {
@@ -1201,8 +1463,16 @@ test('the script prints the usage for a wrong command and no part of a broken ke
     assert.equal(status, 2, values.join(' '));
     assert.match(stderr, /^Usage: /m);
   }
-  const broken = script('seed', '5');
-  assert.equal(broken.status, 1);
-  assert.match(broken.stderr, /The check failed: SyntaxError/);
-  assert.ok(!`${broken.stdout}${broken.stderr}`.includes('KEYTEXT'));
+  // Each good command reaches the key file.
+  for (const values of [
+    ['seed', '1'],
+    ['seed', '2000'],
+    ['remove', '1'],
+    ['verify'],
+  ]) {
+    const { status, stdout, stderr } = script(...values);
+    assert.equal(status, 1, values.join(' '));
+    assert.match(stderr, /The check failed: SyntaxError/);
+    assert.ok(!`${stdout}${stderr}`.includes('KEYTEXT'));
+  }
 });

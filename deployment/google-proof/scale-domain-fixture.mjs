@@ -32,8 +32,10 @@ const realUser = (number) => ({
   id: `real-${number}`,
   etag: `real-etag-${number}`,
   primaryEmail: number === 1 ? SUBJECT : `real-${number}@${DOMAIN}`,
-  aliases: [`real-alias-${number}@${DOMAIN}`],
+  // Google leaves out the aliases of a user that has none (check L4).
+  aliases: number === 7 ? undefined : [`real-alias-${number}@${DOMAIN}`],
   name: { givenName: 'Realname', familyName: `Realperson ${number}` },
+  recoveryPhone: null,
   isAdmin: number === 1,
   isDelegatedAdmin: false,
   suspended: number === 4,
@@ -59,7 +61,8 @@ const KEYS = {
 /**
  * The options are those of `createDirectory`. `listLagMs` delays the user list, `unitLagMs` delays
  * the unit list and the category list, and `readLagMs` delays the read of one user. The address of a
- * deleted user stays taken for `addressHoldMs`. A test can change the options between two runs.
+ * deleted user stays taken for `addressHoldMs`. `categories` names the present categories. A test can
+ * change the options between two runs.
  */
 export function createDomain(options = {}) {
   /** An entry shows from `from` until `until`. A change ends one entry and starts the next one. */
@@ -83,8 +86,8 @@ export function createDomain(options = {}) {
     ...REAL_PATHS,
     ...count(209 - REAL_PATHS.length, (number) => `/Real Unit ${number}`),
   ].forEach((path, number) => add('orgunits', realUnit(path, number + 1)));
-  ['RealCategory', 'RealOther'].forEach((name, number) =>
-    add('schemas', realCategory(name, number + 1)),
+  (options.categories ?? ['RealCategory', 'RealOther']).forEach(
+    (name, number) => add('schemas', realCategory(name, number + 1)),
   );
   add('orgunits', { ...realUnit(ROOT, 0), orgUnitId: 'id:test-root' });
 
@@ -162,27 +165,35 @@ export function createDomain(options = {}) {
     },
     read: ({ path, params }) => {
       const { kind, key } = routeOf(path);
+      // Google leaves out the custom values without this parameter, and an empty list always.
+      const shown = ({ customSchemas, ...user }) =>
+        params.projection === 'full' ? { ...user, customSchemas } : user;
+      const listed = (items) => (items.length ? items : undefined);
       if (key) {
         const entry = find(kind, key, clock() - (options.readLagMs ?? 0));
         if (!entry) throw httpError(404, 'notFound');
-        return options.view?.(entry.item, clock()) ?? entry.item;
+        return shown(options.view?.(entry.item, clock()) ?? entry.item);
       }
       if (kind !== 'users') {
         const items = list(kind, clock() - (options.unitLagMs ?? 0));
-        return {
-          [{ orgunits: 'organizationUnits', schemas: kind }[kind]]: items,
-        };
+        if (kind === 'schemas') return { schemas: listed(items) };
+        // Without `type=all`, Google lists the first level only.
+        const isFirst = ({ orgUnitPath }) => orgUnitPath.lastIndexOf('/') === 0;
+        const units = params.type === 'all' ? items : items.filter(isFirst);
+        return { organizationUnits: listed(units) };
       }
+      if (params.customer !== 'my_customer' || params.maxResults > 500)
+        throw httpError(400, 'invalid');
       // The list leaves out a flag, because the app expects that Google can do so.
       const all = list(kind, clock() - (options.listLagMs ?? 0))
-        .map((user) => ({ ...user, archived: undefined }))
+        .map((user) => ({ ...shown(user), archived: undefined }))
         .sort((left, right) =>
           left.primaryEmail < right.primaryEmail ? -1 : 1,
         );
       const start = Number(params.pageToken ?? 0);
       const end = start + params.maxResults;
       return {
-        users: all.length ? all.slice(start, end) : undefined,
+        users: listed(all.slice(start, end)),
         nextPageToken: end < all.length ? String(end) : undefined,
       };
     },
