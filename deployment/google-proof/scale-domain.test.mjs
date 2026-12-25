@@ -130,7 +130,15 @@ test('guard: an address, an alias, or a path in place of an ID takes no delete',
   // Google also finds a user by an address and by an alias, and a unit by its path.
   for (const id of [SUBJECT, `real-alias@${DOMAIN}`, 'a/b', '..', ''])
     refuses(deleteUser({ id }), 'id');
-  for (const id of ['campus-commander-root', 'Real Staff', 'id:x/y', 'id:', ''])
+  // An ID inside a list has another digest than the ID, so it would hide an outside unit.
+  for (const id of [
+    'campus-commander-root',
+    'Real Staff',
+    'id:x/y',
+    'id:',
+    '',
+    ['id:real-unit'],
+  ])
     refuses(deleteUnit(`${ROOT}/CC School 1`, id), 'id');
   for (const key of [SUBJECT, `real-alias@${DOMAIN}`, 'test-7/aliases'])
     refuses(
@@ -437,9 +445,10 @@ test('a seed against late lists, quota answers, and lost answers makes 2,000 tes
   const readFaults = [429, 'lost', [403, 'userRateLimitExceeded'], 500];
   let reads = 0;
   // Each eleventh write and each seventh read meets a fault, from the first write on.
+  // A new category needed 43 seconds to show in a live run (2026-12-25).
   const setup = await setUp(t, {
     listLagMs: 90_000,
-    unitLagMs: 7000,
+    unitLagMs: 43_000,
     fault: (number) => number % 11 === 1 && faults[Math.floor(number / 11) % 6],
     readFault: () =>
       (reads += 1) % 7 === 3 && readFaults[Math.floor(reads / 7) % 4],
@@ -562,7 +571,7 @@ test('a stopped seed continues without a double user', async (t) => {
         let killed = false;
         const setup = await setUp(t, {
           listLagMs: 90_000,
-          unitLagMs: 5000,
+          unitLagMs: 43_000,
           fault: (number) => number === at && fault,
           onWrite: (number) => {
             if (number !== at) return;
@@ -841,8 +850,11 @@ test('an answer that shows another account admits no delete', async (t) => {
     [{ orgUnitPath: undefined }, 'refused-account-read-incomplete'],
   ]) {
     options.view = (user) => ({ ...user, ...seen });
-    assert.equal((await run('remove', 3)).outcome, outcome);
+    const removed = await run('remove', 3);
+    assert.equal(removed.outcome, outcome);
     assert.deepEqual(sentTo(setup, 'DELETE', ''), []);
+    // The record counts no request that the guard refused.
+    assert.equal(removed.requests['delete user'].sent, 0);
   }
 });
 
@@ -874,6 +886,8 @@ test('a 412 and a 403 without a quota reason stop the run at each kind of reques
     [412, 412],
     [[403, 'forbidden'], 403],
     [[403, 'dailyLimitExceeded'], 403],
+    // The app repeats this answer. It names no quota, so it ends this script.
+    [[403, 'backendError'], 403],
     [401, 401],
   ])
     for (const at of [1, 2, 9, 14, 17, 18]) {
@@ -928,6 +942,15 @@ test('an address that Google keeps after a delete comes after all others', async
     assert.equal(domain.testUsers().length, present);
     assertOutsideKept(setup, outcome);
   }
+});
+
+test('a seed gives the addresses that Google keeps half an hour, also when there are many', async (t) => {
+  const { run } = await setUp(t, { addressHoldMs: Infinity });
+  await run('seed', 100);
+  await run('remove', 100);
+  const { outcome, durationMs } = await run('seed', 100);
+  assert.equal(outcome, 'address-in-use');
+  assert.ok(durationMs > 30 * 60_000 && durationMs < 35 * 60_000);
 });
 
 test('lost answers and old reads of single users make no double user', async (t) => {
@@ -1037,6 +1060,42 @@ test('a verify and a remove need the fingerprint from before the first write', a
     const { outcome, status, outside } = await run(command, 5);
     assert.deepEqual([outcome, status], ['no-baseline', 'failed']);
     assert.deepEqual([outside.users, outside.units], [12, 209]);
+    assert.deepEqual(domain.writes, []);
+  }
+});
+
+test('a fingerprint file without its content stops each command', async (t) => {
+  for (const text of ['{}', '{"outside":{}}', '{"outside":{"users":{}}}'])
+    for (const command of ['seed', 'remove', 'verify']) {
+      const { domain, run, files } = await setUp(t);
+      await run('seed', 5);
+      await writeFile(files.baseline, text);
+      const written = domain.writes.length;
+      const { outcome, outside } = await run(command, 9);
+      assert.equal(outcome, 'outside-differs', `${command} ${text}`);
+      assert.deepEqual(outside.differences, {
+        users: 12,
+        units: 210,
+        categories: 2,
+      });
+      assert.equal(domain.writes.length, written);
+      assert.equal(await readFile(files.baseline, 'utf8'), text, 'file kept');
+    }
+});
+
+test('a token that Google refuses names its collection and stops before the first write', async (t) => {
+  for (const [part, name] of [
+    ['directory.user', 'users'],
+    ['directory.orgunit', 'units'],
+    ['directory.userschema', 'schemas'],
+  ]) {
+    const { domain, run } = await setUp(t);
+    const clientFor = async (asked) => {
+      if (asked.endsWith(part)) throw new Error('unauthorized_client');
+      return { request: (options) => domain.request(asked, options) };
+    };
+    const { outcome } = await run('seed', 5, { clientFor });
+    assert.equal(outcome, `client-${name}-refused`);
     assert.deepEqual(domain.writes, []);
   }
 });

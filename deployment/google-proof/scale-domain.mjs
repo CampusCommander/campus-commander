@@ -72,8 +72,8 @@ const QUOTA_WAIT = {
 };
 const TRIES = 8;
 const POLL_MS = 10_000;
-/** The polls of a late list take half an hour. */
-const POLLS = 180;
+/** The time that a late list gets. */
+const SHOWN_LIMIT_MS = 30 * 60_000;
 /** A read showed an old state for 61 seconds (2026-12-25), so the last look leaves later. */
 const SETTLE_MS = 65_000;
 
@@ -291,10 +291,11 @@ export function requireRequest(request, scope) {
     const refusal = deleteRefusal(fresh, scope);
     if (refusal !== null) refuse(refusal);
   } else if (fresh && is('DELETE', `${units}/${fresh.orgUnitId}`)) {
+    const { orgUnitId: id, orgUnitPath } = fresh;
     // Google also finds a unit by its path, so only an ID names a unit.
-    if (!/^id:[\w-]+$/.test(fresh.orgUnitId)) refuse('id');
-    if (scope.outside.has(fingerprint(fresh.orgUnitId))) refuse('outside-id');
-    if (!(levelBelow(root, fresh.orgUnitPath) >= 1)) refuse('unit');
+    if (typeof id !== 'string' || !/^id:[\w-]+$/.test(id)) refuse('id');
+    if (scope.outside.has(fingerprint(id))) refuse('outside-id');
+    if (!(levelBelow(root, orgUnitPath) >= 1)) refuse('unit');
   } else refuse('kind');
 }
 
@@ -334,13 +335,16 @@ const digestsOf = (items, key) =>
     items.map((item) => [fingerprint(item[key]), fingerprint(item)]),
   );
 
-/** How many resources of each kind are new, gone, or changed. */
+/**
+ * How many resources of each kind are new, gone, or changed. A kind that the first fingerprint
+ * lacks differs in full, so an incomplete file never proves anything.
+ */
 const differencesOf = (before, after) =>
   Object.fromEntries(
-    Object.entries(before).map(([kind, held]) => {
-      const ids = new Set([...Object.keys(held), ...Object.keys(after[kind])]);
-      const differs = (id) => held[id] !== after[kind][id];
-      return [kind, [...ids].filter(differs).length];
+    Object.entries(after).map(([kind, held]) => {
+      const first = before?.[kind] ?? {};
+      const ids = new Set([...Object.keys(first), ...Object.keys(held)]);
+      return [kind, [...ids].filter((id) => first[id] !== held[id]).length];
     }),
   );
 
@@ -442,7 +446,11 @@ export async function runScale(command, credential, options) {
     const name = Object.keys(places).find((key) => url.startsWith(places[key]));
     const held = clients[name];
     if (held && clock() - held.since < TOKEN_RENEWAL_MS) return held.client;
-    const client = await within(clientFor(SCOPES[name]), stepTimeoutMs);
+    const client = await within(clientFor(SCOPES[name]), stepTimeoutMs).catch(
+      () => {
+        throw halt(`client-${name}-refused`);
+      },
+    );
     clients[name] = { client, since: clock() };
     return client;
   };
@@ -469,17 +477,19 @@ export async function runScale(command, credential, options) {
       const client = await clientOf(request.url);
       stopIfAsked();
       lastSent[kind] = clock();
-      wrote ||= request.method !== 'GET';
-      tally.sent += 1;
       // The quota wait reads a header of the error. The error also holds the request with its
       // password, so it never leaves this function.
       let failure = null;
+      // The guard decides before this client, so the record counts no request that it refused.
       const observed = {
-        request: (sent) =>
-          client.request(sent).catch((error) => {
+        request: (sent) => {
+          wrote ||= request.method !== 'GET';
+          tally.sent += 1;
+          return client.request(sent).catch((error) => {
             failure = error;
             throw error;
-          }),
+          });
+        },
       };
       const answer = await send(
         observed,
@@ -503,9 +513,12 @@ export async function runScale(command, credential, options) {
       const { kind: answered } = classifyStatus(httpStatus ?? 0, {
         error: { status: result.errorReason },
       });
-      if (answered === 'auth' || httpStatus === 412)
-        throw stop(`http-${httpStatus}`, kind, result);
-      if (answered !== 'quota') return result;
+      if (answered !== 'quota') {
+        // The app repeats a 403 `backendError`. This script stops at each 403 without a quota.
+        if ([401, 403, 412].includes(httpStatus))
+          throw stop(`http-${httpStatus}`, kind, result);
+        return result;
+      }
       tally.quotaAnswers += 1;
       const wait = quotaWaitAfter(
         failure,
@@ -694,10 +707,15 @@ export async function runScale(command, credential, options) {
     return now;
   };
 
-  /** Check at once, then after each pause, until the check holds. */
+  /**
+   * Check at once, then after each pause, until the check holds. The limit starts after the first
+   * check, because that one can create or delete all users.
+   */
   const until = async (outcome, check) => {
-    for (let polls = 0; !(await check()); polls += 1) {
-      if (polls === POLLS) throw halt(outcome);
+    let since = null;
+    while (!(await check())) {
+      since ??= clock();
+      if (clock() - since >= SHOWN_LIMIT_MS) throw halt(outcome);
       await pause(POLL_MS);
     }
   };
@@ -753,9 +771,12 @@ export async function runScale(command, credential, options) {
     const hasCategory = async () =>
       ownCategories(await readCategories()).length > 0;
     if (ownCategories(now.categories).length === 0) {
-      const body = { method: 'POST', url: places.schemas, data: CATEGORY_BODY };
-      await repeat('create category', async () => body, {
-        landed: hasCategory,
+      // Google answers 412 for a category that exists, and a 412 ends the run. An old list can
+      // hide a category of a stopped run or of a lost answer, so each create waits for the list.
+      await repeat('create category', async () => {
+        await pause(SETTLE_MS);
+        if (await hasCategory()) return null;
+        return { method: 'POST', url: places.schemas, data: CATEGORY_BODY };
       });
       await until('category-not-shown', hasCategory);
     }

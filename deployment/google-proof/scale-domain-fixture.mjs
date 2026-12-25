@@ -131,7 +131,9 @@ export function createDomain(options = {}) {
       if (!find(kind, parent, at)) throw httpError(400, 'invalid');
       return { orgUnitId: `id:test-${(made += 1)}`, orgUnitPath, ...data };
     }
-    if (find(kind, data.schemaName, at)) throw httpError(409, 'duplicate');
+    // The live check L2 got this answer for a name in use (2026-11-17).
+    if (find(kind, data.schemaName, at))
+      throw httpError(412, 'conditionNotMet');
     return { schemaId: `test-schema-${(made += 1)}`, ...data };
   };
 
