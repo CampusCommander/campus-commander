@@ -1,5 +1,5 @@
 import * as z from 'zod';
-import { csvCellText, csvRecordText, csvTextBytes } from './csv';
+import { csvCellText, csvTextBytes } from './csv';
 import { DEVICE_IMPORT_ROW_LIMIT } from './device-import';
 import {
   jobDisplayIdSchema,
@@ -286,6 +286,28 @@ export function userReportHeaders({
  */
 export const USER_EDIT_LINE_MAX_BYTES = 65_534;
 
+/** The bytes of each line of a cell, as the file holds the cell. */
+function lineBytes(cell: string): number[] {
+  return csvCellText(cell)
+    .split(/[\r\n]/)
+    .map((line) => csvTextBytes(line));
+}
+
+/** The bytes of the longest line of a row, from the bytes of each line of its cells. */
+function longestLineBytes(cells: readonly (readonly number[])[]): number {
+  let longest = 0;
+  // A separator stands before each cell but the first one.
+  let open = -1;
+  for (const [first, ...rest] of cells) {
+    open += 1 + first;
+    for (const bytes of rest) {
+      longest = Math.max(longest, open);
+      open = bytes;
+    }
+  }
+  return Math.max(longest, open);
+}
+
 /**
  * The cells of one row of the edit file under that limit. While a line of the row is longer, the
  * longest attribute cell leaves as `[read only]`. A list ends a line after each value, so a row with
@@ -300,22 +322,22 @@ export function userEditRowWithinLimit(
   cells: readonly string[],
 ): string[] {
   const row = [...cells];
-  const guarded = cells.map((cell, index) =>
-    userEditGuardCell(cell, columns[index].kind),
+  // The bytes of a cell count once. A row of 100 long cells is slow when each step counts them again.
+  const lines = cells.map((cell, index) =>
+    lineBytes(userEditGuardCell(cell, columns[index].kind)),
   );
-  while (
-    csvRecordText(guarded)
-      .split(/[\r\n]/)
-      .some((line) => csvTextBytes(line) > USER_EDIT_LINE_MAX_BYTES)
-  ) {
-    const sizes = guarded.map((cell, index) =>
-      columns[index].attribute === null ? 0 : csvTextBytes(csvCellText(cell)),
-    );
+  const sizes = lines.map((bytes, index) =>
+    columns[index].attribute === null
+      ? 0
+      : bytes.reduce((sum, size) => sum + 1 + size, -1),
+  );
+  while (longestLineBytes(lines) > USER_EDIT_LINE_MAX_BYTES) {
     const longest = sizes.indexOf(Math.max(...sizes));
     // No attribute cell is left that the token makes shorter.
     if (sizes[longest] <= USER_EDIT_READ_ONLY_TOKEN.length) break;
     row[longest] = USER_EDIT_READ_ONLY_TOKEN;
-    guarded[longest] = USER_EDIT_READ_ONLY_TOKEN;
+    lines[longest] = lineBytes(USER_EDIT_READ_ONLY_TOKEN);
+    sizes[longest] = USER_EDIT_READ_ONLY_TOKEN.length;
   }
   return row;
 }
