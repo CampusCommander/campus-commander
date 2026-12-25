@@ -561,6 +561,45 @@ test('lands the /Students subtree after one count read with every answer path', 
   await expect(page).not.toHaveURL(/filters=/);
 });
 
+test('opens the page that the person presses while the count read runs', async ({
+  page,
+}) => {
+  let releaseCount!: () => void;
+  const holdCount = new Promise<void>((resolve) => (releaseCount = resolve));
+  let releaseScripts!: () => void;
+  const holdScripts = new Promise<void>(
+    (resolve) => (releaseScripts = resolve),
+  );
+  await signIn(page, { holdCount });
+  await page.goto(
+    filtersUrl([
+      { field: 'orgUnitPath', operator: 'within', path: '/Students' },
+    ]),
+  );
+  await expect(page.getByText('Loading users…', { exact: true })).toBeVisible();
+  // The script of the Devices page loads slowly, so its navigation is on the way when the
+  // count answers.
+  const script = page.waitForRequest((request) =>
+    new URL(request.url()).pathname.endsWith('.js'),
+  );
+  await page.route('**/*.js', async (route) => {
+    await holdScripts;
+    return route.continue();
+  });
+  await page
+    .getByRole('navigation')
+    .getByRole('link', { name: 'Devices', exact: true })
+    .click();
+  await script;
+  releaseCount();
+  await expect(page.locator('.chip-body')).toHaveCount(1);
+  releaseScripts();
+  await expect(
+    page.getByRole('heading', { name: 'Devices', exact: true }),
+  ).toBeVisible();
+  await expect(page).toHaveURL(/\/devices$/);
+});
+
 test('keeps the filters and shows the line for an invalid link', async ({
   page,
 }) => {

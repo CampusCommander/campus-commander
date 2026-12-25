@@ -1,7 +1,14 @@
+import { Location } from '@angular/common';
 import { Component, computed, input, output, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
-import { Router, provideRouter } from '@angular/router';
+import {
+  NavigationCancel,
+  NavigationStart,
+  Router,
+  provideRouter,
+} from '@angular/router';
+import { filter, take } from 'rxjs';
 import { vi } from 'vitest';
 import type {
   UserAttributeCategory,
@@ -2379,6 +2386,9 @@ const studentsOrgUnits = {
 };
 
 const statusLink = [{ field: 'status', operator: 'is', values: ['suspended'] }];
+const staffLink = [
+  { field: 'orgUnitPath', operator: 'in', values: ['/Staff'] },
+];
 const subtreeLink = [
   { field: 'orgUnitPath', operator: 'within', path: '/Students' },
 ];
@@ -2645,5 +2655,136 @@ describe('the Users Fleet Status landing (design section 8.4)', () => {
     await flush();
     expect(store.setPredicates).not.toHaveBeenCalled();
     expect(router.url).toContain('filters=');
+  });
+
+  it.each([
+    ['a newer link', filtersUrl(staffLink), [statusLink, staffLink], '/users'],
+    ['the same link', filtersUrl(statusLink), [statusLink], '/users'],
+    [
+      'a link that keeps the filters',
+      `${filtersUrl(statusLink)}&job=JOB-1042`,
+      [statusLink],
+      '/users?job=JOB-1042',
+    ],
+  ])(
+    'drops the parameter when %s cancels its removal',
+    async (_, next, chips, end) => {
+      const store = setup({ sync: ready() });
+      render();
+      const router = TestBed.inject(Router);
+      const cancelled: string[] = [];
+      router.events.subscribe((event) => {
+        if (event instanceof NavigationCancel) cancelled.push(event.url);
+      });
+      // The next link arrives while the navigation that drops the parameter runs.
+      router.events
+        .pipe(
+          filter(
+            (event) =>
+              event instanceof NavigationStart && event.url === '/users',
+          ),
+          take(1),
+        )
+        .subscribe(() => queueMicrotask(() => void router.navigateByUrl(next)));
+      await router.navigateByUrl(filtersUrl(statusLink));
+      await flush();
+      expect(cancelled).toContain('/users');
+      expect(store.setPredicates.mock.calls).toEqual(chips.map((one) => [one]));
+      expect(router.url).toBe(end);
+    },
+  );
+
+  /** The page beside a second page that opens only when `open` resolves. */
+  function besideSlowPage() {
+    const count = deferred<Response>();
+    const open = deferred<boolean>();
+    const store = setup({
+      sync: ready(),
+      request: vi.fn().mockReturnValueOnce(count.promise),
+    });
+    const router = TestBed.inject(Router);
+    let slow = false;
+    router.resetConfig([
+      { path: 'users', children: [] },
+      {
+        path: 'fleet-status',
+        canActivate: [() => !slow || open.promise],
+        children: [],
+      },
+    ]);
+    render();
+    return {
+      store,
+      router,
+      location: TestBed.inject(Location),
+      open: () => open.resolve(true),
+      hold: () => (slow = true),
+      answerCount: () =>
+        count.resolve(Response.json(userFleetAnswer(studentsOrgUnits))),
+    };
+  }
+
+  it('lets the person leave when the count answers on the way', async () => {
+    const page = besideSlowPage();
+    await page.router.navigateByUrl(filtersUrl(subtreeLink));
+    page.hold();
+    const left = page.router.navigateByUrl('/fleet-status');
+    page.answerCount();
+    await flush();
+    expect(page.store.setPredicates).toHaveBeenCalledTimes(1);
+    page.open();
+    expect(await left).toBe(true);
+    await flush();
+    expect(page.router.url).toBe('/fleet-status');
+  });
+
+  it('lets browser Back end when the count answers on the way', async () => {
+    const page = besideSlowPage();
+    page.router.setUpLocationChangeListener();
+    await page.router.navigateByUrl('/fleet-status');
+    await page.router.navigateByUrl(filtersUrl(subtreeLink));
+    page.hold();
+    page.location.back();
+    await flush();
+    page.answerCount();
+    await flush();
+    page.open();
+    await flush();
+    expect(page.router.url).toBe('/fleet-status');
+    expect(page.location.path()).toBe('/fleet-status');
+  });
+
+  it('keeps the newest chips after browser Back', async () => {
+    const store = setup({ sync: ready() });
+    render();
+    const router = TestBed.inject(Router);
+    const location = TestBed.inject(Location);
+    router.setUpLocationChangeListener();
+    await router.navigateByUrl('/users?job=JOB-1042');
+    await router.navigateByUrl(filtersUrl(statusLink));
+    await flush();
+    await router.navigateByUrl(filtersUrl(staffLink));
+    await flush();
+    for (const path of ['/users', '/users?job=JOB-1042']) {
+      location.back();
+      await flush();
+      expect(location.path()).toBe(path);
+      expect(router.url).toBe(path);
+    }
+    // No entry of the history holds a filter, so Back applies no old one.
+    expect(store.setPredicates.mock.calls).toEqual([[statusLink], [staffLink]]);
+  });
+
+  it('lands a reloaded link once and leaves a clean URL for the next reload', async () => {
+    const store = setup({ sync: ready() });
+    const router = TestBed.inject(Router);
+    const location = TestBed.inject(Location);
+    location.go(filtersUrl(statusLink));
+    render();
+    router.initialNavigation();
+    await flush();
+    expect(store.setPredicates.mock.calls).toEqual([[statusLink]]);
+    expect(router.url).toBe('/users');
+    expect(location.path()).toBe('/users');
   });
 });
