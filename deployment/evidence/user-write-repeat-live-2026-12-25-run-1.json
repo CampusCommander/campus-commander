@@ -1,0 +1,5443 @@
+{
+  "schemaVersion": 1,
+  "check": "user-write-repeat",
+  "status": "passed",
+  "outcome": "completed",
+  "recordedAt": "2026-12-25T00:13:02.282Z",
+  "sourceRevision": "8ed69f3add83e9d5fae1f9815e5dd3d064077921",
+  "nodeVersion": "v24.19.0",
+  "customerId": "C0123456",
+  "subject": "admin@example.org",
+  "testUser": "test-user@example.org",
+  "clientId": "123456789012345678901",
+  "category": "CcLiveAccount",
+  "scopes": [
+    "https://www.googleapis.com/auth/admin.directory.orgunit.readonly",
+    "https://www.googleapis.com/auth/admin.directory.userschema",
+    "https://www.googleapis.com/auth/admin.directory.user"
+  ],
+  "command": "node --import ./libs/application-contracts/test-register.mjs deployment/google-proof/user-write-repeat-live.mjs <key-file> <subject> <client-id> <test-user>",
+  "tables": {
+    "A": {
+      "all": {
+        "count": 80,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": 1.5,
+        "p95Seconds": 43.7,
+        "longestSeconds": 47.1
+      },
+      "suspend": {
+        "count": 40,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": 1.5,
+        "p95Seconds": 33.2,
+        "longestSeconds": 47.1
+      },
+      "reactivate": {
+        "count": 40,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": 1.5,
+        "p95Seconds": 44.4,
+        "longestSeconds": 47.1
+      }
+    },
+    "B": {
+      "all": {
+        "count": 80,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": 1.6,
+        "p95Seconds": 46,
+        "longestSeconds": 46.4
+      },
+      "suspend": {
+        "count": 40,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": 1.6,
+        "p95Seconds": 1.6,
+        "longestSeconds": 46.3
+      },
+      "suspend again": {
+        "count": 0,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": null,
+        "p95Seconds": null,
+        "longestSeconds": null
+      },
+      "reactivate": {
+        "count": 40,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": 1.6,
+        "p95Seconds": 46,
+        "longestSeconds": 46.4
+      }
+    },
+    "C": {
+      "all": {
+        "count": 20,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": 0.3,
+        "p95Seconds": 47.7,
+        "longestSeconds": 49
+      },
+      "suspend": {
+        "count": 0,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": null,
+        "p95Seconds": null,
+        "longestSeconds": null
+      },
+      "reactivate": {
+        "count": 20,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": 0.3,
+        "p95Seconds": 47.7,
+        "longestSeconds": 49
+      }
+    },
+    "D": {
+      "all": {
+        "count": 40,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": 1.6,
+        "p95Seconds": 1.6,
+        "longestSeconds": 1.8
+      },
+      "move": {
+        "count": 20,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": 1.6,
+        "p95Seconds": 1.7,
+        "longestSeconds": 1.8
+      },
+      "move back": {
+        "count": 20,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": 1.6,
+        "p95Seconds": 1.6,
+        "longestSeconds": 1.6
+      }
+    },
+    "E": {
+      "all": {
+        "count": 40,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": 1.6,
+        "p95Seconds": 1.6,
+        "longestSeconds": 1.6
+      },
+      "value": {
+        "count": 20,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": 1.6,
+        "p95Seconds": 1.6,
+        "longestSeconds": 1.6
+      },
+      "other value": {
+        "count": 20,
+        "notShownIn60Seconds": 0,
+        "shownLaterWithoutNewRequest": 0,
+        "unclear": 0,
+        "medianSeconds": 1.6,
+        "p95Seconds": 1.6,
+        "longestSeconds": 1.6
+      }
+    },
+    "F": {
+      "count": 5,
+      "readsWithChange": 0,
+      "readsWithOtherEtag": 0,
+      "goodReads": 362,
+      "failedReads": 0,
+      "shortestReadSeconds": 90.1
+    }
+  },
+  "orgUnits": {
+    "type": "all_including_parent",
+    "httpStatus": 200,
+    "errorReason": null,
+    "entries": 3,
+    "entriesWithoutParent": 1,
+    "rootWithoutParent": true
+  },
+  "stoppedBy": null,
+  "series": {
+    "A": {
+      "planned": 40,
+      "endedBy": "count",
+      "cycles": [
+        {
+          "cycle": 1,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 2,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 3,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.4,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 4,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 5,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 6,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 7,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 35.8,
+              "shownAfterSeconds": 35.8,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 34.5,
+              "goodReads": 29,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 8,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 43.7,
+              "shownAfterSeconds": 43.7,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 42.5,
+              "goodReads": 43,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 9,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 2.8,
+              "shownAfterSeconds": 2.8,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 1.5,
+              "goodReads": 3,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 10,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 33.2,
+              "shownAfterSeconds": 33.2,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 32,
+              "goodReads": 27,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 11,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 12,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 13,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 14,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 15,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 16,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 17,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 47.1,
+              "shownAfterSeconds": 47.1,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 45.9,
+              "goodReads": 46,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 18,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 19,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 20,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 21,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 2.9,
+              "shownAfterSeconds": 2.9,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 1.6,
+              "goodReads": 11,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 22,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 23,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 24,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 25,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 5.3,
+              "shownAfterSeconds": 5.3,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 4,
+              "goodReads": 5,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 26,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 47.1,
+              "shownAfterSeconds": 47.1,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 45.9,
+              "goodReads": 38,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 27,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 44.8,
+              "shownAfterSeconds": 44.8,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 43.5,
+              "goodReads": 44,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 28,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 29,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 30,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 16.7,
+              "shownAfterSeconds": 16.7,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 15.4,
+              "goodReads": 22,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 31,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 32,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 33,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 34,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 35,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 4.1,
+              "shownAfterSeconds": 4.1,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 2.8,
+              "goodReads": 4,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 36,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 44.4,
+              "shownAfterSeconds": 44.4,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 43.2,
+              "goodReads": 44,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 37,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 38,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 39,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 40,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 2.8,
+              "shownAfterSeconds": 2.8,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 1.5,
+              "goodReads": 11,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        }
+      ]
+    },
+    "B": {
+      "planned": 40,
+      "endedBy": "count",
+      "cycles": [
+        {
+          "cycle": 1,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 2,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 3,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 14.2,
+              "shownAfterSeconds": 14.2,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 13,
+              "goodReads": 20,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 4,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 5,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 30.8,
+              "shownAfterSeconds": 30.8,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 29.5,
+              "goodReads": 33,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 6,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 46,
+              "shownAfterSeconds": 46,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 44.8,
+              "goodReads": 45,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 7,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 8,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 9,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 10,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 8,
+              "shownAfterSeconds": 8,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 6.7,
+              "goodReads": 15,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 11,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 12,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 13,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 14.2,
+              "shownAfterSeconds": 14.2,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 12.9,
+              "goodReads": 20,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 14,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 15,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 16,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 17,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 11.8,
+              "shownAfterSeconds": 11.8,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 10.5,
+              "goodReads": 18,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 18,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 19,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 20,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 14.3,
+              "shownAfterSeconds": 14.3,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 13.1,
+              "goodReads": 20,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 21,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 46.4,
+              "shownAfterSeconds": 46.4,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 45.1,
+              "goodReads": 45,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 22,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 23,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 24,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 25,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 10.5,
+              "shownAfterSeconds": 10.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 9.2,
+              "goodReads": 17,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 26,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 27,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 28,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 6.7,
+              "shownAfterSeconds": 6.7,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 5.4,
+              "goodReads": 14,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 29,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 46.4,
+              "shownAfterSeconds": 46.4,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 45.1,
+              "goodReads": 45,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 30,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 31,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 29.7,
+              "shownAfterSeconds": 29.7,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 28.4,
+              "goodReads": 32,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 32,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 33,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 33.5,
+              "shownAfterSeconds": 33.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 32.2,
+              "goodReads": 27,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 34,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 46.3,
+              "shownAfterSeconds": 46.3,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 45,
+              "goodReads": 37,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 35,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 36,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 25.8,
+              "shownAfterSeconds": 25.8,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 24.5,
+              "goodReads": 29,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 37,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 38,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 10.6,
+              "shownAfterSeconds": 10.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 9.3,
+              "goodReads": 17,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 39,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 46,
+              "shownAfterSeconds": 46,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 44.7,
+              "goodReads": 45,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 40,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "suspend again",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": false
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        }
+      ]
+    },
+    "C": {
+      "planned": 20,
+      "endedBy": "count",
+      "cycles": [
+        {
+          "cycle": 1,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 32.4,
+              "shownAfterSeconds": 32.4,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 31.2,
+              "goodReads": 34,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 2,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 49,
+              "shownAfterSeconds": 49,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 47.6,
+              "goodReads": 47,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 3,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 47.7,
+              "shownAfterSeconds": 47.7,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 46.4,
+              "goodReads": 46,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 4,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 47.7,
+              "shownAfterSeconds": 47.7,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 46.5,
+              "goodReads": 46,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 5,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 6,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 0.3,
+              "shownAfterSeconds": 0.3,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": null,
+              "goodReads": 9,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 7,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 0.3,
+              "shownAfterSeconds": 0.3,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": null,
+              "goodReads": 9,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 8,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 0.3,
+              "shownAfterSeconds": 0.3,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": null,
+              "goodReads": 9,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 9,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 0.3,
+              "shownAfterSeconds": 0.3,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": null,
+              "goodReads": 9,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 10,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 11,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 0.3,
+              "shownAfterSeconds": 0.3,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": null,
+              "goodReads": 9,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 12,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 0.3,
+              "shownAfterSeconds": 0.3,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": null,
+              "goodReads": 9,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 13,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 0.3,
+              "shownAfterSeconds": 0.3,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": null,
+              "goodReads": 9,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 14,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 0.3,
+              "shownAfterSeconds": 14.4,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 13.1,
+              "goodReads": 20,
+              "failedReads": 0,
+              "readsBack": 2,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 15,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 0.2,
+              "shownAfterSeconds": 0.2,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": null,
+              "goodReads": 9,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 16,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 0.3,
+              "shownAfterSeconds": 0.3,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": null,
+              "goodReads": 9,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 17,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 0.3,
+              "shownAfterSeconds": 0.3,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": null,
+              "goodReads": 9,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 18,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 0.3,
+              "shownAfterSeconds": 10.4,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 9.1,
+              "goodReads": 17,
+              "failedReads": 0,
+              "readsBack": 1,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 19,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 47.1,
+              "shownAfterSeconds": 47.1,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 45.8,
+              "goodReads": 46,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 20,
+          "writes": [
+            {
+              "write": "suspend",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true
+            },
+            {
+              "write": "reactivate",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 47.4,
+              "shownAfterSeconds": 47.4,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 46.1,
+              "goodReads": 46,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        }
+      ]
+    },
+    "D": {
+      "planned": 20,
+      "endedBy": "count",
+      "cycles": [
+        {
+          "cycle": 1,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 2,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 3,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.7,
+              "shownAfterSeconds": 1.7,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.4,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 4,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 5,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 6,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 7,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 8,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 9,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 10,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.8,
+              "shownAfterSeconds": 1.8,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.5,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 11,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 12,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 13,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 14,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 15,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 16,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 17,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 18,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 19,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 20,
+          "writes": [
+            {
+              "write": "move",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "move back",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        }
+      ]
+    },
+    "E": {
+      "planned": 20,
+      "endedBy": "count",
+      "cycles": [
+        {
+          "cycle": 1,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 2,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 3,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 4,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 5,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 6,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 7,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 8,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 9,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 10,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 11,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 12,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 13,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 14,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 15,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 16,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 17,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 18,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 19,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.6,
+              "shownAfterSeconds": 1.6,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        },
+        {
+          "cycle": 20,
+          "writes": [
+            {
+              "write": "value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.2,
+              "goodReads": 2,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            },
+            {
+              "write": "other value",
+              "httpStatus": 200,
+              "errorReason": null,
+              "answerHolds": true,
+              "answerEtagChanged": true,
+              "firstShownAfterSeconds": 1.5,
+              "shownAfterSeconds": 1.5,
+              "answerEtagAfterSeconds": null,
+              "oldStateUntilSeconds": 0.3,
+              "goodReads": 10,
+              "failedReads": 0,
+              "readsBack": 0,
+              "lastReadEtag": "different"
+            }
+          ]
+        }
+      ]
+    },
+    "F": {
+      "planned": 5,
+      "endedBy": "count",
+      "cycles": [
+        {
+          "cycle": 1,
+          "writes": [
+            {
+              "write": "refused update",
+              "httpStatus": 400,
+              "errorReason": "invalid",
+              "goodReads": 72,
+              "failedReads": 0,
+              "lastReadAfterSeconds": 91,
+              "readsWithChange": 0,
+              "readsWithOtherEtag": 0
+            }
+          ]
+        },
+        {
+          "cycle": 2,
+          "writes": [
+            {
+              "write": "refused update",
+              "httpStatus": 400,
+              "errorReason": "invalid",
+              "goodReads": 73,
+              "failedReads": 0,
+              "lastReadAfterSeconds": 91.1,
+              "readsWithChange": 0,
+              "readsWithOtherEtag": 0
+            }
+          ]
+        },
+        {
+          "cycle": 3,
+          "writes": [
+            {
+              "write": "refused update",
+              "httpStatus": 400,
+              "errorReason": "invalid",
+              "goodReads": 73,
+              "failedReads": 0,
+              "lastReadAfterSeconds": 91.2,
+              "readsWithChange": 0,
+              "readsWithOtherEtag": 0
+            }
+          ]
+        },
+        {
+          "cycle": 4,
+          "writes": [
+            {
+              "write": "refused update",
+              "httpStatus": 400,
+              "errorReason": "invalid",
+              "goodReads": 72,
+              "failedReads": 0,
+              "lastReadAfterSeconds": 90.1,
+              "readsWithChange": 0,
+              "readsWithOtherEtag": 0
+            }
+          ]
+        },
+        {
+          "cycle": 5,
+          "writes": [
+            {
+              "write": "refused update",
+              "httpStatus": 400,
+              "errorReason": "invalid",
+              "goodReads": 72,
+              "failedReads": 0,
+              "lastReadAfterSeconds": 90.2,
+              "readsWithChange": 0,
+              "readsWithOtherEtag": 0
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "accountComparison": {
+    "afterLastStep": null,
+    "afterRestore": {
+      "agreedToTerms": "yes",
+      "archived": "yes",
+      "changePasswordAtNextLogin": "yes",
+      "creationTime": "yes",
+      "customerId": "yes",
+      "emails": "yes",
+      "etag": "yes",
+      "id": "yes",
+      "includeInGlobalAddressList": "yes",
+      "ipWhitelisted": "yes",
+      "isAdmin": "yes",
+      "isDelegatedAdmin": "yes",
+      "isEnforcedIn2Sv": "yes",
+      "isEnrolledIn2Sv": "yes",
+      "isGuestUser": "yes",
+      "isMailboxSetup": "yes",
+      "kind": "yes",
+      "languages": "yes",
+      "lastLoginTime": "yes",
+      "name": "yes",
+      "orgUnitPath": "yes",
+      "primaryEmail": "yes",
+      "suspended": "yes"
+    }
+  },
+  "cleanup": [
+    {
+      "part": "status",
+      "method": "PATCH",
+      "httpStatus": 200,
+      "errorReason": null,
+      "seconds": 0.8
+    },
+    {
+      "part": "unit",
+      "method": "PATCH",
+      "httpStatus": 200,
+      "errorReason": null,
+      "seconds": 0.8
+    },
+    {
+      "part": "values",
+      "method": "PUT",
+      "httpStatus": 200,
+      "errorReason": null,
+      "seconds": 0.5
+    },
+    {
+      "part": "category",
+      "method": "DELETE",
+      "httpStatus": 204,
+      "errorReason": null,
+      "seconds": 0.5
+    },
+    {
+      "wait": "final read",
+      "reads": 52,
+      "shownAfterSeconds": 0.3,
+      "seconds": 65.3
+    },
+    {
+      "wait": "category read",
+      "reads": 1,
+      "shownAfterSeconds": 0.1,
+      "seconds": 0.1
+    },
+    {
+      "wait": "before the later read",
+      "seconds": 180.1
+    },
+    {
+      "wait": "later read",
+      "reads": 1,
+      "shownAfterSeconds": 0.4,
+      "seconds": 0.4
+    },
+    {
+      "wait": "later category read",
+      "reads": 1,
+      "shownAfterSeconds": 0.2,
+      "seconds": 0.2
+    }
+  ],
+  "finalRead": {
+    "httpStatus": 200,
+    "active": true,
+    "unit": "/first-unit",
+    "holdsValue": false,
+    "categoryHttpStatus": 404,
+    "heldForSeconds": 65,
+    "later": {
+      "httpStatus": 200,
+      "active": true,
+      "unit": "/first-unit",
+      "holdsValue": false,
+      "categoryHttpStatus": 404,
+      "afterSeconds": 180.6
+    }
+  },
+  "restored": true,
+  "limitations": [
+    "One test user of one domain on one day gives no rate for another user, another domain, or a bulk job.",
+    "A read can come from an old copy. A read that shows the old state does not prove that Google lost the change.",
+    "Each time starts at the answer of a write and ends at the answer of a read. The check waits one second between two reads for 60 seconds, and then 10 seconds for 5 minutes.",
+    "shownAfterSeconds is the first read after which no good read shows the old state again. firstShownAfterSeconds is the first read that shows the new state at all. The two differ when a read goes back to the old state.",
+    "The last write of a cycle is read for 10 more seconds after its state shows. Each other write ends at its first read, because the next write leaves at once.",
+    "A state counts as not shown in 60 seconds only when a good read at second 60 or later shows the old state. A failed read shows neither state. A write whose reads failed around second 60 counts as unclear.",
+    "Each time of a table is an observed time by nearest rank. The table takes it from the confirmed writes whose state shows in 60 seconds.",
+    "Series B waits until the first Suspend shows, as the failed run of 2026-12-24 did. The second Suspend of series B and the Suspend of series C have no read, because the next write leaves at the answer.",
+    "In series C the state before the cycle equals the last state of the cycle. An old copy then reads as the new state, and only answerEtagAfterSeconds tells the two apart.",
+    "The cycle with the third late case of a series runs to its end, because the next series starts from the first state of the user.",
+    "The check writes only the status, the unit, and one CcLiveAccount value of that user. No body holds a password field. The evidence holds no etag."
+  ],
+  "durationMs": 3789024
+}
