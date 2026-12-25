@@ -682,7 +682,7 @@ export interface JobTypeDefinition {
   /**
    * What `finalize` keeps of one success item of a result file. The answer holds the same ID.
    * `finalize` holds the items of all batches in memory, so a type whose items hold large values
-   * sets this hook. Each later hook of the type then receives the kept items.
+   * sets this hook. `outputs`, `stepIndex`, `status`, and `resultItem` then receive the kept items.
    */
   keepItem?(item: JobItem): JobItem;
   /** Map one result item before `finalize` writes it (slice 9a scope item 1). */
