@@ -821,8 +821,9 @@ test('a value that a split can run as a formula leaves as read only, also in a r
   // Excel reads these words as names and shows #NAME?, or it keeps the text.
   for (const line of [
     ...['- charger missing', '- charger', '- charger missing; cable ok'],
-    ...['- 2 keys', '- room 12', "- it's broken", '- w/o case, hinge ok'],
-    ...['- hinge-side crack.', '- Cafe\u0301', '- \u5b66', '-0.5, +1 555 0100'],
+    ...['  - charger missing', '- 2 keys', '- room 12', "- it's broken"],
+    ...['- w/o case, hinge ok', '- hinge-side crack.', '- Cafe\u0301'],
+    ...['- \u5b66', '-0.5, +1 555 0100'],
   ])
     holds(between(line), between(line));
   // No import reads a report, so it keeps a line that names a device.
