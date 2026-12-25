@@ -2,7 +2,7 @@ import { signal, type WritableSignal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import type { JobPerson, JobSummary } from '@campus/application-contracts';
 import { ASSET_ACTIONS } from '@campus/application-contracts';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { AuthStore } from '../auth.store';
 import {
   JOBS_PAGE_SIZE,
@@ -121,6 +121,9 @@ function setup(
   });
   const store = TestBed.inject(JobsStore);
   store.eventSource = () => stream as unknown as JobEventSource;
+  // A failed read retries every 5 s until the page leaves the store. Later spec files share
+  // this worker, so a retry loop that stays runs inside their fake clocks.
+  onTestFinished(() => store.leave());
   return { store, stream, requestMock, session };
 }
 
