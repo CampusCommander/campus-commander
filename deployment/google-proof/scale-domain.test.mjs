@@ -406,11 +406,12 @@ function assertOutsideKept({ domain, before }, label) {
     ),
     ...before.categories.flatMap((one) => [one.schemaId, one.schemaName]),
   ];
+  // A random password can hold any text, so it stays out of the search.
+  const hide = (key, value) => (key === 'password' ? null : value);
   const sent = domain.calls
     .map(
       ({ url, params, data }) =>
-        decodeURIComponent(url) +
-        JSON.stringify([params, { ...data, password: null }]),
+        decodeURIComponent(url) + JSON.stringify([params, data], hide),
     )
     .join('\n');
   for (const name of names)

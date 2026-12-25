@@ -721,11 +721,11 @@ export async function runScale(command, credential, options) {
    */
   const createUser = async (person) => {
     // The password is random. It leaves in this one body, and nothing else holds it.
-    const withPassword = (password) => ({ ...person, password });
+    const bodyWith = (password) => ({ ...person, password });
     const build = async () => ({
       method: 'POST',
       url: places.users,
-      data: withPassword(randomBytes(24).toString('base64url')),
+      data: bodyWith(randomBytes(24).toString('base64url')),
     });
     const landed = async () => {
       const user = await readUser(userUrl(baseUrl, person.primaryEmail));
