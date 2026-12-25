@@ -236,10 +236,7 @@ const refusedMethods = [
   ['https://admin.googleapis.com/admin/directory/v1/users/u1', 'GET'],
   ['https://admin.googleapis.com/admin/directory/v1/users/u1', 'PATCH'],
   ['https://admin.googleapis.com/admin/directory/v1/users/u1', 'PUT'],
-  [
-    'https://admin.googleapis.com/admin/directory/v1/users/u1/signOut',
-    'POST',
-  ],
+  ['https://admin.googleapis.com/admin/directory/v1/users/u1/signOut', 'POST'],
   // The role route reads. No method assigns or removes a role.
   ...['POST', 'PUT', 'PATCH', 'DELETE'].map((method) => [
     'https://admin.googleapis.com/admin/directory/v1/customer/C0123456/roleassignments',
