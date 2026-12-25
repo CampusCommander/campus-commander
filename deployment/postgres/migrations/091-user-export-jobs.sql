@@ -199,8 +199,9 @@ BEGIN
   END IF;
   -- One statement reads the live users inside the read access and keeps the ones inside the two
   -- other permissions too. The kept list stays in grid order, and the paths of no other user leave
-  -- this statement.
-  WITH readable AS (
+  -- this statement. MATERIALIZED tests each user once. Without it, each aggregate repeats the test
+  -- while this function holds the access lock.
+  WITH readable AS MATERIALIZED (
     SELECT u.user_id,u.org_unit_path,e.ordinal,
       (bulk_coverage='all' OR EXISTS(SELECT 1 FROM cc.access_scope_paths s
         WHERE s.principal_id=p_actor AND s.action='users:bulk-actions' AND
