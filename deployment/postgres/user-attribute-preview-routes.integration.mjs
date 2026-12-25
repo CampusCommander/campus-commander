@@ -1789,8 +1789,10 @@ async function checkAccountActions({
       "UPDATE cc.application_principals SET issuer='https://accounts.google.com',subject=$2 WHERE id=$1",
       [await makePrincipal(`b4-account-${userId}`), userId],
     );
-  /** Run one stored job through the production frame. */
+  /** Run one stored job through the production frame. Each wait of the job flow moves its clock. */
   const runJob = async (jobId, directory) => {
+    let waited = 0;
+    const now = () => new Date(Date.now() + waited);
     const frameDatabase = {
       query: (text, values) => pool.query(text, values),
       transaction: (work) => database.transaction(work),
@@ -1804,14 +1806,13 @@ async function checkAccountActions({
         increment: async () => undefined,
         publish: async () => undefined,
       },
-      now: () => new Date(),
-      sleep: async () => true,
+      now,
     });
     const frame = new JobStepFrame({
       database: frameDatabase,
       store: await createJobFileStore({ location: artifactDirectory }),
       types: new Map([[definition.type, definition]]),
-      now: () => new Date(),
+      now,
     });
     const correlationId = randomUUID();
     const call = (step, extra) =>
@@ -1823,8 +1824,16 @@ async function checkAccountActions({
       kestraExecutionId: `kestra-${randomUUID()}`,
     });
     await call('split', { executionId });
-    for (const step of definition.steps)
-      await call(step, { executionId, batch: 0, attempt: 0 });
+    await call('updateApiData', { executionId, batch: 0, attempt: 0 });
+    for (let round = 0, done = false; !done; round += 1) {
+      const answer = await call('verifyApiData', {
+        executionId,
+        round,
+        attempt: 0,
+      });
+      waited += answer.waitSeconds * 1000;
+      done = answer.done;
+    }
     return await call('finalize', { executionId });
   };
 

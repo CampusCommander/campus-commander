@@ -240,3 +240,12 @@ test('resolveOptions applies the agreed defaults and rejects values out of range
       JSON.stringify(bad),
     );
 });
+
+test('S4-W5: quotaPartsLast is unset by default', () => {
+  assert.equal('quotaPartsLast' in BATCH_DEFAULTS, false);
+  assert.equal(
+    'quotaPartsLast' in resolveOptions({ quotaTimeLimitMs: 900_000 }),
+    false,
+  );
+  assert.equal(resolveOptions({ quotaPartsLast: true }).quotaPartsLast, true);
+});

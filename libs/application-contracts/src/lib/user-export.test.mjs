@@ -2,18 +2,24 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   USER_ADMIN_ROLE_LABELS,
+  USER_EDIT_LINE_MAX_BYTES,
   USER_EXPORT_USER_LIMIT,
   USER_REPORT_COLUMN_LIMIT,
   USER_REPORT_FIELD_IDS,
   USER_REPORT_FIELD_LABELS,
   USER_STATUS_LABELS,
   USER_TWO_STEP_LABELS,
+  userEditRowWithinLimit,
   userExportFileName,
+  userExportJobOptionsSchema,
   userExportReceiptSchema,
   userExportRequestSchema,
   userReportCellText,
+  userReportHeaders,
 } from './user-export.ts';
+import { csvRecordText, csvTextBytes } from './csv.ts';
 import { DEVICE_IMPORT_ROW_LIMIT } from './device-import.ts';
+import { userEditColumns, userEditGuardCell } from './user-edit-template.ts';
 import { userRowSchema, userSortFieldSchema } from './users.ts';
 
 const refuses = (schema, value, message) =>
@@ -149,6 +155,279 @@ test('an unknown column is refused', () => {
       { ...report, columns: [column] },
       `${column} is no column.`,
     );
+});
+
+const field = (fieldName, displayName = fieldName) => ({
+  fieldId: `fld-${fieldName}`,
+  fieldName,
+  displayName,
+  fieldType: 'STRING',
+  multiValued: false,
+  indexed: true,
+  readAccessType: 'ADMINS_AND_SELF',
+  numericIndexingSpec: null,
+  holders: 1,
+});
+const category = (schemaName, displayName, ...fields) => ({
+  schemaId: `sch-${schemaName}`,
+  schemaName,
+  displayName,
+  etag: 'etag-1',
+  fields,
+  holders: 1,
+  readAt: null,
+});
+/** Two attributes have the label `Homeroom`, and one has the label of a static column. */
+const categories = [
+  category(
+    'Student_Data',
+    'Student data',
+    field('Grade_Level', 'Grade level'),
+    field('Homeroom'),
+  ),
+  category('Bus', 'Bus', field('Room', 'Homeroom'), field('Status')),
+];
+const editJob = { purpose: 'edit', columns: [], categories };
+const reportJob = { purpose: 'report', columns: report.columns, categories };
+
+test('the job options hold the purpose, the columns, and the categories alone', () => {
+  for (const options of [editJob, reportJob, { ...editJob, categories: [] }])
+    assert.deepEqual(userExportJobOptionsSchema.parse(options), options);
+  for (const options of [editJob, reportJob])
+    for (const key of Object.keys(options)) {
+      const { [key]: _, ...rest } = options;
+      refuses(userExportJobOptionsSchema, rest, `${key} is required.`);
+      refuses(
+        userExportJobOptionsSchema,
+        { ...options, [`${key}s`]: options[key] },
+        `${key}s is no option.`,
+      );
+    }
+  refuses(userExportJobOptionsSchema, { ...editJob, sort: edit.sort });
+  refuses(userExportJobOptionsSchema, { ...editJob, columns: ['fullName'] });
+  refuses(userExportJobOptionsSchema, { ...reportJob, columns: [] });
+});
+
+test('the job options of a report hold at most 110 columns, each one once', () => {
+  const names = attributes(101).map((key) => key.split('.')[1]);
+  const wide = [
+    category(
+      'Student_Data',
+      'Student data',
+      ...names.slice(0, 100).map((name) => field(name)),
+    ),
+    category('Other', 'Other', field('Field_100')),
+  ];
+  const columns = [...USER_REPORT_FIELD_IDS, ...attributes(100)];
+  const job = { ...reportJob, categories: wide };
+  assert.equal(
+    userExportJobOptionsSchema.safeParse({ ...job, columns }).success,
+    true,
+  );
+  refuses(userExportJobOptionsSchema, {
+    ...job,
+    columns: [...columns, 'attr:Other.Field_100'],
+  });
+  for (const column of ['fullName', 'attr:Student_Data.Field_1'])
+    refuses(userExportJobOptionsSchema, { ...job, columns: [column, column] });
+});
+
+test('each attribute column of the job options names an attribute of the categories', () => {
+  for (const column of [
+    'attr:Student_Data.Room',
+    'attr:Student_Data.homeroom',
+    'attr:Unknown.Homeroom',
+    'attr:__proto__.constructor',
+  ])
+    refuses(
+      userExportJobOptionsSchema,
+      { ...reportJob, columns: ['fullName', column] },
+      `${column} names no attribute.`,
+    );
+  refuses(userExportJobOptionsSchema, { ...reportJob, categories: [] });
+  // A malformed name is a refusal of the options too, and no error of its own.
+  for (const schemaName of ['Student.Data', ''])
+    refuses(userExportJobOptionsSchema, {
+      ...reportJob,
+      categories: [...categories, { ...categories[0], schemaName }],
+    });
+});
+
+test('a report header has the label of the grid, and a repeated name adds its category', () => {
+  assert.deepEqual(userReportHeaders(reportJob), [
+    'Name',
+    'Primary\u00a0email',
+    'Organization\u00a0unit',
+    'Status',
+    'Last\u00a0sign-in',
+    '2-step\u00a0verification',
+    'Grade\u00a0level',
+    // The other attribute with this name is no column of the report.
+    'Homeroom\u00a0·\u00a0Student\u00a0data',
+  ]);
+  // The grid compares the names of attributes only.
+  assert.deepEqual(
+    userReportHeaders({
+      columns: [
+        'attr:Bus.Status',
+        'status',
+        'attr:Bus.Room',
+        'attr:Student_Data.Homeroom',
+      ],
+      categories,
+    }),
+    [
+      'Status',
+      'Status',
+      'Homeroom\u00a0·\u00a0Bus',
+      'Homeroom\u00a0·\u00a0Student\u00a0data',
+    ],
+  );
+});
+
+test('a report header takes no guard, so an unsafe label leaves as its key', () => {
+  const header = (displayName) =>
+    userReportHeaders({
+      columns: ['attr:Family.Contact'],
+      categories: [category('Family', 'Family', field('Contact', displayName))],
+    })[0];
+  for (const label of ['=1+1', '+1', '-1', '@a', '#N/A', '\tTab', '\rLine'])
+    assert.equal(header(label), '[Family.Contact]', JSON.stringify(label));
+  for (const sign of ['\t', ';', ':', '|', '\\', '/', '\n', '\r'])
+    assert.equal(header(`a${sign}b`), '[Family.Contact]', JSON.stringify(sign));
+  // A program drops the first character of these labels.
+  for (const label of ['\0=1+1', '\u0001=1+1'])
+    assert.equal(header(label), '[Family.Contact]', JSON.stringify(label));
+  // Excel reads a first header with this start as a directive, and it then splits at the guards.
+  for (const label of [
+    'sep=~',
+    'Sep = Student ID',
+    ' SEP=,',
+    's e p=x',
+    '  s  e  p  =x',
+  ])
+    assert.equal(header(label), '[Family.Contact]', JSON.stringify(label));
+  for (const label of ['Sept', 'separator', 'Step=1'])
+    assert.equal(header(label), label);
+  for (const label of ['2-step', '004521', 'TRUE'])
+    assert.equal(header(label), label);
+  // Each space of a safe label leaves as a no-break space.
+  for (const [label, text] of [
+    ['x sep=y', 'x\u00a0sep=y'],
+    ['Room 12', 'Room\u00a012'],
+    ['Lee, Ana', 'Lee,\u00a0Ana'],
+    [' =1+1', '\u00a0=1+1'],
+  ])
+    assert.equal(header(label), text);
+  assert.deepEqual(
+    userReportHeaders({ columns: USER_REPORT_FIELD_IDS, categories: [] }),
+    [
+      'Name',
+      'Primary\u00a0email',
+      'Organization\u00a0unit',
+      'Status',
+      'Admin\u00a0role',
+      'Last\u00a0sign-in',
+      '2-step\u00a0verification',
+      'Created',
+      'Department',
+      'Title',
+    ],
+  );
+  // A repeated name adds its category, so the name of the category counts too.
+  assert.deepEqual(
+    userReportHeaders({
+      columns: ['attr:Family.Contact', 'attr:Bus.Contact'],
+      categories: [
+        category('Family', 'Parent/Guardian', field('Contact')),
+        category('Bus', 'Bus', field('Contact')),
+      ],
+    }),
+    ['[Family.Contact]', 'Contact\u00a0·\u00a0Bus'],
+  );
+});
+
+/** The columns of an edit file with the attributes `A`, `B`, and `C`. */
+const limitColumns = userEditColumns([
+  category('S', 'S', field('A'), field('B'), field('C')),
+]);
+const limitRow = (name, ...values) => [
+  'ID-1',
+  name,
+  'ana.lee@example.org',
+  'ACTIVE',
+  '',
+  '/Students',
+  ...values,
+  `1.${'x'.repeat(22)}`,
+];
+/** The bytes of a row in the file, with its guards and without its record end. */
+const rowBytes = (cells) =>
+  csvTextBytes(
+    csvRecordText(
+      cells.map((cell, index) =>
+        userEditGuardCell(cell, limitColumns[index].kind),
+      ),
+    ),
+  ) - 2;
+const limited = (cells) => userEditRowWithinLimit(limitColumns, cells);
+
+test('a line of 65,534 bytes stays whole, and one byte more takes the longest attribute cell', () => {
+  assert.equal(USER_EDIT_LINE_MAX_BYTES, 65_534);
+  // A guard, a separator in quotes, a doubled quote, and a letter of three bytes count.
+  const values = ['Room 12', 'Lee, "Ana"', '\u5b66'.repeat(9_000)];
+  const space = 65_534 - rowBytes(limitRow('', ...values));
+  const whole = limitRow('n'.repeat(space), ...values);
+  assert.equal(rowBytes(whole), 65_534);
+  assert.deepEqual(limited(whole), whole);
+  const long = limitRow('n'.repeat(space + 1), ...values);
+  assert.deepEqual(
+    limited(long),
+    limitRow('n'.repeat(space + 1), 'Room 12', 'Lee, "Ana"', '[read only]'),
+  );
+});
+
+test('the longest attribute cell leaves until the line fits, and no other cell leaves', () => {
+  // The count is bytes: `B` has fewer letters than `A` and more bytes.
+  const row = limitRow(
+    'n'.repeat(30_000),
+    'a'.repeat(16_000),
+    '\u5b66'.repeat(8_000),
+    'c'.repeat(15_000),
+  );
+  const [a, b, c] = row.slice(6, 9);
+  assert.deepEqual(limited(row), limitRow(row[1], a, '[read only]', c));
+  const wide = limitRow('n'.repeat(45_000), a, b, c);
+  assert.deepEqual(
+    limited(wide),
+    limitRow(wide[1], '[read only]', '[read only]', c),
+  );
+  // No attribute cell makes this line short enough, and a short cell stays.
+  assert.deepEqual(
+    limited(limitRow('n'.repeat(70_000), a, 'Room', '')),
+    limitRow('n'.repeat(70_000), '[read only]', 'Room', ''),
+  );
+});
+
+test('a list ends a line after each value, so a row with long lists stays whole', () => {
+  // LibreOffice ends a line at a lone carriage return too.
+  for (const end of ['\n', '\r']) {
+    const values = Array.from({ length: 60 }, () => 'v'.repeat(500)).join(end);
+    const lists = limitRow('Ana Lee', values, values, values);
+    assert.ok(rowBytes(lists) > USER_EDIT_LINE_MAX_BYTES);
+    assert.deepEqual(limited(lists), lists);
+  }
+  // The last line of a list, the next cell, and the first line of the next list are one line.
+  const joined = limitRow(
+    'Ana Lee',
+    `a\n${'b'.repeat(16_000)}`,
+    'c'.repeat(40_000),
+    `${'d'.repeat(16_000)}\ne`,
+  );
+  assert.deepEqual(
+    limited(joined),
+    limitRow('Ana Lee', joined[6], '[read only]', joined[8]),
+  );
 });
 
 /** EXP-001 of states 04 and 05: 50 selected users, 48 rows, and 2 users left out. */

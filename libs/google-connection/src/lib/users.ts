@@ -1289,6 +1289,17 @@ export interface GoogleUserWriterOptions {
   reader?: Pick<GoogleUserReader, 'userValues' | 'valueReads' | 'accountReads'>;
 }
 
+/**
+ * The options of each user write (Users S4-W5). A quota refusal that stays ends the call after 40
+ * seconds, before the write call of the worker stops at 60 seconds. So its users are refused and
+ * not unknown. The limit fails each open request of the call, and one envelope is in flight at a
+ * time. The quota parts of its answer come last, so the limit fails no user that Google changed.
+ */
+const userWriteOptions: Partial<BatchOptions> = {
+  quotaTimeLimitMs: 40_000,
+  quotaPartsLast: true,
+};
+
 /** The caller hooks of one user write. */
 interface UserWriteHooks<T> {
   onRound?: () => Promise<void>;
@@ -1472,7 +1483,7 @@ export class GoogleUserWriter {
         batchUrl: batchEndpoint,
         requests,
         parse,
-        ...(options === undefined ? {} : { options }),
+        options: { ...userWriteOptions, ...options },
         getClient: async (runSignal) => {
           try {
             return await scopedClient(

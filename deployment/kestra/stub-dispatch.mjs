@@ -119,12 +119,11 @@ async function answerJobStep(body) {
         status: 503,
         answer: { reason: 'worker-unavailable' },
       };
+    const done = body.round >= (scenario.pollRounds ?? 0);
     return {
       status: 200,
-      answer: {
-        done: body.round >= (scenario.pollRounds ?? 0),
-        waitSeconds: scenario.waitSeconds ?? 1,
-      },
+      // The last round answers no wait, as the frame does.
+      answer: { done, waitSeconds: done ? 0 : (scenario.waitSeconds ?? 1) },
     };
   }
   // One batched step call.

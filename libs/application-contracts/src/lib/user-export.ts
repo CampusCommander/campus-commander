@@ -1,4 +1,5 @@
 import * as z from 'zod';
+import { csvCellText, csvTextBytes } from './csv';
 import { DEVICE_IMPORT_ROW_LIMIT } from './device-import';
 import {
   jobDisplayIdSchema,
@@ -7,13 +8,22 @@ import {
   type JobExportPurpose,
 } from './jobs';
 import {
+  USER_EDIT_READ_ONLY_TOKEN,
+  userEditGuardCell,
+  userEditLabelIsSafe,
+  type UserEditColumn,
+} from './user-edit-template';
+import {
   USER_ATTRIBUTE_FIELD_LIMIT,
+  userAttributeCategoriesSchema,
+  userAttributeKey,
   userAttributeKeySchema,
+  userRowSchema,
   userSelectionKeySchema,
   userSortFieldSchema,
   type UserAdminRole,
+  type UserAttributeCategory,
   type UserCustomSchemas,
-  type UserRow,
   type UserStatus,
   type UserTwoStep,
 } from './users';
@@ -23,8 +33,10 @@ import {
  * (`docs/superpowers/specs/2026-12-24-user-export-import-design.md`, sections 2 and 4).
  *
  * An edit export writes the template of `user-edit-template.ts`. A report writes the visible grid
- * columns. This module holds the request, the receipt, the file names, and the columns and cells of
- * a report. A cell here has no guard. The export worker writes it with `userEditGuardCell`.
+ * columns. This module holds the request, the receipt, the job options, the file names, the line
+ * limit of both files, and the headers and cells of a report. A report cell here has no guard, and
+ * the export worker writes it with `userEditGuardCell`. A header takes none.
+ * "The record" is `docs/research/user-file-spreadsheet-round-trip.md`.
  */
 
 const count = z.number().int().min(0);
@@ -48,7 +60,7 @@ export const USER_REPORT_FIELD_IDS = [
 export const userReportFieldIdSchema = z.enum(USER_REPORT_FIELD_IDS);
 export type UserReportFieldId = z.infer<typeof userReportFieldIdSchema>;
 
-/** The header of each static column, as the grid names it. */
+/** The label of each static column, as the grid names it. `userReportHeaders` gives its header. */
 export const USER_REPORT_FIELD_LABELS: Readonly<
   Record<UserReportFieldId, string>
 > = Object.freeze({
@@ -91,6 +103,25 @@ export type UserReportColumn = z.infer<typeof userReportColumnSchema>;
 export const USER_REPORT_COLUMN_LIMIT =
   USER_REPORT_FIELD_IDS.length + USER_ATTRIBUTE_FIELD_LIMIT;
 
+/** The fields of a user that a file can hold. An export reads no other field. */
+export const userExportRowSchema = userRowSchema.pick({
+  userId: true,
+  primaryEmail: true,
+  orgUnitPath: true,
+  fullName: true,
+  suspended: true,
+  archived: true,
+  lastLoginTime: true,
+  creationTime: true,
+  twoStepEnrolled: true,
+  isAdmin: true,
+  isDelegatedAdmin: true,
+  department: true,
+  title: true,
+  customSchemas: true,
+});
+export type UserExportRow = z.infer<typeof userExportRowSchema>;
+
 /** Read an own property. A category and an attribute can have the name `constructor`. */
 function own(holder: unknown, key: string): unknown {
   return typeof holder === 'object' &&
@@ -126,7 +157,7 @@ function utcTime(time: string): string {
  */
 export function userReportCellText(
   column: UserReportColumn,
-  row: UserRow,
+  row: UserExportRow,
 ): string {
   switch (column) {
     case 'fullName':
@@ -160,6 +191,42 @@ export function userReportCellText(
   }
 }
 
+/**
+ * The label of each column that a report can hold, by its column ID. The grid names an attribute in
+ * the same way: two attributes with one name add their category.
+ */
+function reportLabels(
+  categories: readonly UserAttributeCategory[],
+): Map<string, string> {
+  const labels = new Map<string, string>(
+    Object.entries(USER_REPORT_FIELD_LABELS),
+  );
+  const names = categories.flatMap(({ fields }) =>
+    fields.map(({ displayName }) => displayName),
+  );
+  for (const { schemaName, displayName: category, fields } of categories)
+    for (const { fieldName, displayName } of fields)
+      labels.set(
+        userAttributeKey(schemaName, fieldName),
+        names.indexOf(displayName) === names.lastIndexOf(displayName)
+          ? displayName
+          : `${displayName} · ${category}`,
+      );
+  return labels;
+}
+
+/** The rule that the request and the job options share. */
+const columnsOfPurpose = [
+  ({
+    purpose,
+    columns,
+  }: {
+    purpose: JobExportPurpose;
+    columns: readonly UserReportColumn[];
+  }): boolean => (purpose === 'report') === columns.length > 0,
+  { message: 'A report names its columns, and an edit export names none.' },
+] as const;
+
 /** The request of `POST /api/users/exports`. The selection stays on the server. */
 export const userExportRequestSchema = z
   .strictObject({
@@ -178,11 +245,137 @@ export const userExportRequestSchema = z
         message: 'A column occurs once.',
       }),
   })
-  .refine(
-    ({ purpose, columns }) => (purpose === 'report') === columns.length > 0,
-    { message: 'A report names its columns, and an edit export names none.' },
-  );
+  .refine(...columnsOfPurpose);
 export type UserExportRequest = z.infer<typeof userExportRequestSchema>;
+
+/**
+ * The options of a user export job. The export route writes them into `jobConfig.json`, and the
+ * worker reads them in each batch. `categories` holds the category cache at the time of the request.
+ * A change in Google between two batches then moves no column.
+ */
+export const userExportJobOptionsSchema = z
+  .strictObject({
+    purpose: userExportRequestSchema.shape.purpose,
+    columns: userExportRequestSchema.shape.columns,
+    categories: userAttributeCategoriesSchema.shape.categories,
+  })
+  .refine(...columnsOfPurpose)
+  .refine(
+    ({ columns, categories }) => {
+      const labels = reportLabels(categories);
+      return columns.every((column) => labels.has(column));
+    },
+    {
+      message: 'An attribute column names an attribute of the categories.',
+      // A malformed category name has no column ID, so this rule reads valid categories only.
+      when: ({ issues }) => issues.length === 0,
+    },
+  );
+export type UserExportJobOptions = z.infer<typeof userExportJobOptionsSchema>;
+
+/** The most UTF-16 units of a report cell with its guard. Excel ends the row behind them (the record, "A long cell"). */
+const USER_REPORT_CELL_MAX_UNITS = 32_758;
+
+/**
+ * Whether a program runs or cuts a part of this report cell. A report with one column holds no
+ * separator, so LibreOffice saves it with another sign and without quotes. Excel then splits at each
+ * comma.
+ */
+export function userReportCellBreaks(text: string, columns: number): boolean {
+  const [, ...parts] = text.split(',');
+  return (
+    userEditGuardCell(text).length > USER_REPORT_CELL_MAX_UNITS ||
+    (columns === 1 &&
+      userEditGuardCell(`\n${parts.join(',')}`) === USER_EDIT_READ_ONLY_TOKEN)
+  );
+}
+
+/**
+ * The headers of a report, in column order. The options hold each attribute of a column.
+ *
+ * LibreOffice splits a file at each sign that stands equally often in every line, the header line too
+ * (the record, "A sign in every line"). So no header of a report holds such a sign:
+ *
+ * - No header takes a guard, because each row can hold one guard tab. An unsafe label leaves as its
+ *   key, for example `[Family.Contact]`, as in the edit file.
+ * - Each space of a label leaves as a no-break space, because each name can hold one space. A person
+ *   reads the label of the grid. A lookup that types a plain space does not find the header.
+ */
+export function userReportHeaders({
+  columns,
+  categories,
+}: Pick<UserExportJobOptions, 'columns' | 'categories'>): string[] {
+  const labels = reportLabels(categories);
+  return columns.map((column) => {
+    const label = labels.get(column) ?? column;
+    return userEditLabelIsSafe(label) &&
+      !userReportCellBreaks(label, columns.length)
+      ? label.replaceAll(' ', '\u00a0')
+      : `[${column.slice('attr:'.length)}]`;
+  });
+}
+
+/**
+ * The most UTF-8 bytes of one line of an export. LibreOffice cuts a longer line when it looks for
+ * the separator. A plain save then changes numbers of other users (the record, "A long line").
+ */
+export const USER_EDIT_LINE_MAX_BYTES = 65_534;
+
+/** The bytes of each line of a cell, as the file holds the cell. */
+function lineBytes(cell: string): number[] {
+  return csvCellText(cell)
+    .split(/[\r\n]/)
+    .map((line) => csvTextBytes(line));
+}
+
+/** The bytes of the longest line of a row, from the bytes of each line of its cells. */
+function longestLineBytes(cells: readonly (readonly number[])[]): number {
+  let longest = 0;
+  // A separator stands before each cell but the first one.
+  let open = -1;
+  for (const [first, ...rest] of cells) {
+    open += 1 + first;
+    for (const bytes of rest) {
+      longest = Math.max(longest, open);
+      open = bytes;
+    }
+  }
+  return Math.max(longest, open);
+}
+
+/**
+ * The cells of one row of the edit file under that limit. While a line of the row is longer, the
+ * longest attribute cell leaves as `[read only]`. A list ends a line after each value, so a row with
+ * long lists can hold more bytes than one line.
+ *
+ * This function takes and gives the cells without their guard, one for each column. It counts the
+ * quotes, the separators, and the guards. Compute the checksum after it, because the checksum covers
+ * the cells as the file holds them.
+ */
+export function userEditRowWithinLimit(
+  columns: readonly Pick<UserEditColumn, 'kind' | 'attribute'>[],
+  cells: readonly string[],
+): string[] {
+  const row = [...cells];
+  // The bytes of a cell count once. A row of 100 long cells is slow when each step counts them again.
+  const lines = cells.map((cell, index) =>
+    lineBytes(userEditGuardCell(cell, columns[index].kind)),
+  );
+  const sizes = lines.map((bytes, index) =>
+    columns[index].attribute === null
+      ? 0
+      : bytes.reduce((sum, size) => sum + 1 + size, -1),
+  );
+  while (longestLineBytes(lines) > USER_EDIT_LINE_MAX_BYTES) {
+    const longest = sizes.indexOf(Math.max(...sizes));
+    // No attribute cell is left that the token makes shorter.
+    if (sizes[longest] <= USER_EDIT_READ_ONLY_TOKEN.length) break;
+    row[longest] = USER_EDIT_READ_ONLY_TOKEN;
+    lines[longest] = lineBytes(USER_EDIT_READ_ONLY_TOKEN);
+    sizes[longest] = USER_EDIT_READ_ONLY_TOKEN.length;
+  }
+  return row;
+}
 
 /** The receipt of the export route. */
 export const userExportReceiptSchema = z.strictObject({
