@@ -1,4 +1,7 @@
-import { deviceSyncFailureSchema } from '@campus/application-contracts';
+import {
+  deviceSyncFailureSchema,
+  type AuditEntityOutcome,
+} from '@campus/application-contracts';
 import type { JobFileStore, JobStepName } from '@campus/job-files';
 
 /**
@@ -497,8 +500,11 @@ export type JobStepHandler =
 export interface JobEntityIndexContext {
   /** The one key of the canonical results.json entry. */
   readonly itemKey: string;
-  /** The entry's outcome: `succeeded` for a success entry and `failed` for a failure entry. */
-  readonly outcome: 'succeeded' | 'failed';
+  /**
+   * The entry's outcome: `succeeded` for a success entry. A failure entry holds the outcome that
+   * its code names, or `failed`.
+   */
+  readonly outcome: AuditEntityOutcome;
   /** The jobConfig options of the type. */
   readonly options: Readonly<Record<string, unknown>>;
 }

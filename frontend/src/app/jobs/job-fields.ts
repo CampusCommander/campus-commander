@@ -237,15 +237,24 @@ export function cancelledRefreshAll(
   );
 }
 
+/**
+ * The counts of the items that neither succeeded nor failed, each only above 0. The Jobs list, the
+ * activity panel, and Audit print them after the failed count, in this order.
+ */
+export function otherCounts(
+  counts: Pick<JobProgress, 'unknown' | 'skipped' | 'expired' | 'cancelled'>,
+): string[] {
+  return (['unknown', 'skipped', 'expired', 'cancelled'] as const)
+    .filter((outcome) => counts[outcome] > 0)
+    .map((outcome) => `${count(counts[outcome])} ${outcome}`);
+}
+
 /** The counter line of a progress cell. Pending leads, then the exceptions. */
 function counterLine(progress: JobProgress): string {
   return [
     progress.pending ? `${count(progress.pending)} pending` : '',
     progress.failed ? `${count(progress.failed)} failed` : '',
-    progress.unknown ? `${count(progress.unknown)} unknown` : '',
-    progress.skipped ? `${count(progress.skipped)} skipped` : '',
-    progress.expired ? `${count(progress.expired)} expired` : '',
-    progress.cancelled ? `${count(progress.cancelled)} cancelled` : '',
+    ...otherCounts(progress),
   ]
     .filter(Boolean)
     .join(' · ');
@@ -320,7 +329,10 @@ export function refreshReadText(
 function refreshProgress(job: JobSummary): [string, string] {
   const { status, progress } = job;
   const read = refreshReadText(job);
-  const exceptions = job.refreshOf ? '' : counterLine(progress);
+  // A cancelled refresh of all devices or all users stores one entry for the whole read, so its
+  // line holds no count.
+  const exceptions =
+    job.refreshOf || cancelledRefreshAll(job) ? '' : counterLine(progress);
   switch (status) {
     case 'accepted':
       return ['Not started', 'Accepted'];
@@ -597,10 +609,33 @@ export function waitingLine(job: JobSummary): string {
   return `${JOB_STATUS_LABELS[job.status]} · Waiting for dispatch`;
 }
 
-/** The status label with its counts for a Recent row. An unknown outcome keeps its label. */
+/**
+ * A job with an error status that only skipped or cancelled its items. No item needs a review, so
+ * its Recent row is neutral. A failed job without any count is not such a job.
+ */
+function onlySkippedOrCancelled(job: JobSummary): boolean {
+  const { succeeded, failed, unknown, skipped, expired, cancelled } =
+    job.progress;
+  return (
+    (job.status === 'failed' || job.status === 'completed-with-errors') &&
+    succeeded + failed + unknown + expired === 0 &&
+    skipped + cancelled > 0
+  );
+}
+
+/** The tone of a Recent row. The status chip of the same job keeps the tone of its status. */
+export function recentTone(job: JobSummary): JobStatusTone {
+  return onlySkippedOrCancelled(job) ? 'neutral' : statusTone(job.status);
+}
+
+/**
+ * The status label with its counts for a Recent row. An unknown outcome keeps its label. A job
+ * that only skipped or cancelled its items shows its counts without the label.
+ */
 export function recentLine(job: JobSummary): string {
   const label = JOB_STATUS_LABELS[job.status];
   const [primary, exceptions] = progressLines(job);
+  if (onlySkippedOrCancelled(job)) return `${primary} · ${exceptions}`;
   switch (job.status) {
     case 'cancelled':
     case 'completed-with-errors':

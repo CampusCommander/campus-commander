@@ -2,6 +2,7 @@ import {
   JOB_BATCH_INPUT_MAX_BYTES,
   JOB_RESULTS_MAX_BYTES,
   jobFailureSchema,
+  type AuditEntityOutcome,
 } from '@campus/application-contracts';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -598,17 +599,19 @@ export class JobStepFrame implements JobStepRunner {
       config,
       file,
     );
-    const finalizeValues: unknown[] = [
+    const counts = failureCounts(file.failure);
+    await this.state('cc.finalize_job_execution', [
       request.customerId,
       executionId,
       file.status,
       file.success.length,
       file.failure.length,
       file.failureCode ?? 'permission-changed',
-    ];
-    if (definition.itemActions !== null)
-      finalizeValues.push(skippedCount(file.failure));
-    await this.state('cc.finalize_job_execution', finalizeValues);
+      counts.skipped,
+      counts.cancelled,
+      counts.unknown,
+      counts.expired,
+    ]);
   }
 
   /** Design 6.2 step 1. */
@@ -2448,6 +2451,7 @@ export class JobStepFrame implements JobStepRunner {
     arrays: JobStepArrays,
     tx: JobStepTransaction,
   ): Promise<'recorded' | 'done' | 'stale'> {
+    const counts = failureCounts(arrays.failure);
     const recorded = await this.state(
       'cc.record_job_execution_poll_round',
       [
@@ -2458,6 +2462,10 @@ export class JobStepFrame implements JobStepRunner {
         request.attempt,
         arrays.success.length,
         arrays.failure.length,
+        counts.skipped,
+        counts.cancelled,
+        counts.unknown,
+        counts.expired,
       ],
       tx,
     );
@@ -2550,21 +2558,24 @@ export class JobStepFrame implements JobStepRunner {
         )
           throw new JobStepError(409, 'job-file-conflict');
       }
-      const values: unknown[] = [
-        request.customerId,
-        request.executionId,
-        step,
-        batch,
-        request.attempt,
-        outcomeOf(canonical),
-        canonical.success.length,
-        canonical.failure.length,
-      ];
-      if (definition.itemActions !== null)
-        values.push(skippedCount(canonical.failure), paths ?? null);
+      const counts = failureCounts(canonical.failure);
       const answer = await this.state(
         'cc.finish_job_execution_batch',
-        values,
+        [
+          request.customerId,
+          request.executionId,
+          step,
+          batch,
+          request.attempt,
+          outcomeOf(canonical),
+          canonical.success.length,
+          canonical.failure.length,
+          counts.skipped,
+          paths ?? null,
+          counts.cancelled,
+          counts.unknown,
+          counts.expired,
+        ],
         tx,
       );
       if (answer['outcome'] === 'done') return 'done';
@@ -4362,21 +4373,24 @@ export class JobStepFrame implements JobStepRunner {
       // An accepted item that waits for its poll counts as a success of the issue step (card 6b
       // ruling 6), so the row counts every item of the batch exactly once.
       const issuedCount = canonical.issued?.length ?? 0;
-      const values: unknown[] = [
-        request.customerId,
-        request.executionId,
-        request.step,
-        request.batch,
-        request.attempt,
-        status,
-        canonical.success.length + issuedCount,
-        canonical.failure.length,
-      ];
-      if (definition.itemActions !== null)
-        values.push(skippedCount(canonical.failure), paths ?? null);
+      const counts = failureCounts(canonical.failure);
       const answer = await this.state(
         'cc.finish_job_execution_batch',
-        values,
+        [
+          request.customerId,
+          request.executionId,
+          request.step,
+          request.batch,
+          request.attempt,
+          status,
+          canonical.success.length + issuedCount,
+          canonical.failure.length,
+          counts.skipped,
+          paths ?? null,
+          counts.cancelled,
+          counts.unknown,
+          counts.expired,
+        ],
         tx,
       );
       // The stale answer of the SQL function holds no counts (040:542-543), so answer zeros (R4).
@@ -4452,9 +4466,10 @@ export class JobStepFrame implements JobStepRunner {
    * Writes the entity-to-job index rows of the canonical results.json before the final summary
    * (audit design 2.3 Boundary, Canonical rows, and Locator rows). A type without `entityIndex`
    * writes nothing. Each entry of the canonical file becomes one row: a success entry is
-   * `succeeded` and a failure entry is `failed`. The rows travel in pages of at most 1,000, and
-   * zero entries make no call. `locators` holds the result batch of each entry that this call
-   * copied unchanged from a result batch file on the ordinary path; every other row holds null.
+   * `succeeded`, and `failureOutcome` names the outcome of a failure entry. The rows travel in pages
+   * of at most 1,000, and zero entries make no call. `locators` holds the result batch of each entry
+   * that this call copied unchanged from a result batch file on the ordinary path; every other row
+   * holds null.
    */
   private async indexEntities(
     customerId: string,
@@ -4469,24 +4484,23 @@ export class JobStepFrame implements JobStepRunner {
     const rows: {
       readonly itemKey: string;
       readonly entityId: string | null;
-      readonly outcome: 'succeeded' | 'failed';
+      readonly outcome: AuditEntityOutcome;
       readonly batch: number | null;
     }[] = [];
-    for (const outcome of ['succeeded', 'failed'] as const) {
-      const entries = outcome === 'succeeded' ? file.success : file.failure;
-      for (const entry of entries) {
-        const itemKey = entityId(entry);
-        const identity = index.entityId
-          ? index.entityId(entry, { itemKey, outcome, options: config.options })
-          : itemKey;
-        rows.push({
-          itemKey,
-          entityId: identity,
-          outcome,
-          batch: locators?.get(entry) ?? null,
-        });
-      }
-    }
+    const add = (entry: JobItem, outcome: AuditEntityOutcome) => {
+      const itemKey = entityId(entry);
+      const identity = index.entityId
+        ? index.entityId(entry, { itemKey, outcome, options: config.options })
+        : itemKey;
+      rows.push({
+        itemKey,
+        entityId: identity,
+        outcome,
+        batch: locators?.get(entry) ?? null,
+      });
+    };
+    for (const entry of file.success) add(entry, 'succeeded');
+    for (const entry of file.failure) add(entry, failureOutcome(entry));
     for (let start = 0; start < rows.length; start += maximumIndexRows)
       await this.query(
         'SELECT cc.record_entity_jobs($1,$2,$3::jsonb) AS result',
@@ -4540,20 +4554,19 @@ export class JobStepFrame implements JobStepRunner {
       file,
       locators,
     );
-    const finalizeValues: unknown[] = [
+    const counts = failureCounts(file.failure);
+    const answer = await this.state('cc.finalize_job_execution', [
       request.customerId,
       request.executionId,
       file.status,
       file.success.length,
       file.failure.length,
       failure,
-    ];
-    if (definition.itemActions !== null)
-      finalizeValues.push(skippedCount(file.failure));
-    const answer = await this.state(
-      'cc.finalize_job_execution',
-      finalizeValues,
-    );
+      counts.skipped,
+      counts.cancelled,
+      counts.unknown,
+      counts.expired,
+    ]);
     return { finalized: typeof answer['status'] === 'string' };
   }
 
@@ -4741,9 +4754,38 @@ function sentKeys(arrays: JobStepArrays): Set<string> {
   return sent;
 }
 
-/** The number of skipped entries in one result array. */
-function skippedCount(failure: readonly JobItem[]): number {
-  return failure.filter((entry) => failureCode(entry) === 'skipped').length;
+/**
+ * The outcome of one failure entry. Its code names the outcome when the item is skipped,
+ * cancelled, unknown, or expired. Every other code is a failed item (migration 090).
+ */
+function failureOutcome(
+  entry: JobItem,
+): Exclude<AuditEntityOutcome, 'succeeded'> {
+  const code = failureCode(entry);
+  return code === 'skipped' ||
+    code === 'cancelled' ||
+    code === 'unknown' ||
+    code === 'expired'
+    ? code
+    : 'failed';
+}
+
+/**
+ * The number of entries of one `failure` array for each outcome. The length of the array stays the
+ * failure count of the SQL functions, and they take the four other counts beside it.
+ */
+function failureCounts(
+  failure: readonly JobItem[],
+): Record<Exclude<AuditEntityOutcome, 'succeeded'>, number> {
+  const counts = {
+    failed: 0,
+    skipped: 0,
+    cancelled: 0,
+    unknown: 0,
+    expired: 0,
+  };
+  for (const entry of failure) counts[failureOutcome(entry)] += 1;
+  return counts;
 }
 
 function entityId(item: JobItem): string {
