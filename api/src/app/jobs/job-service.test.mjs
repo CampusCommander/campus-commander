@@ -215,11 +215,11 @@ test('one settlement of lost resets executes at a time', async () => {
     ],
   ]);
   const service = serviceOf({ database, cache: cacheOf() });
-  const first = service.settleLostPasswordResets();
-  assert.equal(await service.settleLostPasswordResets(), false);
+  const runs = [1, 2].map(() => service.settleLostPasswordResets());
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(database.calls.length, 1);
   release();
-  assert.equal(await first, true);
+  assert.deepEqual(await Promise.all(runs), [true, false]);
   // The next run starts again, also after a failed one.
   assert.equal(await service.settleLostPasswordResets(), true);
   database.connection.query = async () => {

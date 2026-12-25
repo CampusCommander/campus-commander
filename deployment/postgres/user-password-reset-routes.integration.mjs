@@ -24,6 +24,14 @@ const stored = (outcome, reason = null, refusal = null) => ({
   refusal,
 });
 const digest = (text) => createHash('sha256').update(text).digest('hex');
+/** Wait until a condition holds, and fail after 10 seconds. */
+const until = async (condition) => {
+  const end = Date.now() + 10_000;
+  while (!condition()) {
+    assert.ok(Date.now() < end, 'The condition never held.');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+};
 /** One made-up password of printable ASCII. No file and no log of a run holds one. */
 const madeUpPassword = () =>
   Array.from({ length: 24 }, () =>
@@ -523,7 +531,7 @@ export async function qualifyUserPasswordResetRoutes({
         assert.deepEqual(repeated.answer, [200, stored('running')]);
         const running = await reset(other, target);
         assert.deepEqual(running.answer, [409, refusal('reset-running')]);
-        while (!release) await new Promise((resolve) => setTimeout(resolve, 5));
+        await until(() => release);
         release();
         const answered = (await Promise.all(both)).map(({ answer }) => answer);
         assert.deepEqual(answered.toSorted(), [
@@ -757,7 +765,7 @@ export async function qualifyUserPasswordResetRoutes({
         let release;
         google.patch = () => new Promise((resolve) => (release = resolve));
         const late = post(resetter, body);
-        while (!release) await new Promise((resolve) => setTimeout(resolve, 5));
+        await until(() => release);
         const settled = async () =>
           (await timer.settleLostPasswordResets()) &&
           (await read(resetter, body.requestId)).answer;
