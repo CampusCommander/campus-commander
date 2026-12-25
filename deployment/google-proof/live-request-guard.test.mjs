@@ -248,33 +248,38 @@ test('a body or a query that is not plain at each level gives no request', async
   );
   // The guards below read the values of a category by their names only.
   const { client, received } = await startGoogle(t);
+  const refused = (request, label) =>
+    assert.rejects(
+      send(client, request, account, 1000),
+      { code: 'request-refused' },
+      `${request.method}: ${label}`,
+    );
+  const withValue = (value) => ({
+    method: 'PATCH',
+    url: byAddress,
+    data: { customSchemas: { [CATEGORY]: { One: value } } },
+  });
   const list = Object.assign(['x'], { name: 'x' });
   for (const [label, value] of [
     ...unplainBodies(),
     ['a date', new Date(0)],
     ['a list with a name', list],
     ['a list with a gap', Array(2).fill('x', 1)],
+    ['a list that holds undefined', ['x', undefined]],
     ['a list of another kind', new (class List extends Array {})('x')],
     ['a list that holds a date', [new Date(0)]],
     ['a large number', 1n],
-  ])
-    for (const request of [
-      {
-        method: 'PATCH',
-        url: byAddress,
-        data: { customSchemas: { [CATEGORY]: { One: value } } },
-      },
-      { ...read, params: { fields: value } },
-    ])
-      await assert.rejects(
-        send(client, request, account, 1000),
-        { code: 'request-refused' },
-        `${request.method}: ${label}`,
-      );
+  ]) {
+    await refused(withValue(value), label);
+    await refused({ ...read, params: { fields: value } }, label);
+  }
+  // The JSON text says something else than each of these.
+  for (const value of [undefined, NaN, -0])
+    await refused(withValue(value), String(value));
   assert.deepEqual(received, []);
 });
 
-test('a script sends no query name with a dollar sign, no body of a read, and no query of a write', async (t) => {
+test('a script sends no request with a part that its guard does not read', async (t) => {
   const { client, received } = await startGoogle(t);
   const dollar = { params: { $httpMethod: 'DELETE' } };
   const data = { suspended: false };
@@ -293,6 +298,8 @@ test('a script sends no query name with a dollar sign, no body of a read, and no
     { method: 'PATCH', url: byAddress, data, params: { fields: 'id' } },
     { method: 'DELETE', url: category, data },
     { method: 'DELETE', url: category, params: { fields: 'id' } },
+    // As the name of a property, this list reads as its one text.
+    { method: ['DELETE'], url: category, data },
   ])
     await refused(request, account);
   for (const request of [

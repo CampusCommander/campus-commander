@@ -11,6 +11,7 @@
  */
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { validateServiceAccount } from '@campus/google-connection';
 import {
   CLIENT_ID_PLACEHOLDER,
@@ -151,7 +152,8 @@ function plainCopy(value) {
       typeof key !== 'string' ||
       !property.enumerable ||
       !('value' in property) ||
-      (isList && key !== String(index))
+      // gaxios also drops `undefined` from a list, so it counts as a gap.
+      (isList && (key !== String(index) || property.value === undefined))
     )
       throw halt('request-refused');
     return [key, plainCopy(property.value)];
@@ -170,11 +172,16 @@ export function readRequest(options) {
   const request = plainCopy(options);
   const { method, data, params } = request;
   const queryNames = [...new URLSearchParams(params).keys()];
+  // The JSON text drops or changes some values, such as `undefined` and `NaN`.
+  const jsonBody = data && JSON.parse(JSON.stringify(data));
   if (
+    // `allowed[method]` of `allowsRequest` finds the entry `GET` for the list `['GET']` too.
+    typeof method !== 'string' ||
     // Google reads `$httpMethod` in a query as the method.
     queryNames.some((name) => name.startsWith('$')) ||
     (params !== undefined && method !== 'GET') ||
-    (data !== undefined && ['GET', 'DELETE'].includes(method))
+    (data !== undefined && ['GET', 'DELETE'].includes(method)) ||
+    !isDeepStrictEqual(data, jsonBody)
   )
     throw halt('request-refused');
   return request;
