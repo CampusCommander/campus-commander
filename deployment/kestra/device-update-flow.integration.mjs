@@ -1541,9 +1541,14 @@ test('S4-W5: a Suspend behind eight single edits leaves in less than 3 seconds',
   await fixture.uploadText(four);
   try {
     const jobs = [];
-    // Eight people each save one user. Then an administrator suspends one account.
-    for (let index = 0; index < 9; index += 1)
+    const start = async () =>
       jobs.push(await startUserWrite({ pollRounds: 1, waitSeconds: 40 }));
+    // Eight people each save one user. Then an administrator suspends one account.
+    for (let index = 0; index < 8; index += 1) await start();
+    // Kestra keeps no order for jobs that start together. After this pause, each edit waits for its
+    // read-back, or it would hold a place of the pool or stand in its queue.
+    await delay(5_000);
+    await start();
     for (const job of jobs)
       await fixture.waitForState(job.executionId, 'SUCCESS');
     const suspend = jobs.at(-1);
