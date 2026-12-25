@@ -679,6 +679,12 @@ export interface JobTypeDefinition {
   followUps?(
     context: JobFollowUpsContext,
   ): Promise<readonly JobFollowUp[]> | readonly JobFollowUp[];
+  /**
+   * What `finalize` keeps of one success item of a result file. The answer holds the same ID.
+   * `finalize` holds the items of all batches in memory, so a type whose items hold large values
+   * sets this hook. `outputs`, `stepIndex`, `status`, and `resultItem` then receive the kept items.
+   */
+  keepItem?(item: JobItem): JobItem;
   /** Map one result item before `finalize` writes it (slice 9a scope item 1). */
   resultItem?(item: JobItem): JobItem;
   /**
