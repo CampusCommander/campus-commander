@@ -4,8 +4,11 @@ import { CacheModule } from '../cache/cache.module';
 import { ConfigurationModule } from '../configuration/configuration.module';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseModule } from '../database/database.module';
+import { DatabaseService } from '../database/database.service';
 import { JobStartModule } from '../jobs/job-start.module';
 import { OrchestrationModule } from '../orchestration/orchestration.module';
+import { UserPasswordResets } from './user-password-resets';
+import { UserPasswordResetsController } from './user-password-resets.controller';
 import { UserPreviewFiles } from './user-preview-files';
 import { UsersController } from './users.controller';
 import { UsersService } from './users.service';
@@ -19,9 +22,18 @@ import { UsersService } from './users.service';
     JobStartModule,
     OrchestrationModule,
   ],
-  controllers: [UsersController],
+  controllers: [UsersController, UserPasswordResetsController],
   providers: [
     UsersService,
+    {
+      provide: UserPasswordResets,
+      // The factory opens no key and no connection. The first reset reads the key.
+      useFactory: (
+        database: DatabaseService,
+        configuration: ConfigurationService,
+      ) => new UserPasswordResets(database, configuration),
+      inject: [DatabaseService, ConfigurationService],
+    },
     {
       provide: UserPreviewFiles,
       // The factory only holds the location. The store creates folders on the first read or
