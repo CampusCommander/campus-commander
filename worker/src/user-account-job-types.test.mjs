@@ -1124,9 +1124,11 @@ async function arrive(runs, options) {
 }
 const ended = { done: true, waitSeconds: 0 };
 
-test('S4-W5: twelve due jobs run at most four read calls together', async () => {
+test('S4-W5: twelve due jobs run at most four read calls together', async (t) => {
   const runs = await dueRuns(12);
   const held = holdReads(runs);
+  // A failed check frees the places too, so no later test waits for them.
+  t.after(held.release);
   const rounds = await arrive(runs);
   assert.deepEqual(held.started, [0, 1, 2, 3]);
   held.release();
@@ -1178,6 +1180,7 @@ test('S4-W5: a failed, a timed out, and an aborted read free their place', async
   // connection read.
   const holders = await dueRuns(4);
   const held = holdReads(holders);
+  t.after(held.release);
   const rounds = await arrive(holders);
   assert.deepEqual(held.started, [0, 1, 2, 3]);
   const started = limits.length;

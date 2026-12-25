@@ -497,11 +497,7 @@ export function readBackTests(family, batchDouble) {
     const rounds = [];
     for (const run of runs)
       rounds.push((await run.atGate(() => run.round(0))).answer);
-    assert.equal(held.started.length, 4);
-    return async () => {
-      held.release();
-      await Promise.all(rounds);
-    };
+    return { held, rounds };
   }
   /** Run the read-back until it stops, and answer the run. */
   async function stoppedRun({ wait, read, line, file, cache, shownAt }) {
@@ -531,12 +527,18 @@ export function readBackTests(family, batchDouble) {
       };
     const readBack = () => run.readBack({ signal: worker.signal });
     if (line) {
-      const release = await holdPlaces();
-      const { answer } = await run.atGate(readBack);
-      worker.abort();
-      await assert.rejects(answer, unavailable);
-      assert.deepEqual(run.directory.reads(), []);
-      await release();
+      const { held, rounds } = await holdPlaces();
+      try {
+        assert.equal(held.started.length, 4);
+        const { answer } = await run.atGate(readBack);
+        worker.abort();
+        await assert.rejects(answer, unavailable);
+        assert.deepEqual(run.directory.reads(), []);
+      } finally {
+        // A failed check frees the places too, so no later test waits for them.
+        held.release();
+        await Promise.all(rounds);
+      }
     } else await assert.rejects(readBack(), unavailable);
     run.state.duringWait = undefined;
     return run;
@@ -731,6 +733,26 @@ export function readBackTests(family, batchDouble) {
       90: ['slow'],
     });
     assert.deepEqual(requests(run), { quick: 1, slow: 1 });
+  });
+
+  test('S4-W5: the round after a lost final file writes that file and reads no user again', async () => {
+    const run = await start(['u1'], { shows: () => 'old' });
+    await run.step('updateApiData');
+    const { clock } = run.directory;
+    const begun = clock.time;
+    await roundsAt(run, begun, [
+      [0, 40, []],
+      [40, 20, ['u1']],
+      [60, 30, ['u1']],
+    ]);
+    clock.time = begun + 90_000;
+    loseFile(run, '/verifyApiData/batchResults0.json');
+    await assert.rejects(run.round(3), unavailable);
+    // Not a repeat of the round: the next one finds a round file without a waiting user.
+    assert.deepEqual(await run.round(4), { done: true, waitSeconds: 0 });
+    assert.equal(run.directory.reads().length, 3);
+    assert.equal((await run.entries()).u1.outcome, 'unknown');
+    assert.equal((await run.finalize()).status, 'needs-review');
   });
 
   test('S4-W5: each read without a match leaves the user Unknown with the code of its write', async () => {
