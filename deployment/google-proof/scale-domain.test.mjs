@@ -155,7 +155,11 @@ test('guard: an outside address inside the root takes no create and no delete', 
 });
 
 test('guard: a test address outside the root takes no create and no delete', () => {
-  for (const orgUnitPath of ['/Real Staff', `/Real Staff${ROOT}/x`]) {
+  for (const orgUnitPath of [
+    '/Real Staff',
+    `/Real Staff${ROOT}/x`,
+    `x${ROOT.slice(1)}/x`,
+  ]) {
     refuses(createUser({ orgUnitPath }), 'unit');
     refuses(deleteUser({ orgUnitPath }), 'unit');
   }
@@ -831,23 +835,26 @@ test('an answer that shows another account admits no delete', async (t) => {
   }
 });
 
-test('a real unit that somebody moves into the root takes no delete', async (t) => {
-  for (const orgUnitPath of [
-    `${ROOT}/CC School 2`,
-    `${ROOT}/CC School 1/Real`,
-  ]) {
-    let setup = null;
-    const move = () =>
-      setup.domain.change('orgunits', '/Real Unit 9', { orgUnitPath });
-    // The seed sends the writes 1 to 7, and the last delete of a user is write 12.
-    setup = await setUp(t, { onWrite: (number) => number === 12 && move() });
-    const { domain, run, before } = setup;
-    await run('seed', 5);
-    for (const _ of ['during the move', 'after the move'])
-      assert.equal((await run('remove', 5)).outcome, 'root-holds-another-unit');
-    assert.equal(domain.outside().units.length, before.units.length);
-    assert.deepEqual(sentTo(setup, 'DELETE', '/orgunits/'), []);
-  }
+test('a real unit that somebody moves into the root stops each command', async (t) => {
+  // The seed sends the writes 1 to 7. Write 2 creates the unit, and write 12 deletes the last user.
+  for (const at of [2, 12])
+    for (const name of ['CC School 2', 'CC School 1/Real']) {
+      const orgUnitPath = `${ROOT}/${name}`;
+      let setup = null;
+      const onWrite = (number) =>
+        number === at &&
+        setup.domain.change('orgunits', '/Real Unit 9', { orgUnitPath });
+      setup = await setUp(t, { onWrite });
+      const { domain, run, before } = setup;
+      const outcomes = [];
+      for (const command of ['seed', 'remove', 'seed'])
+        outcomes.push((await run(command, 5)).outcome);
+      const stopped = 'root-holds-another-unit';
+      const first = at === 2 ? stopped : 'completed';
+      assert.deepEqual(outcomes, [first, stopped, stopped], name);
+      assert.equal(domain.writes.length, at, 'no later write');
+      assert.equal(domain.outside().units.length, before.units.length);
+    }
 });
 
 test('a 412 and a 403 without a quota reason stop the run at each kind of request', async (t) => {
@@ -987,19 +994,40 @@ test('a difference outside the root stops each command and shows counts only', a
   }
 });
 
-test('a sign-in of a real person is no difference', async (t) => {
+test('a change outside the root during a run fails the run, also when an old list hides it', async (t) => {
+  let setup = null;
+  // Write 7 creates the last user. The unit list then shows an old copy for one more minute.
+  const onWrite = (number) =>
+    number === 7 &&
+    setup.domain.change('orgunits', '/Real Unit 9', { name: 'x' });
+  setup = await setUp(t, { onWrite, unitLagMs: 60_000 });
+  const { outcome, status, counts, outside } = await setup.run('seed', 5);
+  assert.deepEqual([outcome, status], ['outside-differs', 'failed']);
+  assert.equal(counts.users, 5);
+  assert.deepEqual(outside.differences, { ...none, units: 1 });
+});
+
+test('a sign-in of a real person and another order of a list are no difference', async (t) => {
   const { domain, run } = await setUp(t);
+  const emails = [{ address: 'a@example.org' }, { address: 'b@example.org' }];
+  domain.change('users', 'real-5', { emails });
   await run('seed', 5);
-  domain.change('users', 'real-5', { lastLoginTime: 'later', etag: 'other' });
+  domain.change('users', 'real-5', {
+    lastLoginTime: 'later',
+    etag: 'other',
+    emails: [...emails].reverse(),
+  });
   assert.equal((await run('verify')).status, 'passed');
 });
 
-test('a verify without a fingerprint from before the first write never passes', async (t) => {
-  const { domain, run } = await setUp(t);
-  const { outcome, status, outside } = await run('verify');
-  assert.deepEqual([outcome, status], ['no-baseline', 'failed']);
-  assert.deepEqual([outside.users, outside.units], [12, 209]);
-  assert.deepEqual(domain.writes, []);
+test('a verify and a remove need the fingerprint from before the first write', async (t) => {
+  for (const command of ['verify', 'remove']) {
+    const { domain, run } = await setUp(t);
+    const { outcome, status, outside } = await run(command, 5);
+    assert.deepEqual([outcome, status], ['no-baseline', 'failed']);
+    assert.deepEqual([outside.users, outside.units], [12, 209]);
+    assert.deepEqual(domain.writes, []);
+  }
 });
 
 test('no password, no real ID, address, or path reaches a file or the output', async (t) => {

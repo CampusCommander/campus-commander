@@ -46,7 +46,7 @@ import {
   userUrl,
 } from './user-clear-live.mjs';
 
-export const usage =
+const usage =
   'Usage: node --import ./libs/application-contracts/test-register.mjs deployment/google-proof/scale-domain.mjs <seed|verify|remove> <key-file> <subject> <client-id> <domain> <root> [<users>]';
 
 /** The one unit that the owner opened for made-up data (AGENTS.md). No other root starts a run. */
@@ -169,30 +169,34 @@ const VOLATILE = [
   'thumbnailPhotoUrl',
 ];
 const stable = (value) => {
-  if (Array.isArray(value)) return value.map(stable);
+  // Google can answer a list, such as the aliases, in another order.
+  if (Array.isArray(value))
+    return value.map((one) => JSON.stringify(stable(one))).sort();
   if (value === null || typeof value !== 'object') return value;
   const names = Object.keys(value).filter((name) => !VOLATILE.includes(name));
   return Object.fromEntries(
     names.sort().map((name) => [name, stable(value[name])]),
   );
 };
-/** The digest of an ID or of a resource. The order of the keys decides nothing. */
+/** The digest of an ID or of a resource. The order of the keys and of a list decides nothing. */
 export const fingerprint = (value) =>
   createHash('sha256')
     .update(JSON.stringify(stable(value)) ?? '')
     .digest('hex');
 
+const lower = (value) => String(value).toLowerCase();
+
 /** The segments of a unit path in lower case, or null for a path that can name another unit. */
 function segmentsOf(path) {
   if (typeof path !== 'string' || !path.startsWith('/')) return null;
-  const segments = path.slice(1).toLowerCase().split('/');
+  const segments = lower(path).slice(1).split('/');
   const isPlain = (segment) =>
     /^[^%\\]+$/.test(segment) && segment !== '.' && segment !== '..';
   return segments.every(isPlain) ? segments : null;
 }
 
 /** The levels of a path below the root. The root has 0, and a path outside has null. */
-export function levelBelow(root, path) {
+function levelBelow(root, path) {
   const top = segmentsOf(root);
   const segments = segmentsOf(path);
   if (top === null || segments === null) return null;
@@ -201,8 +205,8 @@ export function levelBelow(root, path) {
     : null;
 }
 
-export function isTestAddress(address, domain) {
-  const [local, ...rest] = String(address).toLowerCase().split('@');
+function isTestAddress(address, domain) {
+  const [local, ...rest] = lower(address).split('@');
   return /^cc-test-[1-9]\d*$/.test(local) && rest.join('@') === domain;
 }
 
@@ -303,7 +307,6 @@ const limitations = [
   'The comparison leaves out the etag, the time of the last sign-in, and the photo link, because they change without an administrator.',
 ];
 
-const lower = (value) => String(value).toLowerCase();
 const orGone = (result) => isOk(result) || result.httpStatus === 404;
 
 /** The JSON value of a file, or null when no file exists. */
@@ -683,7 +686,8 @@ export async function runScale(command, credential, options) {
     ownUnits(now.units);
     ownCategories(now.categories);
     if (baseline !== null) requireSameOutside();
-    else if (command === 'verify') throw halt('no-baseline');
+    // A delete never leaves without the IDs from before the first write.
+    else if (command !== 'seed') throw halt('no-baseline');
     else {
       baseline = { takenAt: recordedAt, outside: now.outside };
       await writeJson(baselinePath, baseline);
@@ -709,7 +713,7 @@ export async function runScale(command, credential, options) {
     return repeat(
       'create unit',
       async () => ({ method: 'POST', url: places.units, data }),
-      { landed: async () => (await readUnits()).some(isAt(path)) },
+      { landed: async () => ownUnits(await readUnits()).some(isAt(path)) },
     );
   };
 
@@ -760,7 +764,7 @@ export async function runScale(command, credential, options) {
     for (const path of needed)
       if (!isPresent(now.units)(path)) await createUnit(path);
     await until('units-not-shown', async () =>
-      needed.every(isPresent(await readUnits())),
+      needed.every(isPresent(ownUnits(await readUnits()))),
     );
 
     const addressesOf = (users) =>
