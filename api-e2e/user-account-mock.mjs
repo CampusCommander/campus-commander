@@ -66,8 +66,8 @@ export async function qualifyUserAccountsOnMock({
     control(`${domain}/faults`, { method: 'POST', body });
   const clearFaults = () => control(`${domain}/faults`, { method: 'DELETE' });
 
-  /** Preview and confirm one action, wait for the end of its job, and read its rows. */
-  const run = async (action, source, typedPhrase = null) => {
+  /** Preview and confirm one action. */
+  const start = async (action, source, typedPhrase = null) => {
     const preview = userAccountPreviewSchema.parse(
       await api(
         'POST',
@@ -84,6 +84,10 @@ export async function qualifyUserAccountsOnMock({
         201,
       ),
     );
+    return { action, preview, displayId };
+  };
+  /** Wait for the end of one started job, and read its rows. */
+  const ended = async ({ action, preview, displayId }) => {
     // The worker runs on its real clock, and its last read-back can leave 90 seconds after the write.
     const deadline = Date.now() + 240_000;
     for (;;) {
@@ -103,16 +107,25 @@ export async function qualifyUserAccountsOnMock({
       await delay(500);
     }
   };
+  const run = async (...values) => await ended(await start(...values));
+  /** A read at second 40 or later proves the change. */
+  const assertReadBack = (job) =>
+    assert.ok(
+      Date.parse(job.finishedAt) - Date.parse(job.startedAt) >= 40_000,
+      `The job ended before second 40: ${JSON.stringify(job)}`,
+    );
 
   const { rows: found } = await migrator.query(
     `SELECT user_id FROM cc.users
       WHERE customer_id=$1 AND removed_at IS NULL AND NOT suspended
         AND NOT is_admin AND NOT is_delegated_admin AND user_id<>ALL($2)
-      ORDER BY user_id LIMIT 5`,
+      ORDER BY user_id LIMIT 14`,
     [customer, groupRoleUserIds],
   );
-  assert.equal(found.length, 5, 'The mock stack holds five plain users.');
-  const [suspended, hung, ...several] = found.map((row) => row.user_id);
+  assert.equal(found.length, 14, 'The mock stack holds 14 plain users.');
+  const plain = found.map((row) => row.user_id);
+  const [suspended, hung] = plain;
+  const several = plain.slice(2, 5);
   const { rows: connection } = await migrator.query(
     'SELECT user_id FROM cc.users WHERE customer_id=$1 AND lower(primary_email)=lower($2)',
     [customer, mock.adminEmail],
@@ -126,10 +139,7 @@ export async function qualifyUserAccountsOnMock({
   ]) {
     const { job, rows } = await run(action, { userId: suspended });
     assert.equal(job.status, 'completed', JSON.stringify([job, rows]));
-    assert.ok(
-      Date.parse(job.finishedAt) - Date.parse(job.startedAt) >= 40_000,
-      `A read at second 40 or later proves the change: ${JSON.stringify(job)}`,
-    );
+    assertReadBack(job);
     assert.deepEqual(
       rows.map((row) => [
         ...[row.userId, row.outcome, row.failureText],
@@ -268,6 +278,45 @@ export async function qualifyUserAccountsOnMock({
   results.push(
     'a lost Suspend answer reads Succeeded from the read-back, and the request never repeats: pass',
   );
+
+  // 7. Eight people each change one user. Then an administrator suspends a ninth one. The wait of
+  // the eight jobs holds no place of the pool, so the ninth write leaves at once.
+  const settingsPath = '/api/job-settings';
+  const saveSettings = async (settings) => {
+    const { customerId, revision } = await api('GET', settingsPath);
+    const input = { customerId, expectedRevision: revision, settings };
+    await api('POST', settingsPath, { requestId: randomUUID(), ...input }, 201);
+  };
+  const stored = await api('GET', settingsPath);
+  await saveSettings({ ...stored.effective, batchConcurrency: 4 });
+  try {
+    const started = [];
+    for (const userId of plain.slice(5))
+      started.push(await start('suspend', { userId }));
+    const confirmed = Date.now();
+    while (!(await googleUser(plain.at(-1))).suspended) {
+      assert.ok(Date.now() - confirmed < 120_000, 'The Suspend never left.');
+      await delay(50);
+    }
+    const milliseconds = Date.now() - confirmed;
+    assert.ok(
+      milliseconds < 3_000,
+      `The Suspend left after ${milliseconds} ms`,
+    );
+    for (const one of started) {
+      const { job, rows } = await ended(one);
+      assert.equal(job.status, 'completed', JSON.stringify([job, rows]));
+      assertReadBack(job);
+    }
+    results.push(
+      `a Suspend behind eight single changes reaches the mock ${milliseconds} ms after its confirm: pass`,
+    );
+  } finally {
+    // A null value takes the number of the installer again.
+    await saveSettings(
+      stored.settings ?? { ...stored.effective, batchConcurrency: null },
+    );
+  }
 
   // The cached flags show no role of these two users. Each one holds its role through a group.
   for (const userId of groupRoleUserIds) {
