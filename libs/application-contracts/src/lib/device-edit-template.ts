@@ -393,8 +393,9 @@ const ID_CHARACTERS = `\\w\\-${EDIT_HYPHEN_LOOK_ALIKES}\\u00b7\\u2160\\u2164\\u2
 
 /**
  * A later line of a cell that can name a device when it starts a row. A program can drop the
- * spaces, tabs, and quotes around the first cell of that row. When a person picks the apostrophe as
- * the quote sign, `'dev'ice-1` can become `device-1` too. The line counts in two cases:
+ * spaces, tabs, and quotes around the first cell of that row, and separators before it. When a
+ * person picks the apostrophe as the quote sign, `'dev'ice-1` can become `device-1` too. The line
+ * counts in two cases:
  *
  * - **The first cell is a Device ID.** The import takes each word as an ID, for example `Repaired`.
  *   The cell also ends at a semicolon or a tab, because the text import can split there too.
@@ -409,8 +410,7 @@ const ID_CHARACTERS = `\\w\\-${EDIT_HYPHEN_LOOK_ALIKES}\\u00b7\\u2160\\u2164\\u2
  * linear time, also in a long cell of an uploaded file.
  */
 const NAMES_DEVICE = new RegExp(
-  `^(?:[\\s"]*'[\\s"']*[\\-${EDIT_HYPHEN_LOOK_ALIKES}]|[\\s"']*(?:[=+@]|[\\-${EDIT_HYPHEN_LOOK_ALIKES}].*&|[${ID_CHARACTERS}][${ID_CHARACTERS}"']*(?:\\s[\\s"']*)?(?:[,;\\t]|$)))`,
-  's',
+  `^(?:[\\s",;]*'[\\s"']*[\\-${EDIT_HYPHEN_LOOK_ALIKES}]|[\\s"',;]*(?:[=+@]|[\\-${EDIT_HYPHEN_LOOK_ALIKES}].*&|[${ID_CHARACTERS}][${ID_CHARACTERS}"']*(?:\\s[\\s"']*)?(?:[,;\\t]|$)))`,
 );
 
 /**
@@ -428,8 +428,10 @@ const NAMES_DEVICE = new RegExp(
  * ID column and no import reads it.
  */
 export function deviceEditFileValue(value: string): string {
+  // A look-alike line end can start a row, and it can also stand inside a formula.
+  const forms = [value, value.replace(/[\u2028\u2029\uf10a\uf10d]/g, ' ')];
   return EDIT_DROPPED_CHARACTER.test(value) ||
-    editLaterLines(value).some((line) => NAMES_DEVICE.test(line)) ||
+    forms.flatMap(editLaterLines).some((line) => NAMES_DEVICE.test(line)) ||
     csvTextBytes(deviceEditEscapeCell(value)) > EDIT_MAX_CELL_BYTES
     ? EDIT_READ_ONLY_TOKEN
     : value;

@@ -733,6 +733,8 @@ test('a value with a later line that can name a device leaves as read only', () 
     ...['device-9,,,DISABLED,', 'device-9 ,x', "'device-9',,,DISABLED,"],
     ...['device-9;;;DISABLED;', 'device-9\t\t\tDISABLED\t', 'device-9 \t On'],
     'device-9,,,DISABLED,,,,,,1.aB3-dE5_gH7-jK9_mN1pQr',
+    // A program that merges separators can drop those at the start of the line.
+    ...[',device-9,x,x,DISABLED,', ' ;; "device-9"', ',=A2', ",'- bag"],
     // A formula that can give the text of another cell.
     ...['=A2', '=2:2', '+A2', '@CHAR(50)', ' =A2', '"=A2', "'='A2"],
     ...['-0&A2', '- 0 & A2', '--4&"a9"', "'-IF(1,0)&A2'"],
@@ -760,9 +762,9 @@ test('an ordinary value of several lines stays in the file', () => {
     ...['Screen replaced', 'Back in cart 4, shelf 2', 'Room 12; shelf 2'],
     ...['- charger missing', '\u2022 charger missing', '\u2013 no charger'],
     ...['* charger', '- A2', '\u2014 \u2014', '(555) 0100', '3/4/2026', '50%'],
-    ...['Status: broken', 'Returned.', 'a/b', 'Zo\u00eb', '', '  ', '"'],
+    ...['Status: broken', 'Returned.', 'a/b', 'Zo\u00eb', '', '  ', '"', ','],
     // Device ID is the first column, so only the first cell of a line can name a device.
-    ...['x y,device-9,,DISABLED,', ',device-9'],
+    ...['x y,device-9,,DISABLED,', ', and no charger'],
   ]) {
     const value = between(line);
     assert.equal(deviceEditFileValue(value), value, JSON.stringify(line));
@@ -796,6 +798,17 @@ test('a look-alike character at any place of a planted line counts as its ASCII 
         count += 1;
       }
   assert.ok(count > 300, String(count));
+  // A look-alike line end can stand inside a formula, with another look-alike behind it.
+  for (const line of [
+    '-(1)\u2028\uff06A2',
+    '\uff0d(1)\uf10a&A2',
+    '\uf109-(1)\u2029\uf126A2',
+  ])
+    assert.equal(
+      deviceEditFileValue(`x y\n${line}`),
+      '[read only]',
+      JSON.stringify(line),
+    );
   // U+F100 becomes a NUL, and Excel drops it.
   assert.equal(deviceEditFileValue('x y\ndev\uf100ice-9'), '[read only]');
   // A value with one line stays, as it does in ASCII.
