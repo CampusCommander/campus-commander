@@ -112,7 +112,7 @@ const limitations = [
   'Each time of a table is an observed time by nearest rank. The table takes it from the confirmed writes whose state shows in 60 seconds.',
   'Series B waits until the first Suspend shows, as the failed run of 2026-12-24 did. The second Suspend of series B and the Suspend of series C have no read, because the next write leaves at the answer.',
   'In series C the state before the cycle equals the last state of the cycle. An old copy then reads as the new state, so a short time of series C proves nothing. The reads until second 60 find a lost Reactivate when the old copy ends before that.',
-  'lastReadEtag compares the last read with the answer. An answer and a read hold different fields, so their etags differ for one state too. The etag of a read follows the content, so it is no version number.',
+  'lastReadEtag compares the last read with the answer. An answer and a read hold different fields, and their etags can differ for one state. The etag of a read can return after a change and its reversal, so no etag is a version number.',
   'The cycle with the third late case of a series runs to its end, because the next series starts from the first state of the user.',
   'The check writes only the status, the unit, and one CcLiveAccount value of that user. No body holds a password field. The evidence holds no etag.',
 ];
