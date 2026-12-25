@@ -29,7 +29,7 @@ import {
   type UserAccountTarget,
   type UserRow,
 } from '@campus/application-contracts';
-import { installLiveStreams } from './live-streams';
+import { installLiveStreams, liveStreams } from './live-streams';
 import { settleMenu } from './menu-settling';
 import { menuTextContrast, textContrast } from './ui-contrast';
 import { textBox } from './ui-geometry';
@@ -144,6 +144,7 @@ interface KeptPreview {
 /** The part of the server that these dialogs use. A test changes a field before a request. */
 class Campus {
   person = lee;
+  permissionVersion = 1;
   grants = ['users:read', 'users:write', 'users:bulk-actions', 'jobs:read'];
   readonly users = people.map(userRow);
   selected = 0;
@@ -453,7 +454,7 @@ class Campus {
       return json({
         identity: {
           ...this.person,
-          permissionVersion: 1,
+          permissionVersion: this.permissionVersion,
           permissions: [],
           grants: this.grants.map((action) => ({
             action,
@@ -1175,6 +1176,143 @@ test.describe('one job', () => {
     await button(dialog, 'Retry').click();
     await expect(step(dialog, 'Results')).toBeFocused();
     expectOneJob(campus);
+  });
+
+  test.describe('while the tab stays open', () => {
+    /** The app reads the session again, as after a change of the access or of the person. */
+    async function readSession(page: Page) {
+      const streams = liveStreams(page);
+      await streams.waitForOpen('/api/events');
+      const opened = await streams.constructedCount('/api/events');
+      await streams.send('/api/events', 'access-changed', {
+        type: 'access-changed',
+      });
+      // The app opens its stream again after it holds the new session.
+      await expect
+        .poll(() => streams.constructedCount('/api/events'))
+        .toBeGreaterThan(opened);
+    }
+
+    /** Another person takes this tab over. No page loads again. */
+    async function takeOver(page: Page, campus: Campus, person: typeof lee) {
+      campus.person = person;
+      await readSession(page);
+      await expect(
+        page.getByRole('button', { name: person.displayName, exact: true }),
+      ).toBeVisible();
+    }
+
+    /** Send the confirm of Suspend, and lose its answer. */
+    async function loseAnswer(page: Page, campus: Campus): Promise<Locator> {
+      campus.faults.confirm = [{ after: 503 }];
+      const dialog = await review(page, 'Suspend');
+      await confirmWith(dialog, 'SUSPEND');
+      await button(dialog, 'Suspend 20 users').click();
+      await expect(problem(dialog)).toHaveText(unclear);
+      return dialog;
+    }
+
+    test('another person sees nothing of an unclear confirm, and its person finds it again', async ({
+      page,
+    }) => {
+      const campus = await openUsers(page);
+      let dialog = await loseAnswer(page, campus);
+      await takeOver(page, campus, kim);
+      await expect(dialog).toHaveCount(0);
+      await expect(
+        page.getByRole('heading', { name: 'Users', exact: true, level: 1 }),
+      ).toBeFocused();
+      await expect(statusCell(page, 'Aaliyah Brooks')).toBeVisible();
+      await page.screenshot({ path: join(shots, 'another-person.png') });
+
+      // Kim gets a preview of her own, and her open dialog closes for Lee too.
+      dialog = await review(page, 'Sign out');
+      await expect(
+        dialog.getByRole('heading', { name: 'Sign out users', level: 2 }),
+      ).toBeVisible();
+      await takeOver(page, campus, lee);
+      await expect(dialog).toHaveCount(0);
+
+      dialog = await choose(page, 'Reactivate');
+      await expect(problem(dialog)).toHaveText(unclear);
+      await button(dialog, 'Retry').click();
+      await expect(step(dialog, 'Results')).toBeFocused();
+      const [first, second, ...more] = campus.of('confirm');
+      expect(more).toEqual([]);
+      expect(second).toEqual(first);
+      expect(campus.of('prepare')).toHaveLength(2);
+      expect(campus.jobs).toHaveLength(1);
+    });
+
+    test('another person never gets the rows that arrive late', async ({
+      page,
+    }) => {
+      const campus = await openUsers(page);
+      let release: () => void = () => undefined;
+      campus.faults.targets = [
+        { until: new Promise<void>((resolve) => (release = resolve)) },
+      ];
+      const dialog = await choose(page, 'Suspend');
+      await expect.poll(() => campus.of('targets').length).toBe(1);
+      await takeOver(page, campus, kim);
+      await expect(dialog).toHaveCount(0);
+
+      // Kim works on the page when the rows of Lee arrive.
+      const tab = page.getByRole('tab', { name: 'Users', exact: true });
+      await tab.focus();
+      const rows = page.waitForResponse(/\/targets\?/);
+      release();
+      await (await rows).finished();
+      await settle(page);
+      await expect(dialog).toHaveCount(0);
+      await expect(tab).toBeFocused();
+      expect(campus.of('prepare')).toHaveLength(1);
+      expect(campus.of('targets')).toHaveLength(1);
+    });
+
+    test('another person does not follow the job', async ({ page }) => {
+      const campus = await openUsers(page);
+      campus.running = true;
+      let dialog = await review(page, 'Suspend');
+      await confirmWith(dialog, 'SUSPEND');
+      await button(dialog, 'Suspend 20 users').click();
+      await expect(step(dialog, 'Saving to Google…')).toBeFocused();
+      await takeOver(page, campus, kim);
+      await expect(dialog).toHaveCount(0);
+      // The dialog and the page each read the job once a second. Both stop at their next turn.
+      await page.waitForTimeout(1200);
+      const reads = campus.of('job').length;
+      await page.waitForTimeout(2200);
+      expect(campus.of('job')).toHaveLength(reads);
+
+      // Lee follows the job again, and the grid shows its values.
+      await takeOver(page, campus, lee);
+      await expect.poll(() => campus.of('job').length).toBeGreaterThan(reads);
+      dialog = await choose(page, 'Reactivate');
+      await expect(dialog.locator('#account-sub')).toHaveText(
+        'Job UAC-001 · Running',
+      );
+      campus.running = false;
+      await expect(step(dialog, 'Results')).toBeFocused();
+      await expect(statusCell(page, 'Aaliyah Brooks')).toHaveText('Suspended');
+      expect(campus.jobs).toHaveLength(1);
+    });
+
+    test('the same person keeps the dialog with a new access', async ({
+      page,
+    }) => {
+      const campus = await openUsers(page);
+      const dialog = await loseAnswer(page, campus);
+      campus.permissionVersion += 1;
+      await readSession(page);
+      await expect(problem(dialog)).toHaveText(unclear);
+      await expect(
+        dialog.getByRole('heading', { name: 'Suspend users', level: 2 }),
+      ).toBeFocused();
+      await button(dialog, 'Retry').click();
+      await expect(step(dialog, 'Results')).toBeFocused();
+      expectOneJob(campus);
+    });
   });
 
   test('changes the grid after Escape during the confirm', async ({ page }) => {
