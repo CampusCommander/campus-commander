@@ -1,8 +1,7 @@
 /**
  * Unit tests of the live account check.
- * A fake Directory transport answers every request, so each test runs without network. It
- * applies a write, loses an answer, or throws at a chosen write, and the tests then read the
- * account that the check leaves behind.
+ * The fake Directory of `user-account-fixture.mjs` answers every request, so each test runs
+ * without network.
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -12,7 +11,23 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import '../../libs/application-contracts/test-register.mjs';
+import {
+  ACCOUNT,
+  BASE_URL,
+  CLIENT_ID,
+  FIRST_UNIT,
+  FORBIDDEN_FIELDS,
+  OTHER_UNIT,
+  REFUSED_ACCOUNTS,
+  SUBJECT,
+  TEST_USER,
+  assertRestored,
+  runAgainstFake,
+  runCommand,
+  stoppedRuns,
+  target,
+  thrownFault,
+} from './user-account-fixture.mjs';
 
 const {
   ATTRIBUTES,
@@ -20,9 +35,11 @@ const {
   ORG_UNIT_PARAMS,
   SCOPES,
   UNKNOWN_UNIT,
+  accountCheck,
   accountRefusal,
   comparePaths,
   holdsState,
+  main,
   requireRequest,
   runCheck,
   sanitize,
@@ -31,244 +48,9 @@ const {
   usage,
 } = await import('./user-account-live.mjs');
 
-const BASE_URL = 'https://directory.fixture.invalid/admin/directory/v1';
-const TEST_USER = 'sandbox-user@real-tenant.test';
-const SUBJECT = 'admin@real-tenant.test';
-const CLIENT_ID = '987654321098765432109';
-const FIRST_UNIT = '/Real Staff';
-const OTHER_UNIT = '/Real Staff/Real Library';
-const ACCOUNT = Object.freeze({
-  id: 'real-user-id',
-  customerId: 'C0REALTENANT',
-  etag: 'etag-0',
-  primaryEmail: TEST_USER,
-  aliases: ['sandbox-alias@real-tenant.test'],
-  name: { givenName: 'Realname', familyName: 'Realperson' },
-  isAdmin: false,
-  isDelegatedAdmin: false,
-  suspended: false,
-  archived: false,
-  orgUnitPath: FIRST_UNIT,
-});
-const target = { baseUrl: BASE_URL, testUser: TEST_USER, subject: SUBJECT };
 const userPath = `${BASE_URL}/users/${encodeURIComponent(TEST_USER)}`;
 const schemas = `${BASE_URL}/customer/my_customer/schemas`;
-
-const clone = (value) =>
-  value === undefined ? undefined : JSON.parse(JSON.stringify(value));
-const httpError = (status, reason) =>
-  Object.assign(new Error(`HTTP ${status}`), {
-    response: { status, data: { error: { errors: [{ reason }] } } },
-  });
-const lostAnswer = () =>
-  Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
-/** A fault that escapes the request helper of check L4, because its `response` getter throws. */
-const thrownFault = () =>
-  Object.defineProperty(new Error('broken'), 'response', {
-    get() {
-      throw lostAnswer();
-    },
-  });
-
-/**
- * A fake Directory with its own clock. `fault(number, call)` names the fault of a write:
- * `lost` and `thrown` apply the write and lose its answer, `late` applies it 5 seconds after the
- * answer is lost, `dropped` loses the request, `hang` never answers, and a number refuses the
- * write with that status. `readFault(call, written)` fails a read, `lagMs` delays each read, and
- * `staleUser` always reads the account before the run.
- */
-function createDirectory(options = {}) {
-  const units = options.units ?? ['/', FIRST_UNIT, OTHER_UNIT];
-  const pages = options.pages ?? [[FIRST_UNIT, '/'], [], [OTHER_UNIT]];
-  const calls = [];
-  const writes = [];
-  const late = [];
-  let sleeps = 0;
-  let now = 0;
-  let state = {
-    user: { ...clone(ACCOUNT), ...options.account },
-    category: options.category === true,
-  };
-  const history = [{ at: -Infinity, state }];
-  const commit = (change) => {
-    state = { ...state, ...change };
-    history.push({ at: now, state });
-  };
-  const visible = () =>
-    history.findLast((entry) => entry.at <= now - (options.lagMs ?? 0)).state;
-
-  const applyUser = (method, data) => {
-    const user = clone(state.user);
-    if ('suspended' in data) {
-      user.suspended = data.suspended;
-      user.suspensionReason = data.suspended ? 'ADMIN' : undefined;
-    }
-    if ('orgUnitPath' in data && !units.includes(data.orgUnitPath)) {
-      if (options.keepsStatus) commit({ user });
-      throw httpError(400, 'invalid');
-    }
-    user.orgUnitPath = data.orgUnitPath ?? user.orgUnitPath;
-    if ('customSchemas' in data) {
-      if (!state.category) throw httpError(400, 'invalid');
-      const values = { ...user.customSchemas?.[CATEGORY] };
-      for (const [name, value] of Object.entries(data.customSchemas[CATEGORY]))
-        if (value !== null) values[name] = value;
-        // A PATCH keeps a value that the body names with null (L3). A PUT clears it (L4).
-        else if (method === 'PUT') delete values[name];
-      user.customSchemas = Object.keys(values).length
-        ? { [CATEGORY]: values }
-        : undefined;
-    }
-    user.etag = `etag-${writes.length}`;
-    commit({ user });
-    return { status: 200, data: clone(user) };
-  };
-
-  const apply = ({ method, data }) => {
-    if (method === 'PATCH' || method === 'PUT') return applyUser(method, data);
-    const present = method === 'POST';
-    if (state.category === present)
-      throw present
-        ? httpError(412, 'conditionNotMet')
-        : httpError(404, 'notFound');
-    // Google drops the values of a deleted category (check L4).
-    commit({
-      category: present,
-      user: { ...state.user, customSchemas: undefined },
-    });
-    return present ? { status: 200, data } : { status: 204, data: undefined };
-  };
-  /** Apply a write whose answer is lost. The check does not see a refusal of it. */
-  const applyUnseen = (call) => {
-    try {
-      apply(call);
-    } catch {
-      // The refusal changes nothing.
-    }
-  };
-
-  const read = ({ path, params }) => {
-    const seen = visible();
-    if (path.endsWith('/orgunits')) {
-      if (params.type !== 'all_including_parent')
-        throw httpError(400, 'invalid');
-      return {
-        organizationUnits: units.map((orgUnitPath) => ({
-          orgUnitId: `id:${orgUnitPath}`,
-          orgUnitPath,
-          ...(orgUnitPath === '/' ? {} : { parentOrgUnitId: 'id:/' }),
-        })),
-      };
-    }
-    if (path.endsWith('/users')) {
-      const page = Number(params.pageToken ?? 0);
-      return {
-        users: pages[page].length
-          ? pages[page].map((orgUnitPath) => ({ orgUnitPath }))
-          : undefined,
-        nextPageToken: pages[page + 1] ? String(page + 1) : undefined,
-      };
-    }
-    if (path.includes('/schemas/')) {
-      if (!seen.category) throw httpError(404, 'notFound');
-      return { schemaName: CATEGORY };
-    }
-    const seenUser = options.staleUser ? history[0].state.user : seen.user;
-    const masked = params.fields?.split(',') ?? Object.keys(seenUser);
-    return Object.fromEntries(masked.map((name) => [name, seenUser[name]]));
-  };
-
-  const request = async (scope, { method, url, data, params = {} }) => {
-    // One turn of the event loop, so a signal of the process can arrive in a request.
-    await new Promise((resolve) => setImmediate(resolve));
-    const path = new URL(url).pathname;
-    const call = { scope, method, path, data: clone(data), params };
-    calls.push(call);
-    if (method === 'GET') {
-      const status = options.readFault?.(call, writes.length);
-      if (status) throw httpError(status, 'readFault');
-      return { status: 200, data: clone(read(call)) };
-    }
-    const number = writes.push(call);
-    options.onWrite?.(number, call);
-    const fault = options.fault?.(number, call);
-    if (fault === 'hang') return new Promise(() => undefined);
-    if (fault === 'late') late.push({ at: now + 5000, call });
-    if (fault === 'late' || fault === 'dropped') throw lostAnswer();
-    if (Number.isInteger(fault)) throw httpError(fault, 'writeFault');
-    const lose = { lost: lostAnswer, thrown: thrownFault }[fault];
-    if (lose === undefined) return apply(call);
-    applyUnseen(call);
-    throw lose();
-  };
-
-  return {
-    request,
-    calls,
-    writes,
-    clock: () => now,
-    sleep: async (ms) => {
-      now += ms;
-      sleeps += 1;
-      options.onSleep?.(sleeps);
-      while (late[0]?.at <= now) applyUnseen(late.shift().call);
-    },
-    /** A write that is still on its way lands after the run. */
-    settle: () => {
-      while (late.length) applyUnseen(late.shift().call);
-    },
-    state: () => clone(state),
-  };
-}
-
-async function run(t, options = {}) {
-  const directory = createDirectory(options);
-  const dir = await mkdtemp(join(tmpdir(), 'cc-user-account-live-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const output = join(dir, 'evidence.json');
-  const warnings = [];
-  const evidence = await runCheck(
-    { subject: SUBJECT, serviceAccount: { client_id: CLIENT_ID } },
-    {
-      testUser: TEST_USER,
-      output,
-      baseUrl: BASE_URL,
-      clientFor: async (scope) => ({
-        request: (request) => directory.request(scope, request),
-      }),
-      clock: directory.clock,
-      sleep: directory.sleep,
-      // The request limits use a real timer. A slow machine never reaches these values.
-      stepTimeoutMs: 600_000,
-      cleanupTimeoutMs: 600_000,
-      warn: (line) => warnings.push(line),
-      ...options.run,
-    },
-  );
-  const written = JSON.parse(await readFile(output, 'utf8'));
-  directory.settle();
-  return { evidence, written, directory, warnings };
-}
-
-/** The user is active, in the first unit, and without a value. The category is gone. */
-function assertRestored({ evidence, directory, warnings }, label) {
-  const { user, category } = directory.state();
-  assert.equal(user.suspended, false, `${label}: active`);
-  assert.equal(user.orgUnitPath, FIRST_UNIT, `${label}: the first unit`);
-  assert.equal(user.customSchemas, undefined, `${label}: no value`);
-  assert.equal(category, false, `${label}: no category`);
-  assert.equal(evidence.restored, true, `${label}: proven`);
-  assert.deepEqual(warnings, [], label);
-}
-
-/** The body fields that this check never sends. The keys stay computed. */
-const FORBIDDEN_FIELDS = [
-  'password',
-  'hashFunction',
-  'changePasswordAtNextLogin',
-  'recoveryEmail',
-  'recoveryPhone',
-];
+const run = (t, options) => runAgainstFake(t, runCheck, options);
 
 test('a user body with a password or a recovery field leaves no request', async () => {
   const sent = [];
@@ -333,6 +115,10 @@ test('the category guard admits the category CcLiveAccount only', () => {
   for (const request of [
     named('CcOther'),
     named(undefined),
+    // The name alone admits no other place.
+    { ...named(CATEGORY), url: `${BASE_URL}/users` },
+    { ...named(CATEGORY), url: `${BASE_URL}/customer/my_customer/orgunits` },
+    { ...named(CATEGORY), url: `${schemas}/${CATEGORY}` },
     { method: 'DELETE', url: `${schemas}/CcOther` },
     { method: 'PUT', url: `${schemas}/${CATEGORY}`, data: {} },
     { method: 'DELETE', url: schemas },
@@ -362,32 +148,6 @@ test('one request ends at its own time limit and turns each fault into a result'
     errorReason: 'ECONNRESET',
   });
 });
-
-/** Each account that forbids every write, with the reason of the stop. */
-const REFUSED_ACCOUNTS = [
-  ['user-is-delegated-subject', { primaryEmail: SUBJECT.toUpperCase() }],
-  ['user-is-delegated-subject', { aliases: [SUBJECT] }],
-  ['user-is-delegated-subject', { nonEditableAliases: [SUBJECT] }],
-  // Google also finds a user by an alias. The address of the argument then names another user.
-  [
-    'user-has-another-address',
-    { primaryEmail: 'other@real-tenant.test', aliases: [TEST_USER] },
-  ],
-  ['user-is-administrator', { isAdmin: true }],
-  ['user-is-administrator', { isDelegatedAdmin: true }],
-  ['user-is-suspended', { suspended: true }],
-  ['user-is-archived', { archived: true }],
-  // A missing field proves nothing, so it never admits the user.
-  ...[
-    'id',
-    'primaryEmail',
-    'orgUnitPath',
-    'isAdmin',
-    'isDelegatedAdmin',
-    'suspended',
-    'archived',
-  ].map((name) => ['account-read-incomplete', { [name]: undefined }]),
-];
 
 test('each protected or incomplete account forbids every write', () => {
   const read = (body) => ({ httpStatus: 200, body });
@@ -597,16 +357,43 @@ test('a complete run sends the eight steps, answers each question, and restores 
   assert.equal(stepOf(evidence, 5).requested.orgUnitPath, '/first-unit');
   // The last write of steps 7 and 8 is read for 15 seconds.
   assert.equal(stepOf(evidence, 7).reads, 16);
+  assert.equal(stepOf(evidence, 7).readsWithChangedStatus, 0);
   assert.equal(evidence.accountComparison.afterLastStep.orgUnitPath, 'no');
   assert.equal(evidence.accountComparison.afterRestore.orgUnitPath, 'yes');
-  assert.deepEqual(evidence.finalRead, {
+  const state = {
     httpStatus: 200,
     active: true,
     unit: '/first-unit',
+    forcedPasswordChange: false,
     holdsValue: false,
-    heldForSeconds: 15,
     categoryHttpStatus: 404,
+  };
+  assert.deepEqual(evidence.finalRead, {
+    ...state,
+    heldForSeconds: 65,
+    later: { ...state, afterSeconds: 180 },
   });
+  // Each second of the restore is in the record of a call or of a wait.
+  const restoreMs = evidence.durationMs - directory.writes[9].now;
+  const recorded = evidence.cleanup.reduce(
+    (sum, { seconds }) => sum + seconds,
+    0,
+  );
+  assert.equal(recorded * 1000, restoreMs);
+  assert.deepEqual(
+    evidence.cleanup.map(({ part, wait }) => part ?? wait),
+    [
+      'status',
+      'unit',
+      'values',
+      'category',
+      'final read',
+      'category read',
+      'before the later read',
+      'later read',
+      'later category read',
+    ],
+  );
 
   assert.deepEqual(written, evidence);
   const text = JSON.stringify(written);
@@ -666,31 +453,7 @@ test('the check sends the unit type and the field mask of the built reader', asy
 });
 
 test('each stop comes before the first write', async (t) => {
-  const failing = (part, status) => ({
-    readFault: (call) => call.path.includes(part) && status,
-  });
-  const refusedClient = async () => {
-    throw new Error('scope-mismatch');
-  };
-  const stopped = () => {
-    const events = new EventEmitter();
-    const signal = stopOnSignals(events);
-    events.emit('SIGTERM');
-    return signal;
-  };
-  for (const [reason, options] of [
-    ...REFUSED_ACCOUNTS.map(([code, account]) => [code, { account }]),
-    ['user-is-delegated-subject', { run: { testUser: SUBJECT } }],
-    ['user-is-delegated-subject', { run: { testUser: SUBJECT.toUpperCase() } }],
-    ['user-not-found', failing('/users/', 404)],
-    ['account-read-failed', failing('/users/', 500)],
-    ['org-units-read-failed', failing('/orgunits', 403)],
-    ['category-exists', { category: true }],
-    ['category-read-failed', failing('/schemas/', 500)],
-    ['unknown-unit-exists', { units: ['/', UNKNOWN_UNIT.toUpperCase()] }],
-    ['client-units-refused', { run: { clientFor: refusedClient } }],
-    ['stop-SIGTERM', { run: { stopSignal: stopped() } }],
-  ]) {
+  for (const [reason, options] of stoppedRuns()) {
     const { evidence, directory, warnings } = await run(t, options);
     assert.equal(evidence.outcome, reason);
     assert.equal(evidence.status, 'stopped', reason);
@@ -699,6 +462,44 @@ test('each stop comes before the first write', async (t) => {
     assert.deepEqual(warnings, [], reason);
     assert.equal(evidence.findings.suspend.answer, 'not possible');
     assert.equal(evidence.findings.suspend.reason, reason);
+  }
+});
+
+test('a 403, a 412, and a 429 end the setup at the category, and the evidence names it', async (t) => {
+  for (const status of [403, 412, 429]) {
+    const stoppedBy = (request, errorReason) => ({
+      at: 'setup',
+      request,
+      httpStatus: status,
+      errorReason,
+    });
+    // The refusal proves that the run created no category, so the cleanup deletes none.
+    const refused = await run(t, { fault: (number) => number === 1 && status });
+    assert.equal(refused.evidence.outcome, `http-${status}`);
+    assert.equal(refused.evidence.status, 'stopped');
+    assert.deepEqual(
+      refused.written.stoppedBy,
+      stoppedBy('write schemas', 'writeFault'),
+    );
+    assert.equal(refused.directory.writes.length, 1);
+
+    // The insert is accepted, and a read of the wait for the category meets the limit.
+    const waiting = await run(t, {
+      lagMs: 3000,
+      readFault: (call, written, now) =>
+        written === 1 && now === 2000 && status,
+    });
+    assert.equal(waiting.evidence.outcome, `http-${status}`);
+    assert.equal(waiting.evidence.status, 'failed');
+    assert.deepEqual(
+      waiting.written.stoppedBy,
+      stoppedBy('read schemas', 'readFault'),
+    );
+    assert.deepEqual(
+      waiting.directory.writes.map(({ method }) => method),
+      ['POST', 'DELETE'],
+    );
+    assertRestored(waiting, String(status));
   }
 });
 
@@ -901,7 +702,7 @@ test('a refused restore never passes, also when a stale read shows the first acc
 
 test('a final read without an answer never proves the restore', async (t) => {
   for (const [part, open] of [
-    ['/users/', 'status, unit, values, final read'],
+    ['/users/', 'status, unit, password change, values, final read'],
     ['/schemas/', 'category'],
   ]) {
     // Each read of this part fails after the first restore round.
@@ -940,7 +741,7 @@ test('a fault of the restore itself prints the line and never passes', async (t)
 });
 
 test('a status that Google keeps from a refused body is recorded and reversed', async (t) => {
-  const result = await run(t, { keepsStatus: true });
+  const result = await run(t, { keepsStatus: true, lagMs: 2000 });
   assertRestored(result, 'kept status');
   const { findings } = result.evidence;
   for (const name of ['patchUnknownUnit', 'updateUnknownUnit']) {
@@ -948,6 +749,9 @@ test('a status that Google keeps from a refused body is recorded and reversed', 
     assert.equal(findings[name].statusChanged, true);
     assert.equal(findings[name].unitChanged, false);
   }
+  // Each read lags, so the first 2 of the 16 reads still show the active user.
+  assert.equal(stepOf(result.evidence, 7).reads, 16);
+  assert.equal(stepOf(result.evidence, 7).readsWithChangedStatus, 14);
   // The user is active again before step 8.
   assert.deepEqual(
     result.directory.writes.slice(7, 10).map((call) => call.data),
@@ -969,12 +773,122 @@ test('a refused mixed PATCH leaves the question of the null value without an ans
   assert.ok(stepOf(result.evidence, 'before-7'));
 });
 
-test('a state that no read shows in 60 seconds ends the steps', async (t) => {
+test('a state that no read shows in 120 seconds ends the steps', async (t) => {
+  // The slowest change of the live runs needed 61.2 seconds.
+  const slow = await run(t, {
+    delayMs: (number) => (number === 2 ? 119_500 : 0),
+  });
+  assert.equal(slow.evidence.status, 'passed');
+  assert.equal(stepOf(slow.evidence, 1).shownAfterSeconds, 120);
+
   const { evidence, directory } = await run(t, { staleUser: true });
   assert.equal(evidence.outcome, 'step-1-not-shown');
   assert.equal(evidence.status, 'failed');
-  assert.equal(stepOf(evidence, 1).reads, 61);
+  assert.equal(stepOf(evidence, 1).reads, 121);
   assert.equal(evidence.findings.suspend.answer, 'yes');
   assert.equal(evidence.findings.suspend.shownAfterSeconds, null);
   assert.equal(directory.state().user.suspended, false);
+});
+
+/** Change what the reads show, from the time of one write on. */
+const viewSince = (write, change) => {
+  let since;
+  return (user, written, now) => {
+    if (written < write) return user;
+    since ??= now;
+    return { ...user, ...change(now - since) };
+  };
+};
+
+test('one field alone never shows the whole state', async (t) => {
+  // Write 6 is step 5. Its status shows at once, and its unit and its values 3 seconds later.
+  const { evidence } = await run(t, {
+    view: viewSince(6, (ms) =>
+      ms < 3000 ? { orgUnitPath: '/', customSchemas: undefined } : {},
+    ),
+  });
+  assert.equal(stepOf(evidence, 5).shownAfterSeconds, 3);
+
+  // One attribute keeps its value after the restore.
+  const left = { customSchemas: { [CATEGORY]: { Two: 'left' } } };
+  const kept = await run(t, {
+    view: viewSince(RESTORE_WRITES.at(-1), () => left),
+  });
+  assert.equal(kept.evidence.restored, false);
+  assert.equal(kept.evidence.finalRead.holdsValue, true);
+  assert.equal(kept.evidence.finalRead.heldForSeconds, 0);
+  assert.match(kept.warnings[0], /Not proven: values, final read\./);
+});
+
+test('a break of the final read starts the hold again', async (t) => {
+  const result = await run(t, {
+    view: viewSince(RESTORE_WRITES.at(-1), (ms) =>
+      ms === 30_000 ? { suspended: true } : {},
+    ),
+  });
+  assertRestored(result, 'break');
+  const { cleanup, finalRead } = result.evidence;
+  assert.equal(finalRead.heldForSeconds, 65);
+  assert.deepEqual(
+    cleanup.find((entry) => entry.wait === 'final read'),
+    { wait: 'final read', seconds: 96, reads: 97, shownAfterSeconds: 31 },
+  );
+});
+
+test('a lost write that lands minutes later never confirms the restore', async (t) => {
+  // Write 1 inserts the category. The writes 2, 5, and 6 change the status, the unit, and all.
+  for (const at of [1, 2, 5, 6])
+    for (const lateMs of [20_000, 90_000, 240_000]) {
+      const result = await run(t, {
+        lateMs,
+        fault: (number) => number === at && 'late',
+      });
+      const label = `write ${at} after ${lateMs} ms`;
+      assertRestored(result, label);
+      const rounds = result.evidence.cleanup.filter(
+        (entry) => entry.part === 'category',
+      ).length;
+      assert.equal(rounds, at === 1 ? 2 : 1, label);
+    }
+});
+
+test('the later read decides at its first answer', async (t) => {
+  // From the later read on, the first answer shows a suspended user and the next one does not.
+  let answers = 0;
+  const { evidence } = await run(t, {
+    view: viewSince(RESTORE_WRITES.at(-1), (ms) =>
+      ms > 200_000 && (answers += 1) === 1 ? { suspended: true } : {},
+    ),
+  });
+  assert.equal(evidence.restored, true);
+  assert.equal(
+    evidence.cleanup.filter((entry) => entry.part === 'status').length,
+    2,
+  );
+
+  // No answer proves nothing. Each later read leaves more than 200 seconds after a write.
+  let lastWrite;
+  const silent = await run(t, {
+    onWrite: (number, call) => (lastWrite = call.now),
+    readFault: (call, written, now) =>
+      now - lastWrite > 200_000 && call.path.includes('/users/') && 503,
+  });
+  assert.equal(silent.evidence.restored, false);
+  assert.equal(silent.evidence.finalRead.active, true);
+  assert.equal(silent.evidence.finalRead.later.active, null);
+  assert.match(silent.warnings[0], /later read/);
+});
+
+test('the command line passes the stop signal and sets the exit code', async (t) => {
+  const passed = await runCommand(t, main, accountCheck);
+  assert.equal(passed.exitCode, undefined);
+  assert.equal(passed.printed.status, 'passed');
+  // Write 4 is step 3.
+  const stopped = await runCommand(t, main, accountCheck, {
+    onWrite: (number) => number === 4 && process.kill(process.pid, 'SIGTERM'),
+  });
+  assert.equal(stopped.exitCode, 1);
+  assert.equal(stopped.printed.outcome, 'stop-SIGTERM');
+  assert.equal(stopped.directory.writes.length, 7);
+  assert.equal(stopped.directory.state().user.suspended, false);
 });

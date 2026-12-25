@@ -3,11 +3,16 @@ import {
   JOB_BATCH_INPUT_MAX_BYTES,
   jobAccountOutcomeSchema,
   jobBatchOutcomeSchema,
+  jobFailureSchema,
   jsonDictionarySchema,
   userAccountFailureText,
   userAccountJobItemSchema,
+  userPasswordResetFailureText,
+  userPasswordResetOutcomeSchema,
+  type JobAccountOutcome,
   type JobAccountRow,
   type JobBatchOutcome,
+  type UserPasswordResetOutcome,
 } from '@campus/application-contracts';
 import {
   batchPath,
@@ -452,4 +457,35 @@ export async function readUserAccountRows(
     });
   }
   return rows;
+}
+
+/** The stored reset of one job, as `cc.read_user_password_reset_job` answers it. */
+const passwordResetJobSchema = z.object({
+  userId: z.string(),
+  userName: z.string().nullable(),
+  primaryEmail: z.string(),
+  outcome: userPasswordResetOutcomeSchema,
+  reason: jobFailureSchema.nullable(),
+});
+const passwordResetOutcomes: Readonly<
+  Record<UserPasswordResetOutcome, JobAccountOutcome>
+> = {
+  running: 'pending',
+  done: 'succeeded',
+  failed: 'failed',
+  unknown: 'unknown',
+};
+
+/** The one result row of a password reset. It has no value on both sides, because no store holds
+ * the password (S4 design section 10). */
+export function userPasswordResetJobRow(stored: unknown): JobAccountRow {
+  const { outcome, reason, ...user } = passwordResetJobSchema.parse(stored);
+  return {
+    operation: 1,
+    ...user,
+    currentValue: null,
+    newValue: null,
+    outcome: passwordResetOutcomes[outcome],
+    failureText: userPasswordResetFailureText(outcome, reason),
+  };
 }

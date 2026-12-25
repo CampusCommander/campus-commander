@@ -3783,18 +3783,20 @@ test('a full sync job, a job without devices, and a broken store answer their re
       return true;
     });
   };
-  await expectStatus(
-    jobs(targetsDatabase({ job_id: jobId, type: 'deviceFullSync' })).targets(
-      session(),
-      'C0123456',
-      'UPD-010',
-      undefined,
-      50,
-    ),
-    409,
-    'job-targets-unavailable',
-  );
-  assert.equal(reads, 0, 'a full sync job reads no file');
+  // Neither job holds a target list. A reset writes no job file at all.
+  for (const type of ['deviceFullSync', 'userPasswordReset'])
+    await expectStatus(
+      jobs(targetsDatabase({ job_id: jobId, type })).targets(
+        session(),
+        'C0123456',
+        'UPD-010',
+        undefined,
+        50,
+      ),
+      409,
+      'job-targets-unavailable',
+    );
+  assert.equal(reads, 0, 'neither job reads a file');
   await (
     await factory()
   ).writeJson(jobConfigPath(jobId), { data: { users: [] } }, 1024 * 1024);

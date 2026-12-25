@@ -204,7 +204,8 @@ test('the two account capabilities name their label, scope, method, flags, and e
       method: 'users.signOut',
       source:
         'https://developers.google.com/workspace/admin/directory/reference/rest/v1/users/signOut',
-      evidence: 'admin-sdk-mock 0.7.0 only. No live sign-out yet',
+      evidence:
+        'admin-sdk-mock 0.7.0 and live check 2026-12-25 (deployment/evidence/user-signout-live-2026-12-25.json): HTTP 204 for an active and a suspended user. No live sign-out job',
     },
     {
       id: 'user-role-read',
@@ -216,7 +217,8 @@ test('the two account capabilities name their label, scope, method, flags, and e
       method: 'roleAssignments.list',
       source:
         'https://developers.google.com/workspace/admin/directory/reference/rest/v1/roleAssignments/list',
-      evidence: 'admin-sdk-mock 0.7.0 only. No live read-only check yet',
+      evidence:
+        'admin-sdk-mock 0.7.0 and live check 2026-12-25 (deployment/evidence/user-signout-live-2026-12-25.json): HTTP 200 for a user with a role and a user without one. No live role through a group',
     },
   ]);
   assert.deepEqual(GOOGLE_SETUP_SCOPES.slice(-2), [SIGN_OUT, ROLE_READ]);

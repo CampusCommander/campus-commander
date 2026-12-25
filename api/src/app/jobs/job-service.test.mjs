@@ -200,6 +200,111 @@ test('one relay run executes at a time', async () => {
   assert.equal(await first, true);
 });
 
+test('one settlement of lost resets executes at a time', async () => {
+  let release;
+  const blocked = new Promise((resolve) => {
+    release = resolve;
+  });
+  const database = databaseOf([
+    [
+      'SELECT cc.settle_lost_password_resets()',
+      async () => {
+        await blocked;
+        return [{ result: 1 }];
+      },
+    ],
+  ]);
+  const service = serviceOf({ database, cache: cacheOf() });
+  const runs = [1, 2].map(() => service.settleLostPasswordResets());
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(database.calls.length, 1);
+  release();
+  assert.deepEqual(await Promise.all(runs), [true, false]);
+  // The next run starts again, also after a failed one.
+  assert.equal(await service.settleLostPasswordResets(), true);
+  database.connection.query = async () => {
+    throw new Error('database unavailable');
+  };
+  for (let run = 0; run < 2; run += 1)
+    await assert.rejects(
+      service.settleLostPasswordResets(),
+      /database unavailable/,
+    );
+});
+
+/** Run a check with the timer callbacks that the process registers. */
+async function withTimers(check) {
+  const { setInterval: startInterval, clearInterval: stopInterval } =
+    globalThis;
+  const timers = [];
+  globalThis.setInterval = (run, ms) => {
+    const handle = { run, ms, unref: () => undefined };
+    timers.push(handle);
+    return handle;
+  };
+  globalThis.clearInterval = () => undefined;
+  try {
+    await check(timers);
+  } finally {
+    globalThis.setInterval = startInterval;
+    globalThis.clearInterval = stopInterval;
+  }
+}
+
+test('one timer runs the relay and the settlement, and a fault of one keeps the other', async () => {
+  const faults = {
+    fails: async () => {
+      throw new Error('the call failed');
+    },
+    'never ends': () => new Promise(() => undefined),
+  };
+  for (const [fault, broken] of Object.entries(faults))
+    for (const name of ['relay', 'settleLostPasswordResets'])
+      await withTimers(async (timers) => {
+        const service = serviceOf({ database: {}, cache: cacheOf() });
+        const ran = [];
+        for (const method of ['relay', 'settleLostPasswordResets'])
+          service[method] = () => {
+            ran.push(method);
+            return method === name ? broken() : Promise.resolve(true);
+          };
+        new JobServiceProcess(service).onApplicationBootstrap();
+        assert.deepEqual(
+          timers.map(({ ms }) => ms),
+          [JOB_RELAY_MS],
+        );
+        for (let tick = 1; tick <= 2; tick += 1) {
+          timers[0].run();
+          await new Promise((resolve) => setImmediate(resolve));
+          assert.deepEqual(
+            ran.toSorted(),
+            [
+              ...Array(tick).fill('relay'),
+              ...Array(tick).fill('settleLostPasswordResets'),
+            ],
+            `${name} ${fault}`,
+          );
+        }
+      });
+});
+
+test('the timer settles lost resets in the database', async () => {
+  const database = databaseOf([
+    ['SELECT DISTINCT customer_id FROM cc.job_publications', () => []],
+    ['SELECT cc.settle_lost_password_resets()', () => [{ result: 0 }]],
+  ]);
+  await withTimers(async (timers) => {
+    const service = serviceOf({ database, cache: cacheOf() });
+    new JobServiceProcess(service).onApplicationBootstrap();
+    timers[0].run();
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+  assert.deepEqual(database.calls.map(({ text }) => text).toSorted(), [
+    'SELECT DISTINCT customer_id FROM cc.job_publications ORDER BY customer_id',
+    'SELECT cc.settle_lost_password_resets() AS result',
+  ]);
+});
+
 test('the relayer timer starts after bootstrap and shutdown clears it', async () => {
   const starts = [];
   const cleared = [];

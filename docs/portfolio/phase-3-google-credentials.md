@@ -66,8 +66,11 @@ All scopes use the `https://www.googleapis.com/auth/` prefix.
 | ChromeOS device inventory     | [chromeosdevices.list](https://developers.google.com/workspace/admin/directory/reference/rest/v1/chromeosdevices/list)                 | `admin.directory.device.chromeos.readonly` | HTTP 200, empty collection (2026-10-16) |
 | ChromeOS battery telemetry    | [customers.telemetry.devices.list](https://developers.google.com/chrome/management/reference/rest/v1/customers.telemetry.devices/list) | `chrome.management.telemetry.readonly`     | HTTP 200, empty collection (2026-10-16) |
 | Google user inventory         | [users.list](https://developers.google.com/workspace/admin/directory/reference/rest/v1/users/list)                                     | `admin.directory.user.readonly`            | HTTP 200 (2026-12-05)                   |
+| User sign-out                 | [users.signOut](https://developers.google.com/workspace/admin/directory/reference/rest/v1/users/signOut)                               | `admin.directory.user.security`            | HTTP 204 (2026-12-25)                   |
+| User admin roles              | [roleAssignments.list](https://developers.google.com/workspace/admin/directory/reference/rest/v1/roleAssignments/list)                 | `admin.directory.rolemanagement.readonly`  | HTTP 200 (2026-12-25)                   |
 
 The user inventory row comes from live check L4 on 2026-12-05 ([evidence](../../deployment/evidence/fleet-status-l4-2026-12-05.json)).
+The last two rows come from the live check of 2026-12-25, described below.
 
 The controlled customer returned one primary domain, zero secondary domains, zero alias domains, and two OUs.
 Google returned exactly the three requested scopes.
@@ -76,6 +79,22 @@ The simulator covers primary, secondary, and alias domain counts separately.
 User inventory and every Google mutation remain outside this proof.
 Device inventory and battery telemetry passed a separate read-only check on 2026-10-16.
 The historical four-capability experiment does not authorize additional Phase 3 scopes.
+
+### User sign-out and admin roles — 2026-12-25
+
+The owner granted `admin.directory.user.security` and `admin.directory.rolemanagement.readonly` on 2026-12-24.
+He also permitted each change of his test user, except its deletion. The check changed no other account.
+The code of the application sent each sign-out and each role read. The health checks of both capabilities passed.
+The [sanitized result](../../deployment/evidence/user-signout-live-2026-12-25.json) records each answer and its limits.
+
+- Google answered HTTP 204 without a body to three sign-outs of the test user: active, again at once, and suspended. The worker step recorded Succeeded for each.
+- A sign-out of a made-up user ID answered HTTP 404. The worker step recorded Failed.
+- No account field changed in the 60 seconds after the first two sign-outs.
+- A role read answered HTTP 200 for a user with a role and for a user without one.
+- A role read of the made-up user ID answered HTTP 400. The role reader reported `request-failed`.
+
+No Directory read shows a session, so the check does not prove that a browser session ended.
+It does not prove that a role through a group shows. No sign-out job ran against Google.
 
 ## Revised acceptance gates
 

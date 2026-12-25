@@ -1,8 +1,17 @@
 import type { NextFunction, Request, Response } from 'express';
+import { INVALID_REQUEST } from './security';
 import { USER_ATTRIBUTE_PREVIEW_BODY_LIMIT } from './users/user-attribute-previews';
 
 /** The one route above the 100 KB JSON default. */
 const previewPath = '/api/users/attribute-previews';
+
+/** The password reset route, as Express matches it: any letter case and one closing slash. */
+const passwordResetPath = /^\/api\/users\/password-resets\/?$/i;
+/** The cap of a password reset body in bytes. The edge applies the same cap. */
+const PASSWORD_RESET_BODY_LIMIT = 4096;
+
+/** The request of one body parser. `_body` tells a later parser that the body is read. */
+type ParserRequest = Request & { correlationId?: string; _body?: boolean };
 
 /** Answer an oversized preview body with the 413 of the edge, not a 503. */
 function refuseLarge(
@@ -22,7 +31,7 @@ function refuseLarge(
  * reaches the controller.
  */
 async function readPreviewBody(
-  request: Request & { correlationId?: string; _body?: boolean },
+  request: ParserRequest,
   response: Response,
   next: NextFunction,
 ): Promise<void> {
@@ -61,16 +70,73 @@ async function readPreviewBody(
   next();
 }
 
+/** True for a JSON body in UTF-8, the one form that a password reset takes. */
+function jsonInUtf8(request: Request): boolean {
+  if (!request.is('application/json')) return false;
+  const type = request.headers['content-type'] ?? '';
+  const charset = /;\s*charset\s*=\s*"?([^\s;"]*)/i.exec(type)?.[1];
+  return charset === undefined || /^utf-?8$/i.test(charset);
+}
+
 /**
- * Parse the value preview POST under its bounded cap, and leave every other route to the Nest
- * default. A declared size above the cap answers before the read starts, so the API never
- * buffers a body above the cap.
+ * Read the body of one password reset under its cap (S4 design section 3.4). A parser message
+ * quotes the body, so each fault answers the fixed 400 of the filter here. No error of this
+ * function reaches `next`, a log line, or an answer.
+ */
+async function readPasswordResetBody(
+  request: ParserRequest,
+  response: Response,
+  next: NextFunction,
+): Promise<void> {
+  request._body = true;
+  if (Number(request.headers['content-length']) > PASSWORD_RESET_BODY_LIMIT) {
+    refuseLarge(request, response);
+    return;
+  }
+  try {
+    if (!jsonInUtf8(request)) throw new Error('The body is not JSON.');
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of request) {
+      size += (chunk as Buffer).length;
+      if (size > PASSWORD_RESET_BODY_LIMIT) {
+        refuseLarge(request, response);
+        return;
+      }
+      chunks.push(chunk as Buffer);
+    }
+    request.body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    // A transfer that ended early leaves nobody to answer.
+    if (request.destroyed && !request.complete) return;
+    const [code, message] = INVALID_REQUEST;
+    response
+      .status(400)
+      .json({ code, message, correlationId: request.correlationId });
+    return;
+  }
+  // A database connection that opens inside this request keeps the request in memory for its own
+  // life. So the body goes with the answer, after the log filter read it.
+  response.once('close', () => {
+    request.body = undefined;
+  });
+  next();
+}
+
+/**
+ * Parse the value preview POST and the password reset POST under their own caps, and leave every
+ * other route to the Nest default. A declared size above the cap answers before the read starts,
+ * so the API never buffers a body above the cap.
  */
 export function previewBodyParser(
-  request: Request & { correlationId?: string; _body?: boolean },
+  request: ParserRequest,
   response: Response,
   next: NextFunction,
 ): void {
+  if (request.method === 'POST' && passwordResetPath.test(request.path)) {
+    void readPasswordResetBody(request, response, next);
+    return;
+  }
   if (
     request.method !== 'POST' ||
     request.path !== previewPath ||

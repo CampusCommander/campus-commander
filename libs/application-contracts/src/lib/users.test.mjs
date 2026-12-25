@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomInt } from 'node:crypto';
 import test from 'node:test';
 import {
   USER_ATTRIBUTE_CATEGORY_LIMIT,
@@ -6,6 +7,9 @@ import {
   USER_ATTRIBUTE_FIELD_LIMIT,
   USER_ATTRIBUTE_VALUES_LIMIT,
   USER_BY_IDS_LIMIT,
+  USER_PASSWORD_MAX_LENGTH,
+  USER_PASSWORD_MIN_LENGTH,
+  USER_PASSWORD_RESET_OUTCOMES,
   userAttributeCategoriesSchema,
   userAttributeCategoryCreateDraftSchema,
   userAttributeCategoryJobReceiptSchema,
@@ -53,6 +57,9 @@ import {
   userFreshnessSchema,
   userOrgUnitsSchema,
   userPageSchema,
+  userPasswordResetFailureText,
+  userPasswordResetRequestSchema,
+  userPasswordResetSchema,
   userPredicateSchema,
   userQuerySchema,
   userRecordSchema,
@@ -2243,6 +2250,143 @@ test('an account failure takes the text of the value job, except for two codes',
   }
   assert.equal(userAccountFailureText('other-code', 'reason'), 'reason');
   assert.equal(userAccountFailureText('other-code'), null);
+});
+
+/** One made-up password of printable ASCII. No test of the reset holds a literal one. */
+const madeUpPassword = (length) =>
+  Array.from({ length }, () => String.fromCharCode(randomInt(33, 127))).join(
+    '',
+  );
+
+test('a reset request takes 8 to 100 characters of printable ASCII and changes none', () => {
+  const request = {
+    requestId: '0b6f2f3e-6c1f-4d8a-9a55-2f6f7f0c1d11',
+    userId: 'user-1',
+    changeAtNextSignIn: true,
+  };
+  const withPassword = (password) => ({ ...request, password });
+  const middle = madeUpPassword(10);
+  // The schema returns the same characters, also a space at each end.
+  for (const password of [
+    madeUpPassword(USER_PASSWORD_MIN_LENGTH),
+    madeUpPassword(USER_PASSWORD_MAX_LENGTH),
+    ` ${middle} `,
+    ' '.repeat(8),
+  ])
+    assert.ok(
+      userPasswordResetRequestSchema.parse(withPassword(password)).password ===
+        password,
+    );
+  assert.deepEqual(
+    [USER_PASSWORD_MIN_LENGTH, USER_PASSWORD_MAX_LENGTH],
+    [8, 100],
+  );
+  const { userId, ...withoutUser } = withPassword(middle);
+  accountCases(userPasswordResetRequestSchema, [
+    ['7 characters', withPassword(madeUpPassword(7)), false],
+    ['101 characters', withPassword(madeUpPassword(101)), false],
+    ['a control character', withPassword(`${middle}\n`), false],
+    ['a delete character', withPassword(`${middle}\x7f`), false],
+    ['a letter outside ASCII', withPassword(`${middle}é`), false],
+    ['a number', withPassword(12_345_678), false],
+    ['an extra key', { ...withPassword(middle), notify: true }, false],
+    ['no password', request, false],
+    ['no user', withoutUser, false],
+    ['an empty user', { ...withPassword(middle), userId: '' }, false],
+    [
+      'a user of 129 characters',
+      { ...withPassword(middle), userId: 'u'.repeat(129) },
+      false,
+    ],
+    ['a list of users', { ...withPassword(middle), userId: [userId] }, false],
+    ['a wrong request ID', { ...withPassword(middle), requestId: '1' }, false],
+    [
+      'a sign-in choice as text',
+      { ...withPassword(middle), changeAtNextSignIn: 'true' },
+      false,
+    ],
+  ]);
+});
+
+test('a reset answer holds the outcome, a job failure code, and a refusal alone', () => {
+  const answer = { outcome: 'done', reason: null, refusal: null };
+  accountCases(userPasswordResetSchema, [
+    ...USER_PASSWORD_RESET_OUTCOMES.map((outcome) => [
+      outcome,
+      { ...answer, outcome },
+      true,
+    ]),
+    ...USER_ACCOUNT_REFUSALS.map((refusal) => [
+      refusal,
+      { outcome: 'failed', reason: 'account-protected', refusal },
+      true,
+    ]),
+    ['another outcome', { ...answer, outcome: 'succeeded' }, false],
+    ['another reason', { ...answer, reason: 'other-code' }, false],
+    ['another refusal', { ...answer, refusal: 'suspended' }, false],
+    ['a job ID', { ...answer, displayId: 'UAC-001' }, false],
+    ['a user', { ...answer, userId: 'user-1' }, false],
+    ['no refusal', { outcome: 'done', reason: null }, false],
+  ]);
+  assert.deepEqual(USER_PASSWORD_RESET_OUTCOMES, [
+    'running',
+    'done',
+    'failed',
+    'unknown',
+  ]);
+});
+
+test('a reset has its own text where the account text is wrong for it', () => {
+  const own = [
+    [
+      'failed',
+      'interrupted',
+      'Campus Commander stopped before it sent the new password.',
+    ],
+    [
+      'unknown',
+      'interrupted',
+      'Campus Commander stopped before it recorded the result.',
+    ],
+    [
+      'failed',
+      'quota',
+      'Google refused the new password because of too many requests.',
+    ],
+    [
+      'failed',
+      'invalid-response',
+      'Google did not return the data for this user.',
+    ],
+  ];
+  for (const [outcome, reason, text] of own) {
+    assert.equal(userPasswordResetFailureText(outcome, reason), text);
+    assert.notEqual(userAccountFailureText(reason), text);
+  }
+  // Each other code keeps the account text, also an unreadable answer after the send.
+  assert.equal(
+    userPasswordResetFailureText('unknown', 'invalid-response'),
+    userAccountFailureText('invalid-response'),
+  );
+  for (const reason of [
+    'not-found',
+    'account-protected',
+    'permission-changed',
+    'connection-changed',
+    'key-unavailable',
+    'network-failure',
+    'provider-unavailable',
+    'delegation-not-authorized',
+  ])
+    for (const outcome of ['failed', 'unknown']) {
+      assert.equal(
+        userPasswordResetFailureText(outcome, reason),
+        userAccountFailureText(reason),
+      );
+      assert.equal(typeof userAccountFailureText(reason), 'string', reason);
+    }
+  for (const outcome of USER_PASSWORD_RESET_OUTCOMES)
+    assert.equal(userPasswordResetFailureText(outcome, null), null);
 });
 
 test('every value failure code has a drafted text, and a Google reason fills a gap', () => {

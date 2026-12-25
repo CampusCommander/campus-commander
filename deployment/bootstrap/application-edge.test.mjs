@@ -1396,6 +1396,154 @@ test(
   },
 );
 
+test('the edge opens one POST and one read of a password reset, and no other reset path', async () => {
+  const listen = (server) =>
+    new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = (server) => `http://127.0.0.1:${server.address().port}`;
+  /** Each request that reaches the API. */
+  const reached = [];
+  const api = http.createServer((request, response) => {
+    reached.push(`${request.method} ${request.url}`);
+    request.resume();
+    response.end('api');
+  });
+  let phase = 3;
+  const edge = http.createServer((request, response) =>
+    proxyApplication(
+      request,
+      response,
+      {
+        frontend: { url: new URL(origin(api)) },
+        api: { url: new URL(origin(api)) },
+      },
+      origin(edge),
+      phase,
+    ),
+  );
+  const statusOf = async (method, path, options = {}) => {
+    const response = await fetch(`${origin(edge)}${path}`, {
+      method,
+      ...options,
+    });
+    await response.arrayBuffer();
+    return response.status;
+  };
+  try {
+    await listen(api);
+    await listen(edge);
+    const id = randomUUID();
+    const resets = '/api/users/password-resets';
+    const reads = ['GET', 'HEAD'];
+    const writes = ['POST', 'PUT', 'PATCH', 'DELETE'];
+    for (const [paths, methods] of [
+      [
+        [
+          resets,
+          `${resets}/`,
+          `${resets}/${id}`,
+          `${resets}/${id}/`,
+          `${resets}/${id}/confirm`,
+          `${resets}/${id}/extra`,
+          `${resets}/${id}/targets`,
+          `${resets}/${id.toUpperCase()}`,
+          `${resets}/not-a-uuid`,
+          `${resets}/account-actions`,
+          `${resets}/confirm`,
+          `${resets}/query`,
+          `${resets}/selection`,
+          `${resets}%2F${id}`,
+          `/api/password-resets`,
+          `/api/password-resets/${id}`,
+          `/api/users/password-reset-previews/${id}`,
+          `/api/users/password-reset-previews/${id}/confirm`,
+          '/api/users/selection/password-resets',
+          '/api/users/synthetic-user-1/password',
+          '/api/users/synthetic-user-1/password-reset',
+          '/api/users/synthetic-user-1/password-resets',
+          '/api/users/synthetic-user-1/reset-password',
+          '/api/jobs/UAC-001/password',
+          '/api/jobs/UAC-001/password-resets',
+        ],
+        [...reads, ...writes],
+      ],
+      // One other word after the prefix reads as a user ID, and no write reaches it.
+      [
+        [
+          '/api/users/password',
+          '/api/users/passwords',
+          '/api/users/password-reset',
+          '/api/users/password-reset-previews',
+          '/api/users/reset-password',
+        ],
+        writes,
+      ],
+    ])
+      for (const path of paths)
+        for (const method of methods) {
+          const status = await statusOf(method, path);
+          assert.ok([200, 404, 405].includes(status), `${method} ${path}`);
+        }
+    assert.deepEqual(reached.toSorted(), [
+      `GET ${resets}/${id}`,
+      `HEAD ${resets}/${id}`,
+      `POST ${resets}`,
+    ]);
+
+    reached.length = 0;
+    for (const [method, path, status] of [
+      ['GET', resets, 405],
+      ['HEAD', resets, 405],
+      ['PUT', resets, 405],
+      ['POST', `${resets}/${id}`, 405],
+      ['DELETE', `${resets}/${id}`, 405],
+      ['GET', `${resets}/not-a-uuid`, 404],
+      ['POST', `${resets}/not-a-uuid`, 404],
+      ['GET', `${resets}/${id}/extra`, 404],
+      ['POST', `${resets}/extra`, 404],
+      ['GET', `${resets}/account-actions`, 404],
+    ])
+      assert.equal(await statusOf(method, path), status, `${method} ${path}`);
+    // The body names one user, so it keeps the smallest cap, declared or streamed.
+    for (const body of [
+      'x'.repeat(4097),
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(4097));
+          controller.close();
+        },
+      }),
+    ])
+      assert.equal(
+        await statusOf('POST', resets, { body, duplex: 'half' }),
+        413,
+      );
+    assert.deepEqual(reached, []);
+    assert.equal(
+      await statusOf('POST', resets, { body: 'x'.repeat(4096) }),
+      200,
+    );
+    // Both routes belong to phase 3.
+    reached.length = 0;
+    phase = 2;
+    assert.deepEqual(
+      [
+        await statusOf('POST', resets),
+        await statusOf('GET', `${resets}/${id}`),
+      ],
+      [404, 404],
+    );
+    assert.deepEqual(reached, []);
+  } finally {
+    edge.closeAllConnections();
+    api.closeAllConnections();
+    await Promise.all(
+      [edge, api].map(
+        (server) => new Promise((resolve) => server.close(resolve)),
+      ),
+    );
+  }
+});
+
 test('the largest scheduled confirm body of each start route stays under the 4,096-byte edge cap and answers no 413', async () => {
   const listen = (server) =>
     new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));

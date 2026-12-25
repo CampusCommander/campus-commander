@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import esbuild from 'esbuild';
+import { userAccountFailureText } from '@campus/application-contracts';
 import {
   batchResultsPath,
   createJobFileStore,
@@ -81,8 +82,10 @@ let storeFails = false;
 let headerRows = [];
 /** The reads of one request, in order: each SQL statement and each opened job store. */
 let trace = [];
+/** The answer of `cc.read_user_password_reset_job`. */
+let passwordReset = null;
 
-/** The three statements that the route runs. Another one, such as a `cc.users` read, is a fault. */
+/** The four statements that the route runs. Another one, such as a `cc.users` read, is a fault. */
 const query = async (text) => {
   if (text.includes('cc.job_reader')) {
     trace.push('customer');
@@ -91,6 +94,12 @@ const query = async (text) => {
   if (text.includes('j.display_id=$4')) {
     trace.push('header');
     return { rows: headerRows };
+  }
+  if (
+    text === 'SELECT cc.read_user_password_reset_job($1,$2,$3,$4) AS result'
+  ) {
+    trace.push('reset');
+    return { rows: [{ result: passwordReset }] };
   }
   if (text.includes('FROM cc.job_execution_steps s')) return { rows: [] };
   throw new Error(`Unexpected statement: ${text}`);
@@ -691,13 +700,7 @@ test('a job outside the view answers 404 and opens no file', async () => {
 
 test('a job of each other type answers the empty page and opens no file', async () => {
   const empty = { rows: [], totals: NO_ROWS, nextCursor: null };
-  for (const type of [
-    null,
-    'deviceUpdate',
-    'userAttributeUpdate',
-    // The row of a reset comes with its own route (S4-R2).
-    'userPasswordReset',
-  ]) {
+  for (const type of [null, 'deviceUpdate', 'userAttributeUpdate']) {
     await seed({});
     headerRows[0].type = type;
     assert.deepEqual(await read(), empty, type);
@@ -711,6 +714,87 @@ test('a job of each other type answers the empty page and opens no file', async 
     nextCursor: null,
   });
   assert.deepEqual(trace, ['customer', 'header']);
+});
+
+test('a password reset answers its one row from the database and opens no file', async () => {
+  const user = {
+    userId: 'u1',
+    userName: 'Example User',
+    primaryEmail: 'u1@example.org',
+  };
+  const rowOf = async (stored, search = '') => {
+    await seed({ config: null });
+    headerRows[0].type = 'userPasswordReset';
+    passwordReset = stored;
+    const page = await read(`${ROUTE}${search}`);
+    assert.deepEqual(trace, ['customer', 'header', 'reset']);
+    return page;
+  };
+  for (const [outcome, reason, shown, failureText] of [
+    ['running', null, 'pending', null],
+    ['done', null, 'succeeded', null],
+    [
+      'failed',
+      'interrupted',
+      'failed',
+      'Campus Commander stopped before it sent the new password.',
+    ],
+    [
+      'failed',
+      'account-protected',
+      'failed',
+      userAccountFailureText('account-protected'),
+    ],
+    [
+      'unknown',
+      'interrupted',
+      'unknown',
+      'Campus Commander stopped before it recorded the result.',
+    ],
+  ]) {
+    const stored = { ...user, outcome, reason };
+    const row = {
+      operation: 1,
+      ...user,
+      currentValue: null,
+      newValue: null,
+      outcome: shown,
+      failureText,
+    };
+    const totals = { ...NO_ROWS, all: 1, [shown]: 1 };
+    assert.deepEqual(await rowOf(stored), {
+      rows: [row],
+      totals,
+      nextCursor: null,
+    });
+    assert.deepEqual(await rowOf(stored, '?view=failed'), {
+      rows: shown === 'failed' ? [row] : [],
+      totals,
+      nextCursor: null,
+    });
+  }
+  // A user without a cached name keeps the row.
+  const { rows } = await rowOf({
+    ...user,
+    userName: null,
+    outcome: 'done',
+    reason: null,
+  });
+  assert.equal(rows[0].userName, null);
+  // The database hides the job, or its answer has another shape.
+  for (const [stored, status, reason] of [
+    [null, 404, 'job-not-found'],
+    [
+      { ...user, outcome: 'succeeded', reason: null },
+      503,
+      'job-store-unavailable',
+    ],
+  ]) {
+    passwordReset = stored;
+    const answer = await get(ROUTE);
+    assert.deepEqual([answer.status, answer.body], [status, { reason }]);
+    assert.deepEqual(trace, ['customer', 'header', 'reset']);
+  }
 });
 
 test('a user ID that names an object member shows its own values alone', async () => {
