@@ -10,6 +10,7 @@ import {
   deviceEditUnescapeCell,
   deviceExportFileName,
   deviceReportCellText,
+  deviceReportFileValue,
   freshnessCutoff,
   jobDisplayIdSchema,
   jobExportPurposeSchema,
@@ -766,7 +767,7 @@ function reportRow(record: ExportDeviceRecord, cutoff: Date): DeviceRow {
   };
 }
 
-/** The cells of one report row: the stored columns in their order, and the same escape. */
+/** The cells of one report row: the stored columns in their order, with the guard of a report. */
 function reportCells(
   columns: readonly DeviceReportFieldId[],
   record: ExportDeviceRecord,
@@ -774,7 +775,9 @@ function reportCells(
 ): string[] {
   const row = reportRow(record, cutoff);
   return columns.map((field) =>
-    deviceEditEscapeCell(deviceReportCellText(field, row)),
+    deviceEditEscapeCell(
+      deviceReportFileValue(deviceReportCellText(field, row)),
+    ),
   );
 }
 

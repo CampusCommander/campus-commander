@@ -19,8 +19,12 @@ import {
 import { exportPath, uploadPath } from '@campus/job-files';
 import {
   inUsAscii,
+  ordinaryTexts,
   readFile,
+  refusedTexts,
+  runningCells,
   seeded,
+  splitFormulas,
   textImport,
 } from '../../libs/application-contracts/src/lib/spreadsheet.fixture.mjs';
 import { exportJobTypes } from './device-export-steps.ts';
@@ -303,7 +307,10 @@ test('a split of an export with hostile values never names another device', asyn
       Object.fromEntries(
         ['serial_number', 'model', ...textColumns].map((column) => [
           column,
-          random() < 0.4 ? 'Room 12' : `x y${hostile()}`,
+          random() < 0.4
+            ? 'Room 12'
+            : // An ordinary last line keeps the cell, so its other lines split the file.
+              `x y${hostile()}${pick(['', '\nBack in cart 4'])}`,
         ]),
       ),
     ),
@@ -383,17 +390,18 @@ test('an export of ordinary values keeps each byte of the file before the guard'
   const laterLines = [
     ...['Screen replaced', 'Back in cart 4, shelf 2', '- charger missing'],
     ...['\u2022 charger missing', '* charger', '(555) 0100', '3/4/2026'],
-    ...['Status: broken', '', '  ', 'x y,device-9,,DISABLED,'],
+    ...['Status: broken', '  '],
   ];
-  const text = () =>
-    random() < 0.1
-      ? null
-      : [
-          pick(texts),
-          ...Array.from({ length: pick([0, 0, 1, 2, 3]) }, () =>
-            pick(laterLines),
-          ),
-        ].join(pick(['\n', '\r\n']));
+  // As the last line, each of these two opens a quote in the text import.
+  const middleLines = [...laterLines, '', 'x y,device-9,,DISABLED,'];
+  const text = () => {
+    if (random() < 0.1) return null;
+    const count = pick([0, 0, 1, 2, 3]);
+    const later = Array.from({ length: count }, (_, index) =>
+      pick(index === count - 1 ? laterLines : middleLines),
+    );
+    return [pick(texts), ...later].join(pick(['\n', '\r\n']));
+  };
   const rows = Array.from({ length: 10000 }, (_, index) =>
     deviceRow(`device-${index}`, {
       ...Object.fromEntries(textColumns.map((column) => [column, text()])),
@@ -461,7 +469,7 @@ test('an unedited row stays unchanged with a space for the guard, and in a Sheet
   assert.deepEqual(Object.keys(changes), ['device-3', 'device-4']);
 });
 
-test('a report keeps each value, because no import reads it', async () => {
+test('a report keeps a line that names a device, because no import reads it', async () => {
   const notes = 'Loaner\ndevice-other,,,DISABLED,\nBack in cart 4';
   const rows = [deviceRow('device-own', { notes })];
   const columns = [...DEVICE_REPORT_FIELD_IDS];
@@ -472,4 +480,116 @@ test('a report keeps each value, because no import reads it', async () => {
       (await importFile(file, rows, mode)).refusal,
       /^The file is missing the Device ID/,
     );
+});
+
+/** The options of both files. */
+const files = {
+  'edit file': {},
+  report: { purpose: 'report', columns: [...DEVICE_REPORT_FIELD_IDS] },
+};
+/** The cells of one column of a file, without the header. */
+const columnOf = (file, header) => {
+  const [headers, ...rows] = cellsOf(file);
+  return rows.map((cells) => cells[headers.indexOf(header)]);
+};
+
+for (const [name, location, user] of [
+  ...splitFormulas,
+  // The guard of a device cell read the first cell of a later line, and a report read no later line.
+  ['on a later line', 'x\n=HYPERLINK(A2&A3)\ny', 'none'],
+  [
+    'in the second cell of a later line',
+    'Loaner bag\nx y,=HYPERLINK(A2&A3),z\nBack in cart 4',
+    'none',
+  ],
+  [
+    'behind a dash on a later line',
+    'Loaner bag\n-HYPERLINK(A2)\nBack in cart 4',
+    'none',
+  ],
+])
+  for (const [title, options] of Object.entries(files))
+    test(`Excel runs no formula ${name} in the ${title} of devices`, async () => {
+      const rows = [
+        ...[1, 2, 3].map((number) => deviceRow(`device-${number}`)),
+        deviceRow('device-4', {
+          annotated_location: location,
+          annotated_user: user,
+        }),
+      ];
+      const file = await exportFile(rows, options);
+      assert.deepEqual(runningCells(file.slice(1)), []);
+      assert.deepEqual(columnOf(file, 'Annotated location'), [
+        ...['Room 12', 'Room 12', 'Room 12'],
+        '[read only]',
+      ]);
+      // The cell with one line stays, because the quotes around it hold.
+      assert.equal(columnOf(file, 'Annotated user')[3], user);
+      // The same cells without the rule run the formula, so this test can fail.
+      assert.ok(runningCells(csvRecordText(['x', location, user, 'x'])).length);
+    });
+
+test('ordinary device values with a semicolon, a comma, or two lines stay in both files', async () => {
+  const texts = [
+    ...ordinaryTexts,
+    'Loaner bag\n- charger missing; cable ok\n- 2 keys, room 12',
+  ];
+  const rows = [...texts, ...refusedTexts].map((annotated_location, index) =>
+    deviceRow(`device-${index}`, { annotated_location }),
+  );
+  for (const options of Object.values(files))
+    assert.deepEqual(
+      columnOf(await exportFile(rows, options), 'Annotated location'),
+      [
+        // A text that starts with a sign takes the guard tab, as before.
+        ...texts.map((text) => (text.startsWith('+') ? `\t${text}` : text)),
+        ...refusedTexts.map(() => '[read only]'),
+      ],
+    );
+});
+
+test('10,000 random devices with separators and formulas read as unchanged, and Excel runs none', async () => {
+  const random = seeded(20261227);
+  const pick = (values) => values[Math.floor(random() * values.length)];
+  const parts = [
+    ...[';', ';', ',', ',', '"', '\n', '\n', '\r', '\r\n', ' ', '\t', "'"],
+    ...['=HYPERLINK(A2&A3)', '+HYPERLINK(A2)', '-HYPERLINK(A2)'],
+    ...['@HYPERLINK(A2)', 'x y', 'Room 4', '- charger missing', '+1 555 0100'],
+  ];
+  const text = () =>
+    Array.from({ length: pick([0, 1, 2, 3, 4, 5, 6]) }, () => pick(parts)).join(
+      '',
+    );
+  const texts = textColumns.filter((column) => column !== 'org_unit_path');
+  const rows = Array.from({ length: 10000 }, (_, index) =>
+    deviceRow(
+      `device-${index}`,
+      Object.fromEntries(
+        ['serial_number', 'model', ...texts].map((column) => [column, text()]),
+      ),
+    ),
+  );
+  const edit = await exportFile(rows);
+  for (const file of [edit, await exportFile(rows, files.report)]) {
+    const running = runningCells(file.slice(1));
+    assert.equal(running.length, 0, running[0]);
+  }
+  const { unchanged, rejected } = await importFile(edit, rows);
+  assert.deepEqual([unchanged, rejected], [10000, []]);
+  // With each row compared, the unedited file still asks for no change.
+  const all = await importFile(edit, rows, 'sync-all-rows');
+  assert.equal(all.candidates.length, 10000);
+  assert.equal(
+    Object.values(all.changes).find((lines) => lines.length > 0),
+    undefined,
+  );
+  // Most cells stay, and the values without the rule run formulas, so this test can fail.
+  const stays = cellsOf(edit)
+    .flat()
+    .filter((cell) => cell !== '[read only]').length;
+  assert.ok(stays > 70000, String(stays));
+  const plain = rows.map((row) =>
+    csvRecordText(['x', ...texts.map((column) => row[column]), 'x']),
+  );
+  assert.ok(runningCells(plain.join('')).length > 5000);
 });

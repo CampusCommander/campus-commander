@@ -20,6 +20,8 @@ import {
   editChecksumIsWellFormed,
   editLaterLines,
   editRowChecksum,
+  editSplitRuns,
+  editStartsFormula,
   FORMULA_START,
   isEditClearToken,
   isEditReadOnlyToken,
@@ -414,27 +416,55 @@ const NAMES_DEVICE = new RegExp(
 );
 
 /**
+ * A part of a line that starts with a minus sign and holds words, for example `- charger missing`.
+ * Excel reads the words as names and shows `#NAME?`. A cell name has a letter before a digit, and a
+ * function, another sheet, and a program need a sign that is not in this form.
+ */
+const DASH_WORDS = /^[\s"']*-(?!.*[\p{L}\p{M}]\d)[\p{L}\p{M}\d\s.'/-]*$/u;
+
+/** The later lines of a value. A look-alike line end can also stand inside a formula. */
+function laterLines(value: string): string[] {
+  return [value, value.replace(/[\u2028\u2029\uf10a\uf10d]/g, ' ')].flatMap(
+    editLaterLines,
+  );
+}
+
+/**
+ * The value that a device report holds for a stored value: the value itself, or `[read only]` when a
+ * split of the row runs a formula in it (the record, "A formula behind a split"). The text import of
+ * Excel starts a new row at each line end of a cell, so each cell of a later line counts. A list
+ * line with words stays, because it reads no cell and calls no function.
+ */
+export function deviceReportFileValue(value: string): string {
+  return editSplitRuns(value) ||
+    laterLines(value)
+      .flatMap((line) => line.split(/[,;\t]/))
+      .some((part) => editStartsFormula(part) && !DASH_WORDS.test(part))
+    ? EDIT_READ_ONLY_TOKEN
+    : value;
+}
+
+/**
  * The value that a device file holds for a stored value: the value itself, or `[read only]`. The
- * import keeps the stored value of a `[read only]` cell. A value leaves as `[read only]` in three
+ * import keeps the stored value of a `[read only]` cell. A value leaves as `[read only]` in four
  * cases:
  *
+ * - A split of the row runs a formula in it. A report holds `[read only]` for such a value too.
  * - A split of the row can name another device. The text import of Excel starts a new row at each
  *   line end of a cell, and a person who can edit one device can plant such a line (the record, "A
  *   planted line").
  * - A program drops one of the characters (the record, "A dropped character").
  * - Excel drops the whole cell, because it is too long with its guard (the record, "A long cell").
  *
- * The cost: the file does not show such a value. A report shows it, because a report has no Device
- * ID column and no import reads it.
+ * The cost: the file does not show such a value. A report shows a value that names a device, because
+ * a report has no Device ID column and no import reads it.
  */
 export function deviceEditFileValue(value: string): string {
-  // A look-alike line end can start a row, and it can also stand inside a formula.
-  const forms = [value, value.replace(/[\u2028\u2029\uf10a\uf10d]/g, ' ')];
   return EDIT_DROPPED_CHARACTER.test(value) ||
-    forms.flatMap(editLaterLines).some((line) => NAMES_DEVICE.test(line)) ||
+    laterLines(value).some((line) => NAMES_DEVICE.test(line)) ||
     csvTextBytes(deviceEditEscapeCell(value)) > EDIT_MAX_CELL_BYTES
     ? EDIT_READ_ONLY_TOKEN
-    : value;
+    : deviceReportFileValue(value);
 }
 
 /** Whether a value starts a formula. A value behind spaces follows the same rule. */

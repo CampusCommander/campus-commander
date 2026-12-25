@@ -26,6 +26,7 @@ import {
 } from '@campus/job-files';
 import { JOB_WORKFLOWS } from '../jobs/job-workflows.ts';
 import { OrchestrationStartError } from '../orchestration/orchestration-start-error.ts';
+import { splitFormulas } from '../../../../libs/application-contracts/src/lib/spreadsheet.fixture.mjs';
 
 /**
  * The import routes and their job files (slice 9b, design sections 4, 6, 7, and 8). The suite runs
@@ -2015,9 +2016,11 @@ test('G14: the new rejected file streams the same bytes as the old download', as
   assert.match(bytes.toString('utf8'), /\t=1\+1/);
 });
 
-test('the rejected file holds no later line that can name another device', async () => {
+test('the rejected file holds no later line that can name another device, and no formula that a split can run', async () => {
   const { jobId, executionId } = await seedCompleted();
   const planted = '/Nope\ndevice-other,,,DISABLED,\nBack in cart 4';
+  const formula = 'x\n=HYPERLINK(A2&A3)\ny';
+  const hostile = [planted, formula, ...splitFormulas.map(([, text]) => text)];
   const notes = 'Loaner\nBack in cart 4';
   const reason = deviceImportUnitRejectionText(planted);
   const rowOf = (cells) =>
@@ -2030,14 +2033,16 @@ test('the rejected file holds no later line that can name another device', async
     await rm(path.join(dir, 'jobs', file), { force: true });
     await write(file);
   };
-  // Each cell of the first row holds the planted line, and the reason repeats the unit.
+  // Each cell of the first row holds one of these values, and the reason repeats the unit.
   await replace(uploadPath(jobId), (file) =>
     activeStore.write(
       file,
       Buffer.from(
         fileOf([
           DEVICE_EDIT_TEMPLATE_HEADERS,
-          Array(DEVICE_EDIT_TEMPLATE_HEADERS.length).fill(planted),
+          DEVICE_EDIT_TEMPLATE_HEADERS.map(
+            (_, index) => hostile[index % hostile.length],
+          ),
           rowOf({ 0: 'dev3', 7: notes }),
         ]),
       ),

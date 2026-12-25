@@ -35,9 +35,15 @@ import {
   deviceEditStatusCellIntent,
   deviceEditUnescapeCell,
   deviceImportModeSchema,
+  deviceReportFileValue,
   matchDeviceEditHeaders,
 } from './device-edit-template.ts';
-import { asciiOf } from './spreadsheet.fixture.mjs';
+import {
+  asciiOf,
+  ordinaryTexts,
+  refusedTexts,
+  splitFormulas,
+} from './spreadsheet.fixture.mjs';
 
 const columns = DEVICE_EDIT_TEMPLATE_COLUMNS;
 const column = (key) => {
@@ -761,7 +767,7 @@ test('an ordinary value of several lines stays in the file', () => {
   for (const line of [
     ...['Screen replaced', 'Back in cart 4, shelf 2', 'Room 12; shelf 2'],
     ...['- charger missing', '\u2022 charger missing', '\u2013 no charger'],
-    ...['* charger', '- A2', '\u2014 \u2014', '(555) 0100', '3/4/2026', '50%'],
+    ...['* charger', '\u2014 \u2014', '(555) 0100', '3/4/2026', '50%'],
     ...['Status: broken', 'Returned.', 'a/b', 'Zo\u00eb', '', '  ', '"', ','],
     // Device ID is the first column, so only the first cell of a line can name a device.
     ...['x y,device-9,,DISABLED,', ', and no charger'],
@@ -772,6 +778,57 @@ test('an ordinary value of several lines stays in the file', () => {
   // The first line never starts a row.
   for (const value of ['device-9', 'device-9,,,DISABLED,\nRoom 12', '=A2', ''])
     assert.equal(deviceEditFileValue(value), value);
+});
+
+test('a value that a split can run as a formula leaves as read only, also in a report', () => {
+  const holds = (value, expected) => {
+    for (const write of [deviceEditFileValue, deviceReportFileValue])
+      assert.equal(write(value), expected, JSON.stringify(value));
+  };
+  for (const value of [
+    ...splitFormulas.map(([, text]) => text),
+    ...refusedTexts,
+  ])
+    holds(value, '[read only]');
+  for (const value of ordinaryTexts) holds(value, value);
+  // The text import runs a formula in each cell of a later line, not only in the first one.
+  for (const line of [
+    ...['=A2', '+A2', '@A2', ' "=A2', 'x y,=A2', 'x y, "=A2,z', 'x y;+A2'],
+    // With a minus sign: a cell, a function, another sheet, and a program.
+    ...[
+      '-A2',
+      '- A2',
+      '--A2',
+      '- room A2',
+      'x y,-A2,z',
+      '- A:A',
+      '- \uff21\uff12',
+    ],
+    ...[
+      '-SUM(A2:A3)',
+      '- NOW()',
+      "-'S'!A1",
+      '-S!A1',
+      "-x|'y'!A1",
+      '-"x"',
+      '-[1]',
+    ],
+    // A look-alike comma, a look-alike sign, and a look-alike line end before the cell.
+    ...['x y\uff0c=A2', 'x y,\uff1dA2', '- x\u2028A2'],
+  ])
+    for (const value of [between(line), `x y\r${line}`, `\n${line}\nx y`])
+      holds(value, '[read only]');
+  // Excel reads these words as names and shows #NAME?, or it keeps the text.
+  for (const line of [
+    ...['- charger missing', '- charger', '- charger missing; cable ok'],
+    ...['- 2 keys', '- room 12', "- it's broken", '- w/o case, hinge ok'],
+    ...['- hinge-side crack.', '- Cafe\u0301', '- \u5b66', '-0.5, +1 555 0100'],
+  ])
+    holds(between(line), between(line));
+  // No import reads a report, so it keeps a line that names a device.
+  const named = between('device-9,,,DISABLED,x');
+  assert.equal(deviceReportFileValue(named), named);
+  assert.equal(deviceEditFileValue(named), '[read only]');
 });
 
 test('a look-alike character at any place of a planted line counts as its ASCII character', () => {
