@@ -89,7 +89,8 @@ export async function requireDeviceUpdateActions(
  * The read check runs before the job lookup. The write check runs after the operation lookup.
  * A command operation has no Reconcile, so it has no list.
  * The read check accepts coverage of `jobs:read` or `jobs:manage`, because `jobs:manage` holds
- * the job visibility of `jobs:read` (engineering default 16).
+ * the job visibility of `jobs:read` (engineering default 16). The requester of the job passes it
+ * without either one (owner, 2026-12-24). The write check still decides for the requester.
  */
 export const RECONCILE_READ_ACTIONS = ['jobs:read', 'jobs:manage'] as const;
 export const RECONCILE_UPDATE_ACTIONS = ['devices:write'] as const;
@@ -123,19 +124,26 @@ function reconcileReadAction(session: SessionResponse): AssetAction {
     : 'jobs:read';
 }
 
+/**
+ * Run one Reconcile check. `requested` tells whether the caller requested the job. It runs only for
+ * the read check of a caller without a job permission, so the refusal and its audit row are the same
+ * for the job of another person, a removed job, and an unknown ID.
+ */
 export async function requireReconcileActions(
   auth: DeviceUpdateAuthorizer,
   session: SessionResponse,
   customerId: string,
   correlationId: string,
   check: ReconcileCheck,
+  requested: () => Promise<boolean>,
 ): Promise<void> {
   if (check === 'read') {
-    await auth.authorizeCoverage(
-      session,
-      reconcileReadAction(session),
-      correlationId,
+    const action = reconcileReadAction(session);
+    const covered = session.identity.assetCoverage.some(
+      (entry) => entry.action === action,
     );
+    if (covered || !(await requested()))
+      await auth.authorizeCoverage(session, action, correlationId);
     return;
   }
   await requireDeviceCoverage(
