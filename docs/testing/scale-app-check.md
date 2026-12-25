@@ -20,7 +20,7 @@ When the gate stops, the app gets no answer, and it does not find Google in anot
 
 ## Run the check
 
-The rehearsal gives the mock the same 2,012 users and 249 units as the live domain. It takes about 5 minutes.
+The rehearsal gives the mock the same 2,012 users and 249 units as the live domain. It takes about 4 minutes.
 
 ```bash
 export TMPDIR=/tmp NX_LOAD_DOT_ENV_FILES=false CC_CARD=<card id>

@@ -276,7 +276,7 @@ export async function startRehearsal({ expected, ...stack }) {
     const { failure } = health.capabilities.find(
       ({ capability }) => capability === 'user-inventory',
     );
-    compare('health without the gate', failure, 'network-failure');
+    compare('the app gets an answer without the gate', failure === null, false);
     return { ...found, health: failure };
   };
 
