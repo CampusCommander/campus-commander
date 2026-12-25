@@ -14,6 +14,7 @@ import {
   SUBJECT_ID,
   TEST_USER,
   batchOf,
+  reply,
   runApp,
 } from './user-account-fixture.mjs';
 
@@ -58,15 +59,21 @@ const signOutOf = (id) =>
 const inheriting = (value, options) =>
   Object.assign(Object.create(value), options);
 
-/** Start the server. Each origin of the client leads to it, so nothing leaves this computer. */
+/**
+ * Start the server. Each origin of the client leads to it, so nothing leaves this computer. A batch
+ * gets an answer with one part, as from Google.
+ */
 async function startGoogle(t) {
   const received = [];
   const server = createServer(async (request, response) => {
     let body = '';
     for await (const chunk of request) body += chunk;
     received.push([request.method, decodeURIComponent(request.url), body]);
-    response.writeHead(200, { 'content-type': 'application/json' });
-    response.end('{}');
+    const isBatch = request.url.startsWith('/batch/');
+    const { headers, data } = reply(204);
+    const type = isBatch ? headers.get('content-type') : 'application/json';
+    response.writeHead(200, { 'content-type': type });
+    response.end(isBatch ? data : '{}');
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close() && server.closeAllConnections());
@@ -81,12 +88,15 @@ async function startGoogle(t) {
   return { client, received };
 }
 
-/** The same with the guard of `openApp` in front of the client, until the test ends. */
+/**
+ * The same with the guard of `openApp` in front of the client, until the test ends. A request inside
+ * `callApp` belongs to a function of the app. Each other request belongs to the script.
+ */
 async function startGuarded(t) {
   const { request } = OAuth2Client.prototype;
   t.after(() => (OAuth2Client.prototype.request = request));
-  openApp(target, () => undefined);
-  return await startGoogle(t);
+  const callApp = openApp(target, () => undefined);
+  return { callApp, ...(await startGoogle(t)) };
 }
 
 /** Send each form through the client. None may reach the server. */
@@ -295,6 +305,8 @@ test('a script sends no request with a part that its guard does not read', async
   const stranger = `${DIRECTORY}/users/another-user`;
   for (const request of [
     { ...read, ...dollar },
+    // The rule holds for each name with this sign, not for one name.
+    { ...read, params: { $ct: 'text/plain' } },
     { ...read, params: '$httpMethod=DELETE' },
     { ...read, data },
     { method: 'PATCH', url: byAddress, data, ...dollar },
@@ -354,11 +366,27 @@ test('a change after the guard does not reach Google', async (t) => {
   assert.deepEqual(plain.received, [['PATCH', at(byAddress), WRITE[2]]]);
 
   const { client, received } = await startGuarded(t);
-  const byApp = { ...write, data: { suspended: false } };
-  const second = client.request(byApp);
-  change(byApp);
+  const guarded = { ...write, data: { suspended: false } };
+  const second = client.request(guarded);
+  change(guarded);
   await second;
   assert.deepEqual(received, [WRITE]);
+});
+
+// `openApp` sends a request of the app on a line of its own. Each write of the app is a batch.
+test('a change in a function of the app does not reach Google', async (t) => {
+  const { callApp, client, received } = await startGuarded(t);
+  const batch = signOutOf(ACCOUNT.id);
+  const options = { ...batch };
+  const { answers } = await callApp(async () => {
+    const sending = client.request(options);
+    options.url = own;
+    options.body = signOutOf(SUBJECT_ID).body;
+    await sending;
+  });
+  assert.deepEqual(received, [['POST', at(batch.url), batch.body]]);
+  // The stop at a limit reads the status of the part. The changed URL would give the outer 200.
+  assert.equal(answers[0].httpStatus, 204);
 });
 
 /** A request that notes each read of its options. */
@@ -388,9 +416,9 @@ test('the guard reads each option once, and the client gets the frozen values th
   // The client of Google writes its headers into the options, so they stay open for it alone.
   t.mock.method(OAuth2Client.prototype, 'request', client.request);
   openApp(target, () => undefined);
-  const byApp = noting(write);
-  await new OAuth2Client().request(byApp.request);
-  assert.deepEqual(byApp.reads, ['method', 'url', 'data']);
+  const guarded = noting(write);
+  await new OAuth2Client().request(guarded.request);
+  assert.deepEqual(guarded.reads, ['method', 'url', 'data']);
   assert.ok(Object.isExtensible(sent[1]));
   assert.ok(Object.isFrozen(sent[1].data));
 });
