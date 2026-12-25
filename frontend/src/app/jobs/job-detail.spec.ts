@@ -1475,6 +1475,8 @@ it('shows the counter line for a job with no samples', () => {
 });
 
 it('flips an open export file to Expired at its deadline', async () => {
+  // On the real clock, a stall of the processor passes the deadline before the first check.
+  vi.useFakeTimers();
   const exportJob = job({
     displayId: 'EXP-001',
     action: 'export-devices',
@@ -1502,7 +1504,7 @@ it('flips an open export file to Expired at its deadline', async () => {
     ),
   ).toBe(true);
   // The deadline passes without a job event or a manual read.
-  await new Promise((resolve) => setTimeout(resolve, 450));
+  await vi.advanceTimersByTimeAsync(450);
   fixture.detectChanges();
   expect(text(element)).toContain('Expired');
   expect(text(element)).toContain('The file expired');
