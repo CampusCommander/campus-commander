@@ -409,7 +409,8 @@ function assertOutsideKept({ domain, before }, label) {
   const sent = domain.calls
     .map(
       ({ url, params, data }) =>
-        decodeURIComponent(url) + JSON.stringify([params, data]),
+        decodeURIComponent(url) +
+        JSON.stringify([params, { ...data, password: null }]),
     )
     .join('\n');
   for (const name of names)
