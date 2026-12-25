@@ -2,6 +2,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
 import type { JobActivity, JobSummary } from '@campus/application-contracts';
 import { installLiveStreams } from './live-streams';
+import { textOverflow } from './ui-geometry';
 
 /**
  * The list row and the bell row of two faults of the OU access rehearsal. A refresh names the
@@ -99,12 +100,15 @@ const waiting = (summary: JobSummary, displayId: string) =>
     finishedAt: null,
   });
 
-const activity = (waitingJobs: JobSummary[]): JobActivity => ({
+const activity = (
+  waitingJobs: JobSummary[],
+  recentJobs: JobSummary[],
+): JobActivity => ({
   running: { count: 0, jobs: [] },
   waiting: { count: waitingJobs.length, jobs: waitingJobs },
   recent: {
-    count: 2,
-    jobs: [units, categories],
+    count: recentJobs.length,
+    jobs: recentJobs,
     nextExpiryAt: at(finished + day),
   },
   attention: false,
@@ -112,7 +116,12 @@ const activity = (waitingJobs: JobSummary[]): JobActivity => ({
   observedAt,
 });
 
-async function openJobs(page: Page, waitingJobs: JobSummary[]) {
+async function openJobs(
+  page: Page,
+  waitingJobs: JobSummary[],
+  listed: JobSummary[] = [units, categories, waits, unstarted],
+  recentJobs: JobSummary[] = [units, categories],
+) {
   await page.setViewportSize({ width: 1440, height: 900 });
   await installLiveStreams(page);
   await page.route('**/api/**', async (route) => {
@@ -145,12 +154,12 @@ async function openJobs(page: Page, waitingJobs: JobSummary[]) {
     if (path === '/api/jobs/activity/seen')
       return route.fulfill({ json: { seenAt: observedAt } });
     if (path === '/api/jobs/activity')
-      return route.fulfill({ json: activity(waitingJobs) });
+      return route.fulfill({ json: activity(waitingJobs, recentJobs) });
     if (path === '/api/jobs')
       return route.fulfill({
         json: {
-          jobs: [units, categories, waits, unstarted],
-          matching: 4,
+          jobs: listed,
+          matching: listed.length,
           nextCursor: null,
           observedAt,
         },
@@ -160,7 +169,9 @@ async function openJobs(page: Page, waitingJobs: JobSummary[]) {
     return route.fulfill({ json: {} });
   });
   await page.goto('/jobs');
-  await expect(page.getByRole('cell', { name: /REF-005/ })).toBeVisible();
+  await expect(
+    page.getByRole('cell', { name: new RegExp(listed[0].displayId) }),
+  ).toBeVisible();
 }
 
 const listRow = (page: Page, displayId: string) =>
@@ -208,6 +219,144 @@ test('names the organization units and the categories that a refresh reads', asy
   await expect(panel).not.toContainText(/devices|users/);
   await page.screenshot({ path: testInfo.outputPath('bell.png') });
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+});
+
+/** One finished job with the named counts. Every other count is 0. */
+const ended = (
+  displayId: string,
+  status: JobSummary['status'],
+  counts: Partial<JobSummary['progress']>,
+) =>
+  job({
+    displayId,
+    status,
+    startedAt: at(started),
+    finishedAt: at(finished),
+    progress: {
+      total: 48,
+      succeeded: 0,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 0,
+      ...counts,
+    },
+  });
+const longest =
+  '12,345 failed · 12,345 unknown · 12,345 skipped · 12,345 expired · 12,345 cancelled';
+
+test('counts each outcome apart from Failed on the list and in the bell, in light and dark', async ({
+  page,
+}, testInfo) => {
+  const jobs = [
+    ended('UPD-031', 'cancelled', {
+      succeeded: 38,
+      failed: 1,
+      unknown: 1,
+      cancelled: 8,
+    }),
+    ended('UPD-032', 'cancelled', { succeeded: 15, cancelled: 45 }),
+    ended('UPD-033', 'failed', { skipped: 3 }),
+    // A cancelled refresh of all devices stores one entry for the whole read.
+    refresh(
+      {
+        displayId: 'REF-034',
+        status: 'cancelled',
+        progress: { ...units.progress, succeeded: 0, cancelled: 1 },
+      },
+      0,
+    ),
+    ended('UPD-035', 'completed-with-errors', {
+      succeeded: 12345,
+      failed: 12345,
+      unknown: 12345,
+      skipped: 12345,
+      expired: 12345,
+      cancelled: 12345,
+    }),
+  ];
+  await openJobs(page, [], jobs, jobs);
+  await page.evaluate(() => document.fonts.ready);
+
+  const progress = (displayId: string) =>
+    listRow(page, displayId).locator('td.progress .line');
+  await expect(progress('UPD-031')).toHaveText(
+    '1 failed · 1 unknown · 8 cancelled',
+  );
+  await expect(progress('UPD-032')).toHaveText('45 cancelled');
+  await expect(progress('UPD-033')).toHaveText('3 skipped');
+  // The status chip of the list stays, also for the job that the bell shows as neutral.
+  await expect(listRow(page, 'UPD-033').locator('.status-chip')).toHaveText(
+    'Failed',
+  );
+  await expect(progress('REF-034')).toHaveText('Refresh cancelled');
+  await expect(progress('UPD-035')).toHaveText(longest);
+
+  for (const theme of ['light', 'dark'] as const) {
+    if (theme === 'dark') {
+      await page.getByRole('button', { name: 'Choose theme' }).click();
+      await page.getByRole('menuitem', { name: 'Use dark theme' }).click();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      await expect(page.locator('.mat-mdc-menu-panel')).toBeHidden();
+    }
+    for (const width of [1440, 320]) {
+      const state = `${theme}-${width}`;
+      const shot = (name: string) =>
+        page.screenshot({
+          path: testInfo.outputPath(`${name}-${state}.png`),
+        });
+      await page.setViewportSize({ width, height: 900 });
+      expect(
+        await textOverflow(listRow(page, 'UPD-035').locator('td.progress')),
+        `list ${state}`,
+      ).toBe(0);
+      await progress('UPD-035').scrollIntoViewIfNeeded();
+      await shot('counts-list');
+
+      const panel = await openBell(page);
+      const row = (displayId: string) =>
+        panel.getByRole('link', { name: new RegExp(displayId) });
+      const line = (displayId: string) => row(displayId).locator('.row-sub');
+      await expect(line('UPD-031')).toHaveText(
+        'Cancelled · 38 succeeded · 1 failed · 1 unknown · 8 cancelled',
+      );
+      await expect(line('UPD-032')).toHaveText(
+        'Cancelled · 15 succeeded · 45 cancelled',
+      );
+      await expect(line('UPD-033')).toHaveText('0 succeeded · 3 skipped');
+      await expect(line('REF-034')).toHaveText(
+        'Cancelled · 0 devices read · none saved · Refresh cancelled',
+      );
+      // The job that only skipped its items has the icon and the colors of a cancelled job.
+      const look = (displayId: string) =>
+        row(displayId).evaluate((element) => {
+          const icon = element.querySelector('mat-icon') as HTMLElement;
+          const text = element.querySelector('.row-sub') as HTMLElement;
+          return {
+            icon: icon.textContent?.trim(),
+            iconColor: getComputedStyle(icon).color,
+            textColor: getComputedStyle(text).color,
+          };
+        });
+      const skipped = await look('UPD-033');
+      expect(skipped, state).toEqual(await look('UPD-031'));
+      expect(skipped.icon, state).toBe('info');
+      const failed = await look('UPD-035');
+      expect(failed.icon, state).toBe('error');
+      expect(failed.textColor, state).not.toBe(skipped.textColor);
+      expect(
+        await textOverflow(row('UPD-035').locator('.row-body')),
+        `bell ${state}`,
+      ).toBe(0);
+      await shot('counts-bell');
+      expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+      await page.keyboard.press('Escape');
+      await expect(panel).toBeHidden();
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+  }
 });
 
 test('keeps a job that nothing starts on the list and out of the bell', async ({

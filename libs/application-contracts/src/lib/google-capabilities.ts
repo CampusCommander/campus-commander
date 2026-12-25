@@ -153,6 +153,31 @@ export const GOOGLE_CAPABILITIES = Object.freeze([
     evidence:
       'admin-sdk-mock 0.4.0 and live checks L3 and L4, which sent the value writes directly. No live value job',
   },
+  {
+    id: 'user-sign-out',
+    requiredForConnection: false,
+    label: 'User sign-out',
+    enabled: true,
+    qualified: false,
+    scope: 'https://www.googleapis.com/auth/admin.directory.user.security',
+    method: 'users.signOut',
+    source:
+      'https://developers.google.com/workspace/admin/directory/reference/rest/v1/users/signOut',
+    evidence: 'admin-sdk-mock 0.7.0 only. No live sign-out yet',
+  },
+  {
+    id: 'user-role-read',
+    requiredForConnection: false,
+    label: 'User admin roles',
+    enabled: true,
+    qualified: false,
+    scope:
+      'https://www.googleapis.com/auth/admin.directory.rolemanagement.readonly',
+    method: 'roleAssignments.list',
+    source:
+      'https://developers.google.com/workspace/admin/directory/reference/rest/v1/roleAssignments/list',
+    evidence: 'admin-sdk-mock 0.7.0 only. No live read-only check yet',
+  },
 ] as const);
 
 /** Capability ids that the Google connection page lists during setup, in page order. */
@@ -168,6 +193,8 @@ const GOOGLE_SETUP_CAPABILITY_IDS = [
   'user-schemas',
   'user-schema-changes',
   'user-changes',
+  'user-sign-out',
+  'user-role-read',
 ] as const;
 
 /**

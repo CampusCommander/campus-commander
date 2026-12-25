@@ -260,19 +260,44 @@ describe('Event labels and detail lines', () => {
 });
 
 describe('Audit cell text', () => {
+  const none = { unknown: 0, skipped: 0, expired: 0, cancelled: 0 };
+
   it('shows a zero failure count', () => {
-    expect(auditResultLines({ succeeded: 3, failed: 0 })).toEqual([
+    expect(auditResultLines({ ...none, succeeded: 3, failed: 0 })).toEqual([
       '3 succeeded',
       '0 failed',
     ]);
-    expect(auditResultLines({ succeeded: 0, failed: 1 })).toEqual([
+    expect(auditResultLines({ ...none, succeeded: 0, failed: 1 })).toEqual([
       '0 succeeded',
       '1 failed',
     ]);
-    expect(auditResultLines({ succeeded: 1284, failed: 2 })).toEqual([
+    expect(auditResultLines({ ...none, succeeded: 1284, failed: 2 })).toEqual([
       '1,284 succeeded',
       '2 failed',
     ]);
+  });
+
+  it('starts with the failed count and adds each other count above zero', () => {
+    const second = (
+      counts: Partial<Record<keyof typeof none | 'failed', number>>,
+    ) => auditResultLines({ ...none, succeeded: 38, failed: 0, ...counts })[1];
+    expect(second({ failed: 1, unknown: 1, cancelled: 8 })).toBe(
+      '1 failed · 1 unknown · 8 cancelled',
+    );
+    expect(second({ cancelled: 45 })).toBe('0 failed · 45 cancelled');
+    expect(second({ skipped: 1 })).toBe('0 failed · 1 skipped');
+    // The order of the Jobs list, with the number form of each count.
+    expect(
+      second({
+        failed: 1234,
+        unknown: 2345,
+        skipped: 3456,
+        expired: 4567,
+        cancelled: 5678,
+      }),
+    ).toBe(
+      '1,234 failed · 2,345 unknown · 3,456 skipped · 4,567 expired · 5,678 cancelled',
+    );
   });
 
   it('reads a null person as System', () => {
@@ -288,11 +313,16 @@ describe('Audit cell text', () => {
     expect(auditTarget({ targetLabel: null, actor: null })).toBe('');
   });
 
-  it('names and tones the two entity outcomes', () => {
-    expect(auditOutcomeLabel('succeeded')).toBe('Succeeded');
-    expect(auditOutcomeLabel('failed')).toBe('Failed');
-    expect(auditOutcomeTone('succeeded')).toBe('success');
-    expect(auditOutcomeTone('failed')).toBe('error');
+  it.each([
+    ['succeeded', 'Succeeded', 'success'],
+    ['failed', 'Failed', 'error'],
+    ['unknown', 'Unknown', 'warning'],
+    ['expired', 'Expired', 'warning'],
+    ['skipped', 'Skipped', 'neutral'],
+    ['cancelled', 'Cancelled', 'neutral'],
+  ] as const)('names and tones the outcome %s', (outcome, label, tone) => {
+    expect(auditOutcomeLabel(outcome)).toBe(label);
+    expect(auditOutcomeTone(outcome)).toBe(tone);
   });
 
   it('shows the Entity outcome column only under an Entity ID filter', () => {

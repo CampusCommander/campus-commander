@@ -66,6 +66,40 @@ export const MOCK_SCOPES = GOOGLE_HARNESS_SCOPES;
 const packagePath = 'node_modules/@campuscommander/admin-sdk-mock';
 const cliPath = `${packagePath}/dist/bin/admin-sdk-mock.js`;
 
+/** The two users of the `groupRoles` option. Each one holds a role through its own group alone. */
+export const MOCK_GROUP_ROLE_USER_IDS = [
+  '100000000000000000001',
+  '100000000000000000002',
+];
+
+/**
+ * The fixtures of the `groupRoles` option. Both administrator flags of each user stay false, and
+ * the role list of the second user starts with an empty page.
+ */
+function groupRoleFixtures() {
+  const address = (name) => `${name}@${MOCK_PRIMARY_DOMAIN}`;
+  const [first, second] = ['first', 'second'].map((name, index) => ({
+    user: {
+      id: MOCK_GROUP_ROLE_USER_IDS[index],
+      primaryEmail: address(`group-role-${name}`),
+      givenName: 'Group Role',
+      familyName: name,
+    },
+    group: {
+      email: address(`group-role-${name}-members`),
+      members: [{ email: address(`group-role-${name}`) }],
+    },
+  }));
+  return {
+    users: [first.user, second.user],
+    groups: [first.group, second.group],
+    roleAssignments: [
+      { group: first.group.email, roleId: '1003' },
+      { group: second.group.email, roleId: '1003', emptyFirstPage: true },
+    ],
+  };
+}
+
 /** The version of the installed mock package. */
 export async function installedMockVersion() {
   const manifest = JSON.parse(
@@ -312,13 +346,15 @@ export function startMockExitGuard({
  * Without a scenario the file holds the base review district and no `fixtures`
  * key. The `ou-access` scenario writes the fixture file of
  * `docs/research/ou-scoped-access-planning-baseline.md` section 8 beside the
- * configuration, and the one domain names it.
+ * configuration, and the one domain names it. `groupRoles` adds the two users of
+ * `MOCK_GROUP_ROLE_USER_IDS` to the base district in the same way.
  */
 export async function writeMockConfiguration({
   directory,
   tier,
   delays,
   scenario = null,
+  groupRoles = false,
 }) {
   const root = join(directory, 'admin-sdk-mock');
   await mkdir(join(root, 'credentials'), { recursive: true, mode: 0o700 });
@@ -326,11 +362,19 @@ export async function writeMockConfiguration({
   const caFile = join(root, 'ca.pem');
   const readyFile = join(root, 'ready.json');
   const keyFile = join(root, 'credentials', `${MOCK_SEED}.json`);
-  const fixtureFile = join(root, 'ou-access-fixtures.json');
   const scenarioRun = scenario === OU_ACCESS_SCENARIO;
+  const fixtureName = scenarioRun
+    ? 'ou-access-fixtures.json'
+    : 'group-role-fixtures.json';
+  const fixtureFile = join(root, fixtureName);
+  const fixtures = scenarioRun
+    ? ouAccessFixtures()
+    : groupRoles
+      ? groupRoleFixtures()
+      : null;
   const domain = {
     spec: scenarioRun ? { ...OU_ACCESS_SPEC } : mockSpec(tier),
-    ...(scenarioRun ? { fixtures: 'ou-access-fixtures.json' } : {}),
+    ...(fixtures === null ? {} : { fixtures: fixtureName }),
     serviceAccounts: [{ out: keyFile, scopes: MOCK_SCOPES }],
   };
   await writeFile(
@@ -352,12 +396,10 @@ export async function writeMockConfiguration({
     )}\n`,
     { mode: 0o600 },
   );
-  if (scenarioRun)
-    await writeFile(
-      fixtureFile,
-      `${JSON.stringify(ouAccessFixtures(), null, 2)}\n`,
-      { mode: 0o600 },
-    );
+  if (fixtures !== null)
+    await writeFile(fixtureFile, `${JSON.stringify(fixtures, null, 2)}\n`, {
+      mode: 0o600,
+    });
   return {
     root,
     configFile,
@@ -386,6 +428,7 @@ export async function startAdminSdkMock({
   tier,
   delays,
   scenario = null,
+  groupRoles = false,
   environment = {},
 }) {
   const name = `${network}-mock`;
@@ -395,6 +438,7 @@ export async function startAdminSdkMock({
     tier,
     delays,
     scenario,
+    groupRoles,
   });
   const { root, configFile, caFile, readyFile, keyFile } = written;
   docker(

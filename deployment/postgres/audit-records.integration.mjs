@@ -181,6 +181,10 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
       status = 'completed',
       success = 1,
       failure = 0,
+      skipped = 0,
+      cancelled = 0,
+      unknown = 0,
+      expired = 0,
       runSubject,
       number = 1,
     } = {},
@@ -195,9 +199,10 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
     ].includes(status);
     await admin(
       `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
-         status,folder_path,started_at,finished_at,success_count,failure_count,run_subject,begun_at)
+         status,folder_path,started_at,finished_at,success_count,failure_count,run_subject,begun_at,
+         skipped_count,cancelled_count,unknown_count,expired_count)
        VALUES($1,$2,$3,$4,$5,$6,$7,$8::timestamptz,
-         CASE WHEN $9 THEN $8::timestamptz END,$10,$11,$12::uuid,$8::timestamptz)`,
+         CASE WHEN $9 THEN $8::timestamptz END,$10,$11,$12::uuid,$8::timestamptz,$13,$14,$15,$16)`,
       [
         executionId,
         jobId,
@@ -211,6 +216,10 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
         success,
         failure,
         runSubject,
+        skipped,
+        cancelled,
+        unknown,
+        expired,
       ],
     );
     return executionId;
@@ -748,6 +757,76 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
       assert.equal(syncRow.type, 'deviceSync');
       assert.equal(syncRow.jobKind, 'inventory-refresh');
       assert.equal(syncRow.jobAction, null);
+    },
+  );
+
+  await check(
+    'a job row answers the four counts beside its failed count, and an entity filter answers each index outcome',
+    async () => {
+      const countsOwner = await makePrincipal('counts-owner');
+      const outcomes = [
+        'succeeded',
+        'failed',
+        'unknown',
+        'expired',
+        'skipped',
+        'cancelled',
+      ];
+      // The failure count holds each item without a success. The second case gives each count its
+      // own value, so no count can stand in for another one.
+      const cases = [
+        [
+          { success: 38, failure: 10, unknown: 1, cancelled: 8 },
+          [38, 1, 1, 0, 0, 8],
+        ],
+        [
+          {
+            success: 20,
+            failure: 28,
+            unknown: 3,
+            expired: 7,
+            skipped: 5,
+            cancelled: 11,
+          },
+          [20, 2, 3, 7, 5, 11],
+        ],
+      ];
+      for (const [index, [stored, expected]] of cases.entries()) {
+        const job = await makeJob({
+          type: 'deviceUpdate',
+          requestedBy: countsOwner,
+          action: 'annotated-location',
+          targetCount: 48,
+        });
+        const executionId = await makeExecution(job.job_id, {
+          at: clockAt(36, `12:00:0${index}.000000`),
+          status: 'completed-with-errors',
+          runSubject: countsOwner,
+          ...stored,
+        });
+        const filters = { source: 'jobs', owner: [countsOwner] };
+        for (const outcome of outcomes) {
+          const entityId = `audit-${outcome}-${index}-${tag}`;
+          await addIndexRow(executionId, job.job_id, {
+            entityId,
+            outcome,
+            actorId: countsOwner,
+          });
+          const page = await read(auditor, {
+            filters: { ...filters, entityType: 'device', entityId },
+          });
+          assert.deepEqual(
+            page.rows.map((row) => [row.id, row.entityOutcome]),
+            [[executionId, outcome]],
+          );
+        }
+        const page = await read(auditor, { filters });
+        const row = page.rows.find((entry) => entry.id === executionId);
+        assert.deepEqual(
+          outcomes.map((name) => row[name]),
+          expected,
+        );
+      }
     },
   );
 
@@ -1639,12 +1718,12 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
           status: 'needs-review',
           success: 1,
           failure: 1,
+          unknown: 1,
           runSubject: accountOwner,
         });
-        // The index holds two outcomes, so the finalizer records an Unknown user as `failed`.
         const outcomes = [
           [`audit-account-done-${tag}`, 'succeeded'],
-          [`audit-account-unknown-${tag}`, 'failed'],
+          [`audit-account-unknown-${tag}`, 'unknown'],
         ];
         for (const [entityId, outcome] of outcomes)
           await addIndexRow(accountExecution, accountJob.job_id, {
@@ -1669,6 +1748,8 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
               row.displayId,
               JOB_ACTION_LABELS[row.action],
               row.entityOutcome,
+              row.failed,
+              row.unknown,
             ]),
             [
               [
@@ -1676,6 +1757,8 @@ export async function qualifyAuditRecordsRead({ runtime, migrator }) {
                 accountJob.display_id,
                 'Suspend users',
                 outcome,
+                0,
+                1,
               ],
             ],
           );

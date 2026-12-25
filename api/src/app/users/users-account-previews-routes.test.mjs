@@ -53,9 +53,6 @@ const correlationId = '0f8fad5b-d9cb-469f-a165-70867728950e';
 const customer = 'C0123456';
 const key = { gridId: 'users', tabId: '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10' };
 const MINUTE = 60_000;
-const openActions = USER_ACCOUNT_PREVIEW_ACTIONS.filter(
-  (action) => action !== 'sign-out',
-);
 /** The table of card item 1: a state with an effect, a state without one, and the values. */
 const rules = {
   suspend: {
@@ -80,6 +77,7 @@ const rules = {
     values: ['/A', '/B'],
     phrase: null,
   },
+  'sign-out': { effect: {}, values: [null, null], phrase: 'SIGN OUT' },
   'require-password-change': { effect: {}, values: [null, null], phrase: null },
 };
 
@@ -424,7 +422,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   for (const line of world.logs)
-    assert.doesNotMatch(line, /example\.org|Person |"\/A|SUSPEND/);
+    assert.doesNotMatch(line, /example\.org|Person |"\/A|SUSPEND|SIGN OUT/);
   await rm(root, { recursive: true, force: true });
 });
 
@@ -505,43 +503,26 @@ test('check 1: each body outside the contract answers 400 and reads nothing', as
   assert.deepEqual(await folders('previews'), []);
 });
 
-test('check 2: each action needs users:write, and a selection needs users:bulk-actions', async () => {
+test('check 2: each action needs users:write, a selection needs users:bulk-actions, and a refusal reads nothing', async () => {
   for (const action of USER_ACCOUNT_PREVIEW_ACTIONS)
     for (const [missing, source, status] of [
       ['users:write', key, 403],
       ['users:write', { userId: 'u1' }, 403],
       ['users:bulk-actions', key, 403],
-      ['users:bulk-actions', { userId: 'u1' }, null],
+      ['users:bulk-actions', { userId: 'u1' }, 201],
     ]) {
-      person('u1', rules[action]?.effect);
+      person('u1', rules[action].effect);
       select(['u1']);
+      Object.assign(world, { statements: [], selectionReads: 0 });
       const { [missing]: held, ...rest } = world.coverage;
       world.coverage = rest;
       const answer = await preview(action, source);
       world.coverage[missing] = held;
-      assert.equal(
-        answer.status,
-        status ?? (action === 'sign-out' ? 409 : 201),
-        `${action} without ${missing}`,
-      );
+      assert.equal(answer.status, status, `${action} without ${missing}`);
+      if (status !== 403) continue;
+      assert.equal(world.selectionReads, 0, action);
+      assert.deepEqual(world.statements, [], action);
     }
-});
-
-test('check 3: Sign out answers 403 without the permission, else 409, and reads no selection', async () => {
-  person('u1');
-  select(['u1']);
-  for (const source of [key, { userId: 'u1' }]) {
-    assert.deepEqual(refused(await preview('sign-out', source)), [
-      409,
-      'job-type-unavailable',
-    ]);
-    delete world.coverage['users:write'];
-    assert.equal((await preview('sign-out', source)).status, 403);
-    world.coverage['users:write'] = 'all';
-  }
-  assert.equal(world.selectionReads, 0);
-  assert.deepEqual(world.statements, []);
-  assert.deepEqual(await folders('previews'), []);
 });
 
 test('checks 4 to 8: each refusal has its status and body and leaves no preview file', async () => {
@@ -640,14 +621,7 @@ test('the first failed check gives the answer when two checks fail', async () =>
   const noUnit = () => (world.units = ['/A']);
   const cases = [
     ['1 and 2', { ...move, destination: null }, [noWrite], 400, undefined],
-    ['2 and 3', requestOf('sign-out'), [noWrite], 403, undefined],
-    [
-      '3 and 4',
-      requestOf('sign-out'),
-      [noConnection],
-      409,
-      'job-type-unavailable',
-    ],
+    ['2 and 4', requestOf('sign-out'), [noWrite, noConnection], 403, undefined],
     ['4 and 5', move, [noConnection, outside], 409, 'connection-required'],
     ['5 and 6', move, [outside, noUnit], 400, 'destination-outside-scope'],
     ['6 and 7', move, [noUnit], 409, 'destination-not-found'],
@@ -677,8 +651,8 @@ test('the first failed check gives the answer when two checks fail', async () =>
   assert.deepEqual(await folders('previews'), []);
 });
 
-test('the rules of each open action hold for a selection', async () => {
-  for (const action of openActions) {
+test('the rules of each action hold for a selection', async () => {
+  for (const action of USER_ACCOUNT_PREVIEW_ACTIONS) {
     const { effect, none, reason, values, phrase } = rules[action];
     world.users.clear();
     world.jobs.clear();
@@ -748,6 +722,15 @@ test('the rules of each open action hold for a selection', async () => {
       },
       action,
     );
+    // Only the exact phrase of this action confirms, and an action without a phrase takes none.
+    for (const typed of ['SUSPEND', 'SIGN OUT', 'sign out', '', null])
+      if (typed !== phrase)
+        assert.deepEqual(
+          refused(await confirm(summary, typed)),
+          [422, 'phrase-mismatch'],
+          `${action}: ${typed}`,
+        );
+    assert.equal(world.jobs.size, 0, action);
     const first = await confirm(summary, phrase);
     assert.equal(first.status, 201, action);
     assert.deepEqual(
@@ -764,9 +747,9 @@ test('the rules of each open action hold for a selection', async () => {
   }
 });
 
-test('the rules of each open action hold for one user', async () => {
-  for (const action of openActions) {
-    const { effect, none, reason, values } = rules[action];
+test('the rules of each action hold for one user', async () => {
+  for (const action of USER_ACCOUNT_PREVIEW_ACTIONS) {
+    const { effect, none, reason, values, phrase } = rules[action];
     world.jobs.clear();
     // One user needs users:write alone. The bulk right covers no path here.
     scopeTo({ 'users:write': ['/A', '/B'], 'users:bulk-actions': [] });
@@ -794,7 +777,7 @@ test('the rules of each open action hold for one user', async () => {
       assert.deepEqual(await counts('none'), [0, 0, reason], action);
     }
     const summary = await prepared(action, { userId: 'plain' });
-    assert.deepEqual(refused(await confirm(summary, 'SUSPEND')), [
+    assert.deepEqual(refused(await confirm(summary, phrase ?? 'SUSPEND')), [
       422,
       'phrase-mismatch',
     ]);
@@ -824,7 +807,7 @@ test('the first matching reason excludes a user, and the suspended flag alone de
     return (await rowsOfPreview(await prepared(action, { userId: 'u1' })))[0]
       .reason;
   };
-  for (const action of openActions) {
+  for (const action of USER_ACCOUNT_PREVIEW_ACTIONS) {
     const { none, reason } = rules[action];
     assert.equal(
       await reasonFor(action, { ...none, ...outside, connection: true }),
@@ -914,7 +897,7 @@ test('a protection answer without the user counts the user as unseen, and an err
   person('u2');
   const stranger = { ...world.users.get('u2').facts, user_id: 'stranger' };
   const { protection } = world;
-  for (const action of openActions) {
+  for (const action of USER_ACCOUNT_PREVIEW_ACTIONS) {
     person('u1', rules[action].effect);
     person('u2', rules[action].effect);
     for (const [name, answer] of [

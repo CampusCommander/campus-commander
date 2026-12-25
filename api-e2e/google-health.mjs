@@ -45,7 +45,7 @@ export async function qualifyGoogleHealth({
   };
   const initial = await read();
   assert.equal(initial.customerId, input.customerId);
-  assert.equal(initial.capabilities.length, 11);
+  assert.equal(initial.capabilities.length, 13);
   assert.equal(JSON.stringify(initial).includes('envelope'), false);
   const capabilityResult = (health, capability) => {
     const result = health.capabilities.find(
@@ -97,10 +97,10 @@ export async function qualifyGoogleHealth({
     });
     await expect(customerPanel).toContainText('Last check passed');
     await expect(domainPanel).toContainText('Delegation not authorized');
-    // The health answer holds eleven results. Setup grants all eleven scopes,
-    // so the footer counts the eleven setup capabilities.
+    // The health answer holds thirteen results. Setup grants all thirteen scopes,
+    // so the footer counts the thirteen setup capabilities.
     await expect(page.locator('footer')).toContainText(
-      '1 of 11 capabilities need attention',
+      '1 of 13 capabilities need attention',
     );
     await ready();
     await fault('domain-privilege-denied');
@@ -196,10 +196,10 @@ export async function qualifyGoogleHealth({
     await fault('');
     await page.getByRole('button', { name: 'Refresh Google status' }).click();
     await page.getByRole('button', { name: 'Check Google access' }).click();
-    // Check Google access checks all eleven capabilities. Every result is
-    // current, and the footer counts the eleven setup capabilities.
+    // Check Google access checks all thirteen capabilities. Every result is
+    // current, and the footer counts the thirteen setup capabilities.
     await expect(page.locator('footer')).toContainText(
-      'Google: 11 last checks passed',
+      'Google: 13 last checks passed',
     );
     const recovered = await read();
     for (const capability of [
@@ -214,6 +214,8 @@ export async function qualifyGoogleHealth({
       'user-schemas',
       'user-schema-changes',
       'user-changes',
+      'user-sign-out',
+      'user-role-read',
     ]) {
       const item = capabilityResult(recovered, capability);
       assert.equal(item.failure, null, capability);

@@ -525,22 +525,27 @@ describe('schedule run rows', () => {
   });
 
   it('handles every job state and the full-sync read count', () => {
+    const { job } = schedule();
+    const everyUser = {
+      action: 'refresh-inventory',
+      entityType: 'user',
+    } as const;
     expect(
       scheduleRunProgressLines(
         'completed',
         progress({ total: null, succeeded: 12604, failed: 0 }),
-        'user',
+        everyUser,
       ),
     ).toEqual(['12,604 users read', 'No exceptions']);
-    expect(scheduleRunProgressLines('accepted', progress(), 'device')).toEqual([
+    expect(scheduleRunProgressLines('accepted', progress(), job)).toEqual([
       'Not started',
       'Accepted',
     ]);
-    expect(scheduleRunProgressLines('queued', progress(), 'device')).toEqual([
+    expect(scheduleRunProgressLines('queued', progress(), job)).toEqual([
       '40 of 42 complete',
       'Waiting for dispatch',
     ]);
-    expect(scheduleRunProgressLines('held', progress(), 'device')).toEqual([
+    expect(scheduleRunProgressLines('held', progress(), job)).toEqual([
       'Waiting to start',
       'Google backoff',
     ]);
@@ -548,16 +553,53 @@ describe('schedule run rows', () => {
       scheduleRunProgressLines(
         'running',
         progress({ succeeded: 18, failed: 0, pending: 24 }),
-        'device',
+        job,
       ),
     ).toEqual(['18 of 42 complete', '24 pending']);
-    expect(scheduleRunProgressLines('failed', progress(), 'device')).toEqual([
+    expect(scheduleRunProgressLines('failed', progress(), job)).toEqual([
       '40 of 42 complete',
       '2 failed',
     ]);
-    expect(scheduleRunProgressLines('cancelled', progress(), 'device')).toEqual(
-      ['40 of 42 complete', '2 failed'],
-    );
+    expect(scheduleRunProgressLines('cancelled', progress(), job)).toEqual([
+      '40 of 42 complete',
+      '2 failed',
+    ]);
+  });
+
+  it('shows each count of a cancelled run, and no count of a cancelled refresh of everything', () => {
+    const { job } = schedule();
+    const counts = progress({
+      total: 48,
+      succeeded: 38,
+      failed: 1,
+      unknown: 1,
+      cancelled: 8,
+    });
+    expect(scheduleRunProgressLines('cancelled', counts, job)).toEqual([
+      '38 of 48 complete',
+      '1 failed · 1 unknown · 8 cancelled',
+    ]);
+    // A refresh of all devices or all users stores one entry for the whole read.
+    const whole = progress({
+      total: null,
+      succeeded: 0,
+      failed: 0,
+      cancelled: 1,
+      pending: null,
+    });
+    expect(
+      scheduleRunProgressLines('cancelled', whole, {
+        action: 'refresh-inventory',
+        entityType: 'device',
+      }),
+    ).toEqual(['0 devices read', 'Refresh cancelled']);
+    // Another job without a total is not a refresh.
+    expect(
+      scheduleRunProgressLines('cancelled', whole, {
+        action: 'export-devices',
+        entityType: 'device',
+      })[1],
+    ).toBe('1 cancelled');
   });
 
   it('formats durations and not-started runs', () => {

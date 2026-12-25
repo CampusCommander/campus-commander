@@ -79,12 +79,32 @@ test('a report item holds the ten frozen index fields of card 12', () => {
     false,
   );
   assert.equal(
-    auditReportItemSchema.safeParse(reportItem({ outcome: 'unknown' })).success,
+    auditReportItemSchema.safeParse(reportItem({ outcome: 'pending' })).success,
     false,
   );
   const missing = reportItem();
   delete missing.begunAt;
   assert.equal(auditReportItemSchema.safeParse(missing).success, false);
+});
+
+test('a report item and a report row hold each outcome of an index row', () => {
+  for (const outcome of [
+    'succeeded',
+    'failed',
+    'unknown',
+    'expired',
+    'skipped',
+    'cancelled',
+  ]) {
+    assert.equal(
+      auditReportItemSchema.parse(reportItem({ outcome })).outcome,
+      outcome,
+    );
+    assert.equal(
+      auditReportRowSchema.parse(reportRow({ outcome })).outcome,
+      outcome,
+    );
+  }
 });
 
 test('the report jobConfig data keys name the frozen rows of both report types', () => {

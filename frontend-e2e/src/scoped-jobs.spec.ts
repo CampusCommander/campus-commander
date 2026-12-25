@@ -78,6 +78,17 @@ const priyaManager: Persona = {
   manager: true,
 };
 
+/** Lee Tran is a technician of one school, with device rights and no job permission. */
+const leeTechnician: Persona = {
+  identity: lee,
+  coverage: ['devices:read', 'devices:write', 'devices:bulk-actions'].map(
+    (action) => ({ action, coverage: 'scoped' }),
+  ),
+  assignments: [{ roleName: 'Technician', collectionName: 'Smith School' }],
+  grants: [],
+  manager: false,
+};
+
 /** A whole-domain job reader with job-settings:read, for the Sync schedules tab. */
 const wholeDomain: Persona = {
   identity: admin,
@@ -168,6 +179,19 @@ const upd051 = summary({
   startedAt: '2026-11-30T14:10:00.000Z',
   finishedAt: '2026-11-30T14:11:00.000Z',
   progress: progress(3, 1, 1, 1, 0),
+});
+
+/** UPD-052 is a job of Lee Tran with one device whose answer Google never sent. */
+const upd052 = summary({
+  jobId: '7f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+  displayId: 'UPD-052',
+  revision: 2,
+  status: 'needs-review',
+  scope: { kind: 'devices', deviceCount: 1 },
+  createdAt: '2026-11-30T14:12:00.000Z',
+  startedAt: '2026-11-30T14:12:00.000Z',
+  finishedAt: '2026-11-30T14:13:00.000Z',
+  progress: { ...progress(1, 0, 0, 0, 0), unknown: 1 },
 });
 
 /** UAT-003 holds a skipped user value row with the server text. */
@@ -288,6 +312,7 @@ const deviceOperations: Record<string, Array<Record<string, unknown>>> = {
       googleReason: 'Google text',
     }),
   ],
+  'UPD-052': [operation({ operationId: 'UPD-052-1', outcome: 'unknown' })],
 };
 
 const attributeRows = {
@@ -458,6 +483,7 @@ interface WorldState {
   jobReads: number;
   scheduleReads: number;
   cancelPosts: number;
+  reconcilePosts: string[];
   scheduleWrites: Array<{ path: string; body: unknown }>;
 }
 
@@ -476,6 +502,7 @@ async function world(page: Page, persona: Persona): Promise<WorldState> {
     jobReads: 0,
     scheduleReads: 0,
     cancelPosts: 0,
+    reconcilePosts: [],
     scheduleWrites: [],
   };
   const detailFor = (row: ReturnType<typeof summary>) => {
@@ -601,6 +628,7 @@ async function world(page: Page, persona: Persona): Promise<WorldState> {
       if (id === 'UPD-041') return route.fulfill({ json: detailFor(upd041) });
       if (id === 'UPD-042') return route.fulfill({ json: detailFor(upd042) });
       if (id === 'UPD-051') return route.fulfill({ json: detailFor(upd051) });
+      if (id === 'UPD-052') return route.fulfill({ json: detailFor(upd052) });
       if (id === 'UAT-003') return route.fulfill({ json: detailFor(uat003) });
       return route.fulfill({ status: 404, json: { reason: 'job-not-found' } });
     }
@@ -626,6 +654,13 @@ async function world(page: Page, persona: Persona): Promise<WorldState> {
           nextCursor: null,
         },
       });
+    if (routePath === '/api/jobs/UPD-052/operations/1/reconcile') {
+      state.reconcilePosts.push(method);
+      return route.fulfill({
+        status: 202,
+        json: deviceOperations['UPD-052'][0],
+      });
+    }
     if (routePath === '/api/jobs/UAT-003/attribute-rows')
       return route.fulfill({ json: attributeRows });
     if (routePath === '/api/job-schedules' && method === 'GET') {
@@ -1137,6 +1172,25 @@ test.describe('scoped jobs', () => {
     await expect(page.locator('#schedule-edit')).toHaveCount(0);
     await expect(page.locator('#schedule-delete')).toHaveCount(0);
     await expectNoAxeViolations(page);
+  });
+
+  test('a technician without Job Read uses Reconcile on an own job', async ({
+    page,
+  }) => {
+    const state = await world(page, leeTechnician);
+    await page.goto('/jobs/UPD-052');
+    await expect(page.getByText('Job UPD-052 · Needs review')).toBeVisible();
+    const reconcile = page.getByRole('button', {
+      name: 'Reconcile',
+      exact: true,
+    });
+    await expect(reconcile).toHaveCount(1);
+    await reconcile.click();
+    await expect(
+      page.getByText('Reconcile started for C0A1-7F31.'),
+    ).toBeVisible();
+    await expect(reconcile).toHaveCount(0);
+    expect(state.reconcilePosts).toEqual(['POST']);
   });
 
   test('a refused cancel and a refused pause show the sentences, reread, and remove the controls', async ({

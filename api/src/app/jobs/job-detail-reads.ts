@@ -53,7 +53,7 @@ export class JobDetailReads {
    * The activity summary, with the Waiting rule of owner decision 1. A new-model job reads the
    * shown status and the shown end time of its latest execution (ruling 7), so a running
    * execution sits in Running and a finished one in Recent. A cancelled new-model job sets
-   * attention from its execution failure count.
+   * attention from the failed, unknown, and expired items of its execution.
    */
   async activity(
     session: SessionResponse,
@@ -187,16 +187,22 @@ export class JobDetailReads {
         ORDER BY ${finished} DESC LIMIT ${ACTIVITY_RECENT_ROWS}`,
       [...actor, customerId],
     );
-    // The stored seen time is compared in SQL, so database microseconds decide the answer.
+    // The stored seen time is compared in SQL, so database microseconds decide the answer. A skipped
+    // or cancelled item needs no review, so it raises no dot. The review count holds the failed, the
+    // unknown, and the expired items. A failed job without a count still raises the dot.
+    const reviewCount = `(CASE WHEN j.type IS NOT NULL
+      THEN x.execution_failure_count-x.execution_skipped_count-x.execution_cancelled_count
+      ELSE j.failed+j.unknown END)`;
     const attention = (
       await this.rows(
         `WITH ${viewer}
           SELECT EXISTS(SELECT 1 FROM cc.jobs j ${EXECUTION_JOIN_SQL} CROSS JOIN job_viewer WHERE ${visible}
           AND ${finishedIn} IS NOT NULL
-          AND (${SHOWN_STATUS_SQL} IN ('needs-review','completed-with-errors','failed')
-            OR (${SHOWN_STATUS_SQL}='cancelled'
-              AND (CASE WHEN j.type IS NOT NULL THEN x.execution_failure_count
-                ELSE j.failed+j.unknown END)>0))
+          AND (${SHOWN_STATUS_SQL}='needs-review'
+            OR (${SHOWN_STATUS_SQL}='cancelled' AND ${reviewCount}>0)
+            OR (${SHOWN_STATUS_SQL} IN ('completed-with-errors','failed')
+              AND (j.type IS NULL OR ${reviewCount}>0 OR x.execution_success_count>0
+                OR x.execution_failure_count=0)))
           AND ${finishedIn} > COALESCE((SELECT s.seen_at FROM cc.job_activity_seen s
             WHERE s.principal_id=$4),'-infinity'::timestamptz)) AS attention`,
         [...actor, customerId, actor[0]],

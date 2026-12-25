@@ -301,6 +301,75 @@ export async function qualifyEntityJobIndex({
     },
   );
 
+  await check(
+    'the writer stores each of the six outcomes, and a category without an ID takes each outcome except succeeded',
+    async () => {
+      const deviceExecution = await makeExecution(
+        await makeJob('deviceUpdate'),
+      );
+      const categoryExecution = await makeExecution(
+        await makeJob('userSchemaChange'),
+      );
+      const outcomes = [
+        'cancelled',
+        'expired',
+        'failed',
+        'skipped',
+        'succeeded',
+        'unknown',
+      ];
+      const rowOf = (outcome, entityId) => ({
+        itemKey: `item-${outcome}`,
+        entityId,
+        outcome,
+        batch: 0,
+      });
+      const storedOutcomes = async (executionId) =>
+        (await rowsFor(executionId))
+          .map((row) => [row.item_key, row.entity_id, row.outcome])
+          .sort();
+      assert.equal(
+        await record(
+          customer,
+          deviceExecution,
+          outcomes.map((outcome) => rowOf(outcome, `entity-${outcome}`)),
+        ),
+        6,
+      );
+      assert.deepEqual(
+        await storedOutcomes(deviceExecution),
+        outcomes.map((outcome) => [
+          `item-${outcome}`,
+          `entity-${outcome}`,
+          outcome,
+        ]),
+      );
+      const unresolved = outcomes.filter((outcome) => outcome !== 'succeeded');
+      assert.equal(
+        await record(
+          customer,
+          categoryExecution,
+          unresolved.map((outcome) => rowOf(outcome, null)),
+        ),
+        5,
+      );
+      assert.deepEqual(
+        await storedOutcomes(categoryExecution),
+        unresolved.map((outcome) => [`item-${outcome}`, null, outcome]),
+      );
+      // A device always has an ID, so its row refuses a null ID with each outcome.
+      for (const outcome of outcomes)
+        await rejectCode(
+          record(customer, deviceExecution, [
+            { ...rowOf(outcome, null), itemKey: 'no-id' },
+          ]),
+          '22023',
+          /invalid/,
+        );
+      assert.equal(await countRows(deviceExecution), 6);
+    },
+  );
+
   await check('a terminal execution answers 0 and adds no row', async () => {
     const jobId = await makeJob('deviceUpdate');
     let number = 0;
@@ -396,7 +465,7 @@ export async function qualifyEntityJobIndex({
         /^The execution does not exist\.$/,
       );
       for (const rows of [
-        [{ ...valid, outcome: 'unknown' }],
+        [{ ...valid, outcome: 'pending' }],
         [{ ...valid, outcome: null }],
         [{ ...valid, itemKey: '' }],
         [{ ...valid, itemKey: 'k'.repeat(201) }],
@@ -831,7 +900,7 @@ export async function qualifyEntityJobIndex({
           (definition) =>
             /entity_id IS NOT NULL/.test(definition) &&
             /entity_type\s*=\s*'userCategory'/.test(definition) &&
-            /outcome\s*=\s*'failed'/.test(definition),
+            /outcome\s*<>\s*'succeeded'/.test(definition),
         ),
         'entity identity check',
       );
@@ -860,8 +929,14 @@ export async function qualifyEntityJobIndex({
         checks.some(
           (definition) =>
             /\boutcome\b/.test(definition) &&
-            /'succeeded'/.test(definition) &&
-            /'failed'/.test(definition),
+            [
+              'succeeded',
+              'failed',
+              'cancelled',
+              'unknown',
+              'expired',
+              'skipped',
+            ].every((outcome) => definition.includes(`'${outcome}'`)),
         ),
         'outcome check',
       );

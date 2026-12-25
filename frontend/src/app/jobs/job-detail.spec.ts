@@ -997,7 +997,15 @@ it('shows Reconcile only for an unknown row and the required actions', () => {
   expect(button(readOnly.element, 'Reconcile')).toBeUndefined();
   expect(button(readOnly.element, 'Inspect failure')).toBeDefined();
 
-  const noJobsRead = setup({ grants: ['devices:read', 'devices:write'] });
+  // The requester needs no job permission (owner, 2026-12-24). Another person does.
+  const grants = ['devices:read', 'devices:write'];
+  const own = setup({ grants });
+  expect(button(own.element, 'Reconcile')).toBeDefined();
+  const requestedBy = {
+    id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    displayName: 'Tech Lee',
+  };
+  const noJobsRead = setup({ grants, job: job({ requestedBy }) });
   expect(button(noJobsRead.element, 'Reconcile')).toBeUndefined();
 
   // An update job keeps the step 4 rule: Change device status grants no Reconcile.

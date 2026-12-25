@@ -306,7 +306,7 @@ If a code expires, press Ctrl+C in the terminal and resume the installation.
 7. Select **I verified this customer ID and primary domain**, then **Confirm customer**.
    The page shows **Customer connected**.
 8. Select **Check Google access**. **Diagnostics** opens and shows each Google capability with its status.
-   The user capabilities need the four user scopes.
+   The user capabilities need the six user scopes.
    Device telemetry also needs the Chrome Management API of Step 5.
 
 To authorize the delegation by hand instead of with the link in step 4:
@@ -332,6 +332,8 @@ Campus Commander requests these scopes:
 | `https://www.googleapis.com/auth/admin.directory.userschema.readonly`      | Read custom attribute categories                |
 | `https://www.googleapis.com/auth/admin.directory.userschema`               | Change custom attribute categories              |
 | `https://www.googleapis.com/auth/admin.directory.user`                     | Change custom attribute values of users         |
+| `https://www.googleapis.com/auth/admin.directory.user.security`            | Sign users out                                  |
+| `https://www.googleapis.com/auth/admin.directory.rolemanagement.readonly`  | Read the Google admin roles of a user           |
 
 ## Step 9. Try the application
 

@@ -27,7 +27,12 @@ import {
   type BatchResponseEvent,
   type BatchResult,
 } from './batch';
-import { GoogleConnectionError, failure, scopedClient } from './provider';
+import {
+  GoogleConnectionError,
+  failure,
+  roleAssignmentPage,
+  scopedClient,
+} from './provider';
 import { quotaWaitAfter, type QuotaWaitOptions } from './quota-wait';
 
 const directory = 'https://admin.googleapis.com/admin/directory/v1';
@@ -239,7 +244,9 @@ function scopeFor(
     | 'user-inventory'
     | 'user-schemas'
     | 'user-schema-changes'
-    | 'user-changes',
+    | 'user-changes'
+    | 'user-sign-out'
+    | 'user-role-read',
 ): string {
   return GOOGLE_CAPABILITIES.find((capability) => capability.id === id)!.scope;
 }
@@ -549,6 +556,49 @@ export class GoogleUserReader {
         nextPageToken: data.nextPageToken,
       };
     };
+  }
+
+  /**
+   * True when the user holds a Google administrator role, also a role through a group (S4 design
+   * section 6). An item on any page is a role. Google can answer an empty page before the last
+   * one, so only a complete read without an item answers false. Every failure throws, because the
+   * caller reads false as the permission to write. The caller gives the deadline through `signal`.
+   */
+  async holdsAdminRole(
+    credential: DelegatedCredential,
+    customerId: string,
+    userId: string,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    googleCustomerIdSchema.parse(customerId);
+    const userKey = z.string().min(1).max(128).parse(userId);
+    const pages = this.pages(
+      credential,
+      scopeFor('user-role-read'),
+      signal,
+      undefined,
+      async (client, pageToken) => {
+        const data = roleAssignmentPage.parse(
+          (
+            await client.request({
+              url: `${directory}/customer/${customerId}/roleassignments`,
+              method: 'GET',
+              params: {
+                userKey,
+                includeIndirectRoleAssignments: true,
+                ...(pageToken ? { pageToken } : {}),
+              },
+            })
+          ).data,
+        );
+        return { items: data.items ?? [], nextPageToken: data.nextPageToken };
+      },
+    );
+    for await (const items of pages) {
+      if (items.length > 0) return true;
+      if (signal.aborted) throw new GoogleConnectionError('network-failure');
+    }
+    return false;
   }
 
   /**
@@ -1246,11 +1296,11 @@ interface UserWriteHooks<T> {
 }
 
 /**
- * Write custom attribute values and account fields on users with one exact-scope token per call.
- * A write carries the write scope of `user-changes`; a masked read carries the
- * read-only user scope (design section 4, B section 7.2). A value body that holds a
- * `null` leaves as a `users.update` PUT part; every other body leaves as a
- * `users.patch` PATCH part (C9).
+ * Write custom attribute values and account fields on users, and sign users out, with one
+ * exact-scope token per call. A write carries the write scope of `user-changes`, and a sign-out
+ * carries the scope of `user-sign-out`. A masked read carries the read-only user scope (design
+ * section 4, B section 7.2). A value body that holds a `null` leaves as a `users.update` PUT
+ * part; every other body leaves as a `users.patch` PATCH part (C9).
  */
 export class GoogleUserWriter {
   private readonly batch: GoogleBatchService;
@@ -1369,7 +1419,40 @@ export class GoogleUserWriter {
     );
   }
 
-  /** Send the write parts with one token of the write scope and keep every part answer. */
+  /**
+   * One `users.signOut` part per user, without a query and without a body (S4 design section 7).
+   * A second sign-out also ends the sessions that the user started after the first one. So a part
+   * without an answer never repeats, and a page token in an answer asks for nothing. A quota
+   * answer keeps its repeats, because Google refused that request. Google answers no session
+   * state, so each 2xx answer reads `true`, also one without a body.
+   */
+  async signOutUsers(
+    credential: DelegatedCredential,
+    userIds: readonly string[],
+    signal: AbortSignal,
+    beforeSend?: ValueSendGate,
+    onResponse?: (event: BatchResponseEvent<true>) => void | Promise<void>,
+  ): Promise<BatchResult<true>> {
+    const requests = writeParts(userIds, (userId) => {
+      const id = z.string().min(1).max(128).parse(userId);
+      return {
+        id,
+        method: 'POST' as const,
+        path: `${directoryPath}/users/${encodeURIComponent(id)}/signOut`,
+      };
+    });
+    return await this.send<true>(
+      credential,
+      requests,
+      () => true,
+      signal,
+      { beforeSend, onResponse },
+      { maxTransientRetries: 0, retryUnsafeWrites: false, maxPages: 1 },
+      'user-sign-out',
+    );
+  }
+
+  /** Send the write parts with one token of one write scope and keep every part answer. */
   private async send<T>(
     credential: DelegatedCredential,
     requests: readonly BatchRequest[],
@@ -1377,6 +1460,7 @@ export class GoogleUserWriter {
     signal: AbortSignal,
     { onRound, beforeSend, onResponse }: UserWriteHooks<T>,
     options?: Partial<BatchOptions>,
+    capability: 'user-changes' | 'user-sign-out' = 'user-changes',
   ): Promise<BatchResult<T>> {
     if (requests.length === 0)
       return { succeeded: new Map(), failed: new Map() };
@@ -1392,7 +1476,7 @@ export class GoogleUserWriter {
           try {
             return await scopedClient(
               credential,
-              scopeFor('user-changes'),
+              scopeFor(capability),
               runSignal,
               batchResponseLimit,
             );

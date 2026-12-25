@@ -306,6 +306,19 @@ export async function qualifyUserPasswordReset({
       subject: user,
       enabled,
     });
+  /** An invitation whose Google sign-in is the user. No owner confirmed it yet. */
+  const invite = (user) =>
+    insert('application_invitations', {
+      id: randomUUID(),
+      created_by: full.id,
+      issuer: 'https://accounts.google.com',
+      label: 'UR',
+      intended_grants: [],
+      status: 'pending',
+      candidate_subject: user,
+      candidate_name: 'UR',
+      expires_at: new Date(Date.now() + 3_600_000),
+    });
   /** Remove the User Read rows of a person, over `inside` alone or over every OU. */
   const dropRead = (person, path = '%') =>
     admin(
@@ -390,7 +403,7 @@ export async function qualifyUserPasswordReset({
       await adminRow(
         `SELECT jsonb_build_object('reset',jsonb_build_object('outcome',r.outcome,'reason',r.reason,'refusal',r.refusal),
            'sent',r.send_started_at IS NOT NULL,'settled',r.settled_at IS NOT NULL,
-           'execution',jsonb_build_array(e.status,e.failure,e.success_count,e.failure_count),
+           'execution',jsonb_build_array(e.status,e.failure,e.success_count,e.failure_count,e.unknown_count),
            'steps',(SELECT jsonb_agg(jsonb_build_array(s.step_name,s.status)) FROM cc.job_execution_steps s
              WHERE s.execution_id=e.execution_id),
            'index',(SELECT jsonb_agg(jsonb_build_array(i.entity_type,i.item_key,i.entity_id,i.outcome,i.batch,i.actor_id))
@@ -403,23 +416,24 @@ export async function qualifyUserPasswordReset({
     reset: reset(null),
     sent,
     settled: false,
-    execution: ['running', null, 0, 0],
+    execution: ['running', null, 0, 0, 0],
     steps: [['updateApiData', 'running']],
     index: null,
   });
   const ended = (actor, user, sent, outcome, reason = null, refusal = null) => {
-    const [status, result, counts] = {
-      done: ['completed', 'succeeded', [1, 0]],
-      failed: ['failed', 'failed', [0, 1]],
-      unknown: ['needs-review', 'failed', [0, 1]],
+    // The failure count holds the unknown item, so an unknown reset has no failed item.
+    const [status, step, item, counts] = {
+      done: ['completed', 'succeeded', 'succeeded', [1, 0, 0]],
+      failed: ['failed', 'failed', 'failed', [0, 1, 0]],
+      unknown: ['needs-review', 'failed', 'unknown', [0, 1, 1]],
     }[outcome];
     return {
       reset: reset(outcome, reason, refusal),
       sent,
       settled: true,
       execution: [status, reason, ...counts],
-      steps: [['updateApiData', result]],
-      index: [['user', user, user, result, null, actor.id]],
+      steps: [['updateApiData', step]],
+      index: [['user', user, user, item, null, actor.id]],
     };
   };
   /** A digest of every row that a reset function can write. */
@@ -1211,6 +1225,24 @@ export async function qualifyUserPasswordReset({
           const prepare = () => signIn(user);
           await refuses(refusal, guarded(refusal), prepare, values, full);
         }
+      },
+    );
+
+    await checkTrial(
+      'UR pending invitation: the begin and the admission refuse its person, except for a full administrator',
+      async () => {
+        const refusal = 'campus-commander-account';
+        const invited = await addUser();
+        await invite(invited);
+        for (const actor of [resetter, everywhere, superAdmin]) {
+          const expected = says('account-protected', { refusal });
+          await only(() => begin(actor, invited), expected, refusal);
+          // The person can also sign in between the begin and the send.
+          const signs = () => invite(user);
+          await refuses('a sign-in', guarded(refusal), signs, {}, actor);
+        }
+        const request = await start(full, invited);
+        await gives(admit(full, request), says('admitted'));
       },
     );
 

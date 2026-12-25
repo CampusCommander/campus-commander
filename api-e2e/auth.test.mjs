@@ -76,6 +76,7 @@ import { startSetupUpload } from '../deployment/installer/setup-upload.mjs';
 import { createBootstrapEdge } from '../deployment/bootstrap/edge.mjs';
 import { startKestraFixture } from './kestra-fixture.mjs';
 import {
+  MOCK_GROUP_ROLE_USER_IDS,
   mockReviewSettings,
   startAdminSdkMock,
   startMockExitGuard,
@@ -781,6 +782,7 @@ test(
             nodeImage,
             ...mockReviewSettings(),
             scenario,
+            groupRoles: mockIntegration,
           })
         : null;
       mockWatch = mock?.watch ?? null;
@@ -1277,6 +1279,7 @@ test(
             baseCommit: execFileSync('git', ['rev-parse', 'HEAD'], {
               encoding: 'utf8',
             }).trim(),
+            groupRoleUserIds: MOCK_GROUP_ROLE_USER_IDS,
           }))
             process.stdout.write(`${check}\n`);
           // The page budget of design section 5.11. The parent run seeds bare records.

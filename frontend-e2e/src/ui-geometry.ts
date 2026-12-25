@@ -47,6 +47,27 @@ export function headerGaps(page: Page) {
   });
 }
 
+/**
+ * How far the text of an element leaves the content box of that element, in px. Every wrapped line
+ * counts, and 0 says that the whole text is inside.
+ */
+export function textOverflow(target: Locator) {
+  return target.evaluate((element) => {
+    const box = element.getBoundingClientRect();
+    const style = getComputedStyle(element);
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const outside = [...range.getClientRects()].flatMap((line) => [
+      box.left + parseFloat(style.paddingLeft) - line.left,
+      line.right - (box.right - parseFloat(style.paddingRight)),
+      box.top - line.top,
+      line.bottom - box.bottom,
+    ]);
+    if (!outside.length) throw new Error('The element holds no text.');
+    return Math.max(0, Math.round(Math.max(...outside)));
+  });
+}
+
 /** The size of the content that a region holds outside its visible box. */
 export function overflowOf(region: Locator) {
   return region.evaluate((element) => ({

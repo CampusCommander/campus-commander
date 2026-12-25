@@ -458,6 +458,56 @@ test('a CHG failure reports its applied values and marks the part without applie
   });
 });
 
+test('a cancelled, unknown, expired, or skipped entry keeps its values and shows its outcome', async () => {
+  for (const outcome of ['cancelled', 'unknown', 'expired', 'skipped']) {
+    // An import row keeps its baseline and the applied part of its entry.
+    const change = indexRow({ type: 'deviceImportApply', batch: 0, outcome });
+    await writeConfig(change.jobId, 'deviceImportApply', 'devices', [
+      {
+        [change.itemKey]: {
+          annotatedLocation: { before: 'Room 11', requested: 'Room 12' },
+          status: { before: 'ACTIVE', action: 'disable', reason: null },
+        },
+      },
+    ]);
+    await writeBatch(change.jobId, change.executionId, 'verifyApiData', 0, {
+      success: [],
+      failure: [
+        {
+          [change.itemKey]: {
+            error: outcome,
+            parts: { fields: outcome, status: 'succeeded' },
+            applied: { status: 'DISABLED' },
+          },
+        },
+      ],
+    });
+    const changed = await readOne(change);
+    assert.equal(changed.outcome, outcome);
+    assert.deepEqual(changed.before.values, {
+      annotatedLocation: { state: 'value', value: 'Room 11' },
+      status: { state: 'value', value: 'ACTIVE' },
+    });
+    assert.deepEqual(changed.after, {
+      annotatedLocation: { state: 'unavailable' },
+      status: { state: 'value', value: 'DISABLED' },
+    });
+
+    // A command row keeps the settled value of its entry in results.json.
+    const command = indexRow({ type: 'deviceCommand', outcome });
+    const settled = { error: outcome, commandId: 'command-2' };
+    await writeResults(command.jobId, command.executionId, {
+      success: [],
+      failure: [{ [command.itemKey]: settled }],
+    });
+    const commanded = await readOne(command);
+    assert.equal(commanded.outcome, outcome);
+    assert.deepEqual(commanded.after, {
+      command: { state: 'value', value: settled },
+    });
+  }
+});
+
 test('UAT rows read observed values, mark a null observed unavailable, and treat a missing field as an empty value', async () => {
   const rows = [
     {

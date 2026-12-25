@@ -46,6 +46,11 @@ const person = {
   id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
   displayName: 'District Admin',
 };
+/** The requester of a job that the signed-in person did not start. */
+const other = {
+  id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+  displayName: 'Tech Lee',
+};
 
 const progress = (overrides: Partial<JobProgress> = {}): JobProgress => ({
   total: 6,
@@ -1625,10 +1630,12 @@ describe('job detail fields', () => {
     const update = {
       action: 'update-device-annotations' as const,
       statusAction: null,
+      requestedBy: other,
     };
     const status = {
       action: 'disable-devices' as const,
       statusAction: 'disable' as const,
+      requestedBy: other,
     };
 
     // An update operation keeps the step 4 rule (2026-10-16 design, OQ6).
@@ -1672,6 +1679,7 @@ describe('job detail fields', () => {
     const deprovision = {
       action: 'deprovision-devices' as const,
       statusAction: 'deprovision' as const,
+      requestedBy: other,
     };
     expect(
       canReconcile(
@@ -1700,13 +1708,68 @@ describe('job detail fields', () => {
             'devices:status',
             'devices:wipe',
           ]),
-          { action, statusAction: null },
+          { action, statusAction: null, requestedBy: person },
         ),
       ).toBe(false);
   });
 
+  it('lets the requester use Reconcile with the write permission of the row alone', () => {
+    const write = 'devices:write';
+    const statusWrite = 'devices:status';
+    const deprovisionWrite = 'devices:deprovision';
+    const writes = [write, statusWrite, deprovisionWrite];
+    const imported = {
+      action: 'apply-device-import' as const,
+      statusAction: null,
+    };
+    for (const [job, operation, needed] of [
+      [
+        { action: 'update-device-annotations', statusAction: null },
+        null,
+        write,
+      ],
+      [
+        { action: 'disable-devices', statusAction: 'disable' },
+        null,
+        statusWrite,
+      ],
+      [
+        { action: 'deprovision-devices', statusAction: 'deprovision' },
+        null,
+        deprovisionWrite,
+      ],
+      [imported, { operation: 'replace' }, write],
+      [imported, { operation: 'reenable' }, statusWrite],
+      [imported, { operation: 'deprovision' }, deprovisionWrite],
+    ] as const)
+      for (const permission of [...writes, 'devices:read']) {
+        const auth = assetAuth([permission]);
+        const label = `${job.action} ${operation?.operation} ${permission}`;
+        expect(
+          canReconcile(auth, { ...job, requestedBy: person }, operation),
+          label,
+        ).toBe(permission === needed);
+        // The permission of the row alone opens no job of another person.
+        expect(
+          canReconcile(auth, { ...job, requestedBy: other }, operation),
+          label,
+        ).toBe(false);
+      }
+    const own = {
+      action: 'update-device-annotations' as const,
+      statusAction: null,
+      requestedBy: person,
+    };
+    expect(canReconcile(assetAuth(writes, { phase: 2 }), own)).toBe(false);
+    expect(canReconcile(assetAuth([], { grants: writes }), own)).toBe(false);
+  });
+
   it('offers no Reconcile for a Set attributes row or a category job', () => {
-    const value = { action: 'set-attributes' as const, statusAction: null };
+    const value = {
+      action: 'set-attributes' as const,
+      statusAction: null,
+      requestedBy: person,
+    };
     expect(canReconcile(assetAuth(['jobs:read', 'users:write']), value)).toBe(
       false,
     );
@@ -1729,6 +1792,7 @@ describe('job detail fields', () => {
         canReconcile(assetAuth(['jobs:read', 'devices:write', 'users:write']), {
           action,
           statusAction: null,
+          requestedBy: person,
         }),
       ).toBe(false);
   });
@@ -2772,16 +2836,16 @@ describe('cancel', () => {
 
   it('accepts coverage of jobs:manage as the read check of Reconcile', () => {
     const manage = assetAuth(['jobs:manage', 'devices:write']);
-    expect(
-      canReconcile(manage, {
-        action: 'update-device-annotations',
-        statusAction: null,
-      }),
-    ).toBe(true);
+    const update = {
+      action: 'update-device-annotations' as const,
+      statusAction: null,
+      requestedBy: other,
+    };
+    expect(canReconcile(manage, update)).toBe(true);
     expect(
       canReconcile(
         assetAuth([], { grants: ['jobs:manage', 'devices:write'] }),
-        { action: 'update-device-annotations', statusAction: null },
+        update,
       ),
     ).toBe(false);
   });
@@ -3114,6 +3178,7 @@ describe('the import job and the quota wait limit', () => {
     const current = {
       action: 'apply-device-import' as const,
       statusAction: null,
+      requestedBy: other,
     };
     const fieldRow = { operation: 'replace' as const };
     const disableRow = { operation: 'disable' as const };

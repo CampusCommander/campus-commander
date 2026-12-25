@@ -238,3 +238,81 @@ test('the user batch read resolves known users and reports an unknown user', asy
   assert.deepEqual(missing, [unknownUserId]);
   assert.deepEqual(read.map((user) => user.userId).sort(), [...known].sort());
 });
+
+/** One user for each way to hold a Google administrator role, and one without a role. */
+const roleUsers = {
+  super: { id: '100000000000000000001', isAdmin: true },
+  delegated: { id: '100000000000000000002', isDelegatedAdmin: true },
+  group: { id: '100000000000000000003' },
+  // The role of this user arrives on the second page, after an empty page.
+  lateGroup: { id: '100000000000000000004' },
+  plain: { id: '100000000000000000005' },
+};
+
+test('the role read answers true for each kind of administrator and false for a plain user', async () => {
+  const roles = await mock.createDomain(
+    {
+      tier: 'empty',
+      seed: 'role-reader-fixture',
+      name: 'Example District',
+      primaryDomain: 'example.org',
+    },
+    {
+      fixtures: {
+        users: Object.entries(roleUsers).map(([name, user]) => ({
+          primaryEmail: `${name.toLowerCase()}@example.org`,
+          givenName: name,
+          familyName: 'Example',
+          ...user,
+        })),
+        groups: ['group', 'lateGroup'].map((name) => ({
+          email: `${name.toLowerCase()}-admins@example.org`,
+          members: [{ email: `${name.toLowerCase()}@example.org` }],
+        })),
+        roleAssignments: [
+          { group: 'group-admins@example.org', roleId: '1003' },
+          {
+            group: 'lategroup-admins@example.org',
+            roleId: '1003',
+            emptyFirstPage: true,
+          },
+        ],
+      },
+    },
+  );
+  const credentialOf = (id) => {
+    const { scope } = GOOGLE_CAPABILITIES.find((entry) => entry.id === id);
+    const key = mock.credential(roles.customerId, [scope]);
+    return {
+      serviceAccount: validateServiceAccount(key, key.client_id),
+      subject: roles.adminEmail,
+    };
+  };
+  const roleCredential = credentialOf('user-role-read');
+  const holds = (userId, access = roleCredential) =>
+    reader.holdsAdminRole(
+      access,
+      roles.customerId,
+      userId,
+      AbortSignal.timeout(timeout),
+    );
+  const answers = {};
+  for (const [name, { id }] of Object.entries(roleUsers))
+    answers[name] = await holds(id);
+  assert.deepEqual(answers, {
+    super: true,
+    delegated: true,
+    group: true,
+    lateGroup: true,
+    plain: false,
+  });
+  // A read that proves nothing throws, also for the plain user.
+  await assert.rejects(
+    holds(roleUsers.plain.id, credentialOf('user-inventory')),
+    { name: 'GoogleConnectionError', code: 'delegation-not-authorized' },
+  );
+  await assert.rejects(holds('100000000000000000009'), {
+    name: 'GoogleConnectionError',
+    code: 'request-failed',
+  });
+});

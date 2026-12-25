@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { JWT } from 'google-auth-library';
 import * as batchDouble from '../../libs/google-connection/src/lib/batch-fake.mjs';
 import {
   accountDirectory,
@@ -19,7 +20,7 @@ import {
 
 const customerId = 'C0123456';
 const statusMask = 'suspended,suspensionReason,orgUnitPath';
-/** The four actions that send a request, with the body and the state that Google stores. */
+/** The four actions that write a field, with the body and the state that Google stores. */
 const sentActions = {
   suspend: {
     body: { suspended: true },
@@ -70,6 +71,13 @@ const start = ({
 } = {}) =>
   startAccountRun(location, { action, userIds, directory, ...options });
 const keysOf = (parts) => parts.map((part) => part.key);
+/** The user ID of each request that changes a user or its sessions, in order. */
+const sentUsers = ({ directory }) => [
+  ...keysOf(directory.patches()),
+  ...directory.signOuts(),
+];
+/** One action of each set of steps: the four actions with a field, and Sign out. */
+const eachSet = ['suspend', 'sign-out'];
 /** The user IDs that each protection read asked for. */
 const protectionReads = (run) =>
   run.database
@@ -527,10 +535,11 @@ test('one mixed round gives each user its own outcome', async () => {
   const journal = await run.journal();
   assert.deepEqual(journal.sent, left);
   assert.deepEqual(journal.answered.toSorted(), left);
-  // The finish call counts one skip, and it names the paths of the sent users alone.
+  // The finish call counts one skip and one unknown user, and it names the paths of the sent users
+  // alone.
   assert.deepEqual(
     run.database.valuesOf('finish_job_execution_batch')[0].slice(6),
-    [1, 4, 1, left.map((userId) => `/Schools/${userId}`)],
+    [1, 4, 1, left.map((userId) => `/Schools/${userId}`), 0, 1, 0],
   );
 
   await run.step('verifyApiData');
@@ -555,7 +564,7 @@ test('one mixed round gives each user its own outcome', async () => {
       done: 'succeeded',
       gone: 'failed',
       lost: 'succeeded',
-      outside: 'failed',
+      outside: 'skipped',
       connection: 'failed',
     },
   );
@@ -577,23 +586,26 @@ test('the protection read runs after the connection read and before the gate', a
 });
 
 test('a changed connection stops the next round before its protection read', async () => {
-  const directory = directoryFor('suspend', ['u1', 'u2'], {
-    answer: (_part, serve) => {
-      run.state.connection = () => ({ outcome: 'connection-changed' });
-      return serve();
-    },
-  });
-  const run = await start({
-    userIds: ['u1', 'u2'],
-    directory,
-    options: { roundSize: 1 },
-  });
-  await run.step('updateApiData');
-  const { u1, u2 } = await run.entries('updateApiData');
-  assert.equal(u1.outcome, 'succeeded');
-  assert.equal(u2.error, 'connection-changed');
-  assert.deepEqual(keysOf(directory.patches()), ['u1']);
-  assert.deepEqual(protectionReads(run), [['u1']]);
+  for (const action of eachSet) {
+    const directory = directoryFor(action, ['u1', 'u2'], {
+      answer: (_part, serve) => {
+        run.state.connection = () => ({ outcome: 'connection-changed' });
+        return serve();
+      },
+    });
+    const run = await start({
+      action,
+      userIds: ['u1', 'u2'],
+      directory,
+      options: { roundSize: 1 },
+    });
+    await run.step('updateApiData');
+    const { u1, u2 } = await run.entries('updateApiData');
+    assert.equal(u1.outcome, 'succeeded', action);
+    assert.equal(u2.error, 'connection-changed', action);
+    assert.deepEqual(sentUsers(run), ['u1'], action);
+    assert.deepEqual(protectionReads(run), [['u1']], action);
+  }
 });
 
 test('a refused user gets no token, no request, and no journal record', async () => {
@@ -624,7 +636,7 @@ test('a refused user gets no token, no request, and no journal record', async ()
       const entry = untimed((await run.entries()).u1);
       assert.deepEqual(entry, expected, `${action}: ${name}`);
       assert.equal(run.directory.tokens(), 0, `${action}: ${name}`);
-      assert.deepEqual(run.directory.patches(), []);
+      assert.deepEqual(sentUsers(run), [], `${action}: ${name}`);
       assert.deepEqual(run.directory.reads(), []);
       assert.deepEqual(await run.journal(), { sent: [], answered: [] });
       assert.deepEqual(cacheCalls(run), []);
@@ -632,32 +644,36 @@ test('a refused user gets no token, no request, and no journal record', async ()
 });
 
 test('an error of the protection read sends nothing, and the repeated step sends once', async () => {
-  const run = await start({ userIds: ['u1', 'u2'] });
-  const { protection } = run.state;
-  run.state.protection = () => {
-    throw Object.assign(new Error('denied'), { code: '42501' });
-  };
-  await assert.rejects(run.step('updateApiData'), unavailable);
-  assert.equal(run.directory.tokens(), 0);
-  assert.deepEqual(run.directory.patches(), []);
-  assert.deepEqual(await run.journal(), { sent: [], answered: [] });
-  run.state.protection = protection;
-  assert.equal((await run.step('updateApiData')).successCount, 2);
-  assert.deepEqual(keysOf(run.directory.patches()), ['u1', 'u2']);
+  for (const action of eachSet) {
+    const run = await start({ action, userIds: ['u1', 'u2'] });
+    const { protection } = run.state;
+    run.state.protection = () => {
+      throw Object.assign(new Error('denied'), { code: '42501' });
+    };
+    await assert.rejects(run.step('updateApiData'), unavailable, action);
+    assert.equal(run.directory.tokens(), 0, action);
+    assert.deepEqual(sentUsers(run), [], action);
+    assert.deepEqual(await run.journal(), { sent: [], answered: [] }, action);
+    run.state.protection = protection;
+    assert.equal((await run.step('updateApiData')).successCount, 2, action);
+    assert.deepEqual(sentUsers(run), ['u1', 'u2'], action);
+  }
 });
 
 test('a cancel request before the gate sends nothing', async () => {
-  const run = await start({ userIds: ['u1', 'u2'] });
-  const { protection } = run.state;
-  run.state.protection = (ids) => {
-    run.database.execution.cancelRequested = true;
-    return protection(ids);
-  };
-  await run.step('updateApiData');
-  const { u1, u2 } = await run.entries('updateApiData');
-  assert.deepEqual([u1.error, u2.error], ['cancelled', 'cancelled']);
-  assert.deepEqual(run.directory.patches(), []);
-  assert.deepEqual((await run.journal()).sent, []);
+  for (const action of eachSet) {
+    const run = await start({ action, userIds: ['u1', 'u2'] });
+    const { protection } = run.state;
+    run.state.protection = (ids) => {
+      run.database.execution.cancelRequested = true;
+      return protection(ids);
+    };
+    await run.step('updateApiData');
+    const { u1, u2 } = await run.entries('updateApiData');
+    assert.deepEqual([u1.error, u2.error], ['cancelled', 'cancelled'], action);
+    assert.deepEqual(sentUsers(run), [], action);
+    assert.deepEqual((await run.journal()).sent, [], action);
+  }
 });
 
 test('a cache call that does not apply each success user fails the step and publishes nothing', async () => {
@@ -680,11 +696,135 @@ test('a cache call that does not apply each success user fails the step and publ
   }
 });
 
-test('Sign out ends Failed and requests nothing', async () => {
-  const run = await start({ action: 'sign-out', userIds: ['u1', 'u2'] });
-  const calls = [];
-  for (const name of ['writeAccounts', 'accountReads'])
-    run.directory.writer[name] = async () => void calls.push(name);
+/** The result of each sign-out answer: the job status, the entry, and the sign-outs of Google. */
+const signedOut = [
+  'completed',
+  { outcome: 'succeeded', verifiedBy: 'write-response' },
+];
+const unproven = (fallback, evidence) => [
+  'needs-review',
+  {
+    outcome: 'unknown',
+    error: 'unknown',
+    fallback,
+    verifiedBy: 'write-response',
+    ...evidence,
+  },
+];
+const refused = (error, googleStatus, googleReason, reason = googleReason) => [
+  'failed',
+  {
+    outcome: 'failed',
+    error,
+    reason,
+    googleStatus,
+    googleReason,
+    verifiedBy: 'write-response',
+  },
+];
+const lostAnswer = Object.assign(new Error('lost'), { code: 'ECONNRESET' });
+/** The answer of Google to one sign-out. `serve` counts the sign-out on the Google side. */
+const signOutCases = {
+  'a 204 without a body': [{}, signedOut],
+  'a 200 with a body': [
+    {
+      answer: (_part, serve) => {
+        serve();
+        return { status: 200, body: { kind: 'admin#directory#other' } };
+      },
+    },
+    signedOut,
+  ],
+  'a 200 without a body': [
+    {
+      answer: (_part, serve) => {
+        serve();
+        return { status: 200 };
+      },
+    },
+    signedOut,
+  ],
+  'a 404': [
+    { answer: () => googleError(404, 'notFound') },
+    refused('not-found', 404, 'notFound', 'Google could not find this user.'),
+  ],
+  'a 403': [
+    { answer: () => googleError(403, 'forbidden') },
+    refused('permission-denied', 403, 'forbidden'),
+  ],
+  'a 400': [
+    { answer: () => googleError(400, 'invalid') },
+    refused('request-failed', 400, 'invalid'),
+  ],
+  'a missing part': [
+    {
+      answer: (_part, serve) => {
+        serve();
+        return null;
+      },
+    },
+    unproven('network-failure', { googleReason: 'missing-part' }),
+  ],
+  'no answer': [
+    { outer: () => lostAnswer },
+    unproven('network-failure', { googleReason: 'ECONNRESET' }),
+  ],
+  'a 503 of the part': [
+    {
+      answer: (_part, serve) => {
+        serve();
+        return googleError(503, 'backendError');
+      },
+    },
+    unproven('provider-unavailable', {
+      googleStatus: 503,
+      googleReason: 'backendError',
+    }),
+  ],
+  'a 503 of the batch': [
+    { outer: () => ({ status: 503 }) },
+    unproven('provider-unavailable', { googleStatus: 503 }),
+  ],
+  // The whole answer is no batch answer, so no part of it names the user.
+  'an unreadable answer': [
+    { outer: () => ({ status: 200, data: 'not a batch answer' }) },
+    unproven('invalid-response', { verifiedBy: undefined }),
+  ],
+};
+
+test('each answer of Google to a sign-out gives its one outcome, and nothing reads back or writes the cache', async () => {
+  for (const [name, [hooks, [status, entry]]] of Object.entries(signOutCases)) {
+    const directory = directoryFor('sign-out', ['u1'], hooks);
+    const run = await start({ action: 'sign-out', directory });
+    const reads = [];
+    directory.writer.accountReads = async () => void reads.push(name);
+    assert.equal((await run.complete()).status, status, name);
+    const { u1 } = await run.entries();
+    assert.ok(Number.isFinite(Date.parse(u1.observedAt)), name);
+    assert.deepEqual(untimed(u1), JSON.parse(JSON.stringify(entry)), name);
+    // One request for each user, also when its answer is lost.
+    assert.deepEqual(directory.signOuts(), ['u1'], name);
+    assert.deepEqual(directory.patches(), [], name);
+    assert.deepEqual(reads, [], 'no read-back');
+    assert.deepEqual(run.sleeps, [], 'no wait of 30 seconds');
+    assert.deepEqual(cacheCalls(run), [], 'no cache write');
+    assert.deepEqual(run.events, [], 'no event and no query generation');
+    assert.deepEqual((await run.journal()).sent, ['u1'], name);
+  }
+});
+
+test('a sign-out without a token for its scope is Failed and requests nothing', async (t) => {
+  const scopes = [];
+  t.mock.method(JWT.prototype, 'getAccessToken', async function () {
+    scopes.push(...this.scopes);
+    throw { response: { status: 401, data: { error: 'unauthorized_client' } } };
+  });
+  const directory = directoryFor('sign-out', ['u1', 'u2'], { ownToken: true });
+  const run = await start({
+    action: 'sign-out',
+    userIds: ['u1', 'u2'],
+    directory,
+  });
   assert.deepEqual(await run.complete(), {
     status: 'failed',
     successCount: 0,
@@ -692,17 +832,92 @@ test('Sign out ends Failed and requests nothing', async () => {
   });
   assert.equal(run.database.execution.failure, 'delegation-not-authorized');
   const { u1, u2 } = await run.entries();
-  assert.deepEqual(
-    [u1, u2].map(({ outcome, error }) => [outcome, error]),
-    Array(2).fill(['failed', 'delegation-not-authorized']),
-  );
-  assert.deepEqual(calls, [], 'the writer and the reader have no call');
-  assert.equal(run.directory.tokens(), 0);
+  for (const entry of [u1, u2])
+    assert.deepEqual(untimed(entry), {
+      outcome: 'failed',
+      error: 'delegation-not-authorized',
+    });
+  assert.deepEqual(scopes, [
+    'https://www.googleapis.com/auth/admin.directory.user.security',
+  ]);
+  assert.deepEqual(directory.signOuts(), []);
   assert.deepEqual((await run.journal()).sent, []);
   assert.equal(run.database.valuesOf('begin_job_execution_send').length, 0);
   assert.deepEqual(run.sleeps, []);
   assert.deepEqual(cacheCalls(run), []);
   assert.deepEqual(run.events, []);
+});
+
+test('a quota answer repeats a sign-out, because Google refused that request', async () => {
+  const directory = directoryFor('sign-out', ['u1'], {
+    answer: (_part, serve, round) =>
+      round === 0 ? googleError(429, 'rateLimitExceeded') : serve(),
+  });
+  const run = await start({ action: 'sign-out', directory });
+  assert.equal((await run.complete()).status, 'completed');
+  assert.deepEqual(directory.signOuts(), ['u1', 'u1']);
+  assert.deepEqual(directory.sessionsEnded, { u1: 1 });
+});
+
+test('a repeated step never signs a user out again', async () => {
+  const userIds = ['u1', 'u2'];
+  const directory = directoryFor('sign-out', userIds);
+  const run = await start({ action: 'sign-out', userIds, directory });
+  // The worker loses the answer of `u1` after its request left.
+  const writeJson = run.store.writeJson.bind(run.store);
+  run.store.writeJson = async (path, value, maximum) => {
+    if (value.answer?.deviceId === 'u1') {
+      run.store.writeJson = writeJson;
+      throw new Error('the job volume is not available');
+    }
+    return await writeJson(path, value, maximum);
+  };
+  await assert.rejects(run.step('updateApiData'), unavailable);
+  assert.deepEqual(directory.sessionsEnded, { u1: 1, u2: 1 });
+  // Kestra repeats the same attempt, and the read-back step repeats too.
+  await run.step('updateApiData');
+  await run.step('verifyApiData');
+  await run.step('verifyApiData');
+  await run.step('updateEntityCache');
+  assert.deepEqual(directory.sessionsEnded, { u1: 1, u2: 1 });
+  const { u1, u2 } = await run.entries();
+  assert.deepEqual([u1.error, u1.fallback], ['unknown', 'network-failure']);
+  assert.equal(u2.outcome, 'succeeded');
+  assert.equal((await run.finalize()).status, 'needs-review');
+  assert.deepEqual(run.sleeps, []);
+  assert.deepEqual(directory.reads(), []);
+});
+
+test('a new worker never signs a user out again that an older one recorded', async () => {
+  const directory = directoryFor('sign-out');
+  const signOut = directory.writer.signOutUsers.bind(directory.writer);
+  // The first worker stops right after its journal record.
+  let stopped = false;
+  directory.writer.signOutUsers = (credential, userIds, signal, gate, answer) =>
+    signOut(
+      credential,
+      userIds,
+      signal,
+      async (ids) => {
+        const open = await gate(ids);
+        if (stopped) return open;
+        stopped = true;
+        throw new Error('the worker stops');
+      },
+      answer,
+    );
+  const run = await start({ action: 'sign-out', directory });
+  const writeJson = run.store.writeJson.bind(run.store);
+  run.store.writeJson = async (path, value, maximum) => {
+    if (stopped && value.answer) throw new Error('the worker stops');
+    return await writeJson(path, value, maximum);
+  };
+  await assert.rejects(run.step('updateApiData'), unavailable);
+  assert.deepEqual(await run.journal(), { sent: ['u1'], answered: [] });
+  run.store.writeJson = writeJson;
+  await run.step('updateApiData', { attempt: 1 });
+  assert.deepEqual(directory.signOuts(), []);
+  assert.equal((await run.entries('updateApiData')).u1.error, 'unknown');
 });
 
 test('an item that does not fit its job throws before a request', async () => {
@@ -732,6 +947,18 @@ test('an item that does not fit its job throws before a request', async () => {
       'require-password-change',
       accountItem('u1', 'require-password-change', { after: true }),
     ],
+    'a sign-out with a value': [
+      'sign-out',
+      accountItem('u1', 'sign-out', { after: true }),
+    ],
+    'a sign-out job with an item of Suspend': [
+      'sign-out',
+      accountItem('u1', 'suspend'),
+    ],
+    'an item of Sign out in a Suspend job': [
+      'suspend',
+      accountItem('u1', 'sign-out'),
+    ],
     'an extra field': [
       'suspend',
       accountItem('u1', 'suspend', { recoveryEmail: 'other@example.org' }),
@@ -752,7 +979,7 @@ test('an item that does not fit its job throws before a request', async () => {
     const run = await start({ action, items: [item] });
     await assert.rejects(run.step('updateApiData'), unavailable, name);
     assert.equal(run.directory.tokens(), 0, name);
-    assert.deepEqual(run.directory.patches(), [], name);
+    assert.deepEqual(sentUsers(run), [], name);
     assert.deepEqual(await run.journal(), { sent: [], answered: [] }, name);
   }
 });

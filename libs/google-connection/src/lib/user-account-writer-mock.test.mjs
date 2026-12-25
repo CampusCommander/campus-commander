@@ -6,6 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
+import { OAuth2Client } from 'google-auth-library';
 import { startMock } from '@campuscommander/admin-sdk-mock';
 import { GOOGLE_CAPABILITIES } from '@campus/application-contracts';
 import { GoogleBatchService } from './batch.ts';
@@ -164,4 +165,82 @@ test('a missing user and an unknown destination fail only their part', async () 
   assert.equal(reads.values.get(moved.userId).orgUnitPath, destination);
   assert.equal(reads.values.get(kept.userId).orgUnitPath, kept.orgUnitPath);
   assert.deepEqual(reads.missing, [unknownUserId]);
+});
+
+/** The sign-out record of the mock, for the users that it signed out. */
+const signedOut = async () =>
+  Object.fromEntries(
+    (await mock.control('GET', `/domains/${domain.customerId}/sign-outs`))
+      .filter((user) => user.signOutCount > 0)
+      .map((user) => [user.id, user.signOutCount]),
+  );
+
+/** An unmodified Google client whose token holds these scopes. */
+async function rawClient(scopes) {
+  const client = new OAuth2Client();
+  client.setCredentials({
+    access_token: await mock.token(domain.customerId, { scopes }),
+  });
+  return client;
+}
+
+/** Every user resource of the mock, as Google answers it. */
+async function rawUsers() {
+  const client = await rawClient([readScope]);
+  const found = [];
+  let pageToken;
+  do {
+    const { data } = await client.request({
+      url: 'https://admin.googleapis.com/admin/directory/v1/users',
+      params: {
+        customer: domain.customerId,
+        projection: 'full',
+        maxResults: 500,
+        ...(pageToken ? { pageToken } : {}),
+      },
+    });
+    found.push(...data.users);
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+  return found;
+}
+
+test('a sign-out counts once for each user, changes no user field, and takes its own scope', async () => {
+  const targets = users.slice(0, 3).map((user) => user.userId);
+  const before = await rawUsers();
+  // The write scope of a user does not sign a user out.
+  await assert.rejects(
+    writer.signOutUsers(writeCredential, targets, signal()),
+    {
+      name: 'GoogleConnectionError',
+      code: 'delegation-not-authorized',
+    },
+  );
+  assert.deepEqual(await signedOut(), {});
+  const result = await writer.signOutUsers(
+    credentialFor([scopeOf('user-sign-out')]),
+    [...targets, unknownUserId],
+    signal(),
+  );
+  assert.deepEqual([...result.succeeded.keys()].sort(), [...targets].sort());
+  assert.deepEqual([...result.failed.keys()], [unknownUserId]);
+  assert.equal(result.failed.get(unknownUserId).kind, 'not-found');
+  assert.deepEqual(
+    await signedOut(),
+    Object.fromEntries(targets.map((userId) => [userId, 1])),
+  );
+  assert.deepEqual(await rawUsers(), before);
+});
+
+test('a token of the user write scope alone gets 403 for a sign-out', async () => {
+  const before = await signedOut();
+  const client = await rawClient([writeScope]);
+  await assert.rejects(
+    client.request({
+      url: `https://admin.googleapis.com/admin/directory/v1/users/${users[0].userId}/signOut`,
+      method: 'POST',
+    }),
+    (error) => error.response.status === 403,
+  );
+  assert.deepEqual(await signedOut(), before);
 });

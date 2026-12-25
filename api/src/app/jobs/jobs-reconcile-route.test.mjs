@@ -35,13 +35,15 @@ registerHooks({
 });
 
 const require = createRequire(import.meta.url);
-const { Module } = require('@nestjs/common');
+const { ForbiddenException, Module } = require('@nestjs/common');
 const { Test } = require('@nestjs/testing');
 
 const CUSTOMER = 'C0123456';
 const JOB_ID = '11111111-1111-4111-8111-111111111111';
 const REQUESTER = '22222222-2222-4222-8222-222222222222';
 const ACTOR = '44444444-4444-4444-8444-444444444444';
+/** The predicate of the statement that asks whether the caller requested the job. */
+const REQUESTER_TEST = 'j.requested_by=$1';
 
 /** One job header, with every column the header query selects. */
 const jobRow = (overrides = {}) => ({
@@ -113,6 +115,7 @@ const pipelineRow = (overrides = {}) => ({
 function valueReconcileDatabase({ job = {} } = {}) {
   return database([
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    [REQUESTER_TEST, []],
     [
       'p.display_name AS requested_by_name',
       [
@@ -173,6 +176,7 @@ function database(routes) {
 function headerDatabase(job = {}) {
   return database([
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    [REQUESTER_TEST, []],
     ['p.display_name AS requested_by_name', [jobRow(job)]],
   ]);
 }
@@ -204,6 +208,10 @@ let auditEvents;
 let executionReconcileCalls;
 let executionGrants;
 let jobOperation;
+/** The production item reads. A test that names `refreshDevices` takes them in place of the double. */
+let itemReads;
+/** The device refresh of the current test, or null for the execution double. */
+let refreshDevices;
 
 before(async () => {
   const [
@@ -215,6 +223,7 @@ before(async () => {
     authzModule,
     routeSwitchModule,
     jobsModule,
+    itemReadsModule,
   ] = await Promise.all([
     import('./jobs.controller.ts'),
     import('../security.ts'),
@@ -224,6 +233,7 @@ before(async () => {
     import('../auth/authorize-action.ts'),
     import('./job-route-switch.ts'),
     import('./jobs.ts'),
+    import('./job-execution-item-reads.ts'),
   ]);
   const { JobsController } = controllerModule;
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
@@ -244,11 +254,20 @@ before(async () => {
   auditEvents = [];
   executionReconcileCalls = [];
   executionGrants = [];
-  const jobs = new JobsService({
+  refreshDevices = null;
+  const activeDatabase = {
     // The production service decides; each test names the rows that PostgreSQL answers.
     connection: {
       query: (text, values) => activeDb.connection.query(text, values),
     },
+  };
+  const jobs = new JobsService(activeDatabase);
+  itemReads = new itemReadsModule.JobExecutionItemReads({
+    database: activeDatabase,
+    jobs,
+    // The rows of the statements hold the items, so no job file is read.
+    loader: { load: async () => ({ executionId: null }) },
+    refresh: { request: (...args) => refreshDevices(...args) },
   });
   const routes = new JobRouteSwitch({
     jobs,
@@ -267,6 +286,7 @@ before(async () => {
         throw new Error('The reconcile route read new-model operations.');
       },
       reconcile: async (...args) => {
+        if (refreshDevices !== null) return await itemReads.reconcile(...args);
         executionReconcileCalls.push(args);
         // The route passes the real authorizer. The double runs it for the two checks of a
         // status operation, as JobExecutionItemReads does.
@@ -345,9 +365,16 @@ async function reconcile(displayId) {
     `${origin}/api/jobs/${displayId}/operations/1/reconcile`,
     { method: 'POST' },
   );
+  const text = await response.text();
+  const headers = Object.fromEntries(response.headers);
+  // These two differ for each request of one person.
+  delete headers['x-correlation-id'];
+  delete headers['date'];
   return {
     status: response.status,
-    body: await response.json(),
+    text,
+    headers,
+    body: JSON.parse(text),
     correlationId: response.headers.get('x-correlation-id'),
   };
 }
@@ -359,6 +386,7 @@ function arrange(db, actions, grants = []) {
   auditEvents = [];
   executionReconcileCalls = [];
   executionGrants = [];
+  refreshDevices = null;
 }
 
 test('a scoped person without grants reconciles with jobs:manage and status coverage', async () => {
@@ -625,8 +653,8 @@ test('the reconcile route answers 403 without jobs:read and starts no value flow
   );
   assert.equal(
     db.calls.length,
-    1,
-    'The permission refusal reads the customer and no job.',
+    2,
+    'The permission refusal reads the customer and the requester, and no job.',
   );
 });
 
@@ -664,4 +692,171 @@ test('the reconcile route answers 404 for a value operation number the job does 
   assert.equal(answer.status, 404);
   assert.deepEqual(answer.body, { reason: 'operation-not-found' });
   assert.equal(db.calls.length, 3);
+});
+
+/** The jobs of the own-job tests. The caller requested `OWN` and `OWN_REMOVED`. */
+const OWN = 'UPD-021';
+const OWN_REMOVED = 'UPD-022';
+const HIDDEN = 'UPD-023';
+const REMOVED = 'UPD-024';
+const MISSING = 'UPD-025';
+
+/**
+ * A database of the own-job tests. Each statement sees the jobs as PostgreSQL does: the requester
+ * and a person with Job Read see a live job, and nobody sees a removed one. The device refresh
+ * answers `refresh`. `operation` changes the one `unknown` row of each job.
+ */
+function arrangeOwnJobs(actions, { operation, refresh } = {}) {
+  const jobs = new Map(
+    [
+      [OWN, { requested_by: ACTOR }],
+      [OWN_REMOVED, { requested_by: ACTOR, deleted_at: new Date() }],
+      [HIDDEN, { requested_by: REQUESTER }],
+      [REMOVED, { requested_by: REQUESTER, deleted_at: new Date() }],
+    ].map(([displayId, row]) => [
+      displayId,
+      jobRow({
+        display_id: displayId,
+        kind: 'device-update',
+        type: 'deviceUpdate',
+        action: 'annotated-location',
+        ...row,
+      }),
+    ]),
+  );
+  const visible = ([actor, , , displayId]) => {
+    const job = jobs.get(displayId);
+    return job !== undefined &&
+      job.deleted_at === undefined &&
+      (actions.includes('jobs:read') || job.requested_by === actor)
+      ? [job]
+      : [];
+  };
+  const db = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    [
+      REQUESTER_TEST,
+      (values) =>
+        visible(values).filter((job) => job.requested_by === values[0]),
+    ],
+    ['p.display_name AS requested_by_name', visible],
+    ['SELECT j.job_id,j.display_id,j.type', visible],
+    [
+      'SELECT e.execution_id',
+      (values) => visible(values).map(() => ({ execution_id: JOB_ID })),
+    ],
+    [
+      'AND d.operation_number=$5',
+      (values) => visible(values).map(() => pipelineRow(operation)),
+    ],
+  ]);
+  arrange(db, actions);
+  const refreshed = [];
+  refreshDevices = async (...args) => {
+    refreshed.push(args[2]);
+    refresh?.();
+  };
+  return { db, refreshed };
+}
+
+/** The denial rows of the current test, without the correlation ID of the request. */
+const denials = () =>
+  auditEvents.map(([event, , actorId, detail]) => [event, actorId, detail]);
+
+/** The refusal of a missing permission, as the route answers it today. */
+const PERMISSION_REFUSAL = {
+  message: 'This action requires additional permission.',
+  error: 'Forbidden',
+  statusCode: 403,
+};
+
+test('the requester without a job permission reconciles an unknown operation of the own job', async () => {
+  const { refreshed } = arrangeOwnJobs(['devices:read', 'devices:write']);
+
+  const answer = await reconcile(OWN);
+
+  assert.equal(answer.status, 202, answer.text);
+  assert.equal(
+    jobOperationSchema.parse(answer.body).operationId,
+    `${OWN}-1`,
+    answer.text,
+  );
+  assert.deepEqual(refreshed, [['device-1']]);
+  assert.deepEqual(auditEvents, []);
+});
+
+for (const { name, displayId = OWN, actions, answers, ...rows } of [
+  {
+    name: 'the requester without the write permission gets the write refusal',
+    actions: ['devices:read'],
+    answers: [403, PERMISSION_REFUSAL],
+    denied: ['devices:write'],
+  },
+  {
+    name: 'the requester whose device left the access gets the scope refusal of the refresh',
+    actions: ['devices:read', 'devices:write'],
+    refresh: () => {
+      throw new ForbiddenException({ reason: 'forbidden' });
+    },
+    answers: [403, { reason: 'forbidden' }],
+    refreshed: [['device-1']],
+  },
+  {
+    name: 'the requester gets no Reconcile on a command operation',
+    actions: ['devices:read', 'devices:write', 'devices:commands'],
+    operation: { action: 'reboot', command_id: '7' },
+    answers: [409, { reason: 'reconcile-unsupported' }],
+  },
+  {
+    name: 'another person with Job Read reconciles the job as before',
+    displayId: HIDDEN,
+    actions: ['jobs:read', 'devices:write'],
+    answers: [202],
+    refreshed: [['device-1']],
+  },
+])
+  test(name, async () => {
+    const { db, refreshed } = arrangeOwnJobs(actions, rows);
+
+    const answer = await reconcile(displayId);
+
+    assert.equal(answer.status, answers[0], answer.text);
+    if (answers[1]) assert.deepEqual(answer.body, answers[1]);
+    assert.deepEqual(refreshed, rows.refreshed ?? []);
+    assert.deepEqual(
+      denials(),
+      (rows.denied ?? []).map((action) => ['access-denied', ACTOR, action]),
+    );
+    // The requester test serves a caller without a job permission alone.
+    assert.equal(
+      db.calls.some(([text]) => text.includes(REQUESTER_TEST)),
+      !actions.includes('jobs:read'),
+    );
+  });
+
+test('a person without a job permission gets one answer for a hidden, a removed, and a missing job', async () => {
+  const actions = ['devices:read', 'devices:write'];
+  const seen = [];
+  for (const displayId of [MISSING, HIDDEN, REMOVED, OWN_REMOVED]) {
+    const { db, refreshed } = arrangeOwnJobs(actions);
+    const { status, text, headers } = await reconcile(displayId);
+    assert.deepEqual(refreshed, [], displayId);
+    seen.push([
+      displayId,
+      {
+        status,
+        text,
+        headers,
+        denials: denials(),
+        statements: db.calls.map(([statement]) => statement),
+      },
+    ]);
+  }
+
+  const [[, missing]] = seen;
+  assert.equal(missing.status, 403);
+  assert.equal(missing.text, JSON.stringify(PERMISSION_REFUSAL));
+  assert.deepEqual(missing.denials, [['access-denied', ACTOR, 'jobs:read']]);
+  for (const [displayId, answer] of seen)
+    assert.deepEqual(answer, missing, displayId);
 });

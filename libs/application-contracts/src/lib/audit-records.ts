@@ -5,6 +5,7 @@ import { jobDisplayIdSchema } from './job-identifiers';
 import {
   jobActionSchema,
   jobExecutionTriggerSchema,
+  jobOutcomeSchema,
   jobScheduleRefSchema,
   jobScopeSchema,
   jobStatusSchema,
@@ -17,7 +18,7 @@ import {
  * encodes the cursor to the opaque `nextCursor` string of the page answer (card 11).
  *
  * Names follow the Audit list UI card: the owner and the actor carry `principalId` and
- * `displayName`, and the counts are `succeeded` and `failed`.
+ * `displayName`, and the counts carry the names of the job progress.
  */
 
 const timestamp = z.iso.datetime({ offset: true });
@@ -57,6 +58,13 @@ export const auditRecordPersonSchema = z.strictObject({
 });
 export type AuditRecordPerson = z.infer<typeof auditRecordPersonSchema>;
 
+/**
+ * The outcome of one entity index row (migration 090): the outcomes of the job page without
+ * `pending`, because a pending item holds no index row.
+ */
+export const auditEntityOutcomeSchema = jobOutcomeSchema.exclude(['pending']);
+export type AuditEntityOutcome = z.infer<typeof auditEntityOutcomeSchema>;
+
 /** One job row of the Audit records list: one execution of a job. */
 export const auditRecordJobRowSchema = z.strictObject({
   kind: z.literal('job'),
@@ -76,9 +84,14 @@ export const auditRecordJobRowSchema = z.strictObject({
   schedule: jobScheduleRefSchema.nullable(),
   status: jobStatusSchema,
   succeeded: count,
+  /** The failed items alone. An item of the next four counts is not a failed item. */
   failed: count,
+  unknown: count,
+  expired: count,
+  skipped: count,
+  cancelled: count,
   /** Present only under an `entityId` filter: the outcome of the matching index row. */
-  entityOutcome: z.enum(['succeeded', 'failed']).optional(),
+  entityOutcome: auditEntityOutcomeSchema.optional(),
 });
 export type AuditRecordJobRow = z.infer<typeof auditRecordJobRowSchema>;
 
