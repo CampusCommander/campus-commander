@@ -433,8 +433,8 @@ export function userEditCanonicalPath(path: string): string {
 
 /**
  * The meaning of an Organization unit cell beside the fresh path of the user. The guard writes
- * `[read only]` for a path that can name another user after a split. A split leaves the first line
- * of each other path with a line end, so that line keeps the unit.
+ * `[read only]` for a path that can name another user or run a formula after a split. A split leaves
+ * the first line of each other path with a line end, so that line keeps the unit.
  */
 export function userEditOrgUnitAnswer(
   cell: string,
@@ -545,8 +545,8 @@ function storedCell(
  * The export cell of one attribute. A list gives one value on each line. No value gives an empty
  * cell. `[read only]` stands for a value that a cell cannot hold: it reads blank, a line reads as a
  * token, an entry is unreadable, a line end breaks its form, a program drops one of its characters,
- * or the guarded cell is above a cell limit. It also stands for a value with a later line that can
- * name another user. The cost: a person cannot edit a list with such a line through the file.
+ * or the guarded cell is above a cell limit. It also stands for a value that can name another user or
+ * run a formula after a split. The cost: a person cannot edit such a value through the file.
  */
 export function userEditAttributeCell(
   schemas: UserCustomSchemas,
