@@ -121,11 +121,12 @@ export interface UserWriteOptions {
   readonly roundSize: number;
 }
 
-/** One read-back answer of one chunk. Only a user in `values` can prove its change. */
+/**
+ * The users of one chunk whose state a read shows. A user without a readable answer is absent, and
+ * its next pass reads it again.
+ */
 export interface UserWriteReadAnswer<Observation> {
-  readonly values: Map<string, Observation>;
-  readonly missing: readonly string[];
-  readonly failed: Map<string, BatchFailure>;
+  readonly values: ReadonlyMap<string, Observation>;
 }
 
 /** The Google write call of one envelope. */
