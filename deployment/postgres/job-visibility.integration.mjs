@@ -1873,11 +1873,20 @@ export async function qualifyJobVisibility({
           return executionId;
         };
 
+        const setPaths = (paths) =>
+          admin('UPDATE cc.jobs SET target_org_unit_paths=$2 WHERE job_id=$1', [
+            jobId,
+            paths,
+          ]);
+
+        // Without a run, no OU matters for the requester, and the route has no file yet.
+        await setPaths([smithStudents, jonesStudents]);
         assert.equal(await rule(null), true);
         assert.deepEqual(await opened(owner.id, displayId), [
           409,
           { reason: 'export-not-ready' },
         ]);
+        await setPaths([smithStudents]);
         const runs = [await run('start', null)];
         assert.equal(
           await opened(owner.id, displayId),
@@ -1941,11 +1950,6 @@ export async function qualifyJobVisibility({
           }
           return numbers;
         };
-        const setPaths = (paths) =>
-          admin('UPDATE cc.jobs SET target_org_unit_paths=$2 WHERE job_id=$1', [
-            jobId,
-            paths,
-          ]);
         const setOwner = (change) =>
           admin(`UPDATE cc.application_principals SET ${change} WHERE id=$1`, [
             owner.id,
