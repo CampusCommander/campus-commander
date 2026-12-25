@@ -275,38 +275,47 @@ async function startFixture() {
       '--config',
       join(runtime, 'application.yaml'),
     );
-    origin = `http://127.0.0.1:${Number(docker('port', kestra, '8080/tcp').split(':').at(-1))}`;
-    await waitFor(
-      async () => {
-        const response = await fetch(
-          `${origin}/api/v1/main/flows/search?size=1`,
-          {
-            headers: { authorization },
-            signal: AbortSignal.timeout(2000),
-          },
-        );
-        return response.ok;
-      },
-      'Kestra',
-      360,
-      () =>
-        docker(
-          'ps',
-          '-a',
-          '--filter',
-          `name=${kestra}`,
-          '--format',
-          '{{.Status}}',
-        ) +
-        '\n' +
-        docker('logs', kestra, '--tail', '120'),
-    );
+    // Docker gives Kestra a new port at each start.
+    const kestraReady = async () => {
+      origin = `http://127.0.0.1:${Number(docker('port', kestra, '8080/tcp').split(':').at(-1))}`;
+      await waitFor(
+        async () => {
+          const response = await fetch(
+            `${origin}/api/v1/main/flows/search?size=1`,
+            {
+              headers: { authorization },
+              signal: AbortSignal.timeout(2000),
+            },
+          );
+          return response.ok;
+        },
+        'Kestra',
+        360,
+        () =>
+          docker(
+            'ps',
+            '-a',
+            '--filter',
+            `name=${kestra}`,
+            '--format',
+            '{{.Status}}',
+          ) +
+          '\n' +
+          docker('logs', kestra, '--tail', '120'),
+      );
+    };
+    await kestraReady();
     const live = { origin, authorization, directory, network, names };
     return {
       ...live,
       stubName: stub,
       kestraName: kestra,
       stop,
+      /** Restart Kestra on the same database. `docker restart` keeps a container with `--rm`. */
+      async restartKestra() {
+        docker('restart', kestra);
+        await kestraReady();
+      },
       async upload(name) {
         const response = await fetch(`${origin}/api/v1/main/flows`, {
           method: 'POST',
@@ -1485,6 +1494,107 @@ test('a polling job holds no batch slot while a second job runs in a pool of one
   } finally {
     await fixture.uploadText(original);
   }
+});
+
+/** Start one user write job of the stub. Its polls answer `waitSeconds` until `pollRounds`. */
+async function startUserWrite(scenario) {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const jobId = randomUUID();
+  await fixture.scenario(jobId, {
+    batches: 1,
+    steps: ['updateApiData'],
+    pollStep: 'verifyApiData',
+    itemsPerBatch: 1,
+    ...scenario,
+  });
+  const startedAt = Date.now();
+  const executionId = await fixture.start('job_execution_poll', {
+    customerId: 'C0123456',
+    jobId,
+    correlationId: randomUUID(),
+  });
+  return {
+    startedAt,
+    executionId,
+    /** The step calls of this job, in log order. */
+    calls: async () =>
+      stepCalls(await fixture.records()).filter(
+        (call) => call.body.jobId === jobId,
+      ),
+  };
+}
+/** Each poll of the read-back waited for the answer of the poll before it. */
+function assertWaits(calls, waitSeconds) {
+  const polls = calls.filter((call) => call.body.step === 'verifyApiData');
+  for (const [index, poll] of polls.slice(1).entries())
+    assert.ok(
+      poll.startedAt - polls[index].endedAt >= waitSeconds * 1000,
+      `round ${index + 1} left before its wait ended`,
+    );
+}
+
+test('S4-W5: a Suspend behind eight single edits leaves in less than 3 seconds', async (t) => {
+  const original = await flowSource('job-execution-batch.yaml');
+  // The default of the "Parallel batches" setting.
+  const four = original.replace('  limit: 3', '  limit: 4');
+  assert.notEqual(four, original);
+  await fixture.uploadText(four);
+  try {
+    const jobs = [];
+    // Eight people each save one user. Then an administrator suspends one account.
+    for (let index = 0; index < 9; index += 1)
+      jobs.push(await startUserWrite({ pollRounds: 1, waitSeconds: 40 }));
+    for (const job of jobs)
+      await fixture.waitForState(job.executionId, 'SUCCESS');
+    const suspend = jobs.at(-1);
+    const sent = (await suspend.calls()).find(
+      (call) => call.body.step === 'updateApiData',
+    );
+    const milliseconds = sent.startedAt - suspend.startedAt;
+    t.diagnostic(`The Suspend left after ${milliseconds} ms.`);
+    assert.ok(
+      milliseconds < 3_000,
+      `The Suspend left after ${milliseconds} ms`,
+    );
+    for (const job of jobs) assertWaits(await job.calls(), 40);
+  } finally {
+    await fixture.uploadText(original);
+  }
+});
+
+test('S4-W5: a Kestra restart during the wait repeats no batch step, and the job ends', async () => {
+  const job = await startUserWrite({
+    batches: 2,
+    pollRounds: 2,
+    waitSeconds: 15,
+  });
+  await waitFor(
+    async () => (await job.calls()).at(-1)?.body.step === 'verifyApiData',
+    'The first poll',
+  );
+  await fixture.restartKestra();
+  await fixture.waitForState(job.executionId, 'SUCCESS');
+  const calls = await job.calls();
+  assertWaits(calls, 15);
+  // The two batches run together, so their order is free.
+  const names = calls.map(({ body }) =>
+    [body.step, body.batch ?? body.round].join(' ').trim(),
+  );
+  assert.deepEqual(names.slice(2, 4).sort(), [
+    'updateApiData 0',
+    'updateApiData 1',
+  ]);
+  assert.deepEqual(
+    [...names.slice(0, 2), ...names.slice(4)],
+    [
+      'begin',
+      'split',
+      'verifyApiData 0',
+      'verifyApiData 1',
+      'verifyApiData 2',
+      'finalize',
+    ],
+  );
 });
 
 /** One API-built schedule flow with its own schedule and job identity. */
