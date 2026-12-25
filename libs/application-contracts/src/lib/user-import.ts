@@ -75,18 +75,8 @@ const changeId = jobDisplayIdSchema.refine((id) => id.startsWith('CHG-'), {
   message: 'An import job carries a CHG display ID.',
 });
 
-/**
- * A text of at most `max` code points. The CSV reader counts a cell in code points too. The `max`
- * of Zod counts UTF-16 units, so it refuses a full cell of emoji that the reader accepts.
- */
-function fileText(max: number) {
-  return z
-    .string()
-    .refine((text) => text.length <= max || [...text].length <= max, {
-      message: `The text holds at most ${max} characters.`,
-    });
-}
-const fileCell = fileText(CSV_MAX_CELL_LENGTH);
+/** A cell as the file holds it. The CSV reader and Zod both count code points. */
+const fileCell = z.string().max(CSV_MAX_CELL_LENGTH);
 
 /** The query of `POST /api/users/imports`. The file itself is the body. */
 export const userImportUploadQuerySchema = z.strictObject({
@@ -274,7 +264,7 @@ export const userImportReportRowSchema = z
     /** The status first, then the move, then the attributes in file order. */
     changes: z.array(userImportChangeSchema).max(USER_IMPORT_CHANGE_LIMIT),
     reasons: z.array(userImportReasonSchema),
-    warnings: z.array(fileText(USER_IMPORT_WARNING_MAX_LENGTH).min(1)),
+    warnings: z.array(z.string().min(1).max(USER_IMPORT_WARNING_MAX_LENGTH)),
     /** The reason that Execute left the row out. */
     notRun: userImportNotRunSchema.nullable(),
   })
@@ -363,7 +353,8 @@ export const userImportSummarySchema = z
     googleAdministrators: count,
     /** The Google administrators among the suspended users. */
     suspendedAdministrators: count,
-    /** The names of the first ten suspended users, in row order. */
+    /** The names of the first ten suspended users, in row order. The email stands for a user without
+     * a name, as in the grid. */
     suspendedNames: z.array(fileCell).max(10),
   })
   .refine(
