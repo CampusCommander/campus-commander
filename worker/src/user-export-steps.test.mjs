@@ -109,13 +109,16 @@ function isOutside({ users, access }, id, itemActions, path) {
 /**
  * The rows that the statement of the step gives. Each clause acts only when the text holds it. A
  * statement without its screen gives a hidden user here, as PostgreSQL does, and a statement without
- * `removed_at` gives a removed one. The select list decides the columns and their names.
+ * `removed_at` gives a removed one. An outer join on the screen keeps a hidden user too, so it counts
+ * as no screen. The select list decides the columns and their names.
  */
 function exportRows(state, text, [customer, , ids, itemActions]) {
   const sql = text.replace(/\s+/g, ' ');
   const live = sql.includes(' AND u.removed_at IS NULL');
   const screened =
-    sql.includes(' JOIN cc.screen_job_batch_scope($1,$2,(') &&
+    /(?<! LEFT| FULL| OUTER) JOIN cc\.screen_job_batch_scope\(\$1,\$2,\(/.test(
+      sql,
+    ) &&
     sql.includes("'entity','user', 'actions',$4::text[]") &&
     sql.includes(' ON s.item_id=u.user_id AND NOT s.outside');
   const withPath = sql.includes("'path',p.org_unit_path");
@@ -964,6 +967,23 @@ for (const action of actions)
     });
   });
 
+test('a job that leaves out each user keeps its file with the header row alone', async () => {
+  const run = await startExport({ users: [userRow(1)], access: inStudents() });
+  run.state.at = (name) => {
+    if (name === 'export_read')
+      run.state.users.get(idOf(1)).org_unit_path = '/Staff';
+  };
+  const text = await run.complete();
+  assert.equal(recordsOf(text).length, 1);
+  assert.deepEqual((await run.results()).outputs, {
+    exportPath: run.path,
+    rows: 0,
+    columns: 7,
+    sizeBytes: csvTextBytes(text),
+    sheetUrl: null,
+  });
+});
+
 test('a category that changes between two batches changes no header and no column', async () => {
   const frozen = [category('Data', field('Room'), field('Route'))];
   const users = [1, 2].map((number) =>
@@ -1151,12 +1171,10 @@ test('no log line, no error, no answer, and no results.json holds a value of a u
       custom_schemas: { Data: plantedValues },
       ...overrides,
     });
-  /** The text of a call: its answer, or its error with each cause and each own property. */
-  const shown = async (call) =>
-    inspect(await call().catch((error) => error), {
-      depth: null,
-      showHidden: true,
-    });
+  /** The answer of a call, or its error. */
+  const settled = async (call) => await call().catch((error) => error);
+  /** The text of an answer, or of an error with each cause and each own property. */
+  const shown = (value) => inspect(value, { depth: null, showHidden: true });
   const cases = [
     { name: 'a whole run' },
     { name: 'a report', columns: ['fullName', 'attr:Data.STRING'] },
@@ -1185,18 +1203,30 @@ test('no log line, no error, no answer, and no results.json holds a value of a u
       if (called === 'export_read' && fault) throw fault;
     };
     const { buildExport } = run.definition.handlers;
-    const direct = await shown(async () => {
+    const direct = await settled(async () => {
       const { success } = await buildExport.sendRound(
         [{ [idOf(1)]: {} }],
         run.context,
       );
       return success.length;
     });
-    const texts = [
+    // An error holds its fixed text alone: no parser message, no cause, and no detail of the driver.
+    assert.deepEqual(
       direct,
-      await shown(() => run.build(0, signal)),
-      await shown(run.aggregate),
-      await shown(run.finalize),
+      entry.user
+        ? new Error('The user export read answered an invalid row.')
+        : fault
+          ? Object.assign(new Error('The user export read failed.'), {
+              code: fault.code,
+            })
+          : 1,
+      name,
+    );
+    const texts = [
+      shown(direct),
+      shown(await settled(() => run.build(0, signal))),
+      shown(await settled(run.aggregate)),
+      shown(await settled(run.finalize)),
       lines.splice(0).join('\n'),
     ];
     // The result file names each user by ID. No other text does.
@@ -1205,15 +1235,6 @@ test('no log line, no error, no answer, and no results.json holds a value of a u
     texts.push(failed ? '' : JSON.stringify(await run.results()));
     for (const text of texts)
       for (const value of plantedTexts) assert.doesNotMatch(text, value, name);
-    assert.match(
-      direct,
-      entry.user
-        ? /The user export read answered an invalid row\./
-        : fault
-          ? /The user export read failed\./
-          : /^1$/,
-      name,
-    );
     assert.equal(texts[4].includes('job-step step=buildExport'), true, name);
   }
 });

@@ -375,10 +375,13 @@ test('the longest attribute cell leaves until the line fits, and no other cell l
 });
 
 test('a list ends a line after each value, so a row with long lists stays whole', () => {
-  const values = Array.from({ length: 60 }, () => 'v'.repeat(500)).join('\n');
-  const lists = limitRow('Ana Lee', values, values, values);
-  assert.ok(rowBytes(lists) > USER_EDIT_LINE_MAX_BYTES);
-  assert.deepEqual(limited(lists), lists);
+  // LibreOffice ends a line at a lone carriage return too.
+  for (const end of ['\n', '\r']) {
+    const values = Array.from({ length: 60 }, () => 'v'.repeat(500)).join(end);
+    const lists = limitRow('Ana Lee', values, values, values);
+    assert.ok(rowBytes(lists) > USER_EDIT_LINE_MAX_BYTES);
+    assert.deepEqual(limited(lists), lists);
+  }
   // The last line of a list, the next cell, and the first line of the next list are one line.
   const joined = limitRow(
     'Ana Lee',
