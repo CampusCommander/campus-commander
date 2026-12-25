@@ -2205,9 +2205,8 @@ test('an account job item names one user, and the action decides the type of bot
   ]);
 });
 
-test('an account failure takes the text of the value job, except for three codes', () => {
+test('an account failure takes the text of the value job, except for two codes', () => {
   const own = {
-    'invalid-response': 'Google answered without the new state.',
     'permission-changed':
       'The permission for this action changed before this user was changed.',
     'account-protected': 'This account is protected.',
@@ -2216,6 +2215,11 @@ test('an account failure takes the text of the value job, except for three codes
     assert.equal(userAccountFailureText(code), text);
     assert.notEqual(userAttributeFailureText(code), text);
   }
+  // Both jobs, and a password reset, name an unconfirmed change with one text (Users S4-W4).
+  assert.equal(
+    userAccountFailureText('invalid-response'),
+    'Campus Commander could not confirm this change in Google.',
+  );
   for (const code of [
     'not-found',
     'credential-rejected',
@@ -2227,6 +2231,7 @@ test('an account failure takes the text of the value job, except for three codes
     'quota',
     'provider-unavailable',
     'network-failure',
+    'invalid-response',
     'wrong-customer',
     'request-failed',
     'key-unavailable',

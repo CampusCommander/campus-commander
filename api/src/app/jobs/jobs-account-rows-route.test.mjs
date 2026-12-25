@@ -373,7 +373,7 @@ test('a Failed user shows the text of its code, else the Google reason, and an U
       ['failed', 'This account is protected.'],
       ['failed', 'Example reason'],
       ['failed', null],
-      ['unknown', 'Google answered without the new state.'],
+      ['unknown', 'Campus Commander could not confirm this change in Google.'],
       ['unknown', null],
       ['unknown', null],
     ],
