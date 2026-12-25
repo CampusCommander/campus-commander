@@ -410,13 +410,22 @@ test('a reset runs its steps in order and answers the stored reset', async () =>
   assert.ok(world.timers.every(({ stopped }) => stopped));
 });
 
-test('a body outside the contract answers the fixed 400 and starts nothing', async () => {
-  const { requestId, userId, changeAtNextSignIn, ...rest } = bodyOf();
-  const whole = { requestId, userId, changeAtNextSignIn, ...rest };
+test('a body outside the contract answers the fixed 400, repeats no part of it, and starts nothing', async () => {
+  const { password, ...others } = bodyOf();
+  const whole = { ...others, password };
   for (const [label, body] of Object.entries({
-    'no password': { requestId, userId, changeAtNextSignIn },
-    'a list of users': { ...whole, userId: [userId] },
+    'no password': others,
+    'a list of users': { ...whole, userId: [whole.userId] },
     'an extra key': { ...whole, suspended: false },
+    // A strict schema names an unknown key in its error, and a wrong value can come from a client
+    // that mixed up its fields.
+    'the password as a key': { ...whole, [password]: true },
+    'the password in a list': { ...others, password: [password] },
+    'the password as the request ID': { ...whole, requestId: password },
+    'the password as the sign-in choice': {
+      ...whole,
+      changeAtNextSignIn: password,
+    },
     'a selection': { ...whole, gridId: 'users', tabId: randomUUID() },
     'an empty object': {},
     'an array': [whole],
@@ -427,6 +436,9 @@ test('a body outside the contract answers the fixed 400 and starts nothing', asy
       [400, 'invalid-request'],
       label,
     );
+    const held = [answer.text, ...world.output].join('\n');
+    const part = JSON.stringify(password.trim().slice(0, 10)).slice(1, -1);
+    assert.ok(!held.includes(part), `${label}: a part of the body stays`);
   }
   assert.deepEqual([world.order, world.denials], [[], []]);
 });

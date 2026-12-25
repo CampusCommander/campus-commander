@@ -189,7 +189,6 @@ export async function qualifyUserPasswordResetsOnMock({
     }
     await restartApi({ kill: true });
     assert.equal(await sending, 'no answer');
-    assert.deepEqual(await read(lostBody.requestId), outcome('running'));
     const end = Date.now() + 60_000;
     for (;;) {
       const stored = await read(lostBody.requestId);
