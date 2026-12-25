@@ -974,9 +974,9 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
           'user',
           change('PATCH', { changePasswordAtNextLogin: false }),
         );
-      // A check can add writes of its own to the restore.
-      for (const [part, request] of check.repairs?.(target) ?? [])
-        accepted[part] = await repair(part, 'user', request);
+      // A check can add writes of its own to the restore, each with its own rule for the answer.
+      for (const [part, request, accepts] of check.repairs?.(target) ?? [])
+        accepted[part] = await repair(part, 'user', request, accepts);
       // The delete also drops the values (check L4), so an accepted delete covers this part.
       if (state.valuesWritten && !removed)
         await repair('values', 'user', change('PUT', valuesBody(null, null)));
@@ -1045,10 +1045,13 @@ export async function runCheck(credential, options = {}, check = accountCheck) {
   } finally {
     if (state.userWritten || state.categoryWritten) {
       const open = await restore().catch(() => ['restore']);
+      const note = open.includes('strong password')
+        ? ' The password of the test user is not known.'
+        : '';
       evidence.restored = open.length === 0;
       if (!evidence.restored)
         warn(
-          `RESTORE FAILED. Not proven: ${open.join(', ')}. Correct the test user and the category ${CATEGORY} by hand now.`,
+          `RESTORE FAILED. Not proven: ${open.join(', ')}.${note} Correct the test user and the category ${CATEGORY} by hand now.`,
         );
     }
   }
