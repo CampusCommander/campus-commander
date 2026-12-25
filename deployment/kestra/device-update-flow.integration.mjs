@@ -305,9 +305,13 @@ async function startFixture() {
       );
     };
     await kestraReady();
-    const live = { origin, authorization, directory, network, names };
+    const live = { authorization, directory, network, names };
     return {
       ...live,
+      /** The present address, because a restart changes the port. */
+      get origin() {
+        return origin;
+      },
       stubName: stub,
       kestraName: kestra,
       stop,
