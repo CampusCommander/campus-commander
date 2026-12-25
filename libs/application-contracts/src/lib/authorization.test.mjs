@@ -177,12 +177,13 @@ test('users:schema-manage takes only the platform scope, and the platform admini
   );
 });
 
-test('the user write actions and User Password Reset take only the platform scope, and the platform administrator holds each', () => {
+test('the user write actions, User Password Reset, and User Export take only the platform scope, and the platform administrator holds each', () => {
   // B section 11 and E14: users:write and users:bulk-actions take the platform scope.
   for (const action of [
     'users:write',
     'users:bulk-actions',
     'users:reset-password',
+    'users:export',
   ]) {
     assert.ok(
       actionSchema.options.includes(action),
@@ -224,41 +225,44 @@ test('the user write actions and User Password Reset take only the platform scop
   assert.equal(isAuthorized(writer, 'users:bulk-actions', platform), false);
 });
 
-test('the presets district-administrator, school-administrator, and viewer hold no User Password Reset', () => {
-  const action = 'users:reset-password';
-  assert.equal(
-    isAuthorized(
-      grantsForPreset('district-administrator', district),
-      action,
-      district,
-    ),
-    false,
-  );
-  assert.equal(
-    isAuthorized(
-      grantsForPreset('school-administrator', school),
-      action,
-      school,
-    ),
-    false,
-  );
-  assert.equal(
-    isAuthorized(grantsForPreset('viewer', district), action, district),
-    false,
-  );
-  assert.equal(
-    isAuthorized(grantsForPreset('viewer', school), action, school),
-    false,
-  );
-  assert.equal(
-    isAuthorized(
-      grantsForPreset('platform-administrator', platform),
-      action,
-      platform,
-    ),
-    true,
-  );
-});
+for (const [action, label] of [
+  ['users:reset-password', 'User Password Reset'],
+  ['users:export', 'User Export'],
+])
+  test(`the presets district-administrator, school-administrator, and viewer hold no ${label}`, () => {
+    assert.equal(
+      isAuthorized(
+        grantsForPreset('district-administrator', district),
+        action,
+        district,
+      ),
+      false,
+    );
+    assert.equal(
+      isAuthorized(
+        grantsForPreset('school-administrator', school),
+        action,
+        school,
+      ),
+      false,
+    );
+    assert.equal(
+      isAuthorized(grantsForPreset('viewer', district), action, district),
+      false,
+    );
+    assert.equal(
+      isAuthorized(grantsForPreset('viewer', school), action, school),
+      false,
+    );
+    assert.equal(
+      isAuthorized(
+        grantsForPreset('platform-administrator', platform),
+        action,
+        platform,
+      ),
+      true,
+    );
+  });
 
 test('a session with a jobs:manage grant parses', () => {
   const session = sessionResponseSchema.parse({

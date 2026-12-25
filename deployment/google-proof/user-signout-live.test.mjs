@@ -601,6 +601,11 @@ test('a complete run records each answer, restores the user, and leaves no tenan
     ...byApp(step, 200, true),
     shownAfterSeconds: 2,
   });
+  // The answer of these two proves nothing (Users S4-W4). A read of the job would decide.
+  const unproven = (step) => ({
+    ...changed(step),
+    worker: { outcome: 'unknown', error: 'unknown', googleStatus: 200 },
+  });
   const verified = (capability) => ({
     capability,
     scopeVerified: true,
@@ -624,9 +629,9 @@ test('a complete run records each answer, restores the user, and leaves no tenan
     },
     changed('require-password-change'),
     answer('end-password-change', 200, { shownAfterSeconds: 2 }),
-    changed('suspend'),
+    unproven('suspend'),
     byApp('sign-out-suspended', 204, false),
-    changed('reactivate'),
+    unproven('reactivate'),
     answer('read-unknown-id', 404),
     byApp('sign-out-unknown-id', 404, true, 'not-found'),
     answer('role-read-unknown-id', 404, {

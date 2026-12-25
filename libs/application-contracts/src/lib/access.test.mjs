@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { actionSchema } from './authorization.ts';
+import { actionSchema, actionScopeKinds } from './authorization.ts';
 import {
   ASSET_ACTIONS,
   ACCESS_LIMITS,
@@ -40,7 +40,7 @@ import {
   wholeDomainActions,
 } from './access.ts';
 
-/** OU design 7.2: the 15 asset actions with their Includes column. */
+/** OU design 7.2: the 16 asset actions with their Includes column. */
 const CATALOG = {
   'devices:read': [],
   'devices:write': ['devices:read'],
@@ -55,6 +55,7 @@ const CATALOG = {
   'users:write': ['users:read'],
   'users:bulk-actions': ['users:read'],
   'users:reset-password': ['users:read'],
+  'users:export': ['users:read'],
   'jobs:read': [],
   'jobs:manage': ['jobs:read'],
 };
@@ -75,7 +76,7 @@ const NON_ASSET_ACTIONS = [
   'job-settings:manage',
 ];
 
-test('the asset catalog is the 15 actions of OU design 7.2', () => {
+test('the asset catalog is the 16 actions of OU design 7.2', () => {
   assert.deepEqual([...ASSET_ACTIONS].sort(), Object.keys(CATALOG).sort());
   assert.equal(new Set(ASSET_ACTIONS).size, ASSET_ACTIONS.length);
   for (const action of ASSET_ACTIONS)
@@ -107,6 +108,29 @@ test('each action includes the actions of its Includes column', () => {
 
 test('only User Schema Manage covers the whole domain (B5)', () => {
   assert.deepEqual([...wholeDomainActions], ['users:schema-manage']);
+});
+
+test('User Export follows User Password Reset in each list, and no action includes it', () => {
+  for (const [name, list] of Object.entries({
+    actionSchema: actionSchema.options,
+    actionScopeKinds: Object.keys(actionScopeKinds),
+    ASSET_ACTIONS,
+    assetActionIncludes: Object.keys(assetActionIncludes),
+    assetActionLabels: Object.keys(assetActionLabels),
+  }))
+    assert.equal(
+      list.indexOf('users:export'),
+      list.indexOf('users:reset-password') + 1,
+      `${name} holds the action beside User Password Reset`,
+    );
+  assert.equal(assetActionLabels['users:export'], 'User Export');
+  assert.deepEqual(actionScopeKinds['users:export'], ['platform']);
+  assert.deepEqual(
+    ASSET_ACTIONS.filter((action) =>
+      assetActionIncludes[action].includes('users:export'),
+    ),
+    [],
+  );
 });
 
 test('the coverage answers are all and scoped', () => {

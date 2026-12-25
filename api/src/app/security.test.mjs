@@ -277,20 +277,14 @@ let app;
 let origin;
 
 before(async () => {
-  const { ApplicationExceptionFilter, securityHeaders } = await import(
-    './security.ts'
-  );
-  const { previewBodyError, previewBodyParser } = await import(
-    './request-body.ts'
-  );
+  const { ApplicationExceptionFilter } = await import('./security.ts');
+  const { requestMiddleware } = await import('./request-body.ts');
   ({ logSwallowedError } = await import('./error-log.ts'));
   const moduleRef = await Test.createTestingModule({
     imports: [ProbeModule],
   }).compile();
   app = moduleRef.createNestApplication({ logger: false });
-  app.use(securityHeaders);
-  app.use(previewBodyParser);
-  app.use(previewBodyError);
+  app.use(...requestMiddleware);
   app.useGlobalFilters(new ApplicationExceptionFilter(testLogger));
   await app.listen(0, '127.0.0.1');
   const address = app.getHttpServer().address();

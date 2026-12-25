@@ -244,12 +244,12 @@ export async function qualifyAssetScopeKinds({
 
   try {
     await check(
-      'catalog: cc.application_actions equals actionScopeKinds for all 29 actions and cc.asset_actions holds the 15',
+      'catalog: cc.application_actions equals actionScopeKinds for all 30 actions and cc.asset_actions holds the 16',
       async () => {
         const rows = await admin(
           'SELECT action,scope_kinds FROM cc.application_actions ORDER BY action',
         );
-        assert.equal(rows.length, 29);
+        assert.equal(rows.length, 30);
         const expected = Object.keys(actionScopeKinds).sort();
         assert.deepEqual(
           rows.map((row) => row.action),
@@ -272,7 +272,7 @@ export async function qualifyAssetScopeKinds({
           ).map((row) => row.action),
           [...ASSET_ACTIONS].sort(),
         );
-        assert.equal(ASSET_ACTIONS.length, 15);
+        assert.equal(ASSET_ACTIONS.length, 16);
         assert.equal(NON_ASSET_DISTRICT.length, 9);
       },
     );
@@ -617,7 +617,7 @@ export async function qualifyAssetScopeKinds({
     );
 
     await check(
-      'lockout: Platform Admin, Asset Super Admin, and root-collection holder keep the 15 asset coverages without a district asset grant',
+      'lockout: Platform Admin, Asset Super Admin, and root-collection holder keep the 16 asset coverages without a district asset grant',
       async () => {
         await admin('DELETE FROM cc.org_units WHERE customer_id=$1', [
           customer,
@@ -644,7 +644,7 @@ export async function qualifyAssetScopeKinds({
             [adminPrincipal],
           )
         ).map((row) => ({ action: row.action, scope: row.scope }));
-        assert.equal(adminGrants.length, 29);
+        assert.equal(adminGrants.length, 30);
         assert.equal(
           (
             await adminRow(
