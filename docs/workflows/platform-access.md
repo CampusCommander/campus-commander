@@ -750,6 +750,47 @@ Who holds `users:reset-password`:
   A person with User Write, User Bulk Actions, User Schema Manage, and Audit holds no coverage of `users:reset-password`.
 - The presets `district-administrator`, `school-administrator`, and `viewer` hold no coverage of `users:reset-password`.
 
+### User Export — 2026-12-24
+
+Export and Reports of Google users have their own permission, User Export.
+User Write does not grant it, and no other permission includes it.
+The permission includes User Read and follows OrgUnit scope.
+Only the all-actions roles hold it at first.
+The owner approved its row in the role editor on 2026-12-24. State 27 of the [approved screens](../ui/designs/2026-12-24-user-export-import-notes.md) shows it.
+
+An export needs User Read, User Bulk Actions, and User Export.
+It holds each selected user whose OrgUnit lies inside all three permissions.
+The left-out count holds each other selected user that the person reads.
+A user outside that User Read scope, a removed user, and an unknown ID change no count.
+
+Migration 091 adds User Export to the catalog.
+It adds no grant, no role action, and no access assignment.
+Who holds `users:export`:
+
+- Platform Admin holds `all` when it has a platform grant for each catalog row.
+  The first administrator of a fresh installation holds `all` after `initialize` and `confirm-platform-administrator`.
+- Asset Super Admin holds `all` without grants.
+- A custom role with `users:export` in one collection holds `scoped` in that collection.
+  User Read is `scoped` there too.
+- A Platform Admin of a database from before 091 holds no coverage of `users:export`.
+  A fresh installation is the remedy. No conversion runs.
+- Each seeded role holds no coverage of `users:export`.
+- A person with User Write, User Bulk Actions, User Password Reset, and Audit holds no coverage of `users:export`.
+- The presets `district-administrator`, `school-administrator`, and `viewer` hold no coverage of `users:export`.
+
+One file rule decides who gets the file of an export.
+The read permission is User Read for a user export and Device Read for a device export.
+
+- Each person needs job access and the read permission.
+- The requester needs the read permission in one OrgUnit or more, because the file holds what that person read.
+- Each other person needs the read permission for every target OrgUnit of the job.
+  Several access assignments together can give it.
+- A job without target OrgUnits admits another person only with the read permission for the whole domain.
+- Audit alone shows the job and gives no file.
+- A refused person gets the same answer as for an unknown job.
+
+The file rule is an [engineering default of S5](user-management.md#s5-engineering-defaults). The owner can change it.
+
 ### Group access deferred — 2026-10-05
 
 The owner answered "Decide with groups work" to the question:
