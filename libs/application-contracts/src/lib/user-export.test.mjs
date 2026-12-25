@@ -256,14 +256,14 @@ test('each attribute column of the job options names an attribute of the categor
 test('a report header has the label of the grid, and a repeated name adds its category', () => {
   assert.deepEqual(userReportHeaders(reportJob), [
     'Name',
-    'Primary email',
-    'Organization unit',
+    'Primary\u00a0email',
+    'Organization\u00a0unit',
     'Status',
-    'Last sign-in',
-    '2-step verification',
-    'Grade level',
+    'Last\u00a0sign-in',
+    '2-step\u00a0verification',
+    'Grade\u00a0level',
     // The other attribute with this name is no column of the report.
-    'Homeroom · Student data',
+    'Homeroom\u00a0·\u00a0Student\u00a0data',
   ]);
   // The grid compares the names of attributes only.
   assert.deepEqual(
@@ -276,7 +276,12 @@ test('a report header has the label of the grid, and a repeated name adds its ca
       ],
       categories,
     }),
-    ['Status', 'Status', 'Homeroom · Bus', 'Homeroom · Student data'],
+    [
+      'Status',
+      'Status',
+      'Homeroom\u00a0·\u00a0Bus',
+      'Homeroom\u00a0·\u00a0Student\u00a0data',
+    ],
   );
 });
 
@@ -296,13 +301,32 @@ test('a report header takes no guard, so an unsafe label leaves as its key', () 
   // Excel reads a first header with this start as a directive, and it then splits at the guards.
   for (const label of ['sep=~', 'Sep = Student ID', ' SEP=,', 's e p=x'])
     assert.equal(header(label), '[Family.Contact]', JSON.stringify(label));
-  for (const label of ['Sept', 'separator', 'Step=1', 'x sep=y'])
+  for (const label of ['Sept', 'separator', 'Step=1'])
     assert.equal(header(label), label);
-  for (const label of ['2-step', 'Room 12', '004521', 'TRUE', 'Lee, Ana'])
+  for (const label of ['2-step', '004521', 'TRUE'])
     assert.equal(header(label), label);
+  // Each space of a safe label leaves as a no-break space.
+  for (const [label, text] of [
+    ['x sep=y', 'x\u00a0sep=y'],
+    ['Room 12', 'Room\u00a012'],
+    ['Lee, Ana', 'Lee,\u00a0Ana'],
+    [' =1+1', '\u00a0=1+1'],
+  ])
+    assert.equal(header(label), text);
   assert.deepEqual(
     userReportHeaders({ columns: USER_REPORT_FIELD_IDS, categories: [] }),
-    USER_REPORT_FIELD_IDS.map((id) => USER_REPORT_FIELD_LABELS[id]),
+    [
+      'Name',
+      'Primary\u00a0email',
+      'Organization\u00a0unit',
+      'Status',
+      'Admin\u00a0role',
+      'Last\u00a0sign-in',
+      '2-step\u00a0verification',
+      'Created',
+      'Department',
+      'Title',
+    ],
   );
   // A repeated name adds its category, so the name of the category counts too.
   assert.deepEqual(
@@ -313,7 +337,7 @@ test('a report header takes no guard, so an unsafe label leaves as its key', () 
         category('Bus', 'Bus', field('Contact')),
       ],
     }),
-    ['[Family.Contact]', 'Contact · Bus'],
+    ['[Family.Contact]', 'Contact\u00a0·\u00a0Bus'],
   );
 });
 

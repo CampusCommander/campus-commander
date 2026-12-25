@@ -14,6 +14,8 @@ import {
   createCsvReader,
   csvTextBytes,
   matchUserEditHeaders,
+  USER_REPORT_FIELD_IDS,
+  USER_REPORT_FIELD_LABELS,
   userAttributeFieldTypeSchema,
   userEditAttributeAnswer,
   userEditAttributeCell,
@@ -772,13 +774,13 @@ test('14 attributes give 21 columns for editing, and a report gives the eight co
   const [headers, cells] = recordsOf(text);
   assert.deepEqual(headers, [
     'Name',
-    'Primary email',
-    'Organization unit',
+    'Primary\u00a0email',
+    'Organization\u00a0unit',
     'Status',
-    'Last sign-in',
-    '2-step verification',
-    'Grade level',
-    'Homeroom · Student_Data',
+    'Last\u00a0sign-in',
+    '2-step\u00a0verification',
+    'Grade\u00a0level',
+    'Homeroom\u00a0·\u00a0Student_Data',
   ]);
   assert.deepEqual(cells, [
     'Ana Lee',
@@ -810,12 +812,62 @@ test('the header line of the grid columns holds no tab, also when each row holds
   const [header, ...rows] = (await run.complete()).split('\r\n').slice(0, -1);
   assert.equal(
     header,
-    '\ufeffName,Primary email,Organization unit,Status,Last sign-in,2-step verification',
+    '\ufeffName,Primary\u00a0email,Organization\u00a0unit,Status,Last\u00a0sign-in,2-step\u00a0verification',
   );
   assert.deepEqual(
     rows.map((row) => row.split('\t').length - 1),
     [1, 1, 1],
   );
+});
+
+test('no header line of a report holds a plain space, also when each row holds one', async () => {
+  // Each name of this report holds one space. With one plain space in the header line, LibreOffice
+  // splits each name into two cells.
+  const users = [1, 2, 3].map((number) => userRow(number));
+  const two = await startExport({
+    users,
+    options: {
+      purpose: 'report',
+      columns: ['fullName', 'primaryEmail'],
+      categories: [],
+    },
+  });
+  const [header, ...rows] = (await two.complete()).split('\r\n').slice(0, -1);
+  assert.equal(header, '\ufeffName,Primary\u00a0email');
+  assert.deepEqual(
+    rows.map((row) => row.split(' ').length - 1),
+    [1, 1, 1],
+  );
+  // The widest report: each static column, a label with more spaces, and a repeated name.
+  const guardian = { displayName: 'Parent or guardian' };
+  const categories = [
+    category(
+      'Family',
+      field('Contact', 'STRING', guardian),
+      field('Phone', 'STRING', { displayName: ' Home  phone ' }),
+    ),
+    category('Bus', field('Contact', 'STRING', guardian)),
+  ];
+  const wide = await startExport({
+    users,
+    options: {
+      purpose: 'report',
+      columns: [
+        ...USER_REPORT_FIELD_IDS,
+        ...['attr:Family.Contact', 'attr:Family.Phone', 'attr:Bus.Contact'],
+      ],
+      categories,
+    },
+  });
+  const [line] = (await wide.complete()).split('\r\n');
+  assert.equal(line.includes(' '), false, line);
+  // A person still reads the labels of the grid.
+  assert.deepEqual(line.slice(1).replaceAll('\u00a0', ' ').split(','), [
+    ...USER_REPORT_FIELD_IDS.map((id) => USER_REPORT_FIELD_LABELS[id]),
+    'Parent or guardian · Family',
+    ' Home  phone ',
+    'Parent or guardian · Bus',
+  ]);
 });
 
 test('a report guards each cell with the kind of its column, and an unsafe label leaves as its key', async () => {
@@ -865,8 +917,8 @@ test('a report guards each cell with the kind of its column, and an unsafe label
     '[Data.F0]',
     '[Data.F1]',
     '[Data.F2]',
-    'Room 12',
-    'Homeroom · Data',
+    'Room\u00a012',
+    'Homeroom\u00a0·\u00a0Data',
     '[Data.F5]',
     '[Data.F6]',
   ]);

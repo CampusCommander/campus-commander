@@ -60,7 +60,7 @@ export const USER_REPORT_FIELD_IDS = [
 export const userReportFieldIdSchema = z.enum(USER_REPORT_FIELD_IDS);
 export type UserReportFieldId = z.infer<typeof userReportFieldIdSchema>;
 
-/** The header of each static column, as the grid names it. */
+/** The label of each static column, as the grid names it. `userReportHeaders` gives its header. */
 export const USER_REPORT_FIELD_LABELS: Readonly<
   Record<UserReportFieldId, string>
 > = Object.freeze({
@@ -276,10 +276,13 @@ export type UserExportJobOptions = z.infer<typeof userExportJobOptionsSchema>;
 /**
  * The headers of a report, in column order. The options hold each attribute of a column.
  *
- * A header takes no guard. A report holds a guard tab in each row when each user has a sign-in time.
- * With a tab in the header line too, LibreOffice splits each line at the tabs, and each guard is gone
- * (the record, "A sign in every line"). So an unsafe label leaves as its key, for example
- * `[Family.Contact]`, as in the edit file. Each other header stays as the grid shows it.
+ * LibreOffice splits a file at each sign that stands equally often in every line, the header line too
+ * (the record, "A sign in every line"). So no header of a report holds such a sign:
+ *
+ * - No header takes a guard, because each row can hold one guard tab. An unsafe label leaves as its
+ *   key, for example `[Family.Contact]`, as in the edit file.
+ * - Each space of a label leaves as a no-break space, because each name can hold one space. A person
+ *   reads the label of the grid. A lookup that types a plain space does not find the header.
  */
 export function userReportHeaders({
   columns,
@@ -289,7 +292,7 @@ export function userReportHeaders({
   return columns.map((column) => {
     const label = labels.get(column) ?? column;
     return userEditLabelIsSafe(label)
-      ? label
+      ? label.replaceAll(' ', '\u00a0')
       : `[${column.slice('attr:'.length)}]`;
   });
 }
