@@ -9,6 +9,7 @@ import { MOCK_SCOPES, mockExitedError } from './admin-sdk-mock-fixture.mjs';
 import { GOOGLE_SETUP_SCOPES } from '../libs/application-contracts/src/lib/google-capabilities.ts';
 import { qualifyDeviceWritesOnMock } from './device-write-mock.mjs';
 import { qualifyDeviceWriteScopeOnMock } from './device-write-scope-mock.mjs';
+import { qualifyUserAccountsOnMock } from './user-account-mock.mjs';
 import {
   DEVICE_WRITE_ACCESS_DENIED_MESSAGE,
   deviceOrgUnitTreeMessage,
@@ -279,6 +280,7 @@ async function runAdminSdkMockIntegration({
   connectRedis,
   restartRedis,
   baseCommit,
+  groupRoleUserIds,
 }) {
   // Every step below depends on the running mock. A stopped container fails
   // this flow with the mock log instead of a later connection error.
@@ -2176,6 +2178,17 @@ async function runAdminSdkMockIntegration({
     );
   }
 
+  const accountResults = await qualifyUserAccountsOnMock({
+    mock,
+    migrator,
+    customer,
+    call,
+    headers,
+    session,
+    control,
+    groupRoleUserIds,
+  });
+
   const quota = await mock.quota();
   const record = {
     tier: mock.tier,
@@ -2308,6 +2321,7 @@ async function runAdminSdkMockIntegration({
     'removing the write scope denies access, and a delegation grant through the mock control restores granted: pass',
     'a revoked delegation denies access, and a 403 on the list reads unavailable with permission-denied: pass',
     ...refreshResults,
+    ...accountResults,
     ...writeResults,
   ];
 }

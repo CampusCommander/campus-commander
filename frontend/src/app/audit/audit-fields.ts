@@ -1,5 +1,6 @@
 import {
   securityEventSchema,
+  type AuditEntityOutcome,
   type AuditRecordActionRow,
   type AuditRecordJobRow,
   type AuditRecordPerson,
@@ -9,8 +10,14 @@ import {
 } from '@campus/application-contracts';
 import type { AuthStore } from '../auth.store';
 import {
+  OUTCOME_LABELS,
+  outcomeTone,
+  type OutcomeTone,
+} from '../jobs/job-detail-fields';
+import {
   ENTITY_TYPE_LABELS,
   formatFilterTime,
+  otherCounts,
   scopeLabel,
 } from '../jobs/job-fields';
 
@@ -150,12 +157,21 @@ export function auditDetailLine(detail: string | null): string | null {
   return null;
 }
 
-/** The two Result lines of a job row. A zero count shows (pick 6). */
+/**
+ * The two Result lines of a job row. The succeeded and the failed count show also at 0 (pick 6).
+ * The other counts follow the failed count as in the Jobs list, each only above 0.
+ */
 export function auditResultLines(
-  row: Pick<AuditRecordJobRow, 'succeeded' | 'failed'>,
+  row: Pick<
+    AuditRecordJobRow,
+    'succeeded' | 'failed' | 'unknown' | 'skipped' | 'expired' | 'cancelled'
+  >,
 ): [string, string] {
   const count = (value: number) => value.toLocaleString('en-US');
-  return [`${count(row.succeeded)} succeeded`, `${count(row.failed)} failed`];
+  return [
+    `${count(row.succeeded)} succeeded`,
+    [`${count(row.failed)} failed`, ...otherCounts(row)].join(' · '),
+  ];
 }
 
 /** A null owner or actor reads as the system (Build ruling 9). */
@@ -185,14 +201,13 @@ export function auditTarget(
   return row.targetLabel ?? row.actor?.displayName ?? '';
 }
 
-export type AuditOutcome = 'succeeded' | 'failed';
-
-export function auditOutcomeLabel(outcome: AuditOutcome): string {
-  return outcome === 'succeeded' ? 'Succeeded' : 'Failed';
+/** The Entity outcome chip and the job history chip read as the Outcome chip of the job page. */
+export function auditOutcomeLabel(outcome: AuditEntityOutcome): string {
+  return OUTCOME_LABELS[outcome];
 }
 
-export function auditOutcomeTone(outcome: AuditOutcome): 'success' | 'error' {
-  return outcome === 'succeeded' ? 'success' : 'error';
+export function auditOutcomeTone(outcome: AuditEntityOutcome): OutcomeTone {
+  return outcomeTone(outcome);
 }
 
 /** The Entity outcome column shows only while an Entity ID filter applies (pick 11). */

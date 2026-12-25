@@ -46,14 +46,15 @@ export const googleError = (code, reason) => ({
 /**
  * A Google directory with one active user in `orgUnitPath` for each ID. A PATCH stores its fields
  * and answers the stored user, and a GET answers the masked fields. The mask of a value job names
- * no field, so that GET answers the attribute values. `answer(part, serve, round)` replaces one
- * part answer, and `outer(round)` replaces the answer of one whole request. The first argument is
- * the module of the batch transport double.
+ * no field, so that GET answers the attribute values. A sign-out changes no field, counts for its
+ * user, and answers 204 without a body. `answer(part, serve, round)` replaces one part answer, and
+ * `outer(round)` replaces the answer of one whole request. With `ownToken`, the writer mints its
+ * own token. The first argument is the module of the batch transport double.
  */
 export function accountDirectory(
   { fakeGoogle, testClock },
   userIds,
-  { answer, outer, orgUnitPath = '/Schools/A' } = {},
+  { answer, outer, ownToken = false, orgUnitPath = '/Schools/A' } = {},
 ) {
   const users = new Map(
     userIds.map((id) => [
@@ -67,9 +68,19 @@ export function accountDirectory(
       },
     ]),
   );
+  /** The user ID of a sign-out part. Its last path segment is the method. */
+  const signOutUser = (part) =>
+    /^\/admin\/directory\/v1\/users\/([^/]+)\/signOut$/.exec(part.path)?.[1];
+  /** The number of sign-outs that Google did for each user. */
+  const sessionsEnded = {};
   const serve = (part) => {
-    const user = users.get(part.key);
+    const userId = signOutUser(part) ?? part.key;
+    const user = users.get(userId);
     if (user === undefined) return googleError(404, 'notFound');
+    if (part.method === 'POST') {
+      sessionsEnded[userId] = (sessionsEnded[userId] ?? 0) + 1;
+      return { status: 204 };
+    }
     if (part.method === 'PATCH') {
       Object.assign(user, part.body);
       if (user.suspended) user.suspensionReason ??= 'ADMIN';
@@ -93,17 +104,22 @@ export function accountDirectory(
   );
   class DirectoryBatch extends GoogleBatchService {
     execute(call) {
-      return super.execute({ ...call, getClient: google.getClient });
+      return super.execute(
+        ownToken ? call : { ...call, getClient: google.getClient },
+      );
     }
   }
   const parts = (method) =>
     google.sent.flat().filter((part) => part.method === method);
   return {
     users,
+    sessionsEnded,
     /** The token count of every call. */
     tokens: () => google.state.mints,
     patches: () => parts('PATCH'),
     reads: () => parts('GET'),
+    /** The user ID of each sign-out request, in order. */
+    signOuts: () => parts('POST').map(signOutUser),
     writer: new GoogleUserWriter({ batch: new DirectoryBatch(testClock()) }),
   };
 }
@@ -380,7 +396,16 @@ export async function startAccountRun(
   const events = [];
   const [definition] = jobTypes({
     database,
-    credential: { open: () => ({ subject: 'connection@example.org' }) },
+    credential: {
+      open: () => ({
+        subject: 'connection@example.org',
+        serviceAccount: {
+          client_email: 'fixture@project.iam.gserviceaccount.com',
+          private_key: 'synthetic-private-key',
+          private_key_id: 'fixture',
+        },
+      }),
+    },
     writer: directory.writer,
     reader: directory.writer,
     cache: {

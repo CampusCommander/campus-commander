@@ -24,6 +24,10 @@ const SCHEMA =
 const SCHEMA_WRITE =
   'https://www.googleapis.com/auth/admin.directory.userschema';
 const USER_WRITE = 'https://www.googleapis.com/auth/admin.directory.user';
+const SIGN_OUT =
+  'https://www.googleapis.com/auth/admin.directory.user.security';
+const ROLE_READ =
+  'https://www.googleapis.com/auth/admin.directory.rolemanagement.readonly';
 
 test('the setup scope list holds the connection scopes and the device scopes in order', () => {
   assert.deepEqual(GOOGLE_SETUP_SCOPES, [
@@ -38,6 +42,8 @@ test('the setup scope list holds the connection scopes and the device scopes in 
     SCHEMA,
     SCHEMA_WRITE,
     USER_WRITE,
+    SIGN_OUT,
+    ROLE_READ,
   ]);
   assert.equal(
     new Set(GOOGLE_SETUP_SCOPES).size,
@@ -183,7 +189,37 @@ test('the user-changes capability names its label, scope, method, flags, and evi
         'admin-sdk-mock 0.4.0 and live checks L3 and L4, which sent the value writes directly. No live value job',
     },
   );
-  assert.equal(GOOGLE_SETUP_SCOPES.at(-1), USER_WRITE);
+  assert.ok(GOOGLE_SETUP_SCOPES.includes(USER_WRITE));
+});
+
+test('the two account capabilities name their label, scope, method, flags, and evidence', () => {
+  assert.deepEqual(GOOGLE_CAPABILITIES.slice(-2), [
+    {
+      id: 'user-sign-out',
+      requiredForConnection: false,
+      label: 'User sign-out',
+      enabled: true,
+      qualified: false,
+      scope: SIGN_OUT,
+      method: 'users.signOut',
+      source:
+        'https://developers.google.com/workspace/admin/directory/reference/rest/v1/users/signOut',
+      evidence: 'admin-sdk-mock 0.7.0 only. No live sign-out yet',
+    },
+    {
+      id: 'user-role-read',
+      requiredForConnection: false,
+      label: 'User admin roles',
+      enabled: true,
+      qualified: false,
+      scope: ROLE_READ,
+      method: 'roleAssignments.list',
+      source:
+        'https://developers.google.com/workspace/admin/directory/reference/rest/v1/roleAssignments/list',
+      evidence: 'admin-sdk-mock 0.7.0 only. No live read-only check yet',
+    },
+  ]);
+  assert.deepEqual(GOOGLE_SETUP_SCOPES.slice(-2), [SIGN_OUT, ROLE_READ]);
 });
 
 test('no capability evidence ends with a period', () => {

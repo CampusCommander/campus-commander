@@ -1034,6 +1034,63 @@ export async function qualifyUserProtection({
     );
 
     await check(
+      'pending invitation: a person who signed in and waits for the confirmation is protected; an open, a revoked, an expired invitation, and another issuer protect nobody',
+      async () => {
+        // No user here has a principal. Each one has one invitation, and `true` protects.
+        const invitations = [
+          [ids.plain, true, 'pending', accountsSubject, '1 hour'],
+          // An open invitation holds no candidate, also when it names the expected person.
+          [ids.other, false, 'issued', accountsSubject, '1 hour'],
+          [ids.nonedit, false, 'redeeming', accountsSubject, '1 hour'],
+          [ids.retired, false, 'revoked', accountsSubject, '1 hour'],
+          [ids.alias, false, 'expired', accountsSubject, '1 hour'],
+          // No later call marked this one as expired. Its confirmation is refused by the time.
+          [ids.admin, false, 'pending', accountsSubject, '-1 second'],
+          [ids.both, false, 'pending', otherIssuer, '1 hour'],
+        ];
+        await migrator.query('BEGIN');
+        try {
+          for (const [userId, , status, from, left] of invitations)
+            await admin(
+              `INSERT INTO cc.application_invitations(id,created_by,issuer,label,expected_subject,token_hash,
+                 intended_grants,status,candidate_subject,candidate_name,created_at,expires_at)
+               SELECT gen_random_uuid(),$1,$2,'S4B1',CASE WHEN open THEN $3 END,
+                 CASE WHEN open THEN md5($3)||md5($3) END,'[]',$4,CASE WHEN NOT open THEN $3 END,
+                 CASE WHEN NOT open THEN 'S4B1' END,now()-interval '1 day',now()+$5::interval
+               FROM (SELECT $4::text IN ('issued','redeeming') AS open) s`,
+              [allReader, from, userId, status, left],
+            );
+          const live = {
+            primaryEmail: 'live@example.org',
+            aliases: [],
+            nonEditableAliases: [],
+            isAdmin: false,
+            isDelegatedAdmin: false,
+            hasAdminRole: false,
+          };
+          for (const more of [{}, { live }]) {
+            const rows = await protection(
+              allReader,
+              1,
+              invitations.map(([userId]) => ({ userId, ...more })),
+              migrator,
+            );
+            assert.deepEqual(
+              rows
+                .map((row) => [row.user_id, row.campus_commander_account])
+                .sort(),
+              invitations
+                .map(([userId, protects]) => [userId, protects])
+                .sort(),
+            );
+          }
+        } finally {
+          await migrator.query('ROLLBACK');
+        }
+      },
+    );
+
+    await check(
       'scope rows: all sees every user including removed and outside in user_id order; scoped sees inside non-removed only with and without live; removed, outside, and unknown give equal empty rows; live keeps the cached path',
       async () => {
         const unknown = `s4b1-unknown-${suffix}`;

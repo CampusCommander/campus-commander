@@ -18,6 +18,7 @@ const allowed = [
   'https://admin.googleapis.com/admin/directory/v1/customer/C0123456/devices/chromeos',
   'https://admin.googleapis.com/admin/directory/v1/users',
   'https://admin.googleapis.com/admin/directory/v1/customer/C0123456/schemas',
+  'https://admin.googleapis.com/admin/directory/v1/customer/C0123456/roleassignments',
   'https://www.googleapis.com/batch/admin/directory_v1',
   'https://www.googleapis.com/drive/v3/files',
   'https://www.googleapis.com/drive/v3/files/abc-123_DEF',
@@ -60,6 +61,18 @@ const rejected = [
   'https://admin.googleapis.com/admin/directory/v1/customer/C0123456/schemas/a/b',
   'https://admin.googleapis.com/admin/directory/v1/customer/C01/schemas',
   'http://admin.googleapis.com/admin/directory/v1/customer/C0123456/schemas',
+  // The role route is the collection alone, with the customer as one plain segment.
+  'https://admin.googleapis.com/admin/directory/v1/customer/C0123456/roleassignments/',
+  'https://admin.googleapis.com/admin/directory/v1/customer/C0123456/roleassignments/1',
+  'https://admin.googleapis.com/admin/directory/v1/customer/C0123456/roleassignments%2F1',
+  'https://admin.googleapis.com/admin/directory/v1/customer/C0123456%2Froleassignments',
+  'https://admin.googleapis.com/admin/directory/v1/customer/my_customer/roleassignments',
+  'https://admin.googleapis.com/admin/directory/v1/customer/C0123456/roles',
+  'http://admin.googleapis.com/admin/directory/v1/customer/C0123456/roleassignments',
+  'https://evil.example/admin/directory/v1/customer/C0123456/roleassignments',
+  // A sign-out is a batch part only, so no direct shape reaches it.
+  'https://admin.googleapis.com/admin/directory/v1/users/u1/signOut',
+  'https://admin.googleapis.com/admin/directory/v1/users/u1:signOut',
 ];
 
 /** The batch part shapes the repository builds, with the three command and status shapes. */
@@ -85,6 +98,8 @@ const allowedParts = [
   ['PATCH', '/admin/directory/v1/users/u%2F1'],
   ['PUT', '/admin/directory/v1/users/u1'],
   ['PUT', '/admin/directory/v1/users/u%2F1'],
+  ['POST', '/admin/directory/v1/users/u1/signOut'],
+  ['POST', '/admin/directory/v1/users/u%2F1/signOut'],
   ['GET', '/admin/directory/v1/customer/C0123456/schemas/SchemaName'],
   ['GET', '/admin/directory/v1/customer/C0123456/schemas/ab%2Fc%2Bd%3D%3D'],
   ['POST', '/admin/directory/v1/customer/C0123456/schemas'],
@@ -124,6 +139,25 @@ const rejectedParts = [
   ['PUT', '/admin/directory/v1/users/u1/aliases'],
   ['PUT', '/admin/directory/v1/users/u1:signOut'],
   ['DELETE', '/admin/directory/v1/users/u1'],
+  // A sign-out is POST alone on one user segment, and nothing follows it.
+  ['GET', '/admin/directory/v1/users/u1/signOut'],
+  ['PUT', '/admin/directory/v1/users/u1/signOut'],
+  ['PATCH', '/admin/directory/v1/users/u1/signOut'],
+  ['DELETE', '/admin/directory/v1/users/u1/signOut'],
+  ['POST', '/admin/directory/v1/users/u1:signOut'],
+  ['POST', '/admin/directory/v1/users/u1/signOut/'],
+  ['POST', '/admin/directory/v1/users/u1/signOut/extra'],
+  ['POST', '/admin/directory/v1/users/u1/signOut%2Fextra'],
+  ['POST', '/admin/directory/v1/users/u1/signOut:extra'],
+  ['POST', '/admin/directory/v1/users/u1%2FsignOut'],
+  ['POST', '/admin/directory/v1/users/a/b/signOut'],
+  ['POST', '/admin/directory/v1/users//signOut'],
+  ['POST', '/admin/directory/v1/users/signOut'],
+  ['POST', '/admin/directory/v1/users/u1/signout'],
+  ['POST', '/admin/directory/v1/users/u1'],
+  // The role read is a direct request, so no part carries it.
+  ['GET', '/admin/directory/v1/customer/C0123456/roleassignments'],
+  ['POST', '/admin/directory/v1/customer/C0123456/roleassignments'],
   ['GET', '/admin/directory/v1/customer/C0123456/schemas'],
   ['GET', '/admin/directory/v1/customer/C0123456/schemas/'],
   ['GET', '/admin/directory/v1/customer/C0123456/schemas/a/b'],
@@ -164,6 +198,10 @@ const allowedMethods = [
     'https://admin.googleapis.com/admin/directory/v1/customer/C0123456/schemas',
     'GET',
   ],
+  [
+    'https://admin.googleapis.com/admin/directory/v1/customer/C0123456/roleassignments',
+    'GET',
+  ],
   ['https://www.googleapis.com/batch/admin/directory_v1', 'POST'],
   ['https://www.googleapis.com/drive/v3/files', 'GET'],
   ['https://www.googleapis.com/drive/v3/files/abc-123_DEF', 'GET'],
@@ -198,6 +236,12 @@ const refusedMethods = [
   ['https://admin.googleapis.com/admin/directory/v1/users/u1', 'GET'],
   ['https://admin.googleapis.com/admin/directory/v1/users/u1', 'PATCH'],
   ['https://admin.googleapis.com/admin/directory/v1/users/u1', 'PUT'],
+  ['https://admin.googleapis.com/admin/directory/v1/users/u1/signOut', 'POST'],
+  // The role route reads. No method assigns or removes a role.
+  ...['POST', 'PUT', 'PATCH', 'DELETE'].map((method) => [
+    'https://admin.googleapis.com/admin/directory/v1/customer/C0123456/roleassignments',
+    method,
+  ]),
   [
     'https://admin.googleapis.com/admin/directory/v1/customer/C0123456/schemas',
     'POST',

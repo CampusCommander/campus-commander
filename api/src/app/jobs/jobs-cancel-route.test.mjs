@@ -342,9 +342,16 @@ async function cancel(displayId = 'UPD-001', body) {
           body: JSON.stringify(body),
         }),
   });
+  const text = await response.text();
+  const headers = Object.fromEntries(response.headers);
+  // These two differ for each request of one person.
+  delete headers['x-correlation-id'];
+  delete headers['date'];
   return {
     status: response.status,
-    body: await response.json(),
+    text,
+    headers,
+    body: JSON.parse(text),
     correlationId: response.headers.get('x-correlation-id'),
   };
 }
@@ -545,4 +552,141 @@ test('the cancel route answers 400 for a display ID of another shape', async () 
   assert.equal(answer.status, 400);
   assert.equal(answer.body.code, 'invalid-request');
   assert.deepEqual(db.calls, []);
+});
+
+/** The read gates of a job, in their order. Each one names the customer or raises 42501. */
+const GATES = ['cc.job_reader', 'cc.entity_job_reader', 'cc.audit_reader'];
+/** The predicate of the statement that asks whether the caller requested the job. */
+const REQUESTER_TEST = 'j.requested_by=$1';
+const OWN = 'UAC-021';
+const OWN_REMOVED = 'UAC-022';
+const HIDDEN = 'UAC-023';
+const REMOVED = 'UAC-024';
+const MISSING = 'UAC-025';
+
+/**
+ * The database of a person whom the Jobs gate refuses. `gate` names the one read gate that admits
+ * the person. The person requested `OWN` and `OWN_REMOVED`. An Audit reader sees each live job.
+ */
+function gatedDatabase(gate) {
+  const jobs = new Map(
+    [
+      [OWN, { requested_by: ACTOR }],
+      [OWN_REMOVED, { requested_by: ACTOR, deleted_at: new Date() }],
+      [HIDDEN, { requested_by: REQUESTER }],
+      [REMOVED, { requested_by: REQUESTER, deleted_at: new Date() }],
+    ].map(([displayId, row]) => [
+      displayId,
+      typedCancelRow({
+        display_id: displayId,
+        kind: 'user-account-action',
+        type: 'userAccountAction',
+        entity_type: 'user',
+        action: 'suspend',
+        ...row,
+      }),
+    ]),
+  );
+  const visible = ([actor, , , displayId]) => {
+    const job = jobs.get(displayId);
+    return job !== undefined &&
+      job.deleted_at === undefined &&
+      (gate === 'cc.audit_reader' || job.requested_by === actor)
+      ? [job]
+      : [];
+  };
+  return database([
+    ...GATES.map((name) => [
+      name,
+      () => {
+        if (name === gate) return [{ customer_id: CUSTOMER }];
+        throw Object.assign(new Error('Read authority is required.'), {
+          code: '42501',
+        });
+      },
+    ]),
+    [
+      REQUESTER_TEST,
+      (values) =>
+        visible(values).filter((job) => job.requested_by === values[0]),
+    ],
+    [
+      'cc.request_job_execution_cancel',
+      [{ result: { outcome: 'requested', executionId: EXECUTION_ID } }],
+    ],
+    ['FROM cc.job_execution_steps s', []],
+    ['p.display_name AS requested_by_name', visible],
+  ]);
+}
+
+test('the requester cancels an own job with each read right that the Jobs gate refuses', async () => {
+  for (const gate of GATES.slice(1)) {
+    const db = gatedDatabase(gate);
+    arrange(db, []);
+
+    const answer = await cancel(OWN);
+
+    assert.equal(answer.status, 200, `${gate} ${answer.text}`);
+    assert.equal(jobSummarySchema.parse(answer.body).displayId, OWN, gate);
+    assert.deepEqual(
+      statements(db, 'cc.request_job_execution_cancel').map(([, v]) => v),
+      [[ACTOR, 1, CUSTOMER, OWN, answer.correlationId]],
+      gate,
+    );
+  }
+});
+
+test('another person keeps the Jobs refusal, with one answer for each job and for a missing ID', async () => {
+  // An Audit reader sees the job of another person. The other two people do not.
+  for (const gate of [...GATES.slice(1), null]) {
+    const seen = [];
+    for (const displayId of [MISSING, HIDDEN, REMOVED, OWN_REMOVED]) {
+      const db = gatedDatabase(gate);
+      arrange(db, []);
+      const { status, text, headers } = await cancel(displayId);
+      const texts = db.calls.map(([statement]) => statement);
+      assert.deepEqual(
+        texts.filter(
+          (statement) =>
+            statement.includes('cc.request_job_execution_cancel') ||
+            statement.includes('p.display_name AS requested_by_name'),
+        ),
+        [],
+        `${gate} ${displayId} reads no job header and calls no cancel function`,
+      );
+      seen.push([displayId, { status, text, headers, texts, auditEvents }]);
+    }
+
+    const [[, missing]] = seen;
+    assert.equal(missing.status, 403, gate);
+    assert.equal(missing.text, JSON.stringify({ reason: 'forbidden' }), gate);
+    for (const [displayId, answer] of seen)
+      assert.deepEqual(answer, missing, `${gate} ${displayId}`);
+    // A person who reads no job asks about none.
+    assert.equal(
+      missing.texts.some((statement) => statement.includes(REQUESTER_TEST)),
+      gate !== null,
+      gate,
+    );
+  }
+});
+
+test('a Jobs gate that fails for another cause answers 503 and tests no requester', async () => {
+  const db = database([
+    [
+      'cc.job_reader',
+      () => {
+        throw Object.assign(new Error('The connection ended.'), {
+          code: '08006',
+        });
+      },
+    ],
+  ]);
+  arrange(db, []);
+
+  const answer = await cancel(OWN);
+
+  assert.equal(answer.status, 503);
+  assert.deepEqual(answer.body, { reason: 'job-store-unavailable' });
+  assert.equal(db.calls.length, 1);
 });

@@ -219,6 +219,15 @@ const schemaHealthPage = z.object({
     .max(100)
     .optional(),
 });
+/**
+ * One page of `roleAssignments.list`. A page without a role omits `items`, so the `kind` is the
+ * only proof that Google answered the list. No caller reads the data of a role.
+ */
+export const roleAssignmentPage = z.object({
+  kind: z.literal('admin#directory#roleAssignments'),
+  items: z.array(z.unknown()).optional(),
+  nextPageToken: z.string().min(1).max(4096).optional(),
+});
 
 function domainObservation(
   customerId: string,
@@ -250,8 +259,8 @@ function domainObservation(
 
 /**
  * The only Google URLs the application may call, with the methods each shape admits.
- * Token exchange, customer reads, user and category reads, device reads, the Drive health
- * read, and the Drive and Sheets calls of the Drive slice. The user and category collection
+ * Token exchange, customer reads, user, category, and role reads, device reads, the Drive health
+ * read, and the Drive and Sheets calls of the Drive slice. The user, category, and role collection
  * shapes admit GET only, and a user item is a batch part only, so no write leaves as a
  * direct request. A caller that names no method gets the URL shape check alone.
  */
@@ -267,7 +276,7 @@ export function googleRequestAllowed(url: URL, method?: string): boolean {
       allows('GET') &&
       (url.pathname === '/admin/directory/v1/customers/my_customer' ||
         url.pathname === '/admin/directory/v1/users' ||
-        /^\/admin\/directory\/v1\/customer\/C[A-Za-z0-9]{4,31}\/(?:domains|orgunits|devices\/chromeos|schemas)$/.test(
+        /^\/admin\/directory\/v1\/customer\/C[A-Za-z0-9]{4,31}\/(?:domains|orgunits|devices\/chromeos|schemas|roleassignments)$/.test(
           url.pathname,
         ))) ||
     (url.origin === 'https://www.googleapis.com' &&
@@ -312,8 +321,8 @@ const partSchemaCollection = `/admin/directory/v1/customer/${partCustomer}/schem
  * The batch endpoint admits any part syntax, so this list is the only check on a part.
  * A category write is one part: POST on the collection, PUT or DELETE on the item
  * (design section 4). A user write is one part: PATCH or PUT on the item (design
- * section 4, C9). No PATCH shape exists for a category, because no card calls
- * `schemas.patch` (C4).
+ * section 4, C9), or POST on its `signOut` (S4 design section 7). No PATCH shape exists for a
+ * category, because no card calls `schemas.patch` (C4).
  */
 const PART_PATHS: Readonly<Record<string, readonly RegExp[]>> = {
   GET: [
@@ -332,6 +341,7 @@ const PART_PATHS: Readonly<Record<string, readonly RegExp[]>> = {
       `^/admin/directory/v1/customer/${partCustomer}/devices/chromeos:batchChangeStatus$`,
     ),
     new RegExp(`^${partSchemaCollection}$`),
+    new RegExp(`^${partUser}/signOut$`),
   ],
   PUT: [new RegExp(`^${partSchema}$`), new RegExp(`^${partUser}$`)],
   DELETE: [new RegExp(`^${partSchema}$`)],
@@ -614,6 +624,22 @@ export class GoogleCustomerVerifier {
             // user-changes checks its delegated token only. A health check never
             // writes a user (design section 4).
             case 'user-changes':
+              break;
+            // user-sign-out checks its delegated token only. A health check never
+            // signs a user out (S4 design section 7).
+            case 'user-sign-out':
+              break;
+            // user-role-read reads one role assignment with the read-only role scope.
+            case 'user-role-read':
+              roleAssignmentPage.parse(
+                (
+                  await client.request({
+                    url: `${directory}/customer/${expectedCustomer}/roleassignments`,
+                    method: 'GET',
+                    params: { maxResults: 1 },
+                  })
+                ).data,
+              );
               break;
           }
           return { capability, scopeVerified, failure: null };

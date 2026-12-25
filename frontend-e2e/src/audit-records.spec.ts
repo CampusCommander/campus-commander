@@ -1,6 +1,12 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
+import {
+  auditRecordPageSchema,
+  jobAccountRowsPageSchema,
+  jobDetailSchema,
+} from '@campus/application-contracts';
 import { installLiveStreams } from './live-streams';
+import { textOverflow } from './ui-geometry';
 
 test.use({ timezoneId: 'America/New_York' });
 
@@ -27,6 +33,10 @@ const job = (
     scope: { kind: 'devices' | 'all-devices'; deviceCount: number | null };
     succeeded: number;
     failed: number;
+    unknown?: number;
+    expired?: number;
+    skipped?: number;
+    cancelled?: number;
     owner: typeof admin | typeof lee;
     schedule?: string;
     status: string;
@@ -49,6 +59,10 @@ const job = (
   status: fields.status,
   succeeded: fields.succeeded,
   failed: fields.failed,
+  unknown: fields.unknown ?? 0,
+  expired: fields.expired ?? 0,
+  skipped: fields.skipped ?? 0,
+  cancelled: fields.cancelled ?? 0,
 });
 
 const action = (
@@ -699,6 +713,132 @@ test('state 03: keeps the approved 75 px Failed and 100 px Succeeded outcome chi
   }
 });
 
+/** Each job: its counts, its second Result line, and the outcome chip of the filtered device. */
+const countedJobs = [
+  {
+    displayId: 'UPD-041',
+    counts: { succeeded: 38, failed: 1, unknown: 1, cancelled: 8 },
+    line: '1 failed · 1 unknown · 8 cancelled',
+    entityOutcome: 'unknown',
+    chip: ['Unknown', 'tone-warning'],
+  },
+  {
+    displayId: 'UPD-042',
+    counts: { succeeded: 15, failed: 0, cancelled: 45 },
+    line: '0 failed · 45 cancelled',
+    entityOutcome: 'cancelled',
+    chip: ['Cancelled', 'tone-neutral'],
+  },
+  {
+    displayId: 'UPD-043',
+    counts: { succeeded: 0, failed: 0, skipped: 1 },
+    line: '0 failed · 1 skipped',
+    entityOutcome: 'skipped',
+    chip: ['Skipped', 'tone-neutral'],
+  },
+  {
+    displayId: 'UPD-044',
+    counts: { succeeded: 3, failed: 0, expired: 2 },
+    line: '0 failed · 2 expired',
+    entityOutcome: 'expired',
+    chip: ['Expired', 'tone-warning'],
+  },
+  {
+    displayId: 'UPD-045',
+    counts: {
+      succeeded: 12345,
+      failed: 12345,
+      unknown: 12345,
+      skipped: 12345,
+      expired: 12345,
+      cancelled: 12345,
+    },
+    line: '12,345 failed · 12,345 unknown · 12,345 skipped · 12,345 expired · 12,345 cancelled',
+    entityOutcome: 'failed',
+    chip: ['Failed', 'tone-error'],
+  },
+] as const;
+
+test('shows each count and each outcome apart from Failed, inside its cell in light and dark', async ({
+  page,
+}, testInfo) => {
+  const rows = countedJobs.map(({ displayId, counts, entityOutcome }) => ({
+    ...job(displayId, 'update-device-annotations', {
+      at: '2026-12-19T15:42:00.000Z',
+      scope: { kind: 'devices', deviceCount: 48 },
+      ...counts,
+      owner: admin,
+      status: 'cancelled',
+    }),
+    entityOutcome,
+  }));
+  const answer = auditRecordPageSchema.parse({
+    rows,
+    matching: rows.length,
+    nextCursor: null,
+    observedAt,
+  });
+  await signIn(page);
+  await page.route('**/api/audit/records?**', (route) =>
+    route.fulfill({ json: answer }),
+  );
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/audit-records');
+  const row = (displayId: string) =>
+    page.getByRole('row', { name: new RegExp(displayId) });
+  for (const { displayId, line } of countedJobs)
+    await expect(row(displayId).locator('td').nth(3)).toContainText(line);
+  await page.evaluate(() => document.fonts.ready);
+
+  /** Every cell of the row with the longest Result line, at both widths. */
+  const expectInside = async (state: string) => {
+    for (const width of [1440, 320]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const cell of await row('UPD-045').locator('td').all())
+        expect(await textOverflow(cell), `${state} ${width}`).toBe(0);
+      await row('UPD-045').locator('td').nth(3).scrollIntoViewIfNeeded();
+      await page.screenshot({
+        path: testInfo.outputPath(`audit-${state}-${width}.png`),
+      });
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+  };
+  const chooseDark = async () => {
+    await page.getByRole('button', { name: 'Choose theme' }).click();
+    await page.getByRole('menuitem', { name: 'Use dark theme' }).click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await expect(page.locator('.mat-mdc-menu-panel')).toBeHidden();
+  };
+
+  await expectInside('light');
+  await chooseFilter(page, 'Entity ID');
+  await page
+    .getByRole('dialog', { name: 'Entity ID' })
+    .getByRole('textbox', { name: 'Entity ID' })
+    .fill('5CDHZNHYAH');
+  await applyFilter(page);
+  await expect(
+    page.getByRole('columnheader', { name: 'Entity outcome' }),
+  ).toBeVisible();
+  for (const { displayId, chip } of countedJobs) {
+    const shown = row(displayId).locator('.status-chip.small');
+    await expect(shown).toHaveText(chip[0]);
+    await expect(shown).toHaveClass(new RegExp(`\\b${chip[1]}\\b`));
+  }
+  await expectInside('outcome-light');
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  await chooseDark();
+  await expectInside('outcome-dark');
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  await page
+    .getByRole('button', { name: 'Remove filter Entity ID: 5CDHZNHYAH' })
+    .click();
+  await expect(
+    page.getByRole('columnheader', { name: 'Entity outcome' }),
+  ).toBeHidden();
+  await expectInside('dark');
+});
+
 test('state 04: filters by Action type and Job owner', async ({ page }) => {
   const state = await signIn(page);
   await page.goto('/audit-records');
@@ -899,6 +1039,92 @@ test('G2: an audit:read holder opens a job from the list link', async ({
   await link.click();
   await expect(page).toHaveURL(/\/jobs\/UPD-001$/);
   await expect(page.getByText('UPD-001').first()).toBeVisible();
+});
+
+test('an audit:read holder opens an account job from its row', async ({
+  page,
+}) => {
+  const row = {
+    ...job('UAC-004', 'move-users', {
+      at: '2026-12-19T15:42:00.000Z',
+      scope: { kind: 'devices', deviceCount: 1 },
+      succeeded: 1,
+      failed: 0,
+      owner: lee,
+      status: 'completed',
+    }),
+    entityType: 'user',
+  };
+  const answers = {
+    '/api/audit/records': auditRecordPageSchema.parse({
+      rows: [row],
+      matching: 1,
+      nextCursor: null,
+      observedAt,
+    }),
+    '/api/jobs/UAC-004': jobDetailSchema.parse({
+      ...upd001Detail,
+      jobId: row.jobId,
+      displayId: row.displayId,
+      action: row.action,
+      status: row.status,
+      entityType: row.entityType,
+      scope: row.scope,
+      progress: { ...upd001Detail.progress, total: 1, succeeded: 1, failed: 0 },
+      latestActivity: {
+        ...upd001Detail.latestActivity,
+        failed: { count: 0, operations: [] },
+      },
+    }),
+    '/api/jobs/UAC-004/account-rows': jobAccountRowsPageSchema.parse({
+      rows: [
+        {
+          operation: 1,
+          userId: 'synthetic-user-1',
+          userName: 'Avery Chen',
+          primaryEmail: 'avery.chen@example.org',
+          currentValue: '/Students',
+          newValue: '/Former students',
+          outcome: 'succeeded',
+          failureText: null,
+        },
+      ],
+      totals: {
+        all: 1,
+        succeeded: 1,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        cancelled: 0,
+        pending: 0,
+      },
+      nextCursor: null,
+    }),
+  };
+  await signIn(page);
+  await page.route('**/api/**', (route) => {
+    const json = Object.entries(answers).find(
+      ([path]) => path === new URL(route.request().url()).pathname,
+    )?.[1];
+    return json ? route.fulfill({ json }) : route.fallback();
+  });
+  await page.goto('/audit-records');
+  await expect(page.getByRole('row', { name: /UAC-004/ })).toContainText(
+    'Move users',
+  );
+  await page
+    .getByRole('link', { name: 'Open details for job UAC-004' })
+    .press('Enter');
+  await expect(page).toHaveURL(/\/jobs\/UAC-004$/);
+  await expect(
+    page.getByRole('heading', { name: 'UAC-004 · 1 user', exact: true }),
+  ).toBeVisible();
+  const table = page.getByRole('region', { name: 'Account results table' });
+  await expect(table.locator('tbody tr')).toContainText([
+    'avery.chen@example.org',
+  ]);
+  // An audit:read holder without users:read sees the name and no link to the user.
+  await expect(table.getByRole('link')).toHaveCount(0);
 });
 
 test('G6: clears the previous person rows after another person signs in', async ({

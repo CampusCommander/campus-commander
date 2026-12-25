@@ -7,18 +7,26 @@ import {
   untracked,
 } from '@angular/core';
 import {
+  jobAccountRowsPageSchema,
   jobAttributeRowsPageSchema,
   jobDetailSchema,
   jobEventSchema,
   jobOperationsPageSchema,
+  type JobAccountRow,
+  type JobAccountRowsPage,
   type JobAttributeRow,
+  type JobAttributeRowsPage,
   type JobAttributeRowView,
   type JobCategoryRow,
   type JobDetail,
   type JobOperation,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
-import { operationNumber } from './job-detail-fields';
+import {
+  isAccountJob,
+  operationNumber,
+  type AccountTotals,
+} from './job-detail-fields';
 import {
   CATEGORY_PAGE_SIZE,
   VALUE_PAGE_SIZE,
@@ -58,11 +66,16 @@ export class JobDetailStore {
     all: 0,
     failed: 0,
   });
-  /** The value view that the next read asks for (composition 11 of the UM notes). */
+  /** The page of the account result table (S4 state 05), or empty for another job. */
+  readonly accountRows = signal<readonly JobAccountRow[]>([]);
+  /** The server totals of the whole account job, or null before its first rows. */
+  readonly accountTotals = signal<AccountTotals | null>(null);
+  /** The view of the value or account results that the next read asks for (UM composition 11). */
   readonly attributeView = signal<JobAttributeRowView>('all');
   /** The table that replaces the device operation table. */
   readonly resultKind = computed<JobResultKind>(() => {
-    const action = this.job()?.action;
+    const job = this.job();
+    const action = job?.action;
     if (
       action === 'create-category' ||
       action === 'edit-category' ||
@@ -70,6 +83,7 @@ export class JobDetailStore {
     )
       return 'category';
     if (action === 'set-attributes') return 'value';
+    if (job && isAccountJob(job)) return 'account';
     if (action) return 'device';
     // The display ID names the table before the first answer arrives.
     return jobResultKind(this.displayId() ?? '');
@@ -232,6 +246,7 @@ export class JobDetailStore {
     this.attributeView.set(view);
     this.queryRevision++;
     this.attributeRows.set([]);
+    this.accountRows.set([]);
     this.nextCursor.set(null);
     this.operationsError.set('');
     this.pageIndex.set(0);
@@ -439,6 +454,8 @@ export class JobDetailStore {
     this.categoryTotal.set(0);
     this.attributeRows.set([]);
     this.attributeTotals.set({ all: 0, failed: 0 });
+    this.accountRows.set([]);
+    this.accountTotals.set(null);
     this.attributeView.set('all');
     this.nextCursor.set(null);
     this.loading.set(true);
@@ -577,8 +594,9 @@ export class JobDetailStore {
         this.settled(generation);
         return [{ jobId: detail.data.jobId, revision: detail.data.revision }];
       }
-      if (kind === 'value') {
-        const loaded = await this.readValuePage(
+      if (kind === 'value' || kind === 'account') {
+        const loaded = await this.readResultPage(
+          kind,
           path,
           cursor,
           generation,
@@ -634,22 +652,22 @@ export class JobDetailStore {
     }
   }
 
-  /** Read one page of the value result table (UM state 10) with its server totals. */
-  private async readValuePage(
+  /** Read one page of the value (UM state 10) or account results with its server totals. */
+  private async readResultPage(
+    kind: 'value' | 'account',
     path: string,
     cursor: string | null,
     generation: number,
     current: () => boolean,
   ): Promise<'loaded' | 'failed' | 'lost'> {
+    const route = kind === 'value' ? 'attribute-rows' : 'account-rows';
     const params = new URLSearchParams();
     params.set('view', this.attributeView());
     if (cursor) params.set('cursor', cursor);
     params.set('limit', String(VALUE_PAGE_SIZE));
     let page: Response;
     try {
-      page = await this.auth.request(
-        `${path}/attribute-rows?${params.toString()}`,
-      );
+      page = await this.auth.request(`${path}/${route}?${params.toString()}`);
     } catch {
       if (!current()) return 'failed';
       this.operationsFailed(true);
@@ -664,22 +682,38 @@ export class JobDetailStore {
       this.operationsFailed(false);
       return 'failed';
     }
-    const parsed = jobAttributeRowsPageSchema.safeParse(
-      await page.json().catch(() => null),
-    );
+    const body: unknown = await page.json().catch(() => null);
     if (!current()) return 'failed';
-    if (!parsed.success) {
+    const shown =
+      kind === 'value' ? this.showValuePage(body) : this.showAccountPage(body);
+    if (!shown) {
       this.operationsFailed(false);
       return 'failed';
     }
-    this.attributeRows.set(parsed.data.rows);
-    this.attributeTotals.set(parsed.data.totals);
-    this.operations.set([]);
-    this.categoryRows.set([]);
-    this.nextCursor.set(parsed.data.nextCursor);
+    this.nextCursor.set(shown.nextCursor);
     this.shownIndex.set(this.pageIndex());
     this.settled(generation);
     return 'loaded';
+  }
+
+  /** Shows one page of attribute rows, or answers null for a wrong body. */
+  private showValuePage(body: unknown): JobAttributeRowsPage | null {
+    const { data } = jobAttributeRowsPageSchema.safeParse(body);
+    if (!data) return null;
+    this.attributeRows.set(data.rows);
+    this.attributeTotals.set(data.totals);
+    this.operations.set([]);
+    this.categoryRows.set([]);
+    return data;
+  }
+
+  /** Shows one page of account rows, or answers null for a wrong body. */
+  private showAccountPage(body: unknown): JobAccountRowsPage | null {
+    const { data } = jobAccountRowsPageSchema.safeParse(body);
+    if (!data) return null;
+    this.accountRows.set(data.rows);
+    this.accountTotals.set(data.totals);
+    return data;
   }
 
   /** A complete read of the job and its rows. */
@@ -709,6 +743,8 @@ export class JobDetailStore {
     this.categoryTotal.set(0);
     this.attributeRows.set([]);
     this.attributeTotals.set({ all: 0, failed: 0 });
+    this.accountRows.set([]);
+    this.accountTotals.set(null);
     this.nextCursor.set(null);
     this.loading.set(false);
     this.loaded.set(false);

@@ -181,6 +181,7 @@ test('the production registry holds the sync, export, value, directory sync, and
       ['userSchemaSync', 'job_execution'],
       ['userSchemaChange', 'job_execution'],
       ['userAttributeUpdate', 'job_execution'],
+      ['userAccountAction', 'job_execution'],
       ['deviceUpdate', 'job_execution'],
       ['deviceStatus', 'job_execution'],
       ['deviceCommand', 'job_execution_poll'],
@@ -296,6 +297,7 @@ test('G17: the entity refresh, the Access follow-up, and the report start call J
     'app/jobs/directory-sync.ts',
     'app/jobs/job-start.module.ts',
     'app/jobs/jobs.module.ts',
+    'app/users/user-account-previews.ts',
     'app/users/users.module.ts',
     'app/users/users.service.ts',
   ]);
@@ -307,22 +309,20 @@ test('G17: the entity refresh, the Access follow-up, and the report start call J
   ]);
 });
 
-test('no workflow of the production registry starts an account job: 409 job-type-unavailable and no row', async () => {
-  for (const type of ['userAccountAction', 'userPasswordReset']) {
-    const { service, input, events, jobs, location } = await start({
-      type,
-      workflows: registry.JOB_WORKFLOWS,
-    });
-    await assert.rejects(service.start(input), (error) => {
-      assert.ok(error instanceof HttpException);
-      assert.equal(error.getStatus(), 409);
-      assert.deepEqual(error.getResponse(), { reason: 'job-type-unavailable' });
-      return true;
-    });
-    assert.equal(jobs.calls.length, 0, 'The start calls no job function.');
-    assert.deepEqual(events, []);
-    await assert.rejects(access(join(location, 'jobs')), { code: 'ENOENT' });
-  }
+test('no workflow of the production registry starts a password reset: 409 job-type-unavailable and no row', async () => {
+  const { service, input, events, jobs, location } = await start({
+    type: 'userPasswordReset',
+    workflows: registry.JOB_WORKFLOWS,
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.ok(error instanceof HttpException);
+    assert.equal(error.getStatus(), 409);
+    assert.deepEqual(error.getResponse(), { reason: 'job-type-unavailable' });
+    return true;
+  });
+  assert.equal(jobs.calls.length, 0, 'The start calls no job function.');
+  assert.deepEqual(events, []);
+  await assert.rejects(access(join(location, 'jobs')), { code: 'ENOENT' });
 });
 
 test('G17: an unregistered type answers 409 and writes nothing', async () => {

@@ -569,59 +569,70 @@ test('a scoped stale cache also applies the read filter and write map', async ()
   assert.deepEqual(answer.orgUnits, [{ ...tree[1], writable: true }]);
 });
 
-test('readOrgUnitTreeScope scopes both actions through coverageTestClause', async () => {
-  const calls = [];
-  const scopedSession = {
-    ...session,
-    identity: {
-      ...session.identity,
-      assetCoverage: [
-        { action: 'devices:read', coverage: 'scoped' },
-        { action: 'devices:write', coverage: 'scoped' },
+test('readOrgUnitTreeScope scopes both actions of each picker through coverageTestClause', async () => {
+  for (const actions of [
+    { read: 'devices:read', write: 'devices:write' },
+    { read: 'users:read', write: 'users:write' },
+  ]) {
+    const calls = [];
+    const query = async (text, values) => {
+      calls.push({ text, values });
+      return {
+        rows: [
+          { org_unit_path: '/School A', readable: true, writable: false },
+          {
+            org_unit_path: '/School A/Class 1',
+            readable: true,
+            writable: true,
+          },
+        ],
+      };
+    };
+    const paths = ['/School A', '/School A/Class 1'];
+    const read = (coverage) =>
+      readOrgUnitTreeScope(
+        { query },
+        {
+          ...session,
+          identity: {
+            ...session.identity,
+            assetCoverage: Object.entries(coverage).map(([action, held]) => ({
+              action,
+              coverage: held,
+            })),
+          },
+        },
+        paths,
+        actions,
+      );
+    const map = await read({
+      [actions.read]: 'scoped',
+      [actions.write]: 'scoped',
+    });
+    assert.deepEqual(
+      [...map.entries()],
+      [
+        ['/School A', { readable: true, writable: false }],
+        ['/School A/Class 1', { readable: true, writable: true }],
       ],
-    },
-  };
-  const map = await readOrgUnitTreeScope(
-    {
-      query: async (text, values) => {
-        calls.push({ text, values });
-        return {
-          rows: [
-            {
-              org_unit_path: '/School A',
-              readable: true,
-              writable: false,
-            },
-            {
-              org_unit_path: '/School A/Class 1',
-              readable: true,
-              writable: true,
-            },
-          ],
-        };
-      },
-    },
-    scopedSession,
-    ['/School A', '/School A/Class 1'],
-  );
-  assert.deepEqual(
-    [...map.entries()],
-    [
-      ['/School A', { readable: true, writable: false }],
-      ['/School A/Class 1', { readable: true, writable: true }],
-    ],
-  );
-  assert.deepEqual(calls[0].values, [
-    ['/School A', '/School A/Class 1'],
-    actor,
-    'devices:read',
-    actor,
-    'devices:write',
-  ]);
-  assert.equal(
-    (calls[0].text.match(/cc\.access_scope_paths/g) ?? []).length,
-    2,
-  );
+    );
+    assert.deepEqual(calls[0].values, [
+      paths,
+      actor,
+      actions.read,
+      actor,
+      actions.write,
+    ]);
+    assert.equal(
+      (calls[0].text.match(/cc\.access_scope_paths/g) ?? []).length,
+      2,
+    );
+    // The coverage of the other picker opens no unit.
+    const other = actions.read === 'users:read' ? 'devices' : 'users';
+    await read({ [`${other}:read`]: 'all', [`${other}:write`]: 'all' });
+    assert.match(calls[1].text, /\(FALSE\) AS readable,\(FALSE\) AS writable/);
+    assert.deepEqual(calls[1].values, [paths]);
+  }
 });
 
 test('readOrgUnitTreeScope skips the scope query for an empty path list', async () => {
@@ -635,6 +646,7 @@ test('readOrgUnitTreeScope skips the scope query for an empty path list', async 
     },
     session,
     [],
+    { read: 'devices:read', write: 'devices:write' },
   );
   assert.equal(called, false);
   assert.equal(map.size, 0);

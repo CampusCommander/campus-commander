@@ -65,6 +65,10 @@ const sqlJobRow = (overrides = {}) => ({
   status: 'completed-with-errors',
   succeeded: 2,
   failed: 1,
+  unknown: 0,
+  expired: 0,
+  skipped: 0,
+  cancelled: 0,
   ...overrides,
 });
 
@@ -346,6 +350,37 @@ test('the page mapping derives the public job action with actionOf and keeps the
   assert.equal(page.rows[0].entityOutcome, undefined);
   assert.equal(page.rows[1].entityOutcome, 'failed');
   assert.equal(page.rows[4].event, 'role-changed');
+});
+
+test('the page mapping keeps each of the six result counts and each entity outcome', () => {
+  // Each count has its own value, so no count can stand in for another one.
+  const counts = {
+    succeeded: 1,
+    failed: 2,
+    unknown: 3,
+    expired: 4,
+    skipped: 5,
+    cancelled: 6,
+  };
+  const outcomes = Object.keys(counts);
+  const page = mapAuditPage(
+    sqlPage({
+      rows: outcomes.map((entityOutcome) =>
+        sqlJobRow({ ...counts, entityOutcome }),
+      ),
+      matching: outcomes.length,
+      nextCursor: null,
+    }),
+  );
+  assert.deepEqual(
+    page.rows.map((row) => row.entityOutcome),
+    outcomes,
+  );
+  for (const row of page.rows)
+    assert.deepEqual(
+      Object.fromEntries(outcomes.map((name) => [name, row[name]])),
+      counts,
+    );
 });
 
 test('the records read calls cc.read_audit_records with the actor, version, filters, cursor, and limit', async () => {

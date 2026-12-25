@@ -1,6 +1,8 @@
-import type {
-  JobAttributeRow,
-  JobCategoryRow,
+import {
+  jobAccountRowSchema,
+  type JobAccountRow,
+  type JobAttributeRow,
+  type JobCategoryRow,
 } from '@campus/application-contracts';
 import { describe, expect, it } from 'vitest';
 import {
@@ -10,6 +12,8 @@ import {
   NO_CATEGORY_CHANGES,
   NO_VALUE_RESULTS,
   VALUE_PAGE_SIZE,
+  accountColumns,
+  accountResultRow,
   categoryResultRow,
   categoryRowsFooter,
   jobResultKind,
@@ -49,10 +53,25 @@ const valueRow = (
   ...overrides,
 });
 
+/** One user of a Suspend job. The contract parses each row. */
+const accountRow = (overrides: Partial<JobAccountRow> = {}): JobAccountRow =>
+  jobAccountRowSchema.parse({
+    operation: 7,
+    userId: 'synthetic-user-1',
+    userName: 'Avery Chen',
+    primaryEmail: 'avery@example.org',
+    currentValue: false,
+    newValue: true,
+    outcome: 'succeeded',
+    failureText: null,
+    ...overrides,
+  });
+
 describe('jobResultKind', () => {
   it('names the table of the display ID before the first read', () => {
     expect(jobResultKind('CAT-014')).toBe('category');
     expect(jobResultKind('UAT-003')).toBe('value');
+    expect(jobResultKind('UAC-002')).toBe('account');
     expect(jobResultKind('UPD-006')).toBe('device');
     expect(jobResultKind('REF-004')).toBe('device');
     expect(jobResultKind('CMD-002')).toBe('device');
@@ -253,6 +272,108 @@ describe('valueResultRow', () => {
     expect(row.label).toBe('Skipped');
     expect(row.tone).toBe('neutral');
     expect(row.skipped).toBe(true);
+  });
+});
+
+describe('accountResultRow', () => {
+  it.each(['suspend-users', 'reactivate-users'] as const)(
+    'names the two status columns of %s',
+    (action) => {
+      expect(accountColumns(action)).toEqual({
+        current: 'Current status',
+        next: 'New status',
+      });
+    },
+  );
+
+  it('names the two organization unit columns of a move', () => {
+    expect(accountColumns('move-users')).toEqual({
+      current: 'Current organization unit',
+      next: 'New organization unit',
+    });
+  });
+
+  it.each([
+    'sign-out-users',
+    'require-password-change',
+    'reset-password',
+  ] as const)('gives %s no value column', (action) => {
+    expect(accountColumns(action)).toBeNull();
+  });
+
+  it('reads the suspended flag in words', () => {
+    const suspend = accountResultRow(accountRow());
+    expect(suspend.current).toEqual(['Active']);
+    expect(suspend.next).toEqual(['Suspended']);
+    const reactivate = accountResultRow(
+      accountRow({ currentValue: true, newValue: false }),
+    );
+    expect(reactivate.current).toEqual(['Suspended']);
+    expect(reactivate.next).toEqual(['Active']);
+  });
+
+  it('breaks both paths of a move after each slash', () => {
+    const row = accountResultRow(
+      accountRow({
+        currentValue: '/Schools/Lowell Academy/Students',
+        newValue: '/Former students',
+      }),
+    );
+    expect(row.current).toEqual(['/Schools/', 'Lowell Academy/', 'Students']);
+    expect(row.next).toEqual(['/Former students']);
+  });
+
+  it('holds no value for an action without one', () => {
+    const row = accountResultRow(
+      accountRow({ currentValue: null, newValue: null }),
+    );
+    expect(row.current).toEqual([]);
+    expect(row.next).toEqual([]);
+  });
+
+  it('shows the email of a user without a recorded name', () => {
+    expect(accountResultRow(accountRow()).user).toBe('Avery Chen');
+    expect(accountResultRow(accountRow({ userName: null })).user).toBe(
+      'avery@example.org',
+    );
+  });
+
+  it.each([
+    ['pending', 'Pending', 'neutral', null, null],
+    ['succeeded', 'Succeeded', 'success', null, null],
+    [
+      'failed',
+      'Failed',
+      'error',
+      'Google refused the change.',
+      'Google refused the change.',
+    ],
+    [
+      'unknown',
+      'Unknown',
+      'warning',
+      'The network failed before Google answered.',
+      'The network failed before Google answered.',
+    ],
+    [
+      'skipped',
+      'Skipped',
+      'neutral',
+      'The permission for this action changed before this user was changed.',
+      'The permission for this action changed before this user was changed.',
+    ],
+    ['cancelled', 'Cancelled', 'neutral', null, 'Not sent to Google'],
+  ] as const)(
+    'gives the outcome %s its chip and its line',
+    (outcome, label, tone, failureText, note) => {
+      const row = accountResultRow(accountRow({ outcome, failureText }));
+      expect(row).toMatchObject({ label, tone, note });
+    },
+  );
+
+  it('writes no text for a failure without a server text', () => {
+    for (const outcome of ['failed', 'unknown', 'skipped'] as const)
+      expect(accountResultRow(accountRow({ outcome })).note).toBeNull();
   });
 });
 
