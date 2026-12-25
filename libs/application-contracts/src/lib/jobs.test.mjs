@@ -180,6 +180,9 @@ test('display IDs and statuses carry the job vocabulary', () => {
     'sign-out-users',
     'require-password-change',
     'reset-password',
+    'export-users',
+    'validate-user-import',
+    'apply-user-import',
   ]);
   assert.deepEqual(JOB_ACTION_LABELS, {
     'update-device-annotations': 'Update device annotations',
@@ -204,6 +207,9 @@ test('display IDs and statuses carry the job vocabulary', () => {
     'sign-out-users': 'Sign out users',
     'require-password-change': 'Require password change',
     'reset-password': 'Reset password',
+    'export-users': 'Export users',
+    'validate-user-import': 'Validate user import',
+    'apply-user-import': 'Import changes',
   });
 });
 
@@ -1039,6 +1045,7 @@ test('an export job carries its phase, its summary, and its file', () => {
       rows: 48,
       columns: 10,
       expiresAt: at,
+      canDownload: true,
     },
   };
   // A built fixture takes the CSV defaults (Drive slice design section 1).
@@ -1066,6 +1073,7 @@ test('an export job carries its phase, its summary, and its file', () => {
       columns: 10,
       expiresAt: null,
       sheetUrl: 'https://docs.google.com/spreadsheets/d/1Abc_def-ghi/edit',
+      canDownload: true,
     },
   };
   assert.deepEqual(jobDetailSchema.parse(sheet), sheet);
@@ -1366,6 +1374,7 @@ test('each detail block belongs to its kind of job', () => {
     rows: 48,
     columns: 10,
     expiresAt: at,
+    canDownload: true,
   };
   const source = {
     name: 'devices-for-editing-EXP-001.csv',
@@ -1434,6 +1443,120 @@ test('each detail block belongs to its kind of job', () => {
     }).success,
     true,
   );
+});
+
+test('S5-B3 actions and blocks', () => {
+  assert.deepEqual(
+    ['export-users', 'validate-user-import', 'apply-user-import'].map(
+      (action) => JOB_ACTION_LABELS[action],
+    ),
+    ['Export users', 'Validate user import', 'Import changes'],
+  );
+  const exports = ['export-devices', 'export-users'];
+  const validations = ['validate-device-import', 'validate-user-import'];
+  const file = {
+    name: 'users-for-editing-EXP-001.csv',
+    sizeBytes: 7987,
+    rows: 48,
+    columns: 10,
+    expiresAt: null,
+    canDownload: false,
+  };
+  // Each block, with the only actions that carry it.
+  const blocks = [
+    ['exportSummary', { purpose: 'report' }, exports],
+    ['exportFile', file, exports],
+    [
+      'phase',
+      { name: 'write-rows', done: 1, total: 2 },
+      [...exports, ...validations],
+    ],
+    [
+      'importSummary',
+      {
+        mode: 'sync-changes',
+        planState: null,
+        proposed: 0,
+        rejected: 0,
+        refusal: null,
+      },
+      validations,
+    ],
+    [
+      'importSource',
+      {
+        name: 'users-for-editing-EXP-001.csv',
+        sizeBytes: 7987,
+        rowsRead: 48,
+        candidateRows: 13,
+        refusalText: null,
+      },
+      validations,
+    ],
+    [
+      'plan',
+      {
+        planId: jobId,
+        revision: 1,
+        state: 'open',
+        expiresAt: at,
+        changedBy: null,
+        changedAt: null,
+      },
+      validations,
+    ],
+    ['planJobs', [], validations],
+    [
+      'executionCounts',
+      {
+        succeeded: 1,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 0,
+        notRun: 0,
+      },
+      validations,
+    ],
+  ];
+  const parses = (detail) => jobDetailSchema.safeParse(detail).success;
+  for (const action of jobActionSchema.options) {
+    const detail = {
+      ...detailOf({ ...summary, action }),
+      deprovisionReason:
+        action === 'deprovision-devices'
+          ? 'DEPROVISION_REASON_RETIRING_DEVICE'
+          : null,
+    };
+    assert.equal(parses(detail), true, action);
+    for (const [name, value, admitted] of blocks)
+      assert.equal(
+        parses({ ...detail, [name]: value }),
+        admitted.includes(action),
+        `${action} with ${name}`,
+      );
+    // An export and a validation link no other job.
+    assert.equal(
+      parses({ ...detail, importDisplayId: 'IMP-001' }),
+      ![...exports, ...validations].includes(action),
+      `${action} with importDisplayId`,
+    );
+  }
+  // Every file says whether the person gets it.
+  const exported = detailOf({ ...summary, action: 'export-users' });
+  for (const [canDownload, valid] of [
+    [true, true],
+    [false, true],
+    [null, false],
+    [undefined, false],
+  ])
+    assert.equal(
+      parses({ ...exported, exportFile: { ...file, canDownload } }),
+      valid,
+      `canDownload ${canDownload}`,
+    );
 });
 
 test('the plan jobs of a validation job hold one entry at most', () => {

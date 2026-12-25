@@ -33,6 +33,7 @@ export const RUNNING_JOB_TYPES = [
   'deviceImportApply',
   'userAttributeUpdate',
   'userAccountAction',
+  'userExport',
 ] as const;
 export type RunningJobType = (typeof RUNNING_JOB_TYPES)[number];
 
@@ -70,6 +71,7 @@ const DATA_STEPS: Readonly<Record<RunningJobType, JobStepName>> = Object.freeze(
     deviceExport: 'buildExport',
     userAttributeUpdate: 'updateApiData',
     userAccountAction: 'updateApiData',
+    userExport: 'buildExport',
   },
 );
 
@@ -83,6 +85,7 @@ const DATA_KEYS: Readonly<Record<RunningJobType, 'devices' | 'users'>> =
     deviceImportApply: 'devices',
     userAttributeUpdate: 'users',
     userAccountAction: 'users',
+    userExport: 'users',
   });
 
 /** The entity type of each counted job type. */
@@ -94,6 +97,7 @@ const ENTITIES: Readonly<Record<RunningJobType, EntityType>> = Object.freeze({
   deviceImportApply: 'device',
   userAttributeUpdate: 'user',
   userAccountAction: 'user',
+  userExport: 'user',
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -165,6 +169,13 @@ function exportItemActions(): RunningJobItemScope {
   return {
     entity: 'device',
     actions: ['devices:read', 'devices:bulk-actions', 'devices:export'],
+  };
+}
+
+function userExportItemActions(): RunningJobItemScope {
+  return {
+    entity: 'user',
+    actions: ['users:read', 'users:bulk-actions', 'users:export'],
   };
 }
 
@@ -251,6 +262,7 @@ export const RUNNING_JOB_ITEM_ACTIONS: Readonly<
   deviceImportApply: importApplyItemActions,
   userAttributeUpdate: userAttributeItemActions,
   userAccountAction: userAccountItemActions,
+  userExport: userExportItemActions,
 });
 
 /**
@@ -267,6 +279,7 @@ const LIST_SQL = `WITH eligible AS (
       WHERE b.execution_id=e.execution_id AND b.step_name=CASE j.type
         WHEN 'deviceCommand' THEN 'issueCommands'
         WHEN 'deviceExport' THEN 'buildExport'
+        WHEN 'userExport' THEN 'buildExport'
         ELSE 'updateApiData' END
         AND b.status IN ('succeeded','failed','cancelled')),ARRAY[]::int[]) AS ended_batches,
     e.begun_at AS activity_at,j.created_at
@@ -688,7 +701,7 @@ export class RunningJobCounts {
       if (finalFile !== undefined) resultIdsOf(finalFile, endedIds);
       // An export batch holds one round. Another type splits the batch by the round size.
       const roundCount =
-        job.type === 'deviceExport'
+        job.type === 'deviceExport' || job.type === 'userExport'
           ? 1
           : Math.ceil(batchItems.length / roundSize);
       // A round in flight has no round file, so its items still count.

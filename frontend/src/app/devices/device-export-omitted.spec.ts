@@ -101,6 +101,7 @@ const finishedDetail = (displayId = 'EXP-001') =>
       columns: 10,
       expiresAt: futureExpiry(),
       sheetUrl: null,
+      canDownload: true,
     },
   });
 
