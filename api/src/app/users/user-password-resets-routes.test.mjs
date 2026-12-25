@@ -719,6 +719,32 @@ test('the first three steps share 15 seconds, and the send has 10', async () => 
   assert.equal(sent().length, 1);
 });
 
+test('a reset that is older than 15 seconds never admits, also when its timer runs late', async () => {
+  // A process that paused can go on before its overdue timer runs, so no timer runs here.
+  const base = { ...world };
+  for (const step of ['begin', 'GET', 'roles'])
+    for (const [milliseconds, answer] of [
+      [15_000, stored('done')],
+      [15_001, stored('failed', 'interrupted')],
+    ]) {
+      const from = step === 'begin' ? base : base.google;
+      const paused = {
+        [step]: (...values) => {
+          world.clock += milliseconds;
+          return from[step](...values);
+        },
+      };
+      Object.assign(world, base, { order: [], statements: [], requests: [] });
+      if (step === 'begin') Object.assign(world, paused);
+      else world.google = { ...base.google, ...paused };
+      const label = `${milliseconds} ms in ${step}`;
+      assert.deepEqual((await reset()).body, answer, label);
+      const admits = answer.outcome === 'done';
+      assert.equal(world.order.includes('admit'), admits, label);
+      assert.equal(sent().length, admits ? 1 : 0, label);
+    }
+});
+
 test('the outcome of Google settles the reset after one request', async () => {
   const base = { ...world };
   for (const [answer, outcome, reason] of [

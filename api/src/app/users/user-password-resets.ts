@@ -129,12 +129,14 @@ export class UserPasswordResets {
     change: UserPasswordResetRequest,
     correlationId: string,
   ): Promise<UserPasswordReset> {
+    // The row of the reset is as old as the begin, so its time starts before the begin.
+    const receivedAt = this.now();
     const begun = await this.begin(session, change, correlationId);
     if ('reset' in begun) return begun.reset;
     const deadline = createDeadline(this.startTimer);
     deadline.start(PREPARE_MS);
     try {
-      return await this.run(session, change, begun, deadline);
+      return await this.run(session, change, begun, deadline, receivedAt);
     } finally {
       deadline.stop();
     }
@@ -225,6 +227,7 @@ export class UserPasswordResets {
     change: UserPasswordResetRequest,
     begun: StartedReset,
     deadline: Deadline,
+    receivedAt: number,
   ): Promise<UserPasswordReset> {
     const { requestId, userId } = change;
     const { signal } = deadline;
@@ -246,9 +249,11 @@ export class UserPasswordResets {
     if ('reason' in live) return this.settle(requestId, 'failed', live.reason);
 
     // Step 3: the admission repeats each test with the live values. It admits an open reset of any
-    // age, so it runs only while the time of the first three steps lasts.
-    if (signal.aborted) return this.settle(requestId, 'failed', 'interrupted');
+    // age, so it runs only inside the time of the first three steps. The clock decides beside the
+    // timer, because a process that paused can get here before its overdue timer runs.
     const startedAt = this.now();
+    if (signal.aborted || startedAt - receivedAt > PREPARE_MS)
+      return this.settle(requestId, 'failed', 'interrupted');
     let answer: unknown;
     try {
       answer = await this.call(
