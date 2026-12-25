@@ -224,7 +224,7 @@ function setup(options: {
     refreshPending: signal(false),
     scoped: signal(options.scoped ?? false),
     fullSync: signal(options.fullSync ?? true),
-    selectedCount: computed(() => options.selectedCount ?? 0),
+    selectedCount: signal(options.selectedCount ?? 0),
     init: vi.fn().mockResolvedValue(undefined),
     leave: vi.fn(),
     rowRefresh: {
@@ -1085,19 +1085,34 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
     expect(sessionStorage.getItem(storageKey)).toBeNull();
   });
 
-  it('focuses the page heading when the closed dialog leaves no button', async () => {
-    const store = setup(operator);
-    const fixture = render();
-    await choose(fixture, 'Suspend');
+  it.each([
     // The store starts again for another person, so the toolbar is gone.
-    store.sync.set(null);
-    store.syncLoaded.set(false);
-    dialog(fixture)!.closed.emit();
-    await settle(fixture);
-    expect(button(fixture, 'Bulk Actions')).toBeUndefined();
-    expect(document.activeElement?.textContent).toBe('Users');
-    expect(document.activeElement?.tagName).toBe('H1');
-  });
+    [
+      'gone',
+      ({ sync, syncLoaded }: ReturnType<typeof setup>) => {
+        sync.set(null);
+        syncLoaded.set(false);
+      },
+    ],
+    // The selection of the person ended while the dialog was open.
+    [
+      'disabled',
+      ({ selectedCount }: ReturnType<typeof setup>) => selectedCount.set(0),
+    ],
+  ])(
+    'focuses the page heading when Bulk Actions is %s after Close',
+    async (_, change) => {
+      const store = setup(operator);
+      const fixture = render();
+      await choose(fixture, 'Suspend');
+      change(store);
+      dialog(fixture)!.closed.emit();
+      await settle(fixture);
+      expect(button(fixture, 'Bulk Actions')?.disabled ?? true).toBe(true);
+      expect(document.activeElement?.tagName).toBe('H1');
+      expect(document.activeElement?.textContent).toBe('Users');
+    },
+  );
 
   it('leaves an unclear confirm to the next account action', async () => {
     sessionStorage.setItem(storageKey, record(null));
