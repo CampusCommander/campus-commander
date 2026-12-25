@@ -299,13 +299,10 @@ test('the timer settles lost resets in the database', async () => {
     timers[0].run();
     await new Promise((resolve) => setImmediate(resolve));
   });
-  assert.deepEqual(
-    database.calls.map(({ text }) => text).toSorted(),
-    [
-      'SELECT DISTINCT customer_id FROM cc.job_publications ORDER BY customer_id',
-      'SELECT cc.settle_lost_password_resets() AS result',
-    ],
-  );
+  assert.deepEqual(database.calls.map(({ text }) => text).toSorted(), [
+    'SELECT DISTINCT customer_id FROM cc.job_publications ORDER BY customer_id',
+    'SELECT cc.settle_lost_password_resets() AS result',
+  ]);
 });
 
 test('the relayer timer starts after bootstrap and shutdown clears it', async () => {
