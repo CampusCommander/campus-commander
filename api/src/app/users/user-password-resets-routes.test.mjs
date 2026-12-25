@@ -248,6 +248,7 @@ before(async () => {
     .useValue({
       canActivate: (context) => {
         const request = context.switchToHttp().getRequest();
+        world.received = request;
         request.correlationId = correlationId;
         request.session = {
           identity: {
@@ -905,7 +906,7 @@ test('a reset goes on after the browser disconnects', async () => {
   assert.deepEqual(settlements(), [['done', null]]);
 });
 
-test('no SQL value, log line, answer, or field of the service holds the password', async () => {
+test('no SQL value, log line, answer, or field of the service holds the password, and the request drops it', async () => {
   const base = { ...world };
   const outcomes = [];
   for (const [label, more] of [
@@ -955,6 +956,9 @@ test('no SQL value, log line, answer, or field of the service holds the password
     const { password } = body;
     const answer = await call('POST', '', body);
     outcomes.push(answer.body.outcome ?? answer.body.reason);
+    // The log filter reads the body until the answer. After it, a database connection that opened
+    // inside the request can keep the request for days.
+    await until(() => world.received.body === undefined);
     const { service } = classes;
     const held = [
       answer.text,

@@ -115,6 +115,11 @@ async function readPasswordResetBody(
       .json({ code, message, correlationId: request.correlationId });
     return;
   }
+  // A database connection that opens inside this request keeps the request in memory for its own
+  // life. So the body goes with the answer, after the log filter read it.
+  response.once('close', () => {
+    request.body = undefined;
+  });
   next();
 }
 
