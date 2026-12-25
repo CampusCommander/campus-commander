@@ -31,6 +31,13 @@ const WRITE_ROUTES = [
   'users.signOut',
 ];
 const TRAP = 1000;
+/** The codes of a connection that does not open. A TLS code means that something answered. */
+const NO_CONNECTION = [
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+];
 const WRITE_CAPABILITIES = [
   'user-changes',
   'user-schema-changes',
@@ -254,8 +261,13 @@ export async function startRehearsal({ expected, ...stack }) {
       found[name] = await docker(
         ...['exec', container, 'node', '-e', script, ...MOCK_GOOGLE_HOSTS],
       );
-      compare(`${name} without the gate`, /^E[A-Z]+$/.test(found[name]), true);
+      const isClosed = found[name]
+        .split(',')
+        .every((code) => NO_CONNECTION.includes(code));
+      compare(`${name} finds no connection`, isClosed, true);
     }
+    // The app permits one health check in 30 seconds.
+    await delay(30_000);
     const path = '/api/google-connection/health';
     const { generation } = (await api('GET', path)).health;
     const { health } = await api('POST', `${path}/check`, {
