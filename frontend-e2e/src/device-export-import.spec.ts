@@ -173,6 +173,7 @@ const exportJob = (
             expiresAt: null,
             sheetUrl:
               'https://docs.google.com/spreadsheets/d/1Abc_def-ghi/edit',
+            canDownload: true,
           }
         : {
             name:
@@ -185,6 +186,7 @@ const exportJob = (
             columns: purpose === 'edit' ? 10 : 6,
             expiresAt: expiry(),
             sheetUrl: null,
+            canDownload: true,
           },
   importSummary: null,
   cancelRequest: null,
