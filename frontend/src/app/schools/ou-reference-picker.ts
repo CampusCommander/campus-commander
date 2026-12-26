@@ -35,6 +35,11 @@ export class OuReferencePicker {
   readonly revealSelected = input(false);
   readonly disabled = input(false);
   /**
+   * Keep the help line for screen readers alone (S4-F2 state 06). The default draws it, as the
+   * device picker and the school editor do.
+   */
+  readonly screenReaderOnlyHelp = input(false);
+  /**
    * A search query. A non-empty query shows the units whose path or name matches, with their
    * ancestors, fully expanded. The organization unit field and filter reuse this (TREE-01).
    */
