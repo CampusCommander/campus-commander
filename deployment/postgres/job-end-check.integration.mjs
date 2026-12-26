@@ -45,15 +45,15 @@ export async function qualifyJobEndCheck({
       .then((answer) => answer.rows);
     return rows[0]?.result;
   };
-  const waitSeconds = async (executionId) =>
+  const waitSeconds = async (executionId, client = admin) =>
     Number(
       (
-        await adminRow(
+        await client.query(
           `SELECT extract(epoch FROM (end_check_at-clock_timestamp()))::text AS wait
            FROM cc.job_executions WHERE execution_id=$1`,
           [executionId],
         )
-      ).wait,
+      ).rows[0].wait,
     );
   const check = async (name, body) => {
     const named = `stuck-jobs: ${name}`;
@@ -221,7 +221,8 @@ export async function qualifyJobEndCheck({
         for (const row of [...claimedA, ...claimedB]) {
           if (![rowA.executionId, rowB.executionId].includes(row.executionId))
             continue;
-          const seconds = await waitSeconds(row.executionId);
+          const owner = idsA.includes(row.executionId) ? first : second;
+          const seconds = await waitSeconds(row.executionId, owner);
           assert.ok(
             seconds > 55 && seconds <= 60.5,
             `the claim moves end_check_at 60 seconds ahead (${seconds})`,
@@ -541,10 +542,14 @@ export async function qualifyJobEndCheck({
       const orchestration = {
         jobFlowEnded: async (kestra) => {
           if (kestra !== row.kestra) return false;
-          observed = await adminRow(
-            'SELECT state FROM pg_stat_activity WHERE pid=$1',
-            [pid],
-          );
+          for (let attempt = 0; attempt < 40; attempt++) {
+            observed = await adminRow(
+              'SELECT state FROM pg_stat_activity WHERE pid=$1',
+              [pid],
+            );
+            if (observed?.state !== 'active') break;
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
           return true;
         },
         startJobFinalize: async () => 'execution-1',
@@ -554,7 +559,7 @@ export async function qualifyJobEndCheck({
       assert.equal(
         observed?.state,
         'idle',
-        'the runtime connection is idle during the Kestra call',
+        `the runtime connection is idle during the Kestra call (${observed?.state})`,
       );
     });
 
