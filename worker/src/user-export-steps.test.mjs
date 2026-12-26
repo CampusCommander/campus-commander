@@ -371,6 +371,136 @@ async function startExport({
   return run;
 }
 
+/**
+ * Several user export jobs on one frame, one definition, and one file store (card S5-B5). The
+ * database of each job serves the calls that name its own job ID or execution ID.
+ */
+async function startSharedExports({
+  count,
+  usersFor,
+  options = edit(),
+  batchSize = 500,
+}) {
+  const byJob = new Map();
+  const byExecution = new Map();
+  const database = {
+    async query(text, values = []) {
+      if (text.startsWith('SET LOCAL')) return { rows: [] };
+      const member = text.includes('FROM cc.jobs')
+        ? byJob.get(String(values[0]))
+        : text.startsWith('SELECT cc.begin_job_execution(')
+          ? byJob.get(String(values[1]))
+          : byExecution.get(String(values[1]));
+      if (member === undefined)
+        throw new Error('The shared frame asked for a job it does not hold.');
+      return await member.query(text, values);
+    },
+    transaction: async (work) => await work(database),
+  };
+  const store = await createJobFileStore({ location });
+  const [definition] = userExportJobTypes({ database });
+  const frame = new JobStepFrame({
+    database,
+    store,
+    types: new Map([[definition.type, definition]]),
+  });
+  const runs = [];
+  for (let index = 0; index < count; index += 1) {
+    const users = usersFor(index);
+    const job = {
+      jobId: randomUUID(),
+      customerId,
+      type: 'userExport',
+      batchSize,
+    };
+    const state = {
+      users: new Map(users.map((user) => [user.user_id, user])),
+      access: Object.fromEntries(actions.map((action) => [action, 'all'])),
+      cache: options.categories,
+    };
+    const member = jobDatabase(job, state);
+    byJob.set(job.jobId, member);
+    const call = (step, extra, signal = new AbortController().signal) =>
+      frame.run(
+        {
+          step,
+          customerId,
+          jobId: job.jobId,
+          correlationId: randomUUID(),
+          ...extra,
+        },
+        signal,
+      );
+    await store.writeJson(
+      jobConfigPath(job.jobId),
+      {
+        ...job,
+        correlationId: randomUUID(),
+        options,
+        data: {
+          users: users.map((user) => ({ [user.user_id]: {} })),
+          recorded: Object.fromEntries(
+            users.map((user) => [
+              user.user_id,
+              { orgUnitPath: user.org_unit_path },
+            ]),
+          ),
+        },
+      },
+      maximumBytes,
+    );
+    const { executionId } = await call('begin', {
+      kestraExecutionId: randomUUID(),
+    });
+    byExecution.set(executionId, member);
+    const { batches } = await call('split', { executionId });
+    const path = exportPath(job.jobId, executionId);
+    runs.push({
+      job,
+      state,
+      database: member,
+      executionId,
+      path,
+      batches,
+      call,
+      build: (batch = 0, signal) =>
+        call('buildExport', { executionId, batch, attempt: 0 }, signal),
+      aggregate: (signal) =>
+        call('aggregateDataset', { executionId, batch: 0, attempt: 0 }, signal),
+      finalize: () => call('finalize', { executionId }),
+      results: () =>
+        store.readJson(resultsPath(job.jobId, executionId), maximumBytes),
+      async file() {
+        const chunks = [];
+        for await (const chunk of await store.openRead(path))
+          chunks.push(chunk);
+        return Buffer.concat(chunks).toString('utf8');
+      },
+    });
+  }
+  return { runs, store, frame, definition };
+}
+
+/** One job of `startSharedExports` wrote its own two users and completed (card S5-B5). */
+async function assertSharedFile(run, index) {
+  const text = await run.file();
+  assert.equal(recordsOf(text).length, 3, `Job ${index} holds its two users.`);
+  assert.ok(
+    text.includes(`job-${index}-a`),
+    `Job ${index} holds its first user.`,
+  );
+  assert.ok(
+    text.includes(`job-${index}-b`),
+    `Job ${index} holds its second user.`,
+  );
+  const { outputs, failure } = await run.results();
+  assert.ok(
+    isDeepStrictEqual(outputs.rows, 2),
+    `Job ${index} counts its two rows.`,
+  );
+  assert.ok(isDeepStrictEqual(failure, []), `Job ${index} has no failure.`);
+}
+
 /** The records of a file. The reader drops the byte order mark. */
 function recordsOf(text) {
   const reader = createCsvReader();
@@ -2066,4 +2196,129 @@ test('S5-B5 batch limit the join step refuses a good batch beside a large one an
     'A repeated finalize keeps the same ending.',
   );
   assert.equal(await run.store.exists(run.path), false);
+});
+
+const sharedUsers = (index) => [
+  userRow(1, { custom_schemas: { Big: { Text: `job-${index}-a` } } }),
+  userRow(2, { custom_schemas: { Big: { Text: `job-${index}-b` } } }),
+];
+
+test('S5-B5 batch limit a join holds the frame slot against another join and a build', async (t) => {
+  const options = bigReport();
+  const { runs, store } = await startSharedExports({
+    count: 3,
+    usersFor: sharedUsers,
+    options,
+    batchSize: 2,
+  });
+  const [first, second, third] = runs;
+  await first.build(0);
+  await second.build(0);
+  // Hold the first join in its read of the build batch file, so it holds the frame slot.
+  const originalReadJson = store.readJson.bind(store);
+  const target = batchResultsPath(
+    first.job.jobId,
+    first.executionId,
+    'buildExport',
+    0,
+  );
+  let entered;
+  const holding = new Promise((resolve) => (entered = resolve));
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  let gated = false;
+  let secondConfigRead;
+  let thirdConfigRead;
+  const secondReady = new Promise((resolve) => (secondConfigRead = resolve));
+  const thirdReady = new Promise((resolve) => (thirdConfigRead = resolve));
+  store.readJson = async (...args) => {
+    if (args[0] === target && !gated) {
+      gated = true;
+      entered();
+      await gate;
+    }
+    const value = await originalReadJson(...args);
+    if (args[0] === jobConfigPath(second.job.jobId)) secondConfigRead();
+    if (args[0] === jobConfigPath(third.job.jobId)) thirdConfigRead();
+    return value;
+  };
+  t.after(() => {
+    release();
+    store.readJson = originalReadJson;
+  });
+  const firstJoin = first.aggregate();
+  await holding;
+  const secondBefore = second.database.calls.length;
+  const thirdBefore = third.database.calls.length;
+  const secondJoin = second.aggregate();
+  const thirdBuild = third.build(0);
+  await Promise.all([secondReady, thirdReady]);
+  // Both calls read their execution and stopped before any claim or read of a user.
+  await new Promise((resolve) => setImmediate(resolve));
+  const namesAfter = (run, before) =>
+    run.database.calls.slice(before).map(({ name }) => name);
+  assert.ok(
+    isDeepStrictEqual(namesAfter(second, secondBefore), ['read_job_execution']),
+    'The next join waits before its claim.',
+  );
+  assert.ok(
+    isDeepStrictEqual(namesAfter(third, thirdBefore), ['read_job_execution']),
+    'The build waits before its claim.',
+  );
+  release();
+  await Promise.all([firstJoin, secondJoin, thirdBuild]);
+  await third.aggregate();
+  await Promise.all(runs.map((run) => run.finalize()));
+  for (const [index, run] of runs.entries()) await assertSharedFile(run, index);
+});
+
+test('S5-B5 batch limit a build holds the frame slot against a join', async (t) => {
+  const options = bigReport();
+  const { runs, store } = await startSharedExports({
+    count: 2,
+    usersFor: sharedUsers,
+    options,
+    batchSize: 2,
+  });
+  const [first, second] = runs;
+  await second.build(0);
+  // Hold the first build in its read of the users, so it holds the frame slot.
+  let entered;
+  const holding = new Promise((resolve) => (entered = resolve));
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  first.state.at = async (name) => {
+    if (name !== 'export_read') return;
+    entered();
+    await gate;
+  };
+  let configReady;
+  const configRead = new Promise((resolve) => (configReady = resolve));
+  const originalReadJson = store.readJson.bind(store);
+  store.readJson = async (...args) => {
+    const value = await originalReadJson(...args);
+    if (args[0] === jobConfigPath(second.job.jobId)) configReady();
+    return value;
+  };
+  t.after(() => {
+    release();
+    store.readJson = originalReadJson;
+  });
+  const build = first.build(0);
+  await holding;
+  const before = second.database.calls.length;
+  const join = second.aggregate();
+  await configRead;
+  // The join read its execution and stopped before its claim or its batch file read.
+  await new Promise((resolve) => setImmediate(resolve));
+  const names = second.database.calls.slice(before).map(({ name }) => name);
+  assert.ok(
+    isDeepStrictEqual(names, ['read_job_execution']),
+    'The join waits before its claim while the build holds the slot.',
+  );
+  release();
+  await Promise.all([build, join]);
+  await first.aggregate();
+  await Promise.all(runs.map((run) => run.finalize()));
+  for (const [index, run] of runs.entries()) await assertSharedFile(run, index);
 });
