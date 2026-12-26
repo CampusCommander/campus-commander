@@ -3,6 +3,8 @@ import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { vi } from 'vitest';
 import {
+  GOOGLE_HEALTH_RECOVERY,
+  deviceOrgUnitTreeSchema,
   jobAccountRowsPageSchema,
   jobDetailSchema,
   userAccountFailureText,
@@ -11,6 +13,7 @@ import {
   userAccountPreviewRequestSchema,
   userAccountPreviewSchema,
   userAccountTargetsPageSchema,
+  type DeviceOrgUnitTree,
   type JobAccountOutcome,
   type JobAction,
   type JobStatus,
@@ -30,6 +33,7 @@ import {
   type AccountBulkAction,
 } from './user-account-messages';
 import { UserAttributeEditFlow } from './user-attribute-edit-flow';
+import { USER_ACCOUNT_ORG_UNIT_TREE_REFRESH } from './user-account-org-unit-tree.store';
 import {
   ATTRIBUTE_OFFLINE_TEXT,
   ATTRIBUTE_UNSETTLED_TEXT,
@@ -56,9 +60,64 @@ const jobActions: Record<
 > = {
   suspend: ['suspend-users', false, true],
   reactivate: ['reactivate-users', true, false],
+  'move-org-unit': [
+    'move-users',
+    '/Students/Middle School',
+    '/Students/High School',
+  ],
   'sign-out': ['sign-out-users', null, null],
   'require-password-change': ['require-password-change', null, null],
 };
+
+/** The tree of state 06: Staff is outside the access, and the rest are inside. */
+const orgUnits: DeviceOrgUnitTree['orgUnits'] = [
+  {
+    orgUnitId: 'ou-staff',
+    name: 'Staff',
+    orgUnitPath: '/Staff',
+    parentOrgUnitId: null,
+    writable: false,
+  },
+  {
+    orgUnitId: 'ou-staff-high',
+    name: 'High School',
+    orgUnitPath: '/Staff/High School',
+    parentOrgUnitId: 'ou-staff',
+    writable: true,
+  },
+  {
+    orgUnitId: 'ou-students',
+    name: 'Students',
+    orgUnitPath: '/Students',
+    parentOrgUnitId: null,
+    writable: true,
+  },
+  {
+    orgUnitId: 'ou-students-high',
+    name: 'High School',
+    orgUnitPath: '/Students/High School',
+    parentOrgUnitId: 'ou-students',
+    writable: true,
+  },
+  {
+    orgUnitId: 'ou-students-middle',
+    name: 'Middle School',
+    orgUnitPath: '/Students/Middle School',
+    parentOrgUnitId: 'ou-students',
+    writable: true,
+  },
+];
+
+const tree = (over: Partial<DeviceOrgUnitTree> = {}): DeviceOrgUnitTree => ({
+  state: 'granted',
+  scope: 'https://www.googleapis.com/auth/admin.directory.orgunit.readonly',
+  failure: null,
+  orgUnits,
+  observedAt: minutes(-1),
+  stale: false,
+  refreshJobId: null,
+  ...over,
+});
 
 /** Twenty proposed users and three excluded users. Two more users left the access. */
 function reviewTargets(action: AccountBulkAction): UserAccountTarget[] {
@@ -70,7 +129,7 @@ function reviewTargets(action: AccountBulkAction): UserAccountTarget[] {
     userId: `1100000000000000000${String(index).padStart(2, '0')}`,
     userName: `Person ${index}`,
     primaryEmail: `person${index}@example.org`,
-    orgUnitPath: '/Staff',
+    orgUnitPath: typeof currentValue === 'string' ? currentValue : '/Staff',
     googleRole: null,
     currentValue,
     newValue,
@@ -83,18 +142,24 @@ function reviewTargets(action: AccountBulkAction): UserAccountTarget[] {
     target(3, { reason: 'outside-write-scope' }),
     target(4, { reason: 'connection-account', googleRole: 'super' }),
     target(5, {
-      reason: action === 'reactivate' ? 'already-active' : 'already-suspended',
+      reason:
+        action === 'reactivate'
+          ? 'already-active'
+          : action === 'move-org-unit'
+            ? 'already-in-org-unit'
+            : 'already-suspended',
       currentValue: newValue,
     }),
     ...Array.from({ length: 18 }, (_, index) => target(index + 6)),
   ];
 }
 
-type Route = 'prepare' | 'targets' | 'confirm' | 'job' | 'rows';
+type Route = 'org-units' | 'prepare' | 'targets' | 'confirm' | 'job' | 'rows';
 
 /** The account routes of the API. The merged contract parses each request and each answer. */
 class Api {
   action: AccountBulkAction = 'suspend';
+  destination: string | null = null;
   preview: Partial<UserAccountPreview> = {};
   targets: UserAccountTarget[] | null = null;
   outcomes: JobAccountOutcome[] = Array.from(
@@ -122,9 +187,11 @@ class Api {
         ? parts[2] === 'account-rows'
           ? 'rows'
           : 'job'
-        : parts.length === 2
-          ? 'prepare'
-          : (parts[3] as 'targets' | 'confirm');
+        : parts[1] === 'account-org-units'
+          ? 'org-units'
+          : parts.length === 2
+            ? 'prepare'
+            : (parts[3] as 'targets' | 'confirm');
     this.calls.push({ route, path, body });
     await this.held[route];
     const next = this.once[route]?.shift();
@@ -151,7 +218,7 @@ class Api {
       previewId: `2f1c6a0e-6d3b-4a1f-9f0e-3c4ce0b6a9${String(this.previews).padStart(2, '0')}`,
       source: 'selection',
       action: this.action,
-      destination: null,
+      destination: this.action === 'move-org-unit' ? this.destination : null,
       preparedAt: minutes(0),
       expiresAt: minutes(15),
       digest,
@@ -166,9 +233,13 @@ class Api {
   }
 
   private answer(route: Route, query: URLSearchParams, body: unknown): unknown {
+    if (route === 'org-units') {
+      return deviceOrgUnitTreeSchema.parse(tree());
+    }
     if (route === 'prepare') {
       const request = userAccountPreviewRequestSchema.parse(body);
       this.action = request.action as AccountBulkAction;
+      this.destination = request.destination;
       this.previews += 1;
       return this.currentPreview();
     }
@@ -316,12 +387,20 @@ function setup() {
     identity: person,
   });
   const interruptedPrincipalId = signal<string | null>(null);
+  const usersRefreshes = {
+    follow: vi.fn<(jobId: string, onSettled: () => void) => void>(),
+    stop: vi.fn(),
+  };
   TestBed.configureTestingModule({
     providers: [
       provideRouter([]),
       {
         provide: AuthStore,
         useValue: { session, interruptedPrincipalId, request: api.request },
+      },
+      {
+        provide: USER_ACCOUNT_ORG_UNIT_TREE_REFRESH,
+        useValue: usersRefreshes,
       },
     ],
   });
@@ -334,7 +413,7 @@ function setup() {
     fixture.detectChanges();
     return new View(fixture.nativeElement, fixture, page.accepted, page.closed);
   };
-  return { api, open, session, interruptedPrincipalId };
+  return { api, open, session, interruptedPrincipalId, usersRefreshes };
 }
 
 /** What the person sees and does. */
@@ -401,6 +480,32 @@ class View {
 
   async heading(text: string): Promise<void> {
     await this.until(() => expect(this.texts('.step h3')).toContain(text));
+  }
+
+  /** Wait for the tree of the destination step. */
+  async tree(): Promise<void> {
+    await this.until(() =>
+      expect(this.root.querySelectorAll('[role="treeitem"]')).toHaveLength(5),
+    );
+  }
+
+  treeItem(id: string): HTMLElement {
+    const item = this.root.querySelector<HTMLElement>(
+      `[role="treeitem"][data-ou-id="${id}"]`,
+    );
+    if (!item) throw new Error(`No tree unit ${id}`);
+    return item;
+  }
+
+  /** Choose a unit by a click or a key. */
+  chooseUnit(id: string, key?: 'Enter' | ' '): void {
+    const item = this.treeItem(id);
+    if (key)
+      item.dispatchEvent(
+        new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }),
+      );
+    else item.click();
+    this.fixture.detectChanges();
   }
 
   review = () => this.heading('Review');
@@ -1601,3 +1706,639 @@ it.each([
     expect(view.closed).toHaveBeenCalledOnce();
   },
 );
+
+describe('the destination step of Move to OU (S4-F2)', () => {
+  const usersJobId = '44444444-4444-4444-8444-444444444444';
+  const kimPerson = {
+    id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    displayName: 'Kim Patel',
+  };
+  const path = '/Students/High School';
+  const outsideRefusal =
+    'You cannot move users to /Students/High School. Choose an organization unit in your access.';
+  const notFoundRefusal =
+    '/Students/High School is no longer in Google. Choose another organization unit.';
+
+  /** One row of a move preview. */
+  const moveTarget = (
+    index: number,
+    extra: Partial<UserAccountTarget> = {},
+  ): UserAccountTarget => ({
+    userId: `1100000000000000000${String(index).padStart(2, '0')}`,
+    userName: `Person ${index}`,
+    primaryEmail: `person${index}@example.org`,
+    orgUnitPath: '/Students/Middle School',
+    googleRole: null,
+    currentValue: '/Students/Middle School',
+    newValue: path,
+    reason: null,
+    ...extra,
+  });
+
+  /** Four proposed users and two excluded users, as state 07 counts them. */
+  const sixTargets = (): UserAccountTarget[] => [
+    moveTarget(1),
+    moveTarget(2),
+    moveTarget(3),
+    moveTarget(4),
+    moveTarget(5, { reason: 'outside-write-scope', newValue: null }),
+    moveTarget(6, {
+      reason: 'already-in-org-unit',
+      orgUnitPath: path,
+      currentValue: path,
+      newValue: null,
+    }),
+  ];
+
+  /** Open Move to OU and wait for the tree of state 06. */
+  const openMove = async () => {
+    const context = setup();
+    const view = context.open('move-org-unit', 6);
+    await view.tree();
+    return { ...context, view };
+  };
+
+  it('opens at the destination step and prepares nothing before Review', async () => {
+    const { api, open } = setup();
+    const view = open('move-org-unit', 6);
+    expect(view.text('h2')).toBe('Move to OU');
+    expect(view.text('.export-sub')).toBe('6 selected users');
+    expect(view.texts('.step h3')).toEqual([]);
+    expect(api.of('prepare')).toEqual([]);
+    expect(api.of('org-units').map(({ path }) => path)).toEqual([
+      '/api/users/account-org-units',
+    ]);
+    await view.tree();
+    expect(view.text('mat-label')).toBe('Find an organization unit');
+    expect(view.text('.selected-path')).toBe('');
+    expect(view.control('Review')!.disabled).toBe(true);
+    expect(view.texts('.export-actions button')).toEqual(['Cancel', 'Review']);
+    // State 06 draws no help line, so the picker keeps it for screen readers alone.
+    const help = view.root.querySelector('.help');
+    expect(help?.classList.contains('visually-hidden')).toBe(true);
+    expect(help?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      'Use arrow keys to navigate. Press Enter or Space to select an organizational unit.',
+    );
+  });
+
+  it.each([
+    'suspend',
+    'reactivate',
+    'sign-out',
+    'require-password-change',
+  ] as const)('%s keeps its first step and reads no tree', async (action) => {
+    const { api, open } = setup();
+    const view = open(action);
+    expect(api.of('org-units')).toEqual([]);
+    expect(view.root.querySelector('[role="treeitem"]')).toBeNull();
+    await view.review();
+    expect(api.of('prepare')).toHaveLength(1);
+    expect(api.of('prepare')[0]!.body).toMatchObject({
+      action,
+      destination: null,
+    });
+  });
+
+  it('opens a kept unclear confirm before the destination step', async () => {
+    const { api, open } = setup();
+    const first = open('suspend');
+    await sendUnclear(api, first);
+    first.click('Close');
+    expect(first.closed).toHaveBeenCalledOnce();
+
+    const view = open('move-org-unit', 6);
+    await view.until(() => expect(view.text('.action-note')).toBe(unclear));
+    expect(view.text('h2')).toBe('Suspend users');
+    expect(view.texts('.export-actions button')).toEqual(['Close', 'Retry']);
+    expect(api.of('org-units')).toEqual([]);
+    expect(api.of('prepare')).toHaveLength(1);
+    expect(view.root.querySelector('[role="treeitem"]')).toBeNull();
+    expect(view.root.querySelector('input[type="search"]')).toBeNull();
+  });
+
+  it('keeps an unavailable unit visible and muted, and never chooses it', async () => {
+    const view = setup().open('move-org-unit', 6);
+    await view.tree();
+    const staff = view.treeItem('ou-staff');
+    expect(staff.classList.contains('is-unavailable')).toBe(true);
+    expect(staff.getAttribute('aria-disabled')).toBe('true');
+    expect(staff.getAttribute('aria-label')).toBe('Staff');
+    // The row keeps the roving tab stop and its expand button.
+    expect(staff.tabIndex).toBe(0);
+    expect(
+      staff
+        .querySelector<HTMLButtonElement>('button.expand')
+        ?.getAttribute('aria-label'),
+    ).toBe('Collapse Staff');
+    for (const key of [undefined, 'Enter', ' '] as const) {
+      view.chooseUnit('ou-staff', key);
+      expect(view.root.querySelector('.selected-path')).toBeNull();
+      expect(view.control('Review')!.disabled).toBe(true);
+      expect(staff.getAttribute('aria-selected')).toBe('false');
+    }
+    // A writable unit is chosen by a click, Enter, or Space.
+    view.chooseUnit('ou-students-high');
+    expect(view.text('.selected-path')).toBe(`Selected: ${path}`);
+    expect(view.control('Review')!.disabled).toBe(false);
+    expect(
+      view.treeItem('ou-students-high').getAttribute('aria-selected'),
+    ).toBe('true');
+    view.chooseUnit('ou-students-middle', 'Enter');
+    expect(view.text('.selected-path')).toBe(
+      'Selected: /Students/Middle School',
+    );
+    view.chooseUnit('ou-students', ' ');
+    expect(view.text('.selected-path')).toBe('Selected: /Students');
+  });
+
+  it('sends the grid key and the chosen path, and shows state 07', async () => {
+    const { api, view } = await openMove();
+    api.targets = sixTargets();
+    api.preview = { outside: 0 };
+    view.chooseUnit('ou-students-high');
+    view.click('Review');
+    await view.review();
+    expect(api.of('prepare').map(({ body }) => body)).toEqual([
+      { ...selection, action: 'move-org-unit', destination: path },
+    ]);
+    // The browser sends no user list.
+    expect(Object.keys(api.of('prepare')[0]!.body as object).sort()).toEqual([
+      'action',
+      'destination',
+      'gridId',
+      'tabId',
+    ]);
+    expect(view.text('h2')).toBe('Move to OU');
+    expect(view.text('.export-sub')).toBe(`6 selected users · ${path}`);
+    expect(view.text('.count-equation')).toBe(
+      '6 Users = 4 Proposed + 2 Excluded',
+    );
+    expect(view.text('.change-line')).toBe(
+      `These users get the Google settings of ${path}.`,
+    );
+    expect(view.texts('.report-tabs button')).toEqual([
+      'All 6',
+      'Proposed 4',
+      'Excluded 2',
+    ]);
+    expect(view.texts('thead th')).toEqual([
+      'User',
+      'Primary email',
+      'Current organization unit',
+      'New organization unit',
+    ]);
+    expect(view.text('.pager-text')).toBe('1–6 of 6 users');
+    const rows = [...view.root.querySelectorAll('tbody tr')];
+    expect(rows).toHaveLength(6);
+    // An excluded row names its reason under the name and Not updated at the end.
+    expect(rows[4]!.querySelector('.row-excluded')?.textContent?.trim()).toBe(
+      'Excluded · Outside your access',
+    );
+    expect(rows[4]!.querySelector('.not-updated')?.textContent?.trim()).toBe(
+      'Not updated',
+    );
+    expect(rows[5]!.querySelector('.row-excluded')?.textContent?.trim()).toBe(
+      'Excluded · Already in this organization unit',
+    );
+    expect(rows[5]!.querySelector('.not-updated')?.textContent?.trim()).toBe(
+      'Not updated',
+    );
+    expect(rows[5]!.querySelector('.current-value')?.textContent?.trim()).toBe(
+      path,
+    );
+    // A proposed row shows the current path and the arrow to the new path.
+    expect(rows[0]!.querySelector('.current-value')?.textContent?.trim()).toBe(
+      '/Students/Middle School',
+    );
+    expect(rows[0]!.querySelector('.new-value')?.textContent?.trim()).toBe(
+      path,
+    );
+    expect(view.texts('.export-actions button')).toEqual([
+      'Back',
+      'Move 4 users',
+    ]);
+    // No typed word and no third step exist.
+    expect(view.root.querySelector('.phrase')).toBeNull();
+  });
+
+  it('shows the administrator warning and the outside line for a move', async () => {
+    const { api, view } = await openMove();
+    api.targets = sixTargets();
+    api.targets[0] = moveTarget(1, { googleRole: 'super' });
+    api.preview = { outside: 2 };
+    view.chooseUnit('ou-students-high');
+    view.click('Review');
+    await view.review();
+    expect(view.texts('.meta-line')).toEqual([
+      '1 proposed user is a Google administrator. Review this user before you continue.',
+      '2 selected users are outside your access and are left out of the job. The list does not show them.',
+    ]);
+    expect(view.texts('.row-warning')).toEqual(['Super admin']);
+  });
+
+  it('confirms at once with the digest and no typed word, then shows the results', async () => {
+    const { api, view } = await openMove();
+    api.targets = sixTargets();
+    api.preview = { outside: 0 };
+    view.chooseUnit('ou-students-high');
+    view.click('Review');
+    await view.review();
+    const move = view.control('Move 4 users')!;
+    move.click();
+    move.click();
+    await view.results();
+    expect(api.of('confirm')).toHaveLength(1);
+    expect(api.of('confirm')[0]!.body).toEqual({
+      digest,
+      typedPhrase: null,
+    });
+    expect(api.of('confirm')[0]!.path).toContain(
+      '/api/users/account-previews/2f1c6a0e-6d3b-4a1f-9f0e-3c4ce0b6a901/confirm',
+    );
+    expect(view.texts('thead th')).toEqual([
+      'User',
+      'Primary email',
+      'Current organization unit',
+      'New organization unit',
+      'Outcome',
+    ]);
+    const row = view.root.querySelector('tbody tr')!;
+    expect(row.querySelector('.current-value')?.textContent?.trim()).toBe(
+      '/Students/Middle School',
+    );
+    expect(row.querySelector('.new-value')?.textContent?.trim()).toBe(path);
+    expect(view.accepted.mock.calls).toEqual([['UAC-001']]);
+  });
+
+  it('disables the move button at 0 proposed users', async () => {
+    const { api, view } = await openMove();
+    api.targets = [
+      moveTarget(1, {
+        reason: 'already-in-org-unit',
+        orgUnitPath: path,
+        currentValue: path,
+        newValue: null,
+      }),
+    ];
+    api.preview = { outside: 0 };
+    view.chooseUnit('ou-students-high');
+    view.click('Review');
+    await view.review();
+    const buttons = [...view.root.querySelectorAll('.export-actions button')];
+    expect(
+      buttons.map((button) =>
+        (button.textContent ?? '').replace(/\s+/g, ' ').trim(),
+      ),
+    ).toEqual(['Back', 'Move 0 users']);
+    expect((buttons[1] as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('returns to the destination with the unit chosen, and sends a new preview on Review', async () => {
+    const { api, view } = await openMove();
+    view.chooseUnit('ou-students-high');
+    view.click('Review');
+    await view.review();
+    expect(api.of('prepare')).toHaveLength(1);
+    view.click('Back');
+    await view.until(() => expect(api.of('org-units')).toHaveLength(2));
+    await view.tree();
+    // The step reads the tree again and keeps the chosen writable unit.
+    expect(view.texts('.step h3')).toEqual([]);
+    expect(view.text('.selected-path')).toBe(`Selected: ${path}`);
+    expect(view.control('Review')!.disabled).toBe(false);
+    expect(
+      view.treeItem('ou-students-high').getAttribute('aria-selected'),
+    ).toBe('true');
+    api.targets = sixTargets();
+    api.preview = { outside: 0, digest: 'b'.repeat(64) };
+    view.click('Review');
+    await view.review();
+    expect(api.of('prepare')).toHaveLength(2);
+    expect(api.of('prepare')[1]!.body).toEqual({
+      ...selection,
+      action: 'move-org-unit',
+      destination: path,
+    });
+    view.click('Move 4 users');
+    await view.results();
+    expect(api.of('confirm')[0]!.body).toEqual({
+      digest: 'b'.repeat(64),
+      typedPhrase: null,
+    });
+  });
+
+  it.each([
+    [
+      'no longer holds the chosen unit',
+      (units: DeviceOrgUnitTree['orgUnits']) =>
+        units?.filter((unit) => unit.orgUnitId !== 'ou-students-high') ?? null,
+    ],
+    [
+      'now marks the chosen unit without User Write',
+      (units: DeviceOrgUnitTree['orgUnits']) =>
+        units?.map((unit) =>
+          unit.orgUnitId === 'ou-students-high'
+            ? { ...unit, writable: false }
+            : unit,
+        ) ?? null,
+    ],
+  ] as const)(
+    'clears the choice when the new tree %s',
+    async (_name, change) => {
+      const { api, view } = await openMove();
+      view.chooseUnit('ou-students-high');
+      view.click('Review');
+      await view.review();
+      api.once['org-units'] = [
+        () => Response.json(tree({ orgUnits: change(orgUnits) })),
+      ];
+      view.click('Back');
+      await view.until(() => expect(api.of('org-units')).toHaveLength(2));
+      await view.until(() =>
+        expect(view.root.querySelector('.selected-path')).toBeNull(),
+      );
+      expect(view.control('Review')!.disabled).toBe(true);
+    },
+  );
+
+  it('shows the loading text until the tree answers', async () => {
+    const { api, open } = setup();
+    let release: () => void = () => undefined;
+    api.held['org-units'] = new Promise<void>((resolve) => (release = resolve));
+    const view = open('move-org-unit', 6);
+    await view.until(() =>
+      expect(view.text('.units-loading')).toBe('Loading organization units…'),
+    );
+    expect(view.root.querySelectorAll('[role="treeitem"]')).toHaveLength(0);
+    release();
+    await view.tree();
+    expect(view.text('.units-loading')).toBe('');
+  });
+
+  it.each([
+    [
+      'denied',
+      () =>
+        Response.json(
+          tree({
+            state: 'denied',
+            orgUnits: null,
+            failure: 'delegation-not-authorized',
+          }),
+        ),
+      'Google denied organization unit reads. Add https://www.googleapis.com/auth/admin.directory.orgunit.readonly to the delegation client in the Google Admin Console.',
+    ],
+    [
+      'unavailable',
+      () =>
+        Response.json(
+          tree({
+            state: 'unavailable',
+            orgUnits: null,
+            failure: 'provider-unavailable',
+          }),
+        ),
+      `${GOOGLE_HEALTH_RECOVERY['provider-unavailable'].label}. ${GOOGLE_HEALTH_RECOVERY['provider-unavailable'].recovery}`,
+    ],
+    [
+      'a failed request',
+      () => Response.json({ reason: 'unavailable' }, { status: 503 }),
+      'Google organization unit reads are unavailable.',
+    ],
+  ] as const)(
+    'shows the recovery note and Retry for %s, then reads again',
+    async (_name, response, note) => {
+      const { api, open } = setup();
+      api.once['org-units'] = [response];
+      const view = open('move-org-unit', 6);
+      await view.until(() =>
+        expect(view.text('.move-step .action-note p')).toBe(note),
+      );
+      expect(view.root.querySelectorAll('[role="treeitem"]')).toHaveLength(0);
+      expect(view.control('Retry')).toBeDefined();
+      view.click('Retry');
+      await view.tree();
+      expect(view.text('.move-step .action-note p')).toBe('');
+      expect(api.of('org-units')).toHaveLength(2);
+    },
+  );
+
+  it('shows a stale tree at once, then reads again when its refresh job ends, keeping the chosen unit', async () => {
+    const { api, open, usersRefreshes } = setup();
+    api.once['org-units'] = [
+      () => Response.json(tree({ stale: true, refreshJobId: usersJobId })),
+    ];
+    const view = open('move-org-unit', 6);
+    await view.tree();
+    expect(usersRefreshes.follow).toHaveBeenCalledWith(
+      usersJobId,
+      expect.any(Function),
+    );
+    view.chooseUnit('ou-students-high');
+    expect(view.text('.selected-path')).toBe(`Selected: ${path}`);
+    const settled = usersRefreshes.follow.mock.calls[0]?.[1];
+    settled?.();
+    await view.until(() => expect(api.of('org-units')).toHaveLength(2));
+    await view.until(() =>
+      expect(view.text('.selected-path')).toBe(`Selected: ${path}`),
+    );
+    expect(view.control('Review')!.disabled).toBe(false);
+  });
+
+  it.each([
+    [
+      'outside the access',
+      400,
+      { reason: 'destination-outside-scope', orgUnitPath: path },
+      outsideRefusal,
+    ],
+    ['not found', 409, { reason: 'destination-not-found' }, notFoundRefusal],
+  ] as const)(
+    'returns to the destination for a preview refusal that is %s',
+    async (_name, status, body, text) => {
+      const { api, view } = await openMove();
+      view.chooseUnit('ou-students-high');
+      api.once.prepare = [() => Response.json(body, { status })];
+      view.click('Review');
+      await view.until(() =>
+        expect(view.text('.move-step .action-note p')).toBe(text),
+      );
+      expect(view.root.querySelector('[role="alert"]')?.textContent).toContain(
+        text,
+      );
+      // The choice clears, the tree reads again, and the selection stays.
+      expect(view.root.querySelector('.selected-path')).toBeNull();
+      expect(view.control('Review')!.disabled).toBe(true);
+      expect(api.of('org-units')).toHaveLength(2);
+      expect(view.texts('.export-actions button')).toEqual([
+        'Cancel',
+        'Review',
+      ]);
+      expect(view.text('.export-sub')).toBe('6 selected users');
+      expect(view.root.querySelector('.step .phrase')).toBeNull();
+      expect(view.texts('.step h3')).toEqual([]);
+      expect(view.control('Retry')).toBeUndefined();
+      expect(sessionStorage.length).toBe(0);
+      expect(TestBed.inject(UserAccountConfirmationStore).pending()).toBeNull();
+    },
+  );
+
+  it.each([
+    [
+      'outside the access',
+      400,
+      { reason: 'destination-outside-scope', orgUnitPath: path },
+      outsideRefusal,
+    ],
+    ['not found', 409, { reason: 'destination-not-found' }, notFoundRefusal],
+  ] as const)(
+    'returns to the destination for a confirm refusal that is %s, and keeps no record',
+    async (_name, status, body, text) => {
+      const { api, view } = await openMove();
+      api.targets = sixTargets();
+      api.preview = { outside: 0 };
+      view.chooseUnit('ou-students-high');
+      view.click('Review');
+      await view.review();
+      api.once.confirm = [() => Response.json(body, { status })];
+      view.click('Move 4 users');
+      await view.until(() =>
+        expect(view.text('.move-step .action-note p')).toBe(text),
+      );
+      expect(view.root.querySelector('.selected-path')).toBeNull();
+      expect(view.control('Review')!.disabled).toBe(true);
+      expect(api.of('org-units')).toHaveLength(2);
+      expect(view.texts('.export-actions button')).toEqual([
+        'Cancel',
+        'Review',
+      ]);
+      expect(view.control('Retry')).toBeUndefined();
+      expect(sessionStorage.length).toBe(0);
+      expect(TestBed.inject(UserAccountConfirmationStore).pending()).toBeNull();
+      // No preview is alive: a new Review sends a new preview.
+      view.chooseUnit('ou-students-high');
+      view.click('Review');
+      await view.review();
+      expect(api.of('prepare')).toHaveLength(2);
+    },
+  );
+
+  it('names the orgUnitPath of a 400 preview refusal', async () => {
+    const { api, view } = await openMove();
+    view.chooseUnit('ou-students-high');
+    api.once.prepare = [
+      () =>
+        Response.json(
+          { reason: 'destination-outside-scope', orgUnitPath: '/Staff' },
+          { status: 400 },
+        ),
+    ];
+    view.click('Review');
+    await view.until(() =>
+      expect(view.text('.move-step .action-note p')).toBe(
+        'You cannot move users to /Staff. Choose an organization unit in your access.',
+      ),
+    );
+    expect(view.root.querySelector('.selected-path')).toBeNull();
+    expect(view.control('Review')!.disabled).toBe(true);
+    expect(api.of('org-units')).toHaveLength(2);
+  });
+
+  it('shows a destination refusal that arrived after Close at this step in the next dialog', async () => {
+    const { api, open } = setup();
+    const view = open('move-org-unit', 6);
+    await view.tree();
+    api.targets = sixTargets();
+    api.preview = { outside: 0 };
+    view.chooseUnit('ou-students-high');
+    view.click('Review');
+    await view.review();
+    let answer: ((response: Response) => void) | null = null;
+    api.once.confirm = [
+      () => new Promise<Response>((resolve) => (answer = resolve)),
+    ];
+    view.click('Move 4 users');
+    await vi.waitFor(() => expect(answer).not.toBeNull());
+    view.click('Close');
+    expect(view.closed).toHaveBeenCalledOnce();
+    answer!(
+      Response.json(
+        { reason: 'destination-outside-scope', orgUnitPath: '/Staff' },
+        { status: 400 },
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(
+        TestBed.inject(UserAccountConfirmationStore).pending(),
+      ).toMatchObject({
+        phase: 'refused',
+        refusal: 'destination-outside-scope',
+        orgUnitPath: '/Staff',
+      }),
+    );
+    const next = open('move-org-unit', 6);
+    await next.until(() =>
+      expect(next.text('.move-step .action-note p')).toBe(
+        'You cannot move users to /Staff. Choose an organization unit in your access.',
+      ),
+    );
+    expect(next.root.querySelector('.selected-path')).toBeNull();
+    expect(next.control('Review')!.disabled).toBe(true);
+    expect(next.texts('.export-actions button')).toEqual(['Cancel', 'Review']);
+    expect(next.text('.export-sub')).toBe('6 selected users');
+    expect(api.of('prepare')).toHaveLength(1);
+    expect(api.of('org-units')).toHaveLength(2);
+    expect(sessionStorage.length).toBe(0);
+    expect(TestBed.inject(UserAccountConfirmationStore).pending()).toBeNull();
+  });
+
+  it('opens first for an unclear move confirm, and repeats it with Retry', async () => {
+    const { api, view } = await openMove();
+    api.targets = sixTargets();
+    api.preview = { outside: 0 };
+    view.chooseUnit('ou-students-high');
+    view.click('Review');
+    await view.review();
+    api.once.confirm = [refusal(503, 'orchestration-unavailable')];
+    view.click('Move 4 users');
+    await view.until(() => expect(view.text('.action-note')).toBe(unclear));
+    expect(view.text('h2')).toBe('Move to OU');
+    expect(api.of('prepare')).toHaveLength(1);
+    expect(view.texts('.export-actions button')).toEqual(['Close', 'Retry']);
+    view.click('Retry');
+    await view.results();
+    expect(api.of('confirm')).toHaveLength(2);
+  });
+
+  it('closes when another person takes the tab at the destination step, and never shows the former tree', async () => {
+    const { api, open, session } = setup();
+    const view = open('move-org-unit', 6);
+    await view.tree();
+    session.set({ identity: kimPerson });
+    await view.gone();
+    expect(view.closed).toHaveBeenCalledOnce();
+    expect(api.of('prepare')).toEqual([]);
+    // The next person's dialog reads its own tree and waits for it.
+    let release: () => void = () => undefined;
+    api.held['org-units'] = new Promise<void>((resolve) => (release = resolve));
+    const next = open('move-org-unit', 6);
+    await next.until(() =>
+      expect(next.text('.units-loading')).toBe('Loading organization units…'),
+    );
+    expect(next.root.querySelectorAll('[role="treeitem"]')).toHaveLength(0);
+    expect(next.root.querySelector('.selected-path')).toBeNull();
+    expect(next.control('Review')!.disabled).toBe(true);
+    release();
+    await next.tree();
+    expect(api.of('org-units')).toHaveLength(2);
+  });
+
+  it('closes once on Cancel, and not on the second click of a double click', async () => {
+    const { view } = await openMove();
+    const cancel = view.control('Cancel')!;
+    cancel.dispatchEvent(new MouseEvent('click', { detail: 2 }));
+    expect(view.closed).not.toHaveBeenCalled();
+    cancel.dispatchEvent(new MouseEvent('click', { detail: 1 }));
+    expect(view.closed).toHaveBeenCalledOnce();
+  });
+});

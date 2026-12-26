@@ -1,0 +1,1525 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import AxeBuilder from '@axe-core/playwright';
+import {
+  expect,
+  test,
+  type Locator,
+  type Page,
+  type Route,
+} from '@playwright/test';
+import {
+  deviceOrgUnitTreeSchema,
+  jobAccountRowsPageSchema,
+  jobDetailSchema,
+  userAccountFailureText,
+  userAccountJobReceiptSchema,
+  userAccountPreviewConfirmRequestSchema,
+  userAccountPreviewRequestSchema,
+  userAccountPreviewSchema,
+  userAccountTargetsPageSchema,
+  userPageSchema,
+  userRowSchema,
+  userSelectionSpecSchema,
+  type DeviceOrgUnitTree,
+  type JobAccountOutcome,
+  type UserAccountTarget,
+  type UserRow,
+} from '@campus/application-contracts';
+import { installLiveStreams, liveStreams } from './live-streams';
+import { settleMenu } from './menu-settling';
+import { settle } from './page-actions';
+import { textContrast } from './ui-contrast';
+import { textBox } from './ui-geometry';
+
+/**
+ * Card S4-F2: bulk Move to OU (states 01, 06, and 07, the tree states, and the results).
+ *
+ * The fixture answers the account routes as `api/src/app/users/user-account-previews.ts` does,
+ * with the data of `docs/ui/designs/2026-12-23-user-account-actions-notes.md`. The merged
+ * contracts parse every request and every answer.
+ */
+
+const shots = process.env['ACCOUNT_MOVE_SHOTS'] ?? 'dist/account-move-shots';
+/** A module that exports `inspectState`, the collision check of the S4 spacing review. */
+const collisionCheck = process.env['ACCOUNT_MOVE_COLLISION_CHECK'];
+test.beforeAll(() => mkdirSync(shots, { recursive: true }));
+test.use({
+  viewport: { width: 1440, height: 900 },
+  timezoneId: 'America/New_York',
+});
+
+const now = Date.parse('2026-11-01T14:42:00.000Z');
+const at = (minutes: number) => new Date(now + minutes * 60_000).toISOString();
+const lee = {
+  id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+  displayName: 'Lee Tran',
+};
+
+const HS = '/Students/High School';
+const MS = '/Students/Middle School';
+const STAFF_HIGH = '/Staff/High School';
+const scope =
+  'https://www.googleapis.com/auth/admin.directory.orgunit.readonly';
+const REFRESH_JOB_ID = '44444444-4444-4444-8444-444444444444';
+const REFRESH_DISPLAY_ID = 'REF-001';
+
+const people = [
+  'Aaliyah Brooks',
+  'Aaron Whitfield',
+  'Abdul Karim',
+  'Abigail Chen',
+  'Adam Novak',
+  'Adriana Flores',
+  'Ahmed Hassan',
+  'Aiden Murphy',
+  'Aisha Rahman',
+  'Alan Brennan',
+  'Alejandro Ruiz',
+  'Alice Thornton',
+  'Amara Okafor',
+  'Ana Sofia Reyes',
+  'Andre Silva',
+  'Anika Shah',
+  'Antonio Bianchi',
+  'Arjun Mehta',
+  'Ava Lindqvist',
+  'Benjamin Osei',
+  'Bianca Rossi',
+  'Brianna Walsh',
+  'Caleb Nguyen',
+];
+const OU: Record<string, string> = {
+  'Aaron Whitfield': STAFF_HIGH,
+  'Abdul Karim': MS,
+  'Adam Novak': MS,
+  'Ahmed Hassan': STAFF_HIGH,
+  'Aiden Murphy': MS,
+  'Alan Brennan': STAFF_HIGH,
+  'Alice Thornton': MS,
+};
+/** The six selected users of states 06 and 07. */
+const MOVE_NAMES = [
+  'Abdul Karim',
+  'Abigail Chen',
+  'Adam Novak',
+  'Adriana Flores',
+  'Aiden Murphy',
+  'Alice Thornton',
+];
+const idOf = (name: string) =>
+  `1100000000000000000${String(people.indexOf(name) + 1).padStart(2, '0')}`;
+
+const userRow = (name: string): UserRow =>
+  userRowSchema.parse({
+    userId: idOf(name),
+    primaryEmail: `${name.toLowerCase().replaceAll(' ', '.')}@example.org`,
+    orgUnitPath: OU[name] ?? HS,
+    givenName: name.split(' ')[0],
+    familyName: name.split(' ').at(-1),
+    fullName: name,
+    suspended: ['Adam Novak', 'Bianca Rossi'].includes(name),
+    suspensionReason: null,
+    archived: false,
+    lastLoginTime: at(-900),
+    creationTime: at(-500_000),
+    twoStepEnrolled: true,
+    isAdmin: false,
+    isDelegatedAdmin: name === 'Aaron Whitfield',
+    department: null,
+    title: null,
+    aliases: [],
+    customSchemas: {},
+    lastEntitySync: at(-30),
+    stale: false,
+    recordVersion: 1,
+  });
+
+/** The five rows of state 06: Staff is outside the access and muted. */
+const orgUnits = [
+  {
+    orgUnitId: 'ou-staff',
+    name: 'Staff',
+    orgUnitPath: '/Staff',
+    parentOrgUnitId: null,
+    writable: false,
+  },
+  {
+    orgUnitId: 'ou-staff-high',
+    name: 'High School',
+    orgUnitPath: STAFF_HIGH,
+    parentOrgUnitId: 'ou-staff',
+    writable: true,
+  },
+  {
+    orgUnitId: 'ou-students',
+    name: 'Students',
+    orgUnitPath: '/Students',
+    parentOrgUnitId: null,
+    writable: true,
+  },
+  {
+    orgUnitId: 'ou-students-high',
+    name: 'High School',
+    orgUnitPath: HS,
+    parentOrgUnitId: 'ou-students',
+    writable: true,
+  },
+  {
+    orgUnitId: 'ou-students-middle',
+    name: 'Middle School',
+    orgUnitPath: MS,
+    parentOrgUnitId: 'ou-students',
+    writable: true,
+  },
+];
+const freshTree = (over: Partial<DeviceOrgUnitTree> = {}) =>
+  deviceOrgUnitTreeSchema.parse({
+    state: 'granted',
+    scope,
+    failure: null,
+    orgUnits,
+    observedAt: at(-30),
+    stale: false,
+    refreshJobId: null,
+    ...over,
+  });
+const deniedTree = () =>
+  deviceOrgUnitTreeSchema.parse({
+    state: 'denied',
+    scope,
+    failure: 'delegation-not-authorized',
+    orgUnits: null,
+    observedAt: at(-30),
+    stale: false,
+    refreshJobId: null,
+  });
+
+const refreshJob = () =>
+  jobDetailSchema.parse({
+    jobId: REFRESH_JOB_ID,
+    displayId: REFRESH_DISPLAY_ID,
+    revision: 2,
+    action: 'update-device-annotations',
+    status: 'completed',
+    entityType: 'device',
+    scope: { kind: 'devices', deviceCount: 23 },
+    requestedBy: lee,
+    createdAt: at(-4),
+    startedAt: at(-4),
+    finishedAt: at(-3),
+    progress: {
+      total: 23,
+      succeeded: 23,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 0,
+    },
+    cancelRequest: null,
+    failure: null,
+    confirmedBy: lee,
+    previewDisplayId: null,
+    changes: null,
+    commandType: null,
+    statusAction: null,
+    deprovisionReason: null,
+    targetOrgUnitPaths: null,
+    canCancel: false,
+    correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    latestActivity: {
+      at: at(-3),
+      failed: { count: 0, operations: [] },
+      unknown: { count: 0, operations: [] },
+    },
+    phase: null,
+    exportSummary: null,
+    importSummary: null,
+    exportFile: null,
+    importSource: null,
+    plan: null,
+    importDisplayId: null,
+    planJobs: null,
+    executionCounts: null,
+  });
+
+type AccountRoute =
+  | 'org-units'
+  | 'prepare'
+  | 'targets'
+  | 'confirm'
+  | 'job'
+  | 'rows';
+
+interface KeptPreview {
+  preview: ReturnType<typeof userAccountPreviewSchema.parse>;
+  targets: UserAccountTarget[];
+  job: string | null;
+}
+
+/** The part of the server that the Move to OU dialog uses. */
+class MoveCampus {
+  person = lee;
+  permissionVersion = 1;
+  grants = ['users:read', 'users:write', 'users:bulk-actions', 'jobs:read'];
+  readonly users: UserRow[];
+  selected = 0;
+  outside: number;
+  /** The answer of each `GET /api/users/account-org-units`. */
+  treeAnswer: (() => DeviceOrgUnitTree) | null = null;
+  treeHold: Promise<void> | null = null;
+  treeReads = 0;
+  jobReads = 0;
+  running = false;
+  readonly outcomes: Record<string, [JobAccountOutcome, string]> = {
+    [idOf('Aiden Murphy')]: ['failed', 'permission-denied'],
+  };
+  readonly previews: KeptPreview[] = [];
+  readonly jobs: { displayId: string; kept: KeptPreview; applied: boolean }[] =
+    [];
+  readonly calls: { route: AccountRoute; path: string; body: unknown }[] = [];
+
+  constructor(names: string[] = people, outside = 2) {
+    this.users = names.map(userRow);
+    this.outside = outside;
+  }
+
+  of(route: AccountRoute) {
+    return this.calls.filter((call) => call.route === route);
+  }
+
+  private prepare(body: unknown) {
+    const request = userAccountPreviewRequestSchema.parse(body);
+    if (request.action !== 'move-org-unit' || request.destination === null)
+      throw new Error('The preview is not a move.');
+    const destination = request.destination;
+    const targets = this.users.map(
+      (user): UserAccountTarget => ({
+        userId: user.userId,
+        userName: user.fullName || null,
+        primaryEmail: user.primaryEmail,
+        orgUnitPath: user.orgUnitPath,
+        googleRole: null,
+        currentValue: user.orgUnitPath,
+        newValue: user.orgUnitPath === destination ? null : destination,
+        reason: user.orgUnitPath === destination ? 'already-in-org-unit' : null,
+      }),
+    );
+    const proposed = targets.filter((target) => !target.reason);
+    const preview = userAccountPreviewSchema.parse({
+      previewId: `00000000-0000-4000-8000-${String(this.previews.length + 1).padStart(12, '0')}`,
+      source: 'selection',
+      action: 'move-org-unit',
+      destination,
+      preparedAt: at(0),
+      expiresAt: at(15),
+      digest: String(this.previews.length + 1).padStart(64, 'a'),
+      selected: targets.length + this.outside,
+      proposed: proposed.length,
+      excluded: targets.length - proposed.length + this.outside,
+      outside: this.outside,
+      googleAdministrators: 0,
+    });
+    this.previews.push({ preview, targets, job: null });
+    return preview;
+  }
+
+  private kept(path: string): KeptPreview {
+    const id = path.split('/')[4];
+    const kept = this.previews.find((entry) => entry.preview.previewId === id);
+    if (!kept) throw new Error(`No preview ${id}`);
+    return kept;
+  }
+
+  private targets(path: string, query: URLSearchParams) {
+    const { targets } = this.kept(path);
+    const view = query.get('view');
+    const [start, limit] = [
+      Number(query.get('cursor')),
+      Number(query.get('limit')),
+    ];
+    const rows = targets.filter(
+      (target) =>
+        view === 'all' || (view === 'excluded') === (target.reason !== null),
+    );
+    return userAccountTargetsPageSchema.parse({
+      targets: rows.slice(start, start + limit),
+      nextCursor: rows.length > start + limit ? String(start + limit) : null,
+    });
+  }
+
+  private confirm(path: string, body: unknown): [number, unknown] {
+    const kept = this.kept(path);
+    const { digest, typedPhrase } =
+      userAccountPreviewConfirmRequestSchema.parse(body);
+    const first = kept.job === null;
+    if (first) {
+      if (digest !== kept.preview.digest)
+        return [409, { reason: 'preview-changed' }];
+      if (typedPhrase !== null) return [422, { reason: 'phrase-mismatch' }];
+      if (!kept.preview.proposed) return [422, { reason: 'nothing-to-update' }];
+      kept.job = `UAC-${String(this.jobs.length + 1).padStart(3, '0')}`;
+      this.jobs.push({ displayId: kept.job, kept, applied: false });
+    }
+    return [
+      first ? 201 : 200,
+      userAccountJobReceiptSchema.parse({
+        jobId: '8f2b4b19-4c6a-47fd-8d0a-0f3ce4b0f2a1',
+        displayId: kept.job,
+      }),
+    ];
+  }
+
+  private rowsOf(displayId: string) {
+    const job = this.jobs.find((entry) => entry.displayId === displayId);
+    if (!job) throw new Error(`No job ${displayId}`);
+    const rows = job.kept.targets
+      .filter((target) => !target.reason)
+      .map((target, index) => {
+        const [outcome, failure] = this.running
+          ? (['pending', ''] as const)
+          : (this.outcomes[target.userId] ?? (['succeeded', ''] as const));
+        return {
+          operation: index + 1,
+          userId: target.userId,
+          userName: target.userName,
+          primaryEmail: target.primaryEmail,
+          currentValue: target.currentValue,
+          newValue: target.newValue,
+          outcome,
+          failureText: failure ? userAccountFailureText(failure) : null,
+        };
+      });
+    const count = (...wanted: JobAccountOutcome[]) =>
+      rows.filter((row) => wanted.includes(row.outcome)).length;
+    return { job, rows, count };
+  }
+
+  private job(displayId: string) {
+    const { job, rows, count } = this.rowsOf(displayId);
+    const problems = count('failed', 'unknown', 'cancelled');
+    const running = this.running;
+    if (!running && !job.applied) {
+      job.applied = true;
+      for (const row of rows)
+        if (row.outcome === 'succeeded' && typeof row.newValue === 'string') {
+          const user = this.users.find((entry) => entry.userId === row.userId)!;
+          user.orgUnitPath = row.newValue;
+          user.recordVersion += 1;
+        }
+    }
+    return jobDetailSchema.parse({
+      jobId: '8f2b4b19-4c6a-47fd-8d0a-0f3ce4b0f2a1',
+      displayId,
+      revision: running ? 1 : 2,
+      action: 'move-users',
+      status: running ? 'running' : problems ? 'needs-review' : 'completed',
+      entityType: 'user',
+      scope: { kind: 'devices', deviceCount: rows.length },
+      requestedBy: this.person,
+      confirmedBy: this.person,
+      createdAt: at(-3),
+      startedAt: at(-3),
+      finishedAt: running ? null : at(-1),
+      progress: {
+        total: rows.length,
+        succeeded: count('succeeded'),
+        failed: problems,
+        unknown: 0,
+        skipped: count('skipped'),
+        expired: 0,
+        cancelled: 0,
+        pending: count('pending'),
+      },
+      phase: null,
+      exportSummary: null,
+      importSummary: null,
+      failure: null,
+      cancelRequest: null,
+      previewDisplayId: null,
+      changes: null,
+      commandType: null,
+      statusAction: null,
+      deprovisionReason: null,
+      targetOrgUnitPaths: null,
+      canCancel: running,
+      correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      latestActivity: {
+        at: at(-1),
+        failed: { count: problems, operations: [] },
+        unknown: { count: 0, operations: [] },
+      },
+      exportFile: null,
+      importSource: null,
+      plan: null,
+      importDisplayId: null,
+      planJobs: null,
+      executionCounts: null,
+    });
+  }
+
+  private accountRows(displayId: string, query: URLSearchParams) {
+    const { rows, count } = this.rowsOf(displayId);
+    const [start, limit] = [
+      Number(query.get('cursor')),
+      Number(query.get('limit')),
+    ];
+    const shown = rows.filter(
+      (row) => query.get('view') === 'all' || row.outcome === 'failed',
+    );
+    return jobAccountRowsPageSchema.parse({
+      rows: shown.slice(start, start + limit),
+      totals: {
+        all: rows.length,
+        succeeded: count('succeeded'),
+        failed: count('failed'),
+        unknown: count('unknown'),
+        skipped: count('skipped'),
+        cancelled: count('cancelled'),
+        pending: count('pending'),
+      },
+      nextCursor: shown.length > start + limit ? String(start + limit) : null,
+    });
+  }
+
+  private account(url: URL, body: unknown): [AccountRoute, () => unknown] {
+    const parts = url.pathname.split('/').slice(2);
+    if (parts[0] === 'jobs')
+      return parts[2] === 'account-rows'
+        ? ['rows', () => this.accountRows(parts[1], url.searchParams)]
+        : ['job', () => this.job(parts[1])];
+    if (parts[3] === 'targets')
+      return ['targets', () => this.targets(url.pathname, url.searchParams)];
+    if (parts[3] === 'confirm')
+      return ['confirm', () => this.confirm(url.pathname, body)];
+    return ['prepare', () => this.prepare(body)];
+  }
+
+  private async answerAccount(route: Route, url: URL): Promise<void> {
+    const body = route.request().postDataJSON() as unknown;
+    const [name, work] = this.account(url, body);
+    this.calls.push({ route: name, path: url.pathname + url.search, body });
+    const result = work();
+    const [status, json] =
+      name === 'confirm'
+        ? (result as [number, unknown])
+        : [name === 'prepare' ? 201 : 200, result];
+    return route.fulfill({ status, json });
+  }
+
+  async answer(route: Route): Promise<void> {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname;
+    const json = (body: unknown) => route.fulfill({ json: body });
+    if (
+      path.startsWith('/api/users/account-previews') ||
+      path.startsWith('/api/jobs/UAC-')
+    )
+      return this.answerAccount(route, url);
+    if (path === '/api/users/account-org-units') {
+      this.treeReads += 1;
+      this.calls.push({
+        route: 'org-units',
+        path,
+        body: null,
+      });
+      if (this.treeHold) await this.treeHold;
+      return json((this.treeAnswer ?? (() => freshTree()))());
+    }
+    if (path === `/api/jobs/${REFRESH_DISPLAY_ID}`) {
+      this.jobReads += 1;
+      return json(refreshJob());
+    }
+    if (path === '/api/application')
+      return json({
+        phase: 3,
+        authenticationConfigured: true,
+        version: 'development',
+        build: 'client-review',
+      });
+    if (path === '/api/auth/session')
+      return json({
+        identity: {
+          ...this.person,
+          permissionVersion: this.permissionVersion,
+          permissions: [],
+          grants: this.grants.map((action) => ({
+            action,
+            scope: { kind: 'platform' },
+          })),
+          assetCoverage: this.grants.map((action) => ({
+            action,
+            coverage: 'all',
+          })),
+          preferences: { theme: 'system', navigationCollapsed: false },
+        },
+        csrfToken: 'a'.repeat(64),
+        expiresAt: at(60),
+      });
+    if (path === '/api/users/sync')
+      return json({
+        sync: {
+          customerId: 'C0123456',
+          generation: 1,
+          status: 'ready',
+          observedAt: at(-30),
+          userCount: this.users.length,
+          failure: null,
+          startedAt: null,
+          checkedAt: null,
+          stale: false,
+        },
+      });
+    if (path === '/api/users/attribute-categories')
+      return json({
+        categories: [],
+        limits: {
+          categories: 0,
+          categoryLimit: 100,
+          attributes: 0,
+          attributeLimit: 100,
+        },
+        observedAt: at(-30),
+      });
+    if (path === '/api/users/org-units') return json({ orgUnits: [] });
+    if (path === '/api/users/query')
+      return json({
+        page: userPageSchema.parse({
+          rows: this.users,
+          matching: this.users.length,
+          total: this.users.length,
+          observedAt: at(-30),
+          refreshJobId: null,
+        }),
+      });
+    if (path === '/api/users/by-ids') {
+      const wanted = (request.postDataJSON() as { userIds: string[] }).userIds;
+      return json({
+        rows: this.users.filter((user) => wanted.includes(user.userId)),
+      });
+    }
+    if (path === '/api/users/freshness')
+      return json({ freshness: { stale: 0, refreshing: false } });
+    if (path === '/api/users/selection/resolve') {
+      const { rowIds } = request.postDataJSON() as { rowIds: string[] };
+      return json({
+        selected: Object.fromEntries(
+          this.selected ? rowIds.map((id) => [id, true]) : [],
+        ),
+      });
+    }
+    if (path.startsWith('/api/users/selection')) {
+      if (path.endsWith('/ops'))
+        this.selected = this.users.length + this.outside;
+      return json({
+        selection: userSelectionSpecSchema.parse({
+          terms: this.selected ? [{ type: 'all', predicates: [] }] : [],
+          added: 0,
+          excluded: 0,
+          selectedCount: this.selected,
+          expiredAt: null,
+        }),
+      });
+    }
+    if (path === '/api/customer') return json({ customer: null });
+    if (path === '/api/google-connection') return json({ connection: null });
+    if (path === '/api/google-connection/health') return json({ health: null });
+    if (path === '/api/jobs/activity') return json({ summary: null });
+    return route.fulfill({ status: 404, json: {} });
+  }
+}
+
+const bulkButton = (page: Page) =>
+  page.getByRole('button', { name: 'Bulk Actions', exact: true });
+const button = (dialog: Locator, name: string) =>
+  dialog.getByRole('button', { name, exact: true });
+const step = (dialog: Locator, name: string) =>
+  dialog.getByRole('heading', { name, exact: true, level: 3 });
+const menuItem = (menu: Locator, name: string) =>
+  menu.getByRole('menuitem', { name, exact: true });
+const treeItem = (dialog: Locator, id: string) =>
+  dialog.locator(`[role="treeitem"][data-ou-id="${id}"]`);
+
+async function openUsers(page: Page, campus: MoveCampus) {
+  await page.clock.setFixedTime(new Date(now));
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
+  await installLiveStreams(page);
+  await page.route('**/api/**', (route) => campus.answer(route));
+  await page.goto('/users');
+  await expect(
+    page.getByRole('gridcell', {
+      name: campus.users[0]!.fullName,
+      exact: true,
+    }),
+  ).toBeVisible();
+}
+
+async function openMenu(page: Page): Promise<Locator> {
+  if (await bulkButton(page).isDisabled())
+    await page.locator('.lgr-ssrm-selection-footer__select-all').click();
+  await expect(bulkButton(page)).toBeEnabled();
+  await bulkButton(page).click();
+  const menu = page.getByRole('menu');
+  await settleMenu(menu);
+  return menu;
+}
+
+/** Open Move to OU at the destination step with its tree on screen. */
+async function openMove(
+  page: Page,
+  campus = new MoveCampus(MOVE_NAMES, 0),
+  waitTree = true,
+) {
+  await openUsers(page, campus);
+  const menu = await openMenu(page);
+  await menuItem(menu, 'Move to OU').click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  if (waitTree)
+    await expect(dialog.locator('[role="treeitem"]')).toHaveCount(5);
+  return dialog;
+}
+
+/** Choose the destination unit of state 06. */
+async function chooseHighSchool(dialog: Locator) {
+  await treeItem(dialog, 'ou-students-high').click();
+  await expect(dialog.locator('.selected-path')).toHaveText(`Selected: ${HS}`);
+  await expect(button(dialog, 'Review')).toBeEnabled();
+}
+
+/** Review the chosen destination. */
+async function reviewMove(dialog: Locator) {
+  await button(dialog, 'Review').click();
+  await expect(step(dialog, 'Review')).toBeFocused();
+  await settle(dialog.page());
+}
+
+/** Open the review of the six selected users of the mockup. */
+async function openReview(page: Page, campus = new MoveCampus(MOVE_NAMES, 0)) {
+  const dialog = await openMove(page, campus);
+  await chooseHighSchool(dialog);
+  await reviewMove(dialog);
+  return { campus, dialog };
+}
+
+/** Submit the move at once. */
+async function confirmMove(dialog: Locator) {
+  await button(dialog, 'Move 4 users').click();
+  await expect(step(dialog, 'Results')).toBeFocused();
+  await settle(dialog.page());
+}
+
+/** The computed color of one design token in the current theme. */
+const tokenColor = (page: Page, name: string) =>
+  page.evaluate((property) => {
+    const probe = document.body.appendChild(document.createElement('i'));
+    probe.style.color = `var(${property})`;
+    const { color } = getComputedStyle(probe);
+    probe.remove();
+    return color;
+  }, name);
+
+/** The texts that their own box or a box around them cuts. A scroll area cuts nothing. */
+const cutTexts = (region: Locator) =>
+  region.evaluate((root) => {
+    const cut: string[] = [];
+    for (const element of [root, ...root.querySelectorAll<HTMLElement>('*')]) {
+      const text = [...element.childNodes]
+        .filter((node) => node.nodeType === Node.TEXT_NODE)
+        .map((node) => node.textContent?.trim())
+        .join('');
+      if (
+        !text ||
+        element.closest('.visually-hidden, .material-symbols-outlined')
+      )
+        continue;
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const box = range.getBoundingClientRect();
+      if (!box.width) continue;
+      for (
+        let around: Element | null = element;
+        around && around !== document.body;
+        around = around.parentElement
+      ) {
+        const style = getComputedStyle(around);
+        if (style.overflowX === 'visible' && style.overflowY === 'visible')
+          continue;
+        if (/auto|scroll/.test(style.overflowX + style.overflowY)) break;
+        const edge = around.getBoundingClientRect();
+        if (edge.width <= 1) break;
+        if (
+          box.left < edge.left - 0.5 ||
+          box.right > edge.right + 0.5 ||
+          box.top < edge.top - 0.5 ||
+          box.bottom > edge.bottom + 0.5
+        )
+          cut.push(text);
+      }
+    }
+    return cut;
+  });
+
+/**
+ * Check one step in both themes at 1440 and at 320 pixels: a screenshot, no cut text, no
+ * sideways scroll of the page, the whole dialog in the window, and an axe check without a finding.
+ */
+async function inspect(page: Page, name: string, region: Locator) {
+  const report: Record<string, unknown> = {};
+  for (const colorScheme of ['light', 'dark'] as const)
+    for (const width of [1440, 320]) {
+      const height = width === 320 ? 800 : 900;
+      const state = `${name}-${colorScheme}-${width}`;
+      await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+      await page.setViewportSize({ width, height });
+      await page.mouse.move(width - 2, height - 2);
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      await settle(page);
+      await page.screenshot({ path: join(shots, `${state}.png`) });
+      expect(await cutTexts(region), state).toEqual([]);
+      const box = (await region.boundingBox())!;
+      expect(box.x, state).toBeGreaterThanOrEqual(0);
+      expect(box.y, state).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width, state).toBeLessThanOrEqual(width);
+      expect(box.y + box.height, state).toBeLessThanOrEqual(height);
+      expect(
+        await page.evaluate(
+          () =>
+            document.documentElement.scrollWidth -
+            document.documentElement.clientWidth,
+        ),
+        state,
+      ).toBe(0);
+      const role = await region.getAttribute('role');
+      const { violations } = await new AxeBuilder({ page })
+        .include(`[role="${role}"]`)
+        .analyze();
+      expect(
+        violations.map((violation) => [
+          violation.id,
+          violation.nodes.map((node) => node.html),
+        ]),
+        state,
+      ).toEqual([]);
+      if (!collisionCheck) continue;
+      const { inspectState } = await import(pathToFileURL(collisionCheck).href);
+      const result = (await page.evaluate(inspectState, {
+        rootsSelector: `[role="${role}"]`,
+      })) as {
+        overlaps: unknown[];
+        tightPairs: unknown[];
+        clipped: { container: string }[];
+      };
+      report[state] = result;
+      expect(result.overlaps, state).toEqual([]);
+      expect(result.tightPairs, state).toEqual([]);
+      // At 320 pixels the column labels stand in the rows, and the header is for a screen reader.
+      expect(
+        result.clipped.filter((item) => item.container !== 'thead'),
+        state,
+      ).toEqual([]);
+    }
+  if (collisionCheck)
+    writeFileSync(
+      join(shots, `${name}-collisions.json`),
+      JSON.stringify(report, null, 2),
+    );
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
+  await page.setViewportSize({ width: 1440, height: 900 });
+}
+
+/** The computed styles of the first match, as one object. */
+const styles = (target: Locator, ...names: string[]) =>
+  target.first().evaluate((element, wanted) => {
+    const style = getComputedStyle(element);
+    return Object.fromEntries(
+      wanted.map((name) => [name, style.getPropertyValue(name)]),
+    );
+  }, names);
+
+/** The type of a text: its size, its line height, and its weight. */
+const type = async (target: Locator) =>
+  Object.values(
+    await styles(target, 'font-size', 'line-height', 'font-weight'),
+  ).join(' ');
+
+const boxOf = async (target: Locator) => {
+  const box = await target.first().boundingBox();
+  if (!box) throw new Error('The element has no layout box.');
+  return { ...box, right: box.x + box.width, bottom: box.y + box.height };
+};
+
+/** The space between an icon and the text of one line, and the distance of their centers (R9). */
+const iconLine = (line: Locator) =>
+  line.first().evaluate((element) => {
+    const icon = element.querySelector('.material-symbols-outlined')!;
+    const glyph = icon.getBoundingClientRect();
+    const walk = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) {
+      const node = walk.currentNode;
+      if (!node.textContent?.trim() || icon.contains(node)) continue;
+      const range = document.createRange();
+      range.setStart(node, node.textContent.search(/\S/));
+      range.setEnd(node, node.textContent.trimEnd().length);
+      const text = range.getBoundingClientRect();
+      const gap =
+        text.left > glyph.left
+          ? text.left - glyph.right
+          : glyph.left - text.right;
+      return {
+        size: glyph.width,
+        gap: Math.round(gap * 10) / 10,
+        offset: Math.abs(
+          glyph.top + glyph.height / 2 - (text.top + text.height / 2),
+        ),
+      };
+    }
+    throw new Error('The line holds no text.');
+  });
+
+test.describe('the browser states of Move to OU', () => {
+  test('state 01: the Bulk Actions menu holds the six entries in order', async ({
+    page,
+  }) => {
+    const campus = new MoveCampus();
+    await openUsers(page, campus);
+    const menu = await openMenu(page);
+    await expect(menu.getByRole('menuitem')).toHaveText([
+      'Set attributes',
+      'Suspend',
+      'Reactivate',
+      'Move to OU',
+      'Sign out',
+      'Require password change',
+    ]);
+    // The menu keeps the visibility rule of S4-F1: it is absent without selection.
+    await expect(campus.of('prepare')).toEqual([]);
+    await inspect(page, 'menu', menu);
+    for (const item of await menu.getByRole('menuitem').all())
+      expect(await textContrast(item)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  test('state 06: the destination step, with the muted Staff row', async ({
+    page,
+  }) => {
+    const campus = new MoveCampus(MOVE_NAMES, 0);
+    const dialog = await openMove(page, campus);
+    await expect(
+      dialog.getByRole('heading', { name: 'Move to OU', level: 2 }),
+    ).toBeFocused();
+    await expect(dialog.locator('.export-sub')).toHaveText('6 selected users');
+    await expect(dialog.locator('mat-label')).toHaveText(
+      'Find an organization unit',
+    );
+    await expect(dialog.locator('.selected-path')).toHaveCount(0);
+    await expect(button(dialog, 'Review')).toBeDisabled();
+    // State 06 draws no help line above the tree, and screen readers keep it.
+    const help = dialog.locator('.help');
+    await expect(help).toHaveClass(/visually-hidden/);
+    await expect(help).toHaveText(
+      'Use arrow keys to navigate. Press Enter or Space to select an organizational unit.',
+    );
+    const staff = treeItem(dialog, 'ou-staff');
+    await expect(staff).toHaveClass(/is-unavailable/);
+    await expect(staff).toHaveAttribute('aria-disabled', 'true');
+    await expect(staff).toHaveAttribute('aria-label', 'Staff');
+    await expect(staff).toHaveCSS(
+      'color',
+      await tokenColor(page, '--cc-text-disabled'),
+    );
+    // A click on the muted unit chooses nothing (force skips the pointer guard of aria-disabled).
+    await staff.click({ force: true });
+    await expect(dialog.locator('.selected-path')).toHaveCount(0);
+    await expect(button(dialog, 'Review')).toBeDisabled();
+    await chooseHighSchool(dialog);
+    await expect(dialog.locator('.selected-path')).toHaveText(
+      `Selected: ${HS}`,
+    );
+    await expect(treeItem(dialog, 'ou-students-high')).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await expect(treeItem(dialog, 'ou-students-high')).toHaveCSS(
+      'background-color',
+      await tokenColor(page, '--cc-surface-selected'),
+    );
+    await expect(button(dialog, 'Cancel')).toBeEnabled();
+    await inspect(page, 'move-picker', dialog);
+  });
+
+  test('state 07: the move review, with its columns and counts', async ({
+    page,
+  }) => {
+    const { dialog } = await openReview(page);
+    await expect(
+      dialog.getByRole('heading', { name: 'Move to OU', level: 2 }),
+    ).toBeVisible();
+    await expect(dialog.locator('.export-sub')).toHaveText(
+      `6 selected users · ${HS}`,
+    );
+    await expect(dialog.locator('.count-term dd')).toHaveText(['6', '4', '2']);
+    await expect(dialog.locator('.count-term dt')).toHaveText([
+      'Users',
+      'Proposed',
+      'Excluded',
+    ]);
+    await expect(dialog.locator('.count-sign')).toHaveText(['=', '+']);
+    await expect(dialog.locator('.change-line')).toHaveText(
+      `These users get the Google settings of ${HS}.`,
+    );
+    await expect(dialog.locator('.report-tabs button')).toHaveText([
+      'All 6',
+      'Proposed 4',
+      'Excluded 2',
+    ]);
+    await expect(dialog.getByRole('columnheader')).toHaveText([
+      'User',
+      'Primary email',
+      'Current organization unit',
+      'New organization unit',
+    ]);
+    await expect(dialog.locator('.pager-text')).toHaveText('1–6 of 6 users');
+    const rows = dialog.locator('tbody tr');
+    await expect(rows).toHaveCount(6);
+    const abigail = rows.filter({ hasText: 'Abigail Chen' });
+    await expect(abigail.locator('.row-excluded')).toHaveText(
+      'Excluded · Already in this organization unit',
+    );
+    await expect(abigail.locator('.not-updated')).toHaveText('Not updated');
+    await expect(abigail.locator('.current-value')).toHaveText(HS);
+    const abdul = rows.filter({ hasText: 'Abdul Karim' });
+    await expect(abdul.locator('.current-value')).toHaveText(MS);
+    await expect(abdul.locator('.new-value')).toHaveText(HS);
+    await expect(button(dialog, 'Back')).toBeVisible();
+    await expect(button(dialog, 'Move 4 users')).toBeEnabled();
+    await expect(dialog.locator('.phrase')).toHaveCount(0);
+    // No typed word and no third step exist.
+    await expect(dialog.locator('.action-note')).toHaveCount(0);
+    await inspect(page, 'move-review', dialog);
+  });
+
+  test('results: one Failed user among the four changes', async ({ page }) => {
+    const { dialog } = await openReview(page);
+    await confirmMove(dialog);
+    await expect(
+      dialog.getByRole('heading', { name: 'Move to OU', level: 2 }),
+    ).toBeVisible();
+    await expect(dialog.getByRole('columnheader')).toHaveText([
+      'User',
+      'Primary email',
+      'Current organization unit',
+      'New organization unit',
+      'Outcome',
+    ]);
+    await expect(dialog.locator('.report-tabs button')).toHaveText([
+      'All 4',
+      'Failed 1',
+    ]);
+    const rows = dialog.locator('tbody tr');
+    await expect(rows).toHaveCount(4);
+    const failed = rows.filter({ hasText: 'Aiden Murphy' });
+    await expect(failed.locator('.status-chip')).toHaveText('Failed');
+    await expect(failed.locator('.outcome-reason')).toHaveText(
+      'Google denied this change for the user.',
+    );
+    await expect(rows.filter({ hasText: 'Abdul Karim' })).toHaveCount(1);
+    await inspect(page, 'move-results', dialog);
+
+    // The Failed view holds the one failed row and its reason (58 px row).
+    await dialog.getByRole('tab', { name: 'Failed 1' }).click();
+    await expect(dialog.locator('tbody tr')).toHaveCount(1);
+    await expect(dialog.locator('tbody tr')).toContainText('Aiden Murphy');
+    await expect(dialog.locator('.pager-text')).toHaveText('1–1 of 1 change');
+    await inspect(page, 'move-results-failed', dialog);
+  });
+
+  test('Back keeps the unit, and a second Review prepares a second preview', async ({
+    page,
+  }) => {
+    const { campus, dialog } = await openReview(page);
+    await button(dialog, 'Back').click();
+    await expect(dialog.locator('.export-sub')).toHaveText('6 selected users');
+    await expect(dialog.locator('[role="treeitem"]')).toHaveCount(5);
+    await expect(dialog.locator('.selected-path')).toHaveText(
+      `Selected: ${HS}`,
+    );
+    await expect(button(dialog, 'Review')).toBeEnabled();
+    expect(campus.treeReads).toBe(2);
+    await treeItem(dialog, 'ou-staff-high').click();
+    await expect(dialog.locator('.selected-path')).toHaveText(
+      `Selected: ${STAFF_HIGH}`,
+    );
+    await reviewMove(dialog);
+    expect(campus.of('prepare')).toHaveLength(2);
+    expect(campus.of('prepare')[1]!.body).toMatchObject({
+      action: 'move-org-unit',
+      destination: STAFF_HIGH,
+    });
+    await button(dialog, 'Move 6 users').click();
+    await expect(step(dialog, 'Results')).toBeFocused();
+    expect(campus.of('confirm')).toHaveLength(1);
+    expect(campus.of('confirm')[0]!.body).toEqual({
+      digest: String(2).padStart(64, 'a'),
+      typedPhrase: null,
+    });
+  });
+
+  test('the tree loads slowly, is denied with Retry, and reads again when stale', async ({
+    page,
+  }) => {
+    // Loading: the step shows its loading text until the tree answers.
+    const loading = new MoveCampus(MOVE_NAMES, 0);
+    let release: () => void = () => undefined;
+    loading.treeHold = new Promise<void>((resolve) => (release = resolve));
+    const loadingDialog = await openMove(page, loading, false);
+    await expect(loadingDialog.locator('.units-loading')).toHaveText(
+      'Loading organization units…',
+    );
+    await expect(loadingDialog.locator('[role="treeitem"]')).toHaveCount(0);
+    await expect(button(loadingDialog, 'Review')).toBeDisabled();
+    await inspect(page, 'move-loading', loadingDialog);
+    release();
+    await expect(loadingDialog.locator('[role="treeitem"]')).toHaveCount(5);
+    await expect(loadingDialog.locator('.units-loading')).toHaveCount(0);
+    await button(loadingDialog, 'Cancel').click();
+    await expect(loadingDialog).toBeHidden();
+
+    // Denied: the recovery note names the missing access, and Retry reads again.
+    const denied = new MoveCampus(MOVE_NAMES, 0);
+    denied.treeAnswer = () => deniedTree();
+    const deniedDialog = await openMove(page, denied, false);
+    await expect(deniedDialog.locator('.action-note p')).toHaveText(
+      'Google denied organization unit reads. Add https://www.googleapis.com/auth/admin.directory.orgunit.readonly to the delegation client in the Google Admin Console.',
+    );
+    await expect(deniedDialog.locator('[role="treeitem"]')).toHaveCount(0);
+    await expect(button(deniedDialog, 'Retry')).toBeVisible();
+    await expect(button(deniedDialog, 'Review')).toBeDisabled();
+    await inspect(page, 'move-denied', deniedDialog);
+    denied.treeAnswer = () => freshTree();
+    await button(deniedDialog, 'Retry').click();
+    await expect(deniedDialog.locator('[role="treeitem"]')).toHaveCount(5);
+    await expect(deniedDialog.locator('.action-note')).toHaveCount(0);
+
+    // Stale: the tree shows at once, a chosen unit stays, and the job settlement reads again.
+    const stale = new MoveCampus(MOVE_NAMES, 0);
+    stale.treeAnswer = () =>
+      stale.treeReads === 1
+        ? freshTree({ stale: true, refreshJobId: REFRESH_JOB_ID })
+        : freshTree();
+    await openUsers(page, stale);
+    const menu = await openMenu(page);
+    await menuItem(menu, 'Move to OU').click();
+    const staleDialog = page.getByRole('dialog');
+    await expect(staleDialog.locator('[role="treeitem"]')).toHaveCount(5);
+    expect(stale.treeReads).toBe(1);
+    await chooseHighSchool(staleDialog);
+    const streams = liveStreams(page);
+    await streams.waitForOpen('/api/events');
+    await streams.send('/api/events', 'job-changed', {
+      type: 'job-changed',
+      jobId: REFRESH_JOB_ID,
+      displayId: REFRESH_DISPLAY_ID,
+      revision: 2,
+      requestedBy: lee.id,
+    });
+    await expect.poll(() => stale.treeReads).toBe(2);
+    expect(stale.jobReads).toBe(1);
+    await expect(staleDialog.locator('.selected-path')).toHaveText(
+      `Selected: ${HS}`,
+    );
+    await expect(button(staleDialog, 'Review')).toBeEnabled();
+  });
+
+  test('a search without a match empties the tree', async ({ page }) => {
+    const dialog = await openMove(page);
+    const search = dialog.getByRole('searchbox');
+    await search.fill('zzzz');
+    await expect(dialog.locator('[role="treeitem"]')).toHaveCount(0);
+    await expect(dialog.locator('.tree-empty')).toHaveText(
+      'No organization units match.',
+    );
+    await inspect(page, 'move-search-empty', dialog);
+    await search.fill('');
+    await expect(dialog.locator('[role="treeitem"]')).toHaveCount(5);
+  });
+
+  test('the whole path runs with the keyboard alone', async ({ page }) => {
+    const campus = new MoveCampus(MOVE_NAMES, 0);
+    await openUsers(page, campus);
+    await openMenu(page);
+    await page.keyboard.press('Escape');
+    await expect(bulkButton(page)).toBeFocused();
+    await page.keyboard.press('Enter');
+    const menu = page.getByRole('menu');
+    await settleMenu(menu);
+    for (let press = 0; press < 6; press += 1) {
+      if (
+        await menuItem(menu, 'Move to OU').evaluate((el) =>
+          el.matches(':focus'),
+        )
+      )
+        break;
+      await page.keyboard.press('ArrowDown');
+    }
+    await expect(menuItem(menu, 'Move to OU')).toBeFocused();
+    await page.keyboard.press('Enter');
+    const dialog = page.getByRole('dialog');
+    await expect(
+      dialog.getByRole('heading', { name: 'Move to OU', level: 2 }),
+    ).toBeFocused();
+    await expect(dialog.locator('[role="treeitem"]')).toHaveCount(5);
+
+    /** Tab goes around inside the dialog in both directions. */
+    const stays = async (presses: number) => {
+      for (const key of ['Tab', 'Shift+Tab'])
+        for (let press = 0; press < presses; press += 1) {
+          await page.keyboard.press(key);
+          expect(
+            await dialog.evaluate((element) =>
+              element.contains(document.activeElement),
+            ),
+          ).toBe(true);
+        }
+    };
+    /** Tab to one control. */
+    const reach = async (target: Locator) => {
+      for (let press = 0; press < 60; press += 1) {
+        if (await target.evaluate((element) => element.matches(':focus')))
+          return;
+        await page.keyboard.press('Tab');
+      }
+      throw new Error('Tab does not reach the control.');
+    };
+
+    await stays(8);
+    await reach(dialog.getByRole('searchbox'));
+    await page.keyboard.press('Tab');
+    await expect(treeItem(dialog, 'ou-staff')).toBeFocused();
+    // Staff is muted, but keeps focus and the arrow keys; Enter does not choose it.
+    await page.keyboard.press('Enter');
+    await expect(dialog.locator('.selected-path')).toHaveCount(0);
+    await page.keyboard.press('ArrowDown');
+    await expect(treeItem(dialog, 'ou-staff-high')).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(treeItem(dialog, 'ou-students')).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(treeItem(dialog, 'ou-students-high')).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(dialog.locator('.selected-path')).toHaveText(
+      `Selected: ${HS}`,
+    );
+    await expect(button(dialog, 'Review')).toBeEnabled();
+    await stays(4);
+    await reach(button(dialog, 'Review'));
+    await page.keyboard.press('Enter');
+    await expect(step(dialog, 'Review')).toBeFocused();
+    await stays(12);
+    await reach(button(dialog, 'Move 4 users'));
+    await page.keyboard.press('Enter');
+    await expect(step(dialog, 'Results')).toBeFocused();
+    await stays(8);
+    await reach(button(dialog, 'Done'));
+    await page.keyboard.press('Enter');
+    await expect(dialog).toBeHidden();
+    await expect(bulkButton(page)).toBeFocused();
+    expect(campus.of('prepare')).toHaveLength(1);
+    expect(campus.of('confirm')[0]!.body).toEqual({
+      digest: String(1).padStart(64, 'a'),
+      typedPhrase: null,
+    });
+  });
+
+  test('the text contrast of the dialog in both themes', async ({ page }) => {
+    const { dialog } = await openReview(page);
+    const texts = [
+      'h2',
+      '.export-sub',
+      '.count-term dd',
+      '.count-term dt',
+      '.change-line',
+      '.mdc-tab__text-label',
+      '.tab-count',
+      'th',
+      '.nw',
+      '.row-excluded',
+      '.current-value',
+      '.new-value',
+      '.not-updated',
+      '.status-chip',
+      '.outcome-reason',
+      '.pager-text',
+      '.export-actions button:enabled .mdc-button__label',
+    ];
+    const expectContrast = async (target: Locator) => {
+      for (const colorScheme of ['light', 'dark'] as const) {
+        await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+        await settle(page);
+        for (const selector of texts)
+          for (const text of await target.locator(selector).all())
+            if ((await text.textContent())?.trim())
+              expect(
+                await textContrast(text),
+                `${colorScheme} ${selector}`,
+              ).toBeGreaterThanOrEqual(4.5);
+      }
+    };
+    await expectContrast(dialog);
+    await button(dialog, 'Back').click();
+    await expect(dialog.locator('[role="treeitem"]')).toHaveCount(5);
+    const destination = [
+      'h2',
+      '.export-sub',
+      'mat-label',
+      '.selected-path',
+      '.export-actions button:enabled .mdc-button__label',
+    ];
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+      await settle(page);
+      for (const selector of destination)
+        for (const text of await dialog.locator(selector).all())
+          if ((await text.textContent())?.trim())
+            expect(
+              await textContrast(text),
+              `${colorScheme} ${selector}`,
+            ).toBeGreaterThanOrEqual(4.5);
+      for (const unit of await dialog
+        .locator('[role="treeitem"]:not(.is-unavailable) .label')
+        .all())
+        expect(
+          await textContrast(unit),
+          `${colorScheme} tree label`,
+        ).toBeGreaterThanOrEqual(4.5);
+    }
+    await chooseHighSchool(dialog);
+    await reviewMove(dialog);
+    await confirmMove(dialog);
+    await expectContrast(dialog);
+  });
+});
+
+test.describe('the measures of the spacing review in Move to OU', () => {
+  test('the menu and picker gaps (R9, R11, R15)', async ({ page }) => {
+    const campus = new MoveCampus(MOVE_NAMES, 0);
+    await openUsers(page, campus);
+    const menu = await openMenu(page);
+    // R9: the dropdown arrow is 4 px from its label and centered on it.
+    const arrow = await iconLine(bulkButton(page));
+    expect(arrow).toMatchObject({ size: 24, gap: 4 });
+    expect(arrow.offset).toBeLessThanOrEqual(1);
+    const panel = await boxOf(menu);
+    const bulk = await boxOf(bulkButton(page));
+    expect(panel.y - bulk.bottom).toBe(4);
+    const items = await menu.getByRole('menuitem').all();
+    expect(items).toHaveLength(6);
+    const boxes = await Promise.all(items.map(boxOf));
+    expect(boxes.map(({ height }) => height)).toEqual([48, 48, 48, 48, 48, 48]);
+    expect(panel.bottom - boxes[5]!.bottom).toBe(8);
+    await page.keyboard.press('Escape');
+    await expect(bulkButton(page)).toBeFocused();
+
+    await bulkButton(page).click();
+    const menu2 = page.getByRole('menu');
+    await settleMenu(menu2);
+    await menuItem(menu2, 'Move to OU').click();
+    const pickerDialog = page.getByRole('dialog');
+    await expect(pickerDialog.locator('[role="treeitem"]')).toHaveCount(5);
+    await chooseHighSchool(pickerDialog);
+    await settle(page);
+
+    // R11: the built 480 px dialog shell.
+    const frame = await boxOf(pickerDialog);
+    expect(frame.width).toBe(480);
+    expect((await boxOf(pickerDialog.locator('.export-head'))).height).toBe(88);
+    expect(
+      await styles(pickerDialog.locator('.export-body'), 'padding'),
+    ).toEqual({ padding: '0px 24px 24px' });
+    const actions = await boxOf(pickerDialog.locator('.export-actions'));
+    expect(actions.height).toBeGreaterThanOrEqual(72);
+    expect(
+      await styles(
+        pickerDialog.locator('.export-actions'),
+        'padding',
+        'column-gap',
+      ),
+    ).toEqual({ padding: '16px 24px', 'column-gap': '8px' });
+
+    // R15: the 432 x 162 tree with five 32 px rows.
+    const tree = await boxOf(pickerDialog.locator('[role="tree"]'));
+    expect([tree.width, tree.height]).toEqual([432, 162]);
+    expect(
+      await styles(
+        pickerDialog.locator('[role="tree"]'),
+        'border-width',
+        'border-radius',
+      ),
+    ).toEqual({ 'border-width': '1px', 'border-radius': '4px' });
+    const rows = await pickerDialog.locator('[role="treeitem"]').all();
+    for (const row of rows) {
+      expect((await boxOf(row)).height).toBe(32);
+      expect(await styles(row, 'padding-right')).toEqual({
+        'padding-right': '8px',
+      });
+    }
+    const staffRow = treeItem(pickerDialog, 'ou-staff');
+    const childRow = treeItem(pickerDialog, 'ou-staff-high');
+    expect(await styles(staffRow, 'padding-inline-start')).toEqual({
+      'padding-inline-start': '0px',
+    });
+    expect(await styles(childRow, 'padding-inline-start')).toEqual({
+      'padding-inline-start': '16px',
+    });
+    expect(
+      (await boxOf(childRow.locator('.label'))).x -
+        (await boxOf(staffRow.locator('.label'))).x,
+    ).toBe(16);
+    const expand = await boxOf(staffRow.locator('button.expand'));
+    expect([expand.width, expand.height]).toEqual([32, 32]);
+    const expandIcon = await boxOf(
+      staffRow.locator('button.expand .material-symbols-outlined'),
+    );
+    expect([expandIcon.width, expandIcon.height]).toEqual([24, 24]);
+    const expandLine = await iconLine(staffRow);
+    expect(expandLine).toMatchObject({ size: 24, gap: 4 });
+    expect(expandLine.offset).toBeLessThanOrEqual(1);
+    // 16 px between the field, the tree, and the selected path line.
+    const field = await boxOf(pickerDialog.locator('mat-form-field'));
+    const selected = await boxOf(pickerDialog.locator('.selected-path'));
+    expect(tree.y - field.bottom).toBe(16);
+    expect(selected.y - tree.bottom).toBe(16);
+    const pathText = await textBox(pickerDialog.locator('.selected-path'));
+    expect(await type(pickerDialog.locator('.selected-path'))).toMatch(
+      /^14px 20px/,
+    );
+    expect(pathText.left).toBe(
+      (await boxOf(pickerDialog.locator('.selected-path'))).x,
+    );
+    await expect(staffRow).toHaveCSS(
+      'color',
+      await tokenColor(page, '--cc-text-disabled'),
+    );
+  });
+
+  test('the review rows, centers, and the Failed row (R9, R12)', async ({
+    page,
+  }) => {
+    const { dialog } = await openReview(page);
+    // R12: panel, tabs, sticky header, cell padding, row heights, centers.
+    expect((await boxOf(dialog)).width).toBe(1120);
+    const panel = dialog.locator('.report-panel');
+    expect(await styles(panel, 'border-width', 'border-radius')).toEqual({
+      'border-width': '1px',
+      'border-radius': '4px',
+    });
+    const tab = dialog.getByRole('tab').first();
+    expect((await boxOf(tab)).height).toBe(44);
+    const header = dialog.getByRole('columnheader').first();
+    expect((await boxOf(header)).height).toBe(36);
+    expect(await type(header)).toBe('12px 16px 500');
+    expect(
+      await styles(header, 'position', 'padding-left', 'padding-right'),
+    ).toEqual({
+      position: 'sticky',
+      'padding-left': '12px',
+      'padding-right': '12px',
+    });
+    const row = (name: string) =>
+      dialog.locator('tbody tr').filter({ hasText: name });
+    expect((await boxOf(row('Abdul Karim'))).height).toBe(35);
+    expect((await boxOf(row('Abigail Chen'))).height).toBe(43);
+    expect(
+      await styles(
+        row('Abdul Karim').locator('td'),
+        'padding',
+        'vertical-align',
+      ),
+    ).toEqual({ padding: '7px 12px', 'vertical-align': 'middle' });
+    for (const name of ['Abdul Karim', 'Abigail Chen']) {
+      const centers = await row(name)
+        .locator('td')
+        .evaluateAll((all) =>
+          all.map((cell) => {
+            const box = cell.firstElementChild!.getBoundingClientRect();
+            return box.top + box.height / 2;
+          }),
+        );
+      expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(
+        0.5,
+      );
+    }
+    // R9: second line at the name line box, the eye 7 px, and the arrow 4 px.
+    const abigail = row('Abigail Chen');
+    const first = await boxOf(abigail.locator('.nw'));
+    const second = await boxOf(abigail.locator('.row-excluded'));
+    expect(second.x).toBe(first.x);
+    expect(second.y).toBe(first.bottom);
+    const eye = await iconLine(abigail.locator('.user-cell'));
+    expect(eye).toMatchObject({ size: 18, gap: 7 });
+    expect(eye.offset).toBeLessThanOrEqual(1);
+    expect(await boxOf(abigail.locator('.user-link'))).toMatchObject({
+      width: 24,
+      height: 24,
+    });
+    const next = await iconLine(row('Abdul Karim').locator('.val-new'));
+    expect(next).toMatchObject({ size: 16, gap: 4 });
+    expect(next.offset).toBeLessThanOrEqual(1);
+    // The pager: 48 px high, 32 px buttons with 20 px icons.
+    const footer = dialog.locator('.report-pager');
+    expect((await boxOf(footer)).height).toBeGreaterThanOrEqual(48);
+    expect(await styles(footer, 'padding', 'column-gap')).toEqual({
+      padding: '4px 12px 4px 16px',
+      'column-gap': '8px',
+    });
+    const [back, forward] = await footer.getByRole('button').all();
+    const [left, right] = [await boxOf(back!), await boxOf(forward!)];
+    expect([left.width, left.height, right.x - left.right]).toEqual([
+      32, 32, 8,
+    ]);
+    expect(
+      (await boxOf(back!.locator('.material-symbols-outlined'))).width,
+    ).toBe(20);
+
+    // Results: 36 px one-line rows, 58 px failed rows, and the 24 px chip.
+    await confirmMove(dialog);
+    expect((await boxOf(row('Abdul Karim'))).height).toBe(36);
+    expect((await boxOf(row('Aiden Murphy'))).height).toBe(58);
+    const chip = row('Aiden Murphy').locator('.status-chip');
+    expect((await boxOf(chip)).height).toBe(24);
+    expect(
+      await styles(chip, 'padding-left', 'padding-right', 'margin-top', 'gap'),
+    ).toEqual({
+      'padding-left': '12px',
+      'padding-right': '12px',
+      'margin-top': '-2px',
+      gap: '8px',
+    });
+    expect(await boxOf(chip.locator('.dot'))).toMatchObject({
+      width: 8,
+      height: 8,
+    });
+    const reason = row('Aiden Murphy').locator('.outcome-reason');
+    expect(await type(reason)).toMatch(/^12px 16px/);
+    expect(await styles(reason, 'margin-top')).toEqual({ 'margin-top': '4px' });
+    for (const name of ['Abdul Karim', 'Aiden Murphy']) {
+      // The outcome cell of a failed row stacks its reason under the chip; the other cells
+      // share the row center (R12). The chip and reason take their own measures above.
+      const centers = await row(name)
+        .locator('td')
+        .evaluateAll((all) =>
+          all
+            .filter((cell) => !cell.querySelector('.outcome-reason'))
+            .map((cell) => {
+              const box = cell.firstElementChild!.getBoundingClientRect();
+              return box.top + box.height / 2;
+            }),
+        );
+      expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(
+        0.5,
+      );
+    }
+  });
+});
