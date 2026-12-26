@@ -120,6 +120,10 @@ interface AccountProblem {
 
 type AccountView = UserAccountTargetView | JobAccountRowView;
 
+/** The job of a confirmation that has its receipt, or null. */
+const runningJob = (kept: AccountConfirmation | null): string | null =>
+  kept?.phase === 'accepted' ? kept.displayId : null;
+
 interface AccountPage {
   readonly rows: readonly AccountTableRow[];
   readonly nextCursor: string | null;
@@ -191,8 +195,8 @@ class AccountTable {
 /**
  * The bulk dialog of Suspend, Reactivate, Sign out, and Require password change (S4 states 03 to
  * 05, 08, 09, and 20). It prepares the preview of the selection, shows its rows, and confirms one
- * job. The confirmation store sends the confirm and outlives this dialog. A kept confirmation
- * therefore opens first, and no new preview starts while its job can exist (UI-07).
+ * job. The confirmation store sends the confirm and outlives this dialog. A confirm without a clear
+ * answer therefore opens first, and no new preview starts (UI-07). A running job blocks nothing.
  */
 @Component({
   selector: 'app-user-account-bulk-dialog',
@@ -235,12 +239,15 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
   private readonly confirmations = inject(UserAccountConfirmationStore);
   private readonly injector = inject(Injector);
 
-  /** The person who opened this dialog. Its preview, rows, and job belong to that person. */
-  private readonly owner = this.confirmations.person();
-  /** Another person took this tab over without a reload. A missing session names nobody else. */
-  private readonly takenOver = computed(() => {
-    const person = this.confirmations.person();
-    return person !== null && person !== this.owner;
+  /** The preview, rows, and job of this dialog belong to the person who opened it. */
+  private readonly takenOver = this.confirmations.takeover();
+  /** The job that already ran when this dialog opened. It belongs to an earlier action. */
+  private readonly earlierJob = runningJob(this.confirmations.pending());
+  /** The confirmation that this dialog shows. An earlier job blocks no other action (G17). */
+  private readonly kept = computed(() => {
+    const kept = this.confirmations.pending();
+    const job = runningJob(kept);
+    return job !== null && job === this.earlierJob ? null : kept;
   });
 
   private readonly dialogTitle =
@@ -324,8 +331,7 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
         nextCursor: answer.value.nextCursor,
       };
     // A late row answer never replaces the answer of a confirm.
-    if (answer && !this.done && !this.confirmations.pending())
-      this.refuse(answer.refusal);
+    if (answer && !this.done && !this.kept()) this.refuse(answer.refusal);
     return null;
   });
   private readonly results = new AccountTable(async (view, cursor) => {
@@ -452,14 +458,14 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
     // confirm that an earlier dialog sent. Another person never sees this dialog. The store keeps
     // the confirmation for its own person.
     effect(() => {
-      const kept = this.confirmations.pending();
+      const kept = this.kept();
       const takenOver = this.takenOver();
       untracked(() => (takenOver ? this.end() : this.track(kept)));
     });
   }
 
   ngOnInit(): void {
-    if (!this.confirmations.pending()) void this.prepare();
+    if (!this.kept()) void this.prepare();
   }
 
   ngOnDestroy(): void {

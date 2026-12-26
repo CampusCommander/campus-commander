@@ -3,6 +3,7 @@ import AxeBuilder from '@axe-core/playwright';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { installLiveStreams, liveStreams } from './live-streams';
+import { clickTwice, readSession, takeOver, type Person } from './page-actions';
 
 /**
  * Design card K26: the in-grid attribute editors of the Users grid. The API is mocked; no
@@ -15,6 +16,11 @@ import { installLiveStreams, liveStreams } from './live-streams';
 const customerId = 'C0123456';
 const observedAt = '2026-11-24T12:00:00.000Z';
 const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const operator: Person = { id: principal, displayName: 'District operator' };
+const kim: Person = {
+  id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+  displayName: 'Kim Ode',
+};
 const storageKey = `cc.user-attribute-draft.${principal}`;
 const previewId = '2f1c6a0e-6d3b-4a1f-9f0e-3c4ce0b6a910';
 const secondPreviewId = '7c9e1a3b-5d2f-4e8a-9b1c-6d3e5f7a8b9c';
@@ -312,6 +318,8 @@ interface MockState {
   gradeLabel: string;
   /** The job answers completed-with-errors: the first edit succeeds and the rest fail. */
   partial: boolean;
+  /** The signed-in person. A test changes it, and then `takeOver` reads the session again. */
+  person: Person;
 }
 
 const state: MockState = {
@@ -326,6 +334,7 @@ const state: MockState = {
   lastPreview: null,
   gradeLabel: 'Grade level',
   partial: false,
+  person: operator,
 };
 
 function resetState(): void {
@@ -340,6 +349,7 @@ function resetState(): void {
   state.lastPreview = null;
   state.gradeLabel = 'Grade level';
   state.partial = false;
+  state.person = operator;
 }
 
 /** One edit of the preview request. */
@@ -503,8 +513,7 @@ async function mockApi(page: Page): Promise<void> {
       return route.fulfill({
         json: {
           identity: {
-            id: principal,
-            displayName: 'District operator',
+            ...state.person,
             permissionVersion: 1,
             permissions: [],
             grants,
@@ -999,6 +1008,213 @@ test('opens the Set attributes dialog at Review for two changes', async ({
   ).toContainText('216');
   await screenshot(page, 'um-k26-11-settled-cells.png');
 });
+
+/** Two pending changes, which one Save changes opens as a review. */
+async function openTwoChanges(page: Page): Promise<void> {
+  await openUsers(page);
+  await showAttributes(page);
+  await editText(page, 'Aisha Rahman', 'attr:Student.homeroom', '216');
+  await editText(page, 'Alejandro Ruiz', 'attr:Student.grade_level', '11');
+}
+
+test('closes the review of a grid save for another person, and opens it again for its person', async ({
+  page,
+}) => {
+  await openTwoChanges(page);
+  state.loseNextConfirm = true;
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  const dialog = page.getByRole('dialog');
+  const submit = dialog.getByRole('button', {
+    name: 'Set attributes on 2 users',
+  });
+  await submit.click();
+  const unclear = 'Retry the confirmation to keep the same preview.';
+  await expect(dialog).toContainText(unclear);
+
+  await takeOver(page, state, kim);
+  await expect(dialog).toHaveCount(0);
+  await expect(
+    page.getByRole('gridcell', { name: 'Aaliyah Brooks', exact: true }),
+  ).toBeVisible();
+  await expect(page.locator('#draft-count')).toHaveCount(0);
+  await expect(page.locator('.draft-line')).toHaveCount(0);
+  await screenshot(page, 'grid-review-another-person.png');
+
+  await takeOver(page, state, operator);
+  await expect(dialog).toContainText(unclear);
+  await expect(page.locator('#draft-count')).toHaveText(
+    '2 pending changes · 2 users',
+  );
+  await submit.click();
+  await expect(dialog).toContainText(jobDisplayId);
+  expect(state.previews).toHaveLength(1);
+  const path = `/api/users/attribute-previews/${previewId}/confirm`;
+  expect(state.confirmPaths).toEqual([path, path]);
+  expect(state.confirms[1]).toEqual(state.confirms[0]);
+});
+
+for (const concurrent of [true, false])
+  test(`keeps the preview and counts of its own save beside another save (concurrent: ${concurrent})`, async ({
+    page,
+  }) => {
+    await openTwoChanges(page);
+    const save = page.getByRole('button', { name: 'Save changes' });
+    const dialog = page.getByRole('dialog');
+    await expect(page.locator('#draft-count')).toHaveText(
+      '2 pending changes · 2 users',
+    );
+
+    // Kim takes the tab over and stages three different changes.
+    await takeOver(page, state, kim);
+    await expect(page.locator('#draft-count')).toHaveCount(0);
+    const categoriesRead = page.waitForResponse(
+      '**/api/users/attribute-categories',
+    );
+    await readSession(page);
+    await (await categoriesRead).finished();
+    await showAttributes(page);
+    await editText(page, 'Aaliyah Brooks', 'attr:Student.homeroom', '403');
+    await editText(page, 'Aaron Whitfield', 'attr:Student.grade_level', '12');
+    await editText(page, 'Abigail Chen', 'attr:Student.homeroom', '401');
+    await expect(page.locator('#draft-count')).toHaveText(
+      '3 pending changes · 3 users',
+    );
+    await takeOver(page, state, operator);
+    await expect(page.locator('#draft-count')).toHaveText(
+      '2 pending changes · 2 users',
+    );
+    await expect(dialog).toHaveCount(0);
+
+    // Hold the page's row read of each save, and refuse a read of another person's preview.
+    const gateA = Promise.withResolvers<void>();
+    const gateB = Promise.withResolvers<void>();
+    const hitA = Promise.withResolvers<void>();
+    const hitB = Promise.withResolvers<void>();
+    const answeredB = Promise.withResolvers<void>();
+    const trace: string[] = [];
+    await page.route(
+      (url) => url.pathname.endsWith('/targets'),
+      async (route) => {
+        const url = new URL(route.request().url());
+        const ofOperator = url.pathname.includes(previewId);
+        const readByOperator = state.person.id === operator.id;
+        const review = url.searchParams.has('disposition');
+        const edits = editsOf(
+          state.previews[ofOperator ? 0 : 1] as { edits: EditBody[] },
+        );
+        trace.push(
+          [
+            readByOperator ? 'operator' : 'kim',
+            review ? 'dialog' : 'page',
+            ofOperator ? 'previewA' : 'previewB',
+            edits.length,
+          ].join(':'),
+        );
+        if (readByOperator !== ofOperator)
+          return route.fulfill({
+            status: 404,
+            json: { reason: 'preview-not-found' },
+          });
+        if (!review) {
+          (ofOperator ? hitA : hitB).resolve();
+          await (ofOperator ? gateA : gateB).promise;
+        }
+        await route.fulfill({
+          json: {
+            targets: edits.map((edit, index) => targetOf(edit, index)),
+            nextCursor: null,
+          },
+        });
+        if (!ofOperator) answeredB.resolve();
+      },
+    );
+    try {
+      await save.click();
+      await hitA.promise;
+      await takeOver(page, state, kim);
+      await expect(page.locator('#draft-count')).toHaveText(
+        '3 pending changes · 3 users',
+      );
+      await expect(dialog).toHaveCount(0);
+      if (concurrent) {
+        await expect(save).toBeEnabled();
+        await save.click();
+        await hitB.promise;
+      }
+      await takeOver(page, state, operator);
+      await expect(page.locator('#draft-count')).toHaveText(
+        '2 pending changes · 2 users',
+      );
+      await expect(dialog).toHaveCount(0);
+
+      gateA.resolve();
+      await expect(dialog).toBeVisible();
+      await expect
+        .poll(() =>
+          trace.filter((entry) => entry.startsWith('operator:dialog:')),
+        )
+        .toEqual(['operator:dialog:previewA:2']);
+      await expect(dialog.locator('#bulk-sub')).toContainText('2 selected');
+      await expect(dialog.locator('#bulk-sub')).not.toContainText('3 selected');
+      const submit = dialog.getByRole('button', {
+        name: 'Set attributes on 2 users',
+      });
+      await expect(submit).toBeEnabled();
+      await screenshot(page, `grid-interleaved-preview-${concurrent}.png`);
+
+      if (concurrent) {
+        // Kim's late row answer changes nothing on the operator's dialog.
+        gateB.resolve();
+        await answeredB.promise;
+        await page.evaluate(
+          () =>
+            new Promise((drawn) =>
+              requestAnimationFrame(() => setTimeout(drawn)),
+            ),
+        );
+        await expect(dialog).toBeVisible();
+        await expect(dialog.locator('#bulk-sub')).toContainText('2 selected');
+        await expect(submit).toBeEnabled();
+        expect(
+          trace.filter((entry) => entry.startsWith('operator:dialog:')),
+        ).toEqual(['operator:dialog:previewA:2']);
+      }
+    } finally {
+      gateA.resolve();
+      gateB.resolve();
+    }
+  });
+
+for (const width of [1440, 320])
+  test(`returns the focus after the review of a grid save at ${width}`, async ({
+    page,
+  }) => {
+    await openTwoChanges(page);
+    await page.setViewportSize({ width, height: 900 });
+    const save = page.getByRole('button', { name: 'Save changes' });
+    const dialog = page.getByRole('dialog');
+    const review = dialog.getByRole('heading', { name: 'Review' });
+    // The review covers Save changes when the second click arrives.
+    await clickTwice(page, save, () => expect(review).toBeVisible());
+    await expect(review).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+    await expect(save).toBeFocused();
+    await screenshot(page, `grid-review-focus-${width}.png`);
+
+    // The saved changes leave the draft, so Save changes is gone.
+    state.previews = [];
+    await page.keyboard.press('Enter');
+    await dialog
+      .getByRole('button', { name: 'Set attributes on 2 users' })
+      .press('Enter');
+    await dialog.getByRole('button', { name: 'Done' }).press('Enter');
+    await expect(dialog).toHaveCount(0);
+    await expect(save).toHaveCount(0);
+    await expect(
+      page.getByRole('heading', { name: 'Users', exact: true, level: 1 }),
+    ).toBeFocused();
+  });
 
 test('shows the authoritative value of a partial job without a feed (R2-C)', async ({
   page,

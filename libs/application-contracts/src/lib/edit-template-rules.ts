@@ -58,11 +58,12 @@ export function editStartsFormula(part: string): boolean {
 }
 
 /**
- * A last line that is empty or ends with a comma, a semicolon, or a tab, with quotes behind it.
- * The text import of Excel starts a new row at that line, so the closing quote of the cell opens a
- * quote there. The next cells of the row then stand outside their quotes.
+ * A cell that ends with a `;`, or a last line that is empty or ends with a comma or a tab, with quotes
+ * behind it. A split starts a new cell there, so the closing quote of the cell opens a quote. The next
+ * cells of the row then stand outside their quotes. At `;`, Excel also reads the next rows into that
+ * cell, and it cuts the cell (the record, "A long line at a semicolon").
  */
-const OPENS_QUOTE = /[\n\r](?:[^\n\r]*[,;\t])?"*$/;
+const OPENS_QUOTE = /(?:;|[\n\r](?:[^\n\r]*[,\t])?)"*$/;
 
 /**
  * A last part that starts with a sign and ends with an operator. A split at `;` does not end a cell at
@@ -84,13 +85,13 @@ export function editLineStart(line: string): string {
 }
 
 /**
- * Whether a split of the row runs a formula that stands in this cell, or in a cell behind it (the
+ * Whether a split of the file runs a formula that stands in this cell, or in a cell behind it (the
  * record, "A formula behind a split"):
  *
  * - Excel splits a CSV file at `;` in a Windows region with that list separator. A guard stands at
  *   the start of the cell, so a formula behind a `;` has none.
  * - The last part of the cell starts a formula, and the next cell of the row completes it.
- * - The last line of the cell opens a quote.
+ * - The end of the cell opens a quote.
  */
 export function editSplitRuns(cell: string): boolean {
   return (

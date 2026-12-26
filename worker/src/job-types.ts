@@ -47,8 +47,9 @@ export function finishedFailure(
 
 /**
  * The arrays of one batchResults file (design 5.5). The optional third array holds the items that
- * wait for their polls, which only a command issue step writes (design 5.5, ruling Q8; card 6b
- * scope item 1). A step without it keeps the two-array file of slice 4.
+ * wait for their polls (design 5.5, ruling Q8; card 6b scope item 1). A command issue step writes
+ * it, and so does the read-back of a user write. A step without it keeps the two-array file of
+ * slice 4.
  */
 export interface JobStepArrays {
   success: JobItem[];
@@ -685,6 +686,12 @@ export interface JobTypeDefinition {
    * sets this hook. `outputs`, `stepIndex`, `status`, and `resultItem` then receive the kept items.
    */
   keepItem?(item: JobItem): JobItem;
+  /**
+   * What `finalize` keeps of one failure item of a result file. The answer holds the same ID and
+   * the same `error`. `finalize` holds the failure items of all batches in memory, so a type whose
+   * failure items hold large values sets this hook. Every other failure item stays whole.
+   */
+  keepFailure?(item: JobItem): JobItem;
   /** Map one result item before `finalize` writes it (slice 9a scope item 1). */
   resultItem?(item: JobItem): JobItem;
   /**

@@ -261,9 +261,9 @@ export class OrchestrationService {
    * deploys first, so the job flow always finds its subflow. Both flows take the effective
    * "Parallel batches" setting in their concurrency fields.
    *
-   * Card 6b adds the second job flow: a type whose steps end in a poll loop runs
-   * `job_execution_poll`. The workflow ID is one of the two names, and every other value refuses
-   * before any flow deploys (guard G13).
+   * Card 6b adds the second job flow: a type with a poll step runs `job_execution_poll`. The
+   * workflow ID is one of the two names, and every other value refuses before any flow deploys
+   * (guard G13).
    */
   async startJobExecution(input: {
     customerId: string;

@@ -35,9 +35,10 @@ const storedSchema = z.strictObject({
 });
 
 /**
- * The confirmation of the bulk account actions. It survives the dialog and a page reload, so no
- * second preview starts while a job can exist (UI-07). Each write carries the person who sent the
- * confirm, so a late answer never reaches another person of this tab.
+ * The last confirmation of the bulk account actions. It survives the dialog and a page reload, so
+ * no change is sent twice while its confirm has no clear answer (UI-07). A running job blocks no
+ * other action (G17). Each write carries the person who sent the confirm, so a late answer never
+ * reaches another person of this tab.
  */
 @Injectable({ providedIn: 'root' })
 export class UserAccountConfirmationStore {
@@ -62,12 +63,28 @@ export class UserAccountConfirmationStore {
     return held === undefined ? stored(person) : held;
   });
 
-  /** Send the confirm of a new preview. An earlier confirmation stays and sends nothing. */
+  /**
+   * A test for work that belongs to the person of this moment. It answers true after another person
+   * took this tab over without a reload. A missing session names nobody else.
+   */
+  takeover(): () => boolean {
+    const owner = this.person();
+    return () => {
+      const person = this.person();
+      return person !== null && person !== owner;
+    };
+  }
+
+  /**
+   * Send the confirm of a new preview. It replaces the record of a running job. A confirm without a
+   * clear answer stays, and then this sends nothing.
+   */
   async confirm(
     preview: AccountPreview,
     typedPhrase: string | null,
   ): Promise<void> {
-    if (this.pending()) return;
+    const kept = this.pending();
+    if (kept && kept.phase !== 'accepted') return;
     await this.send({ preview, typedPhrase }, true);
   }
 
@@ -78,7 +95,7 @@ export class UserAccountConfirmationStore {
     await this.send(kept, false);
   }
 
-  /** The job ended, so the next action prepares a new preview. */
+  /** The job ended, so its record leaves. The record of a later confirm stays. */
   settle(displayId: string): void {
     const kept = this.pending();
     if (kept?.phase === 'accepted' && kept.displayId === displayId)

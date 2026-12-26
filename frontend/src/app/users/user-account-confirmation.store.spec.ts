@@ -222,6 +222,32 @@ describe('an accepted job', () => {
     await store.retry();
     expect(confirm).toHaveBeenCalledOnce();
   });
+
+  it('replaces the record of a running job', async () => {
+    const { store, load, confirm } = setup();
+    await store.confirm(preview, 'SUSPEND');
+    let answer: (value: AccountConfirmAnswer) => void = () => undefined;
+    confirm.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const second = store.confirm(later, 'SIGN OUT');
+    expect(confirm.mock.calls).toEqual([
+      [preview, 'SUSPEND'],
+      [later, 'SIGN OUT'],
+    ]);
+
+    // The first job ends during the second confirm. The record of the second one stays.
+    store.settle('UAC-001');
+    expect(store.pending()).toEqual({
+      preview: later,
+      typedPhrase: 'SIGN OUT',
+      phase: 'sending',
+    });
+    answer({ ok: true, displayId: 'UAC-002' });
+    await second;
+    store.settle('UAC-001');
+    const kept = { preview: later, phase: 'accepted', displayId: 'UAC-002' };
+    expect(store.pending()).toMatchObject(kept);
+    expect(load().pending()).toMatchObject(kept);
+  });
 });
 
 describe('the owner of the record', () => {

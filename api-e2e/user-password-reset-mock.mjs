@@ -1,21 +1,59 @@
 import assert from 'node:assert/strict';
-import { randomInt, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mockGoogle, mockToken } from './admin-sdk-mock-fixture.mjs';
 
-const PATCH = 'directory.users.patch';
+export const PATCH = 'directory.users.patch';
 /** The mock takes one from this count for each `PATCH` of a user, and it shows the rest. */
 const COUNT = 1_000_000;
-const outcome = (name, reason = null, refusal = null) => ({
+export const outcome = (name, reason = null, refusal = null) => ({
   outcome: name,
   reason,
   refusal,
 });
+/** The body of one reset with a new request ID. */
+export const resetBody = (userId, password) => ({
+  requestId: randomUUID(),
+  userId,
+  password,
+  changeAtNextSignIn: true,
+});
+
+/** Count the `PATCH` calls of a user at the mock. */
+export function patchCounter({ mock, control }) {
+  const faults = `/domains/${mock.customerId}/faults`;
+  const patches = async () => {
+    const [counter] = await control(faults);
+    return COUNT - counter.remaining;
+  };
+  /** Run a body under fault rules. The answer holds its result and the number of its `PATCH` calls. */
+  const counted = async (rules, body) => {
+    await control(faults, { method: 'DELETE' });
+    // The first rule holds each `PATCH` for 1 millisecond, so it only counts them.
+    const counter = { kind: 'hang', method: PATCH, ms: 1, count: COUNT };
+    for (const rule of [counter, ...rules])
+      await control(faults, { method: 'POST', body: rule });
+    try {
+      return [await body(), await patches()];
+    } finally {
+      await control(faults, { method: 'DELETE' });
+    }
+  };
+  /** Wait until the mock counted one `PATCH`. */
+  const patched = async () => {
+    const sent = Date.now() + 15_000;
+    while ((await patches()) < 1) {
+      assert.ok(Date.now() < sent, 'The write did not reach the mock.');
+      await delay(100);
+    }
+  };
+  return { counted, patched };
+}
 
 /**
  * The password reset of the Users S4 design on the full mock stack: the public origin, the built API,
  * PostgreSQL, and the write path of the mock. The API sends each reset, so no Kestra flow runs here.
- * The run makes up each password.
+ * `makePassword` makes the password of each case and takes the name of that case.
  */
 export async function qualifyUserPasswordResetsOnMock({
   mock,
@@ -27,8 +65,9 @@ export async function qualifyUserPasswordResetsOnMock({
   control,
   restartApi,
   groupRoleUserIds,
+  makePassword,
 }) {
-  const faults = `/domains/${mock.customerId}/faults`;
+  const { counted, patched } = patchCounter({ mock, control });
   const results = [];
 
   /** Call one API route as the review administrator. The session renews first. */
@@ -43,14 +82,7 @@ export async function qualifyUserPasswordResetsOnMock({
   const post = (body) => api('POST', '/api/users/password-resets', { body });
   const read = (requestId) =>
     api('GET', `/api/users/password-resets/${requestId}`);
-  const bodyOf = (userId) => ({
-    requestId: randomUUID(),
-    userId,
-    password: Array.from({ length: 24 }, () =>
-      String.fromCharCode(randomInt(33, 127)),
-    ).join(''),
-    changeAtNextSignIn: true,
-  });
+  const bodyOf = (userId, name) => resetBody(userId, makePassword(name));
   const googleUser = async (userId) => {
     const answer = await mockGoogle({
       mock,
@@ -77,23 +109,6 @@ export async function qualifyUserPasswordResetsOnMock({
     return rows.map((row) => row.user_id);
   };
 
-  const patches = async () => {
-    const [counter] = await control(faults);
-    return COUNT - counter.remaining;
-  };
-  /** Run a body under fault rules. The answer holds its result and the number of its `PATCH` calls. */
-  const counted = async (rules, body) => {
-    await control(faults, { method: 'DELETE' });
-    // The first rule holds each `PATCH` for 1 millisecond, so it only counts them.
-    const counter = { kind: 'hang', method: PATCH, ms: 1, count: COUNT };
-    for (const rule of [counter, ...rules])
-      await control(faults, { method: 'POST', body: rule });
-    try {
-      return [await body(), await patches()];
-    } finally {
-      await control(faults, { method: 'DELETE' });
-    }
-  };
   /** The mock writes 15 seconds after the request, and the API ends the request after 10. */
   const held = { kind: 'hang', method: PATCH, ms: 15_000, count: 1 };
 
@@ -105,7 +120,7 @@ export async function qualifyUserPasswordResetsOnMock({
     suspended: true,
     changePasswordAtNextLogin: false,
   });
-  const body = bodyOf(suspended);
+  const body = bodyOf(suspended, 'accepted, and its repeated request');
   const done = [outcome('done'), 1];
   assert.deepEqual(await counted([], () => post(body)), done);
   assert.deepEqual(await googleUser(suspended), {
@@ -144,32 +159,35 @@ export async function qualifyUserPasswordResetsOnMock({
   );
 
   // 3. Each protected user, and a role read that fails. No write leaves the API.
-  for (const userId of groupRoleUserIds)
-    assert.deepEqual(await counted([], () => post(bodyOf(userId))), [
-      outcome('failed', 'account-protected', 'google-administrator'),
-      0,
-    ]);
+  for (const [index, userId] of groupRoleUserIds.entries())
+    assert.deepEqual(
+      await counted([], () =>
+        post(bodyOf(userId, `protected user ${index + 1}`)),
+      ),
+      [outcome('failed', 'account-protected', 'google-administrator'), 0],
+    );
   const refusedRead = {
     ...{ kind: 'status', method: 'directory.roleAssignments.list' },
     ...{ status: 403, reason: 'forbidden', count: 100 },
   };
-  assert.deepEqual(await counted([refusedRead], () => post(bodyOf(hung))), [
-    outcome('failed', 'permission-denied'),
-    0,
-  ]);
+  assert.deepEqual(
+    await counted([refusedRead], () => post(bodyOf(hung, 'failed role read'))),
+    [outcome('failed', 'permission-denied'), 0],
+  );
   results.push(
     'a role through a group and a failed role read stop the reset before a write: pass',
   );
 
   // 4. A lost answer of Google.
   const lost = await counted([held], async () => {
-    const answer = await post(bodyOf(hung));
+    const answer = await post(bodyOf(hung, 'unclear answer'));
     // A second write would count at once. The first one ends 5 seconds after the answer.
     await delay(8_000);
     return answer;
   });
   assert.deepEqual(lost, [outcome('unknown', 'network-failure'), 1]);
-  assert.deepEqual(await counted([], () => post(bodyOf(hung))), done);
+  const again = bodyOf(hung, 'new reset after the unclear answer');
+  assert.deepEqual(await counted([], () => post(again)), done);
   results.push(
     'a lost answer reads Unknown after one write, and a new reset of the user works: pass',
   );
@@ -177,16 +195,12 @@ export async function qualifyUserPasswordResetsOnMock({
   // 5. The API process ends while Google holds the write. No process holds the reset any more, so only
   // the job timer of the next process can settle it.
   const restarted = await counted([held], async () => {
-    const lostBody = bodyOf(stopped);
+    const lostBody = bodyOf(stopped, 'API restart after the send');
     const sending = post(lostBody).then(
       () => 'an answer',
       () => 'no answer',
     );
-    const sent = Date.now() + 15_000;
-    while ((await patches()) < 1) {
-      assert.ok(Date.now() < sent, 'The write did not reach the mock.');
-      await delay(100);
-    }
+    await patched();
     await restartApi({ kill: true });
     assert.equal(await sending, 'no answer');
     const end = Date.now() + 60_000;

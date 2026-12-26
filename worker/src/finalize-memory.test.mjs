@@ -94,6 +94,95 @@ async function writeExport(users, attributes) {
   return { location, job, executionId, batches, ids };
 }
 
+/**
+ * Write the job files of one import validation, as they stand before its last step. Every row is
+ * refused in `validateRows` with a status cell of 2,000 characters in its reasons. One batch is in
+ * memory at a time.
+ */
+const refusedReason = 'The Status cell is not valid.';
+const refusedCellLength = 2_000;
+async function writeRefusedImport(rows) {
+  const store = await createJobFileStore({ location });
+  const write = (path, value) => store.writeJson(path, value, maximumBytes);
+  const executionId = randomUUID();
+  const job = {
+    jobId: randomUUID(),
+    customerId: 'C0123456',
+    displayId: 'IMP-001',
+    type: 'deviceImportValidate',
+    configPath: 'jobConfig.json',
+    batchSize,
+    createdAt: null,
+  };
+  const ids = Array.from({ length: rows }, (_, number) => `dev-${number + 1}`);
+  await write(jobConfigPath(job.jobId), {
+    ...job,
+    options: {
+      mode: 'sync-changes',
+      source: { type: 'csv', name: 'made-up.csv', sizeBytes: 9 },
+    },
+    data: { devices: [] },
+  });
+  await write(batchResultsPath(job.jobId, executionId, 'readSource', 0), {
+    success: [
+      {
+        'upload.csv': {
+          rows,
+          unchanged: 0,
+          rejected: 0,
+          rejectedReasons: 0,
+          warnings: 0,
+          records: 'x',
+        },
+      },
+    ],
+    failure: [],
+  });
+  const cell = 's'.repeat(refusedCellLength);
+  const batches = Math.ceil(rows / batchSize);
+  for (let batch = 0; batch < batches; batch += 1) {
+    const first = batch * batchSize;
+    const count = Math.min(batchSize, rows - first);
+    const stale = [];
+    const failure = [];
+    for (let offset = 0; offset < count; offset += 1) {
+      const index = first + offset;
+      const id = ids[index];
+      stale.push({ [id]: { stale: false } });
+      failure.push({
+        [id]: {
+          error: 'row-rejected',
+          row: index + 2,
+          reasons: [
+            {
+              column: 'Status',
+              submittedValue: cell,
+              reason: refusedReason,
+            },
+          ],
+          read: false,
+          observedAt: null,
+        },
+      });
+    }
+    await write(
+      batchResultsPath(job.jobId, executionId, 'selectStale', batch),
+      {
+        success: stale,
+        failure: [],
+      },
+    );
+    await write(
+      batchResultsPath(job.jobId, executionId, 'validateRows', batch),
+      {
+        success: [],
+        failure,
+      },
+    );
+  }
+  return { location, job, executionId, batches, ids, cell };
+}
+
 /** Run `finalize` of one job in a child process with the heap of the worker, and give its report. */
 function finalizeInChild(run, { failed = false, flags = [] } = {}) {
   const { status, stdout, stderr } = spawnSync(
@@ -151,6 +240,38 @@ async function assertResults({ job, executionId, ids }, status) {
   assert.equal(text.includes('cell-'), false, 'results.json holds a cell.');
 }
 
+/** Hold that results.json names each import row in order, and that it holds no cell. */
+async function assertImportResults({ job, executionId, ids, cell }, status) {
+  const text = await readFile(
+    join(location, 'jobs', resultsPath(job.jobId, executionId)),
+    'utf8',
+  );
+  const results = JSON.parse(text);
+  assert.equal(results.status, status);
+  assert.equal(results.success.length, 0);
+  assert.ok(
+    isDeepStrictEqual(
+      results.failure,
+      ids.map((id, index) => ({
+        [id]: {
+          error: 'row-rejected',
+          row: index + 2,
+          read: false,
+          observedAt: null,
+        },
+      })),
+    ),
+    'results.json names each row in order.',
+  );
+  assert.equal(results.outputs.counts.rejected, ids.length);
+  assert.equal(
+    text.includes(refusedReason),
+    false,
+    'results.json holds a reason.',
+  );
+  assert.equal(text.includes(cell), false, 'results.json holds a cell.');
+}
+
 test('finalize-memory: the child has the heap of the worker container', async () => {
   const { heapLimit, answer } = finalizeInChild(await writeExport(1, 1));
   assert.equal(Math.round(heapLimit / megabyte), 259);
@@ -189,4 +310,40 @@ test('finalize-memory: the cells of a read batch leave the memory', async () => 
   }
   const more = (highest[1] - highest[0]) / megabyte;
   assert.ok(more < 10, `100 attributes keep ${more.toFixed(1)} MB more.`);
+});
+
+test('import-failure-memory: 50,000 refused rows with a status cell of 2,000 characters end on the ordinary path within the heap of the worker', async () => {
+  const run = await writeRefusedImport(50_000);
+  try {
+    const { answer } = finalizeInChild(run);
+    assert.deepEqual(answer, {
+      status: 'completed-with-errors',
+      successCount: 0,
+      failureCount: 50_000,
+    });
+    await assertImportResults(run, 'completed-with-errors');
+  } finally {
+    await rm(join(location, 'jobs', run.job.jobId), {
+      recursive: true,
+      force: true,
+    });
+  }
+});
+
+test('import-failure-memory: 50,000 refused rows with a status cell of 2,000 characters end on the errors branch within the heap of the worker', async () => {
+  const run = await writeRefusedImport(50_000);
+  try {
+    const { answer } = finalizeInChild(run, { failed: true });
+    assert.deepEqual(answer, {
+      status: 'failed',
+      successCount: 0,
+      failureCount: 50_000,
+    });
+    await assertImportResults(run, 'failed');
+  } finally {
+    await rm(join(location, 'jobs', run.job.jobId), {
+      recursive: true,
+      force: true,
+    });
+  }
 });

@@ -75,6 +75,12 @@ async function answerJobStep(body) {
       },
     };
   }
+  if (body.step === 'split' && scenario.splitStatus !== undefined)
+    // A lost `split` leaves the job without a batch and without the name of its poll step.
+    return {
+      status: scenario.splitStatus,
+      answer: { reason: 'worker-unavailable' },
+    };
   if (body.step === 'split')
     return {
       status: 200,

@@ -5,6 +5,7 @@ import {
   userEditColumns,
   userEditCurrentStatusCell,
   userEditGuardCell,
+  userEditHeaders,
   userEditRowChecksum,
   userEditRowWithinLimit,
   userEditUserIdCell,
@@ -199,13 +200,13 @@ function optionsOf(
 /**
  * The header row. No header takes a guard, in both purposes. With a tab in the header line, LibreOffice
  * can split each row at its guards (`docs/research/user-file-spreadsheet-round-trip.md`, "A sign in
- * every line"). `userEditColumns` and `userReportHeaders` write the key of an attribute instead of a
- * label that is unsafe without a guard.
+ * every line"). `userEditHeaders` and `userReportHeaders` write the key of an attribute instead of a
+ * label that is unsafe without a guard, or too long for the line.
  */
 function headersOf(options: Readonly<Record<string, unknown>>): string[] {
   const job = optionsOf(options);
   return job.purpose === 'edit'
-    ? userEditColumns(job.categories).map(({ header }) => header)
+    ? userEditHeaders(job.categories)
     : userReportHeaders(job);
 }
 
@@ -233,7 +234,7 @@ function cellsFor({
         ? USER_EDIT_READ_ONLY_TOKEN
         : text;
     });
-    return userEditRowWithinLimit(shown, cells).map((cell, index) =>
+    return userEditRowWithinLimit(shown, cells, purpose).map((cell, index) =>
       userEditGuardCell(cell, shown[index].kind),
     );
   };
@@ -263,6 +264,7 @@ async function editCells(
         ? fixed[key as UserEditFixedColumnKey]
         : userEditAttributeCell(user.customSchemas, attribute),
     ),
+    'edit',
   );
   // The import reads the cells of the file without their guard, so the checksum covers these cells.
   const checksum = await userEditRowChecksum({
