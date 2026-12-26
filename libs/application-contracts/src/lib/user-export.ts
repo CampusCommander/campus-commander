@@ -415,6 +415,9 @@ function headersWithinLimit(
  * four long texts can fill a line and no import reads a report. A list of the edit file ends a line
  * after each value, so a row with long lists can hold more than one line.
  *
+ * Both limits hold together. A cell with line ends joins the lines around it when it leaves, so the
+ * limits are checked again after each replacement.
+ *
  * This function takes and gives the cells without their guard, one for each column. It counts the
  * quotes, the separators, and the guards. Compute the checksum after it, because the checksum covers
  * the cells as the file holds them.
@@ -430,25 +433,31 @@ export function userEditRowWithinLimit(
     csvCellText(userEditGuardCell(cell, columns[index].kind)),
   );
   const isFixed = (index: number) => columns[index].attribute === null;
-  for (const [sizesOf, most] of LINE_LIMITS) {
-    const lines = texts.map(sizesOf);
-    if (longestLine(lines) <= most) continue;
-    const sizes = lines.map((cell) =>
-      cell.reduce((sum, size) => sum + 1 + size, -1),
-    );
-    const leaving = [...sizes.keys()]
-      // The token makes no shorter cell shorter.
-      .filter((index) => sizes[index] > USER_EDIT_READ_ONLY_TOKEN.length)
-      .filter((index) => purpose === 'report' || !isFixed(index))
-      .sort(
-        (left, right) =>
-          Number(isFixed(left)) - Number(isFixed(right)) ||
-          sizes[right] - sizes[left],
+  // A replacement can take a cell with line ends and join the lines around it. So each limit is
+  // checked again until a whole turn replaces no cell.
+  for (let replaced = true; replaced; ) {
+    replaced = false;
+    for (const [sizesOf, most] of LINE_LIMITS) {
+      const lines = texts.map(sizesOf);
+      if (longestLine(lines) <= most) continue;
+      const sizes = lines.map((cell) =>
+        cell.reduce((sum, size) => sum + 1 + size, -1),
       );
-    for (const index of leaving) {
-      if (longestLine(lines) <= most) break;
-      row[index] = texts[index] = USER_EDIT_READ_ONLY_TOKEN;
-      lines[index] = [USER_EDIT_READ_ONLY_TOKEN.length];
+      const leaving = [...sizes.keys()]
+        // The token makes no shorter cell shorter.
+        .filter((index) => sizes[index] > USER_EDIT_READ_ONLY_TOKEN.length)
+        .filter((index) => purpose === 'report' || !isFixed(index))
+        .sort(
+          (left, right) =>
+            Number(isFixed(left)) - Number(isFixed(right)) ||
+            sizes[right] - sizes[left],
+        );
+      for (const index of leaving) {
+        if (longestLine(lines) <= most) break;
+        row[index] = texts[index] = USER_EDIT_READ_ONLY_TOKEN;
+        lines[index] = [USER_EDIT_READ_ONLY_TOKEN.length];
+        replaced = true;
+      }
     }
   }
   return row;
