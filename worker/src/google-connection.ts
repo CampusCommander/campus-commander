@@ -43,6 +43,7 @@ import {
   type ExportSheetAccess,
   type ExportSheetClient,
 } from './device-export-steps';
+import { userExportJobTypes } from './user-export-steps';
 import { importJobType } from './device-import-steps';
 import { importApplyJobType } from './device-import-apply-steps';
 import type { DeviceSyncDatabase } from './device-sync';
@@ -268,6 +269,13 @@ export class GoogleWorker {
           database: { query: (sql, values) => pool.query(sql, values) },
           drive: (access, runSignal) =>
             this.exportDrive(cipher, access, runSignal),
+        }),
+      );
+      // The user export type registers directly after the device export type (S5-B5, user export
+      // design section 4). It reads the users at run time and writes no Sheet.
+      defineJobTypes(
+        ...userExportJobTypes({
+          database: { query: (sql, values) => pool.query(sql, values) },
         }),
       );
       // The change report types of audit design section 8 (card 13). Neither type sets an index

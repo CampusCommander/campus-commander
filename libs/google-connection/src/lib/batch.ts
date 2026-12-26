@@ -190,6 +190,22 @@ const BODY_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH']);
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 /** Printable ASCII without spaces. The query travels in `query`. */
 const PART_PATH = /^\/[!-~]*$/;
+/** Depth bound of the cause search, because a cause can point to itself. */
+const CAUSE_DEPTH_LIMIT = 5;
+
+/**
+ * True when a response size limit error is this failure or one of its causes. node-fetch marks
+ * its error with `type: 'max-size'`, and gaxios carries it in `cause`.
+ */
+function exceedsResponseLimit(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth <= CAUSE_DEPTH_LIMIT; depth += 1) {
+    if (typeof current !== 'object' || current === null) return false;
+    if ((current as { type?: unknown }).type === 'max-size') return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
 
 function invalidRequest(message: string): BatchServiceError {
   return new BatchServiceError('invalid-request', message);
@@ -778,6 +794,12 @@ class BatchRun<T> {
       failure instanceof BatchServiceError
     )
       throw failure;
+    // The client ends a chunked or a gzip answer above its limit with a `max-size` cause.
+    if (failure !== undefined && exceedsResponseLimit(failure))
+      throw new BatchServiceError(
+        'malformed-response',
+        'The batch answer is above the response limit.',
+      );
     // A transport error such as gaxios's maxContentLength carries the 2xx response it cut short.
     if (failure !== undefined && status >= 200 && status < 300)
       throw new BatchServiceError(

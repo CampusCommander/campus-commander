@@ -948,7 +948,7 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
     sessionStorage.clear();
   });
 
-  it('holds the five entries in the approved order', () => {
+  it('holds the six entries in the approved order', () => {
     setup(operator);
     const fixture = render();
     button(fixture, 'Bulk Actions')!.click();
@@ -957,6 +957,7 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
       'Set attributes',
       'Suspend',
       'Reactivate',
+      'Move to OU',
       'Sign out',
       'Require password change',
     ]);
@@ -965,6 +966,7 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
   it.each([
     ['Suspend', 'suspend'],
     ['Reactivate', 'reactivate'],
+    ['Move to OU', 'move-org-unit'],
     ['Sign out', 'sign-out'],
     ['Require password change', 'require-password-change'],
   ])('opens the dialog of %s for the selection', async (label, action) => {

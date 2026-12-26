@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
+import { createServer } from 'node:http';
 import test from 'node:test';
+import { gzipSync } from 'node:zlib';
 import { JWT, OAuth2Client } from 'google-auth-library';
 import {
   GoogleDeviceReader,
@@ -361,6 +363,36 @@ function stubBatch(t, answer, options) {
     google.client.request(options),
   );
   return { google, scopes };
+}
+
+/** Answer as `stubBatch` does, from a local server, so the real client ends an answer above its limit. */
+async function stubConnection(t, answer, form = 'declared') {
+  const stubbed = stubBatch(t, answer);
+  OAuth2Client.prototype.request.mock.restore();
+  const server = createServer(async (request, response) => {
+    const { headers, data } = await stubbed.google.client.request({
+      headers: request.headers,
+      body: Buffer.concat(await request.toArray()).toString(),
+    });
+    response.setHeader('content-type', headers.get('content-type'));
+    if (form === 'declared')
+      response.setHeader('content-length', Buffer.byteLength(data));
+    if (form === 'gzip') response.setHeader('content-encoding', 'gzip');
+    response.flushHeaders();
+    response.end(form === 'gzip' ? gzipSync(data) : data);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const transport = Object.getPrototypeOf(new OAuth2Client().transporter);
+  const { request } = transport;
+  t.mock.method(transport, 'request', function (options) {
+    return request.call(this, { ...options, url });
+  });
+  return stubbed;
 }
 
 const directoryDevice = (id) => ({
@@ -2351,4 +2383,32 @@ test('a mixed call refuses more than 250 changes and a repeated field write', as
     { name: 'GoogleConnectionError', code: 'invalid-response' },
   );
   assert.equal(google.sent.length, 0, 'A refused call sends nothing.');
+});
+
+test('batch-size-limit: a device batch answer above the limit leaves once', async (t) => {
+  const large = {
+    deviceId: 'd1',
+    serialNumber: 'S-d1',
+    orgUnitPath: '/School A',
+    notes: 'x'.repeat(4 * 1024 * 1024),
+  };
+  for (const form of ['declared', 'chunked', 'gzip']) {
+    const { google } = await stubConnection(
+      t,
+      () => ({ status: 200, body: large }),
+      form,
+    );
+    await assert.rejects(
+      new GoogleDeviceReader({ batch: fastBatch() }).deviceBatch(
+        credential,
+        'C0123456',
+        ['d1'],
+        signal(),
+      ),
+      { name: 'GoogleConnectionError', code: 'invalid-response' },
+      form,
+    );
+    assert.equal(google.sent.length, 1, `${form}: one request leaves`);
+    t.mock.restoreAll();
+  }
 });

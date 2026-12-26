@@ -52,7 +52,12 @@ async function answerJobStep(body) {
   if (body === null || typeof body !== 'object')
     return { status: 400, answer: { reason: 'invalid-request' } };
   const scenario = scenarioOf(body.jobId);
-  await delay(scenario.delay ?? 120);
+  const stepDelay =
+    scenario.delays?.[`${body.batch}:${body.step}`] ??
+    scenario.delays?.[body.step] ??
+    scenario.delay ??
+    120;
+  await delay(stepDelay);
   if (body.step === 'scheduleClaim')
     return { status: 200, answer: scenario.claim ?? { run: true } };
   if (body.step === 'begin') {
@@ -97,7 +102,12 @@ async function answerJobStep(body) {
           : { pollStep: scenario.pollStep }),
       },
     };
-  if (body.step === 'finalize')
+  if (body.step === 'finalize') {
+    if (scenario.finalizeStatus !== undefined)
+      return {
+        status: scenario.finalizeStatus,
+        answer: { reason: 'worker-unavailable' },
+      };
     return {
       status: 200,
       answer: {
@@ -111,6 +121,7 @@ async function answerJobStep(body) {
           : { followUpJobIds: scenario.followUpJobIds }),
       },
     };
+  }
   // One poll round of the job flow (card 6b ruling 3). The scenario answers `done` after its
   // number of rounds, and the round and attempt of the body stay in the record.
   if (scenario.pollStep !== undefined && body.step === scenario.pollStep) {

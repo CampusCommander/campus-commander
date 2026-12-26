@@ -17,6 +17,9 @@ export class ServiceTimeoutError extends Error {
   }
 }
 
+/** The default response bound of an internal service call. */
+export const SERVICE_RESPONSE_LIMIT = 65536;
+
 /** Bound internal responses and verify the configured TLS trust. */
 export function serviceRequest(
   configuration: ConfigurationService,
@@ -26,6 +29,7 @@ export function serviceRequest(
   method = 'GET',
   body?: string,
   contentType = 'application/json',
+  sizeLimit = SERVICE_RESPONSE_LIMIT,
 ): Promise<string> {
   const endpoint = new URL(service.endpoint.url);
   const transport = endpoint.protocol === 'https:' ? https : http;
@@ -56,7 +60,7 @@ export function serviceRequest(
         let size = 0;
         response.on('data', (bytes: Buffer) => {
           size += bytes.length;
-          if (size > 65536) {
+          if (size > sizeLimit) {
             request.destroy(
               new Error('The internal response exceeded its size limit.'),
             );
