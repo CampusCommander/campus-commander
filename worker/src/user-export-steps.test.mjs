@@ -1834,7 +1834,7 @@ test('S5-B5 batch limit a batch one byte below the limit passes and one byte abo
   const options = bigReport();
   // One byte below: every user is kept, and the bytes of the cells add to exactly the limit less 1.
   const below = batchOfBytes(USER_EXPORT_BATCH_MAX_BYTES - 1);
-  const run = await startExport({ users: below, options, batchSize: 2000 });
+  const run = await startExport({ users: below, options, batchSize: 1000 });
   assert.ok(
     isDeepStrictEqual(await run.build(), {
       outcome: 'succeeded',
@@ -1862,7 +1862,7 @@ test('S5-B5 batch limit a batch one byte below the limit passes and one byte abo
   );
   // One byte above: the step stops, drops every cell, and marks every asked user.
   const above = batchOfBytes(USER_EXPORT_BATCH_MAX_BYTES + 1);
-  const over = await startExport({ users: above, options, batchSize: 2000 });
+  const over = await startExport({ users: above, options, batchSize: 1000 });
   const answer = await over.build();
   const failed = {
     outcome: 'succeeded',
