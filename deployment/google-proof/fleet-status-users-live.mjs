@@ -82,7 +82,7 @@ function requestUrl(options) {
 
 function requestMethod(options) {
   if (options?.method === undefined) return 'GET';
-  return typeof options.method === 'string' ? options.method.toUpperCase() : '';
+  return options.method === 'GET' ? 'GET' : '';
 }
 
 function queryNamesOf(url, params) {
@@ -136,7 +136,9 @@ export function observeReaderRequests() {
     } catch {
       throw new RequestRefused();
     }
-    if (!listRequestAllowed(sentRequest(read))) throw new RequestRefused();
+    // The outer request must be the direct list GET itself, and the model must read it so.
+    if (!listRequestAllowed(read) || !listRequestAllowed(sentRequest(read)))
+      throw new RequestRefused();
     // The client writes its headers into the options, so it gets an open object of its own. Each
     // value in it is the frozen one that the guard read.
     const sent = { ...read };

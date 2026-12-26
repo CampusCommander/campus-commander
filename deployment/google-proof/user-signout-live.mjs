@@ -89,6 +89,7 @@ function roleAssigneeIds(answers) {
       if (
         typeof item?.assignedTo === 'string' &&
         item.assignedTo.length > 0 &&
+        item.assignedTo === item.assignedTo.trim() &&
         typeof item.assigneeType === 'string' &&
         item.assigneeType.toLowerCase() === 'user'
       )
@@ -433,6 +434,8 @@ async function runSignOutSteps(tools) {
   const own = await readRole('role-read-test-user', first.id);
   if (own.holdsRole !== false) throw halt('test-user-role-not-excluded');
   const subjectRole = await readRole('role-read-subject', target.subject);
+  if (typeof subjectRole.holdsRole !== 'boolean')
+    throw halt('subject-id-unknown');
   const subjectIds = roleAssigneeIds(subjectRole.answers);
   if (subjectIds.length !== 1) throw halt('subject-id-unknown');
   if (first.id.toLowerCase() === subjectIds[0].toLowerCase())
