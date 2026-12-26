@@ -21,6 +21,7 @@ import {
 } from '@campus/application-contracts';
 import { exportPath } from '@campus/job-files';
 import { z } from 'zod';
+import { BatchSlots } from './batch-slots';
 import {
   DEVICE_EXPORT_MAX_BYTES,
   EXPORT_FILE_NAME,
@@ -51,9 +52,18 @@ export const USER_EXPORT_TYPE = 'userExport';
 
 /**
  * The most UTF-8 bytes of `JSON.stringify(cells)` that one batch file may hold (user export design
- * section 12, card S5-B5). The join step answers `export-too-large` when a batch exceeds it.
+ * section 12, card S5-B5). The join step answers `export-too-large` when a batch exceeds it. Four
+ * batches at 67,108,864 bytes stopped the fresh worker for memory, so acceptance 7 halves the limit.
  */
-export const USER_EXPORT_BATCH_MAX_BYTES = 67_108_864;
+export const USER_EXPORT_BATCH_MAX_BYTES = 33_554_432;
+
+/**
+ * The most `buildExport` batches of one worker process that hold their rows and cells, and write
+ * their result files, at once (card S5-B5, acceptance 7). The fresh worker gives its container
+ * 512 MiB and runs four batches together. One batch call holds its raw rows before the byte check,
+ * its cells after it, and the frame's round and batch writes; the next batch call waits for a slot.
+ */
+export const USER_EXPORT_BUILD_CONCURRENCY = 1;
 
 /** The actions that the requester needs at the organization unit of each user. */
 const USER_EXPORT_ACTIONS = [
@@ -68,6 +78,8 @@ export interface UserExportJobDependencies {
   readonly maxBytes?: number;
   /** The batch file limit. A test lowers it. */
   readonly batchMaxBytes?: number;
+  /** The overlapping batch bound. A test sets another value. */
+  readonly buildConcurrency?: number;
 }
 
 /**
@@ -114,17 +126,20 @@ export function userExportJobTypes({
   database,
   maxBytes = DEVICE_EXPORT_MAX_BYTES,
   batchMaxBytes = USER_EXPORT_BATCH_MAX_BYTES,
+  buildConcurrency = USER_EXPORT_BUILD_CONCURRENCY,
 }: UserExportJobDependencies): JobTypeDefinition[] {
+  const slots = new BatchSlots(buildConcurrency);
   return [
     {
       type: USER_EXPORT_TYPE,
       dataKey: 'users',
+      batchConcurrency: buildConcurrency,
       itemActions: () => ({ entity: 'user', actions: USER_EXPORT_ACTIONS }),
       steps: ['buildExport'],
       resultStep: 'buildExport',
       after: ['aggregateDataset'],
       handlers: {
-        buildExport: buildStep(database, batchMaxBytes),
+        buildExport: buildStep(database, batchMaxBytes, slots),
         aggregateDataset: new ExportFileJoinStep(headersOf, maxBytes),
       },
       outputs: exportOutputs,
@@ -138,39 +153,47 @@ export function userExportJobTypes({
 function buildStep(
   database: ExportJobDatabase,
   batchMaxBytes: number,
+  slots: BatchSlots,
 ): JobExternalStep {
   return {
     rounds: (items) => (items.length === 0 ? [] : [items]),
     async sendRound(group, context) {
-      const cellsOf = cellsFor(optionsOf(context.options));
-      const users = await readUsers(database, context, group.map(entityIdOf));
-      const arrays: JobStepArrays = { success: [], failure: [] };
-      let batchBytes = 0;
-      for (const item of group) {
-        const userId = entityIdOf(item);
-        const user = users.get(userId);
-        // The frame writes the same entry for a user that its own screen puts outside. So the entry
-        // does not tell a hidden user from an unknown or a removed one.
-        if (user === undefined) {
-          arrays.failure.push({
-            [userId]: { error: 'skipped', reason: 'permission-changed' },
-          });
-          continue;
+      // The raw rows of a batch and its cells stay in memory together, so overlapping batches wait
+      // for a slot. The frame writes the batch file after this returns; the returned arrays hold
+      // the cells until then.
+      return await slots.run(async () => {
+        const cellsOf = cellsFor(optionsOf(context.options));
+        const users = await readUsers(database, context, group.map(entityIdOf));
+        const arrays: JobStepArrays = { success: [], failure: [] };
+        let batchBytes = 0;
+        for (const item of group) {
+          const userId = entityIdOf(item);
+          const user = users.get(userId);
+          // The frame writes the same entry for a user that its own screen puts outside. So the
+          // entry does not tell a hidden user from an unknown or a removed one.
+          if (user === undefined) {
+            arrays.failure.push({
+              [userId]: { error: 'skipped', reason: 'permission-changed' },
+            });
+            continue;
+          }
+          // The row leaves the map once its cells exist, so the batch does not keep both copies.
+          users.delete(userId);
+          const cells = await cellsOf(user);
+          batchBytes += Buffer.byteLength(JSON.stringify(cells), 'utf8');
+          // Above the limit the step stops, drops every cell, and marks each asked user, so the
+          // join step ends the whole export with `export-too-large` and writes no file.
+          if (batchBytes > batchMaxBytes)
+            return {
+              success: [],
+              failure: group.map((asked) => ({
+                [entityIdOf(asked)]: { error: 'export-too-large' },
+              })),
+            };
+          arrays.success.push({ [userId]: { cells } });
         }
-        const cells = await cellsOf(user);
-        batchBytes += Buffer.byteLength(JSON.stringify(cells), 'utf8');
-        // Above the limit the step stops, drops every cell, and marks each asked user, so the
-        // join step ends the whole export with `export-too-large` and writes no file.
-        if (batchBytes > batchMaxBytes)
-          return {
-            success: [],
-            failure: group.map((asked) => ({
-              [entityIdOf(asked)]: { error: 'export-too-large' },
-            })),
-          };
-        arrays.success.push({ [userId]: { cells } });
-      }
-      return arrays;
+        return arrays;
+      });
     },
   };
 }

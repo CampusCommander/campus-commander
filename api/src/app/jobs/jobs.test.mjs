@@ -3845,6 +3845,36 @@ test('no source file under api/src names cc.devices or cc.users', async () => {
   assert.deepEqual(offenders, []);
 });
 
+/** An export execution read and a call of the one file rule, both with their opening parenthesis. */
+const exportExecutionRead =
+  /\bcc\.(?:read_export_execution|read_user_export_execution)\b/;
+const jobFileVisibleCall = /\bjobFileVisibleSql\s*\(/;
+
+/**
+ * The API source files that call an export execution read without calling `jobFileVisibleSql`.
+ * A file that imports the name alone keeps the read without the rule, so a call is required.
+ * Both the source check and its planted test run this walk.
+ */
+async function exportReadersWithoutFileRule(directory) {
+  const offenders = [];
+  const walk = async (path) => {
+    for (const entry of await readdir(path, { withFileTypes: true })) {
+      const full = join(path, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+        continue;
+      }
+      if (entry.name.includes('.test.') || !entry.name.endsWith('.ts'))
+        continue;
+      const text = await readFile(full, 'utf8');
+      if (exportExecutionRead.test(text) && !jobFileVisibleCall.test(text))
+        offenders.push(full);
+    }
+  };
+  await walk(directory);
+  return offenders;
+}
+
 test('no source file under api/src repeats the job visibility SQL, writes its own path test, or keeps jobReadable', async () => {
   const sourceRoot = fileURLToPath(new URL('../../', import.meta.url));
   const visibilityFile = fileURLToPath(
@@ -3853,7 +3883,6 @@ test('no source file under api/src repeats the job visibility SQL, writes its ow
   const named = [];
   const pathTests = [];
   const legacyRule = [];
-  const readWithoutRule = [];
   const walk = async (path) => {
     for (const entry of await readdir(path, { withFileTypes: true })) {
       const full = join(path, entry.name);
@@ -3876,15 +3905,11 @@ test('no source file under api/src repeats the job visibility SQL, writes its ow
       )
         pathTests.push(full);
       if (/\bjobReadable\b/.test(text)) legacyRule.push(full);
-      // S5-B3/S5-B5: the read of an export execution and the one file rule share a statement.
-      if (
-        /cc\.(read_export_execution|read_user_export_execution)\b/.test(text) &&
-        !text.includes('jobFileVisibleSql')
-      )
-        readWithoutRule.push(full);
     }
   };
   await walk(sourceRoot);
+  // S5-B3/S5-B5: the read of an export execution and the one file rule share a statement.
+  const readWithoutRule = await exportReadersWithoutFileRule(sourceRoot);
   assert.deepEqual(
     named,
     [],
@@ -3899,44 +3924,49 @@ test('no source file under api/src repeats the job visibility SQL, writes its ow
 });
 
 test('S5-B5 source check a planted caller of the read function without jobFileVisibleSql fails', async () => {
-  // The rule of the walk above, on a planted tree. One caller names a read function alone, and
-  // one names it with the file rule. Only the first is an offender.
+  // The shared rule of the walk above, on a planted tree. Each read function has a bare caller and
+  // a caller that only names the rule in an unused import; both are offenders. The two callers of
+  // the rule are not.
   const directory = await mkdtemp(join(tmpdir(), 'cc-jobs-source-'));
   try {
-    const planted = join(directory, 'planted.ts');
-    const compliant = join(directory, 'compliant.ts');
-    await writeFile(
-      planted,
-      "export const sql = 'SELECT cc.read_user_export_execution($1,$2,$3,$4,$5)';\n",
-    );
-    await writeFile(
-      compliant,
-      "import { jobFileVisibleSql } from './job-visibility';\nexport const sql = `SELECT cc.read_export_execution($1) WHERE ${jobFileVisibleSql({})}`;\n",
-    );
+    const planted = [
+      [
+        'bare-export.ts',
+        "export const sql = 'SELECT cc.read_export_execution($1)';\n",
+      ],
+      [
+        'bare-user.ts',
+        "export const sql = 'SELECT cc.read_user_export_execution($1)';\n",
+      ],
+      [
+        'name-only.ts',
+        "import { jobFileVisibleSql } from './job-visibility';\nexport const sql = 'SELECT cc.read_user_export_execution($1)';\n",
+      ],
+    ];
+    const compliant = [
+      [
+        'called-export.ts',
+        "import { jobFileVisibleSql } from './job-visibility';\nexport const sql = `SELECT cc.read_export_execution($1) WHERE ${jobFileVisibleSql({})}`;\n",
+      ],
+      [
+        'called-user.ts',
+        "import { jobFileVisibleSql } from './job-visibility';\nexport const sql = `SELECT cc.read_user_export_execution($1) WHERE ${jobFileVisibleSql({})}`;\n",
+      ],
+    ];
     const offenders = [];
-    const walk = async (path) => {
-      for (const entry of await readdir(path, { withFileTypes: true })) {
-        const full = join(path, entry.name);
-        if (entry.isDirectory()) {
-          await walk(full);
-          continue;
-        }
-        if (entry.name.includes('.test.') || !entry.name.endsWith('.ts'))
-          continue;
-        const text = await readFile(full, 'utf8');
-        if (
-          /cc\.(read_export_execution|read_user_export_execution)\b/.test(
-            text,
-          ) &&
-          !text.includes('jobFileVisibleSql')
-        )
-          offenders.push(full);
-      }
-    };
-    await walk(directory);
+    for (const [name, text] of planted) {
+      const path = join(directory, name);
+      await writeFile(path, text);
+      offenders.push(path);
+    }
+    for (const [name, text] of compliant)
+      await writeFile(join(directory, name), text);
     assert.ok(
-      isDeepStrictEqual(offenders, [planted]),
-      'The source check flags a caller of a read function without jobFileVisibleSql.',
+      isDeepStrictEqual(
+        (await exportReadersWithoutFileRule(directory)).sort(),
+        offenders.sort(),
+      ),
+      'The source check flags a caller of a read function without a jobFileVisibleSql call.',
     );
   } finally {
     await rm(directory, { recursive: true, force: true });

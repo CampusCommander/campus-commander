@@ -569,6 +569,12 @@ export interface JobTypeDefinition {
    * (`listFromApi`) holds none: its jobConfig data stays empty (eng-lead ruling 4).
    */
   readonly dataKey?: string;
+  /**
+   * The most batch calls of this type that one frame runs at once (card S5-B5). The bound covers
+   * the whole call: the handler and the frame writes of its result files. A call waits before its
+   * claim. The default is no bound.
+   */
+  readonly batchConcurrency?: number;
   /** The batched steps in workflow order. The first entry is the data step. */
   readonly steps: readonly JobStepName[];
   /** The steps before `split`, in workflow order. A batch-mode type answers none. */

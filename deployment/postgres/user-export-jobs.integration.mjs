@@ -1267,9 +1267,13 @@ export async function qualifyUserExportJobs({
     /** Run the step `buildExport` on one session and hold the rows of its read statement. */
     const stepRows = async (session, executionId, ids, options = report) => {
       const seen = [];
+      const statements = [];
       const query = async (text, values = []) => {
         const answer = await session.query(text, values);
-        if (text.includes('cc.screen_job_batch_scope')) seen.push(answer.rows);
+        if (text.includes('cc.screen_job_batch_scope')) {
+          seen.push(answer.rows);
+          statements.push(text);
+        }
         return answer;
       };
       const [definition] = userExportJobTypes({ database: { query } });
@@ -1285,7 +1289,7 @@ export async function qualifyUserExportJobs({
           options,
         },
       );
-      return { arrays, seen };
+      return { arrays, seen, statements };
     };
 
     await check(
@@ -1299,8 +1303,19 @@ export async function qualifyUserExportJobs({
           'read-in',
           'read-admin',
         ].map(user);
-        const { arrays, seen } = await stepRows(runtime, oneExecution, asked);
+        const { arrays, seen, statements } = await stepRows(
+          runtime,
+          oneExecution,
+          asked,
+        );
         assert.equal(seen.length, 1, 'one read statement');
+        // PostgreSQL can return a small join in the asked order by its plan alone. The statement
+        // itself must ask for the ordinal order.
+        assert.match(
+          statements[0],
+          /\bORDER\s+BY\s+k\.ordinal\b/i,
+          'The read statement asks the ordinal order.',
+        );
         const expected = [];
         for (const id of asked) expected.push(await expectedRow(id));
         assert.ok(

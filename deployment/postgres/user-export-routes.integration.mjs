@@ -72,6 +72,7 @@ export async function qualifyUserExportRoutes({
     { DeviceExportsService },
     { exportFiles },
     { JobStart },
+    { Jobs },
     { UserExports },
     { UserExportsController },
     { UsersService },
@@ -86,6 +87,7 @@ export async function qualifyUserExportRoutes({
     import(`${api}/devices/device-exports.service.ts`),
     import(`${api}/devices/device-exports.ts`),
     import(`${api}/jobs/job-start.ts`),
+    import(`${api}/jobs/jobs.ts`),
     import(`${api}/users/user-exports.ts`),
     import(`${api}/users/user-exports.controller.ts`),
     import(`${api}/users/users.service.ts`),
@@ -311,6 +313,25 @@ export async function qualifyUserExportRoutes({
   pool.on('error', () => undefined);
   const database = new DatabaseService({ deployment: undefined });
   database.pool = pool;
+  /** The job page of the suite: the export file rule of `canDownload` reads the job store. */
+  const jobsPage = new Jobs(database, {
+    location: artifactDir,
+    store: async () => jobStore,
+  });
+  const sessionOf = (caller) => ({
+    identity: {
+      id: caller.id,
+      displayName: 'UR',
+      permissions: ['identity:read'],
+      permissionVersion: 1,
+      grants: [],
+      assetCoverage: [],
+      scopeRevision: 1,
+      preferences: { theme: 'light', navigationCollapsed: false },
+    },
+    expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    csrfToken: 'a'.repeat(64),
+  });
   const key = randomBytes(32);
   const configuration = {
     deployment: {
@@ -598,8 +619,12 @@ export async function qualifyUserExportRoutes({
         },
       ],
     });
+    // C reads one OrgUnit and Job Read over both, so C sees both jobs but no file (ruling R8).
     const C = await person({
-      roles: [{ actions: ['users:read', 'devices:read'], paths: [inside] }],
+      roles: [
+        { actions: ['jobs:read'], paths: [inside, second] },
+        { actions: ['users:read', 'devices:read'], paths: [inside] },
+      ],
     });
     const F = await person({
       roles: [
@@ -1170,6 +1195,33 @@ export async function qualifyUserExportRoutes({
             `${label} ${kind} reads the same as an unknown ID`,
           );
         }
+      }
+      // C holds Job Read in both targets: the job page of each export shows its file with
+      // `canDownload` false, so the 404 above is the file rule and not a hidden job.
+      for (const [kind, displayId] of [
+        ['user', userJob.displayId],
+        ['device', deviceJob.displayId],
+      ]) {
+        const page = await jobsPage.detail(sessionOf(C), customer, displayId);
+        assert.equal(page.displayId, displayId, `C sees the ${kind} job`);
+        assert.equal(
+          page.exportFile?.name,
+          `${kind}s-for-editing-${displayId}.csv`,
+          `C ${kind} export file name`,
+        );
+        assert.equal(
+          page.exportFile?.canDownload,
+          false,
+          `C ${kind} canDownload`,
+        );
+      }
+      // F has no Job Read, so the job page hides both jobs from F.
+      for (const displayId of [userJob.displayId, deviceJob.displayId]) {
+        await assert.rejects(
+          jobsPage.detail(sessionOf(F), customer, displayId),
+          (error) => error.getStatus() === 404,
+          'F sees no job without Job Read.',
+        );
       }
       // D reads Audit alone: 403, the same as an unknown ID, on both routes.
       for (const [kind, displayId] of [

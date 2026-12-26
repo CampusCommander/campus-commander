@@ -37,6 +37,7 @@ import {
 import { JobStepFrame } from './job-steps.ts';
 import {
   USER_EXPORT_BATCH_MAX_BYTES,
+  USER_EXPORT_BUILD_CONCURRENCY,
   userExportJobTypes,
 } from './user-export-steps.ts';
 import {
@@ -1829,7 +1830,7 @@ const bigReport = () => ({
 });
 
 test('S5-B5 batch limit a batch one byte below the limit passes and one byte above it stops', async () => {
-  assert.equal(USER_EXPORT_BATCH_MAX_BYTES, 67_108_864);
+  assert.equal(USER_EXPORT_BATCH_MAX_BYTES, 33_554_432);
   const options = bigReport();
   // One byte below: every user is kept, and the bytes of the cells add to exactly the limit less 1.
   const below = batchOfBytes(USER_EXPORT_BATCH_MAX_BYTES - 1);
@@ -1856,7 +1857,7 @@ test('S5-B5 batch limit a batch one byte below the limit passes and one byte abo
   assert.equal(outputs.rows, below.length);
   assert.equal(outputs.sizeBytes, csvTextBytes(text));
   assert.ok(
-    outputs.sizeBytes > 67_000_000,
+    outputs.sizeBytes > 33_000_000,
     'The file holds every cell of the batch.',
   );
   // One byte above: the step stops, drops every cell, and marks every asked user.
@@ -1898,6 +1899,104 @@ test('S5-B5 batch limit a batch one byte below the limit passes and one byte abo
   assert.equal(results.failureCode, 'export-too-large');
   assert.equal('outputs' in results, false);
   assert.equal(await over.store.exists(over.path), false);
+});
+
+test('S5-B5 batch limit overlapping builds hold one batch at a time', async () => {
+  assert.equal(USER_EXPORT_BUILD_CONCURRENCY, 1);
+  const options = bigReport();
+  const users = Array.from({ length: 6 }, (_, index) =>
+    userRow(1 + index, {
+      custom_schemas: { Big: { Text: `small-${index}` } },
+    }),
+  );
+  const run = await startExport({ users, options, batchSize: 2 });
+  const { buildExport } = run.definition.handlers;
+  const groups = [
+    [1, 2],
+    [3, 4],
+    [5, 6],
+  ].map((numbers) => numbers.map((number) => ({ [idOf(number)]: {} })));
+  // The first batch waits in its read. The other two batches wait for a slot before their read.
+  const started = [];
+  const gates = [];
+  let holding = true;
+  run.state.at = async (name) => {
+    if (name !== 'export_read') return;
+    started.push(name);
+    if (holding) await new Promise((resolve) => gates.push(resolve));
+  };
+  const builds = groups.map((group) =>
+    buildExport.sendRound(group, run.context),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(started.length, 1, 'One batch reads at a time.');
+  holding = false;
+  for (const release of gates) release();
+  const answers = await Promise.all(builds);
+  for (const answer of answers)
+    assert.equal(answer.success.length, 2, 'Every batch completes.');
+  assert.equal(started.length, 3, 'Every batch read.');
+
+  // A batch whose read fails gives its slot back, so the next batch still reads.
+  let failedOnce = false;
+  run.state.at = async (name) => {
+    if (name === 'export_read' && !failedOnce) {
+      failedOnce = true;
+      throw new Error('planted read fault');
+    }
+  };
+  const [first, second] = await Promise.allSettled([
+    buildExport.sendRound(groups[0], run.context),
+    buildExport.sendRound(groups[1], run.context),
+  ]);
+  assert.equal(first.status, 'rejected');
+  assert.ok(
+    second.status === 'fulfilled' && second.value.success.length === 2,
+    'The next batch reads after the fault releases the slot.',
+  );
+});
+
+test('S5-B5 batch limit the frame holds one build call at a time through its writes', async () => {
+  const options = bigReport();
+  const users = Array.from({ length: 4 }, (_, index) =>
+    userRow(1 + index, {
+      custom_schemas: { Big: { Text: `small-${index}` } },
+    }),
+  );
+  const run = await startExport({ users, options, batchSize: 2 });
+  const reads = [];
+  run.state.at = async (name) => {
+    if (name === 'export_read') reads.push(name);
+  };
+  const original = run.store.writeJson.bind(run.store);
+  let release;
+  let held = false;
+  let writing = 0;
+  let mostWriting = 0;
+  run.store.writeJson = async (...args) => {
+    writing += 1;
+    mostWriting = Math.max(mostWriting, writing);
+    if (!held) {
+      held = true;
+      await new Promise((resolve) => (release = resolve));
+    }
+    try {
+      return await original(...args);
+    } finally {
+      writing -= 1;
+    }
+  };
+  const builds = [run.build(0), run.build(1)];
+  while (release === undefined)
+    await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(reads.length, 1, 'The second batch call waits before its read.');
+  assert.equal(mostWriting, 1, 'One batch call writes at a time.');
+  release();
+  run.store.writeJson = original;
+  const answers = await Promise.all(builds);
+  assert.equal(answers[0].successCount, 2);
+  assert.equal(answers[1].successCount, 2);
+  assert.equal(reads.length, 2);
 });
 
 test('S5-B5 batch limit the join step refuses a good batch beside a large one and leaves no file', async () => {
