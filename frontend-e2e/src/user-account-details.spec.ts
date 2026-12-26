@@ -70,9 +70,20 @@ const longPath =
     'B'.repeat(48),
     'C'.repeat(48),
     'D'.repeat(48),
-    'E'.repeat(35),
+    'E'.repeat(44),
   ].join('/');
-const longName = 'E'.repeat(35);
+const longName = 'E'.repeat(44);
+/** A second 250-character path, the destination of the compact Move to OU dialog. */
+const longDestPath =
+  '/Students/' +
+  [
+    'P'.repeat(48),
+    'Q'.repeat(48),
+    'R'.repeat(48),
+    'S'.repeat(48),
+    'T'.repeat(44),
+  ].join('/');
+const longDestName = 'T'.repeat(44);
 
 type AccountAction =
   | 'suspend'
@@ -134,11 +145,42 @@ const jobValues: Record<AccountAction, [unknown, unknown]> = {
 const fullGrants = [
   'users:read',
   'users:write',
+  'users:reset-password',
   'jobs:read',
   'jobs:manage',
   'devices:read',
   'connection:diagnose',
 ];
+/** The scoped coverage of Lee Tran, the writer without Reset password (state 17). */
+const writerCoverage = [
+  { action: 'devices:read', coverage: 'scoped' as const },
+  { action: 'users:read', coverage: 'scoped' as const },
+  { action: 'users:write', coverage: 'scoped' as const },
+  { action: 'users:bulk-actions', coverage: 'scoped' as const },
+  { action: 'jobs:read', coverage: 'all' as const },
+];
+
+interface HeldGate {
+  gate: Promise<void>;
+  release: () => void;
+}
+
+function deferred(): HeldGate {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { gate, release };
+}
+
+interface JobFixture {
+  action: AccountAction;
+  destination: string | null;
+  outcome: JobAccountOutcome;
+  status: JobStatus;
+  hold: HeldGate | null;
+  applied: boolean;
+}
 
 interface State {
   suspended: boolean;
@@ -146,6 +188,7 @@ interface State {
   isAdmin: boolean;
   adminRole: 'super' | 'delegated';
   orgPath: string;
+  actor: 'reviewer' | 'writer';
   grants: string[];
   actionsMode:
     | 'entries'
@@ -154,21 +197,34 @@ interface State {
     | 'forbidden'
     | 'notfound'
     | 'unavailable';
+  answeredActions: string[];
   proposed: number;
   exclusionReason: UserAccountExclusionReason;
   outcome: JobAccountOutcome;
   jobStatus: JobStatus;
   action: AccountAction | null;
   destination: string | null;
-  holdJob: { gate: Promise<void>; release: () => void } | null;
+  holdJob: HeldGate | null;
+  holdPrepare: HeldGate | null;
+  holdDetail: HeldGate | null;
+  holdDetailAt: number | null;
+  displayQueue: string[];
+  jobOverrides: Record<string, Partial<JobFixture>>;
+  jobs: Record<string, JobFixture>;
+  prepareOnce: { status: number; reason: string }[];
+  confirmOnce: { status: number; reason: string }[];
   previews: number;
   currentPreviewId: string;
   prepareBodies: unknown[];
+  prepareAnswers: number;
   confirmBodies: unknown[];
+  confirmPaths: string[];
   actionsReads: number;
   detailReads: number;
   jobReads: number;
   rowsReads: number;
+  jobReadsByDisplay: Record<string, number>;
+  rowsReadsByDisplay: Record<string, number>;
   targetsReads: number;
   orgUnits: DeviceOrgUnitTree['orgUnits'];
 }
@@ -180,8 +236,10 @@ function resetState(extra: Partial<State> = {}): void {
     isAdmin: false,
     adminRole: 'super',
     orgPath: '/Students/High School',
+    actor: 'reviewer',
     grants: [...fullGrants],
     actionsMode: 'entries',
+    answeredActions: [],
     proposed: 1,
     exclusionReason: 'already-suspended',
     outcome: 'succeeded',
@@ -189,14 +247,26 @@ function resetState(extra: Partial<State> = {}): void {
     action: null,
     destination: null,
     holdJob: null,
+    holdPrepare: null,
+    holdDetail: null,
+    holdDetailAt: null,
+    displayQueue: [],
+    jobOverrides: {},
+    jobs: {},
+    prepareOnce: [],
+    confirmOnce: [],
     previews: 0,
     currentPreviewId: '2f1c6a0e-6d3b-4a1f-9f0e-3c4ce0b6a930',
     prepareBodies: [],
+    prepareAnswers: 0,
     confirmBodies: [],
+    confirmPaths: [],
     actionsReads: 0,
     detailReads: 0,
     jobReads: 0,
     rowsReads: 0,
+    jobReadsByDisplay: {},
+    rowsReadsByDisplay: {},
     targetsReads: 0,
     orgUnits: defaultOrgUnits(),
     ...extra,
@@ -408,7 +478,12 @@ function detail(subjectId = USER_ID): UserDetail {
   };
 }
 
+function writable(): boolean {
+  return state.actor === 'writer' || state.grants.includes('users:write');
+}
+
 function actionEntries(): UserAccountActionEntry[] {
+  if (!writable()) return [];
   const base: AccountAction[] = state.suspended
     ? ['reactivate', 'move-org-unit', 'sign-out', 'require-password-change']
     : ['suspend', 'move-org-unit', 'sign-out', 'require-password-change'];
@@ -416,10 +491,13 @@ function actionEntries(): UserAccountActionEntry[] {
     action,
     refusal: state.actionsMode === 'connection' ? 'connection-account' : null,
   }));
-  entries.push({
-    action: 'reset-password',
-    refusal: state.actionsMode === 'connection' ? 'connection-account' : null,
-  });
+  /** The server answer includes Reset password only for a person who holds it. */
+  if (state.actor === 'writer') return entries;
+  if (state.grants.includes('users:reset-password'))
+    entries.push({
+      action: 'reset-password',
+      refusal: state.actionsMode === 'connection' ? 'connection-account' : null,
+    });
   return entries;
 }
 
@@ -473,9 +551,9 @@ function targetRow(reason: UserAccountExclusionReason | null) {
   return [currentValue, newValue] as const;
 }
 
-function jobDetail() {
-  const action = state.action ?? 'suspend';
-  const outcome = state.outcome;
+function jobDetail(displayId: string, job: JobFixture) {
+  const action = job.action;
+  const outcome = job.outcome;
   const counts = {
     succeeded: outcome === 'succeeded' ? 1 : 0,
     failed: outcome === 'failed' ? 1 : 0,
@@ -487,10 +565,10 @@ function jobDetail() {
   const finishedAt = at(1);
   return jobDetailSchema.parse({
     jobId: JOB_ID,
-    displayId: DISPLAY_ID,
+    displayId,
     revision: 2,
     action: jobAction[action],
-    status: state.jobStatus,
+    status: job.status,
     entityType: 'user',
     scope: { kind: 'devices', deviceCount: 1 },
     requestedBy: {
@@ -532,33 +610,36 @@ function jobDetail() {
   });
 }
 
-function applyOutcome(): void {
-  if (state.outcome !== 'succeeded') return;
-  if (state.action === 'suspend') {
+function applyOutcome(job: JobFixture): void {
+  if (job.outcome !== 'succeeded') return;
+  if (job.action === 'suspend') {
     state.suspended = true;
     state.suspensionReason = 'ADMIN';
-  } else if (state.action === 'reactivate') {
+  } else if (job.action === 'reactivate') {
     state.suspended = false;
     state.suspensionReason = null;
-  } else if (state.action === 'move-org-unit' && state.destination) {
-    state.orgPath = state.destination;
+  } else if (job.action === 'move-org-unit' && job.destination) {
+    state.orgPath = job.destination;
   }
 }
 
-function rowsAnswer() {
-  const action = state.action ?? 'suspend';
-  const outcome = state.outcome;
+function rowsAnswer(job: JobFixture) {
+  const action = job.action;
+  const outcome = job.outcome;
   const before = state.suspended;
   const beforePath = state.orgPath;
   const [currentValue, newValue] =
     action === 'move-org-unit'
-      ? [beforePath, state.destination ?? DEST]
+      ? [beforePath, job.destination ?? DEST]
       : action === 'suspend'
         ? [before, true]
         : action === 'reactivate'
           ? [before, false]
-          : jobValues[action];
-  if (!state.rowsReads) applyOutcome();
+          : (jobValues[action] ?? [null, null]);
+  if (!job.applied) {
+    applyOutcome(job);
+    job.applied = true;
+  }
   return jobAccountRowsPageSchema.parse({
     rows: [
       {
@@ -606,33 +687,53 @@ async function answer(route: Route): Promise<void> {
     });
   if (path === '/api/auth/session')
     return json({
-      identity: {
-        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-        displayName: 'Review administrator',
-        permissionVersion: 1,
-        permissions: [],
-        grants: state.grants.map((action) => ({
-          action,
-          scope: { kind: 'platform' },
-        })),
-        assetCoverage: state.grants
-          .filter((action) =>
-            [
-              'devices:read',
-              'users:read',
-              'users:write',
-              'jobs:read',
-              'jobs:manage',
-            ].includes(action),
-          )
-          .map((action) => ({
-            action,
-            coverage: 'all',
-          })),
-        preferences: { theme: 'system', navigationCollapsed: false },
-      },
+      identity:
+        state.actor === 'writer'
+          ? {
+              id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+              displayName: 'Lee Tran',
+              permissionVersion: 1,
+              permissions: [],
+              grants: [],
+              assetCoverage: writerCoverage,
+              preferences: { theme: 'system', navigationCollapsed: false },
+            }
+          : {
+              id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+              displayName: 'Review administrator',
+              permissionVersion: 1,
+              permissions: [],
+              grants: state.grants.map((action) => ({
+                action,
+                scope: { kind: 'platform' },
+              })),
+              assetCoverage: state.grants
+                .filter((action) =>
+                  [
+                    'devices:read',
+                    'users:read',
+                    'users:write',
+                    'jobs:read',
+                    'jobs:manage',
+                  ].includes(action),
+                )
+                .map((action) => ({
+                  action,
+                  coverage: 'all',
+                })),
+              preferences: { theme: 'system', navigationCollapsed: false },
+            },
       csrfToken: 'a'.repeat(64),
       expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    });
+  if (path === '/api/access/me')
+    return json({
+      assetCoverage:
+        state.actor === 'writer'
+          ? writerCoverage
+          : state.grants.map((action) => ({ action, coverage: 'all' })),
+      scopeRevision: 1,
+      assignments: [],
     });
   if (path === '/api/auth/preferences')
     return json(request.postDataJSON() ?? {});
@@ -669,21 +770,38 @@ async function answer(route: Route): Promise<void> {
     path === `/api/users/${LEE_ID}/account-actions`
   ) {
     state.actionsReads += 1;
-    if (!state.grants.includes('users:write'))
+    if (!writable()) {
+      state.answeredActions = [];
       return json({ reason: 'forbidden' }, 403);
-    if (state.actionsMode === 'forbidden')
+    }
+    if (state.actionsMode === 'forbidden') {
+      state.answeredActions = [];
       return json({ reason: 'forbidden' }, 403);
-    if (state.actionsMode === 'notfound')
+    }
+    if (state.actionsMode === 'notfound') {
+      state.answeredActions = [];
       return json({ reason: 'user-not-found' }, 404);
-    if (state.actionsMode === 'unavailable')
+    }
+    if (state.actionsMode === 'unavailable') {
+      state.answeredActions = [];
       return json({ reason: 'users-unavailable' }, 503);
-    if (state.actionsMode === 'empty') return json({ actions: [] });
-    return json({ actions: actionEntries() });
+    }
+    if (state.actionsMode === 'empty') {
+      state.answeredActions = [];
+      return json({ actions: [] });
+    }
+    const entries = actionEntries();
+    state.answeredActions = entries.map((entry) => entry.action);
+    return json({ actions: entries });
   }
   if (path === '/api/users/account-org-units') return json(treeAnswer());
   if (path === '/api/users/account-previews' && request.method() === 'POST') {
     const body = request.postDataJSON();
     state.prepareBodies.push(body);
+    if (state.holdPrepare) await state.holdPrepare.gate;
+    state.prepareAnswers += 1;
+    const refusal = state.prepareOnce.shift();
+    if (refusal) return json({ reason: refusal.reason }, refusal.status);
     return json(previewAnswer(body));
   }
   if (/^\/api\/users\/account-previews\/[^/]+\/targets$/.test(path)) {
@@ -713,31 +831,63 @@ async function answer(route: Route): Promise<void> {
   }
   if (/^\/api\/users\/account-previews\/[^/]+\/confirm$/.test(path)) {
     state.confirmBodies.push(request.postDataJSON());
+    state.confirmPaths.push(path);
     const body = userAccountPreviewConfirmRequestSchema.parse(
       request.postDataJSON(),
     );
     if (body.digest !== digest)
       return json({ reason: 'preview-conflict' }, 409);
+    const refusal = state.confirmOnce.shift();
+    if (refusal) return json({ reason: refusal.reason }, refusal.status);
+    const displayId = state.displayQueue.shift() ?? DISPLAY_ID;
+    const over = state.jobOverrides[displayId] ?? {};
+    state.jobs[displayId] = {
+      action: over.action ?? state.action ?? 'suspend',
+      destination:
+        over.destination !== undefined
+          ? over.destination
+          : (state.destination ?? null),
+      outcome: over.outcome ?? state.outcome,
+      status: over.status ?? state.jobStatus,
+      hold: over.hold !== undefined ? over.hold : state.holdJob,
+      applied: false,
+    };
     return json(
       userAccountJobReceiptSchema.parse({
         jobId: JOB_ID,
-        displayId: DISPLAY_ID,
+        displayId,
       }),
     );
   }
-  if (path === `/api/jobs/${DISPLAY_ID}/account-rows`) {
-    const answerRows = rowsAnswer();
+  const rowsMatch = /^\/api\/jobs\/([^/]+)\/account-rows$/.exec(path);
+  if (rowsMatch) {
+    const displayId = decodeURIComponent(rowsMatch[1]);
+    const job = state.jobs[displayId];
+    if (!job) return json({ reason: 'job-not-found' }, 404);
+    const answerRows = rowsAnswer(job);
     state.rowsReads += 1;
+    state.rowsReadsByDisplay[displayId] =
+      (state.rowsReadsByDisplay[displayId] ?? 0) + 1;
     return json(answerRows);
   }
-  if (path === `/api/jobs/${DISPLAY_ID}`) {
+  const jobMatch = /^\/api\/jobs\/([^/]+)$/.exec(path);
+  if (jobMatch) {
+    const displayId = decodeURIComponent(jobMatch[1]);
     state.jobReads += 1;
-    if (state.holdJob) await state.holdJob.gate;
-    return json(jobDetail());
+    state.jobReadsByDisplay[displayId] =
+      (state.jobReadsByDisplay[displayId] ?? 0) + 1;
+    const job = state.jobs[displayId];
+    if (!job) return json({ reason: 'job-not-found' }, 404);
+    if (job.hold) await job.hold.gate;
+    return json(jobDetail(displayId, job));
   }
   if (path === `/api/users/${USER_ID}`) {
     state.detailReads += 1;
-    return json({ user: detail() });
+    const read = state.detailReads;
+    const body = { user: detail() };
+    if (state.holdDetail && state.holdDetailAt === read)
+      await state.holdDetail.gate;
+    return json(body);
   }
   if (path === `/api/users/${LEE_ID}`) {
     state.detailReads += 1;
@@ -859,20 +1009,29 @@ test('states 02, 10, 11, and 17 in both themes at 1440 and 320 pixels', async ({
     for (const width of [1440, 320] as const) {
       resetState();
       await openDetails(page, width, theme);
+      expect(state.answeredActions).toContain('reset-password');
       const menu = await openMenu(page);
       await expect(menu.locator('.refresh-menu-label')).toHaveText(menuLabels);
       await expect(menu.getByRole('menuitem')).toHaveCount(4);
-      await screenshot(page, `state-02-17-actions-menu-${theme}-${width}`);
+      await expect(menu).not.toContainText('Reset password');
+      await screenshot(page, `state-02-actions-menu-${theme}-${width}`);
       await page.keyboard.press('Escape');
       await expect(menu).toBeHidden();
 
-      resetState();
-      await openDetails(page, width, theme, undefined, LEE_ID, LEE_NAME);
+      resetState({ actor: 'writer', grants: [] });
+      await openDetails(page, width, theme);
+      expect(state.answeredActions).toEqual([
+        'suspend',
+        'move-org-unit',
+        'sign-out',
+        'require-password-change',
+      ]);
       const state17 = await openMenu(page);
       await expect(state17.locator('.refresh-menu-label')).toHaveText(
         menuLabels,
       );
       await expect(state17.getByRole('menuitem')).toHaveCount(4);
+      await expect(state17).not.toContainText('Reset password');
       await screenshot(
         page,
         `state-17-actions-without-reset-${theme}-${width}`,
@@ -1164,23 +1323,24 @@ test('a connection account entry is disabled and shows its reason with 4.5:1 con
   page,
 }) => {
   await install(page);
-  for (const theme of ['light', 'dark'] as const) {
-    resetState({ actionsMode: 'connection' });
-    await openDetails(page, 1440, theme);
-    const menu = await openMenu(page);
-    const items = menu.locator('[mat-menu-item]');
-    await expect(items).toHaveCount(4);
-    for (let index = 0; index < 4; index += 1) {
-      const item = items.nth(index);
-      await expect(item).toBeDisabled();
-      const support = item.locator('.refresh-menu-support');
-      await expect(support).toHaveText('Used for the Google connection');
-      expect(await menuTextContrast(support)).toBeGreaterThanOrEqual(4.5);
+  for (const theme of ['light', 'dark'] as const)
+    for (const width of [1440, 320] as const) {
+      resetState({ actionsMode: 'connection' });
+      await openDetails(page, width, theme);
+      const menu = await openMenu(page);
+      const items = menu.locator('[mat-menu-item]');
+      await expect(items).toHaveCount(4);
+      for (let index = 0; index < 4; index += 1) {
+        const item = items.nth(index);
+        await expect(item).toBeDisabled();
+        const support = item.locator('.refresh-menu-support');
+        await expect(support).toHaveText('Used for the Google connection');
+        expect(await menuTextContrast(support)).toBeGreaterThanOrEqual(4.5);
+      }
+      await screenshot(page, `connection-account-${theme}-${width}`);
+      await page.keyboard.press('Escape');
+      await expect(menu).toBeHidden();
     }
-    await screenshot(page, `connection-account-${theme}-1440`);
-    await page.keyboard.press('Escape');
-    await expect(menu).toBeHidden();
-  }
 });
 
 test('R9, R10, and R19 geometry and typography at 1440 and 320 pixels', async ({
@@ -1755,12 +1915,23 @@ test('compact 768x650 and 1440x500 viewports keep every dialog and card readable
     return metrics;
   };
 
+  const compactActions: AccountAction[] = [
+    'suspend',
+    'reactivate',
+    'move-org-unit',
+    'sign-out',
+    'require-password-change',
+  ];
+
   for (const theme of ['light', 'dark'] as const)
     for (const viewport of [
       { width: 768, height: 650 },
       { width: 1440, height: 500 },
     ] as const) {
       const size = `${viewport.width}x${viewport.height}`;
+      expect(longPath).toHaveLength(250);
+      expect(longDestPath).toHaveLength(250);
+      expect(longDestPath).not.toBe(longPath);
       resetState({
         isAdmin: true,
         adminRole: 'delegated',
@@ -1771,6 +1942,13 @@ test('compact 768x650 and 1440x500 viewports keep every dialog and card readable
             orgUnitId: 'ou-long',
             name: longName,
             orgUnitPath: longPath,
+            parentOrgUnitId: 'ou-students',
+            writable: true,
+          },
+          {
+            orgUnitId: 'ou-dest-long',
+            name: longDestName,
+            orgUnitPath: longDestPath,
             parentOrgUnitId: 'ou-students',
             writable: true,
           },
@@ -1834,125 +2012,154 @@ test('compact 768x650 and 1440x500 viewports keep every dialog and card readable
       expect(orgWrap.width).toBeGreaterThan(0);
       await screenshot(page, `compact-org-card-${theme}-${size}`);
 
-      // Suspend confirm with the warning line at this viewport.
-      let dialog = await clickAction(page, 'suspend');
-      await expect(dialog.locator('.meta-line.warn')).toContainText(
-        'This user is a Google administrator.',
-      );
-      await dialogState(
-        dialog,
-        `suspend-confirm-${theme}-${size}`,
-        viewport.width,
-        viewport.height,
-      );
-      await screenshot(page, `compact-suspend-dialog-${theme}-${size}`);
-      await dialog
-        .locator('.export-actions button', { hasText: 'Cancel' })
-        .click();
-      await expect(dialog).toBeHidden();
-
-      // Move to OU, with a 250-character destination path and the chooser.
-      resetState({
-        isAdmin: true,
-        adminRole: 'delegated',
-        orgPath: longPath,
-        orgUnits: [
-          ...defaultOrgUnits(),
-          {
-            orgUnitId: 'ou-long',
-            name: longName,
-            orgUnitPath: longPath,
-            parentOrgUnitId: 'ou-students',
-            writable: true,
-          },
-        ],
-      });
-      await openDetails(page, viewport.width, theme, viewport.height);
-      dialog = await clickAction(page, 'move-org-unit');
-      const longUnit = dialog.locator(
-        '[role="treeitem"][data-ou-id="ou-long"]',
-      );
-      await expect(longUnit).toBeVisible();
-      await longUnit.click();
-      await expect(dialog.locator('.selected-path')).toContainText(longPath);
-      await expect(dialog.locator('.change-line')).toContainText(longPath);
-      await expect(dialog.locator('.meta-line.warn')).toContainText(
-        'This user is a Google administrator.',
-      );
-      await dialogState(
-        dialog,
-        `move-destination-${theme}-${size}`,
-        viewport.width,
-        viewport.height,
-      );
-      await screenshot(page, `compact-move-destination-${theme}-${size}`);
-      const moveBody = dialog.locator('.export-body');
-      const bodyScroll = await moveBody.evaluate((body) => {
-        body.scrollTop = body.scrollHeight;
-        return {
-          scrollHeight: body.scrollHeight,
-          clientHeight: body.clientHeight,
-          scrollTop: body.scrollTop,
-          overflowX: body.scrollWidth - body.clientWidth,
-        };
-      });
-      expect(bodyScroll.scrollHeight).toBeGreaterThan(bodyScroll.clientHeight);
-      expect(bodyScroll.scrollTop).toBeGreaterThan(0);
-      expect(bodyScroll.overflowX).toBeLessThanOrEqual(1);
-      const bodyShows = await dialog.evaluate((root) => {
-        const body = root.querySelector<HTMLElement>('.export-body')!;
-        const bounds = body.getBoundingClientRect();
-        return ['.meta-line.warn', '.change-line'].map((selector) => {
-          const element = root.querySelector<HTMLElement>(selector)!;
-          const r = element.getBoundingClientRect();
-          return {
-            selector,
-            text: element.textContent?.trim().slice(0, 30),
-            inside:
-              r.width > 0 &&
-              r.height > 0 &&
-              r.left >= bounds.left - 0.5 &&
-              r.right <= bounds.right + 0.5 &&
-              r.top >= bounds.top - 0.5 &&
-              r.bottom <= bounds.bottom + 0.5,
-          };
+      for (const action of compactActions) {
+        const dialog = await clickAction(page, action);
+        if (action === 'move-org-unit') {
+          const destUnit = dialog.locator(
+            '[role="treeitem"][data-ou-id="ou-dest-long"]',
+          );
+          await expect(destUnit).toBeVisible();
+          await destUnit.click();
+          await expect(dialog.locator('.selected-path')).toContainText(
+            longDestPath,
+          );
+          await expect(dialog.locator('.change-line')).toContainText(
+            longDestPath,
+          );
+        }
+        if (action === 'reactivate') {
+          await expect(dialog.locator('.meta-line.warn')).toHaveCount(0);
+        } else {
+          await expect(dialog.locator('.meta-line.warn')).toContainText(
+            'This user is a Google administrator.',
+          );
+        }
+        await dialogState(
+          dialog,
+          `${action}-confirm-${theme}-${size}`,
+          viewport.width,
+          viewport.height,
+        );
+        await screenshot(page, `compact-${action}-confirm-${theme}-${size}`);
+        if (action === 'move-org-unit') {
+          const changeScroll = await dialog
+            .locator('.change-line')
+            .evaluate((element) => {
+              element.scrollTop = element.scrollHeight;
+              return {
+                scrollHeight: element.scrollHeight,
+                clientHeight: element.clientHeight,
+                scrollTop: element.scrollTop,
+                overflowX: element.scrollWidth - element.clientWidth,
+              };
+            });
+          expect(changeScroll.scrollHeight).toBeGreaterThan(
+            changeScroll.clientHeight,
+          );
+          expect(changeScroll.scrollTop).toBeGreaterThan(0);
+          expect(changeScroll.overflowX).toBeLessThanOrEqual(1);
+        }
+        const bodyScroll = await dialog
+          .locator('.export-body')
+          .evaluate((body) => {
+            body.scrollTop = body.scrollHeight;
+            return {
+              scrollHeight: body.scrollHeight,
+              clientHeight: body.clientHeight,
+              scrollTop: body.scrollTop,
+              overflowX: body.scrollWidth - body.clientWidth,
+            };
+          });
+        if (bodyScroll.scrollHeight > bodyScroll.clientHeight)
+          expect(bodyScroll.scrollTop).toBeGreaterThan(0);
+        expect(bodyScroll.overflowX).toBeLessThanOrEqual(1);
+        if (action === 'move-org-unit') {
+          const bodyShows = await dialog.evaluate((root) => {
+            const body = root.querySelector<HTMLElement>('.export-body')!;
+            const bounds = body.getBoundingClientRect();
+            return ['.meta-line.warn', '.change-line'].map((selector) => {
+              const element = root.querySelector<HTMLElement>(selector)!;
+              const r = element.getBoundingClientRect();
+              return {
+                selector,
+                text: element.textContent?.trim().slice(0, 30),
+                inside:
+                  r.width > 0 &&
+                  r.height > 0 &&
+                  r.left >= bounds.left - 0.5 &&
+                  r.right <= bounds.right + 0.5 &&
+                  r.top >= bounds.top - 0.5 &&
+                  r.bottom <= bounds.bottom + 0.5,
+              };
+            });
+          });
+          for (const item of bodyShows)
+            expect(item.inside, `${item.selector} ${item.text}`).toBe(true);
+        }
+        await dialogState(
+          dialog,
+          `${action}-confirm-bottom-${theme}-${size}`,
+          viewport.width,
+          viewport.height,
+        );
+        await screenshot(
+          page,
+          `compact-${action}-confirm-bottom-${theme}-${size}`,
+        );
+        const submit = dialog.locator('.export-actions button', {
+          hasText: actionSubmit[action],
         });
-      });
-      for (const item of bodyShows)
-        expect(item.inside, `${item.selector} ${item.text}`).toBe(true);
-      await screenshot(
-        page,
-        `compact-move-destination-bottom-${theme}-${size}`,
-      );
-      const moveButton = dialog.locator('.export-actions button', {
-        hasText: 'Move user',
-      });
-      await moveButton.scrollIntoViewIfNeeded();
-      await expect(moveButton).toBeInViewport();
-      await moveButton.click();
-      await expect(dialog.locator('.result-step')).toBeVisible();
-      await expect(dialog.locator('.result-line')).toContainText(
-        `${NAME} is in ${longPath}.`,
-      );
-      await dialogState(
-        dialog,
-        `move-result-${theme}-${size}`,
-        viewport.width,
-        viewport.height,
-      );
-      await screenshot(page, `compact-move-result-${theme}-${size}`);
-      await dialog
-        .locator('.export-actions button', { hasText: 'Done' })
-        .click();
-      await expect(dialog).toBeHidden();
-      const saved = page.locator('section.account .saved-line');
-      await expect(saved).toContainText('Organization unit saved to Google');
-      await expect(page.locator('section.org')).toContainText(longPath);
-      await expectNoSidewaysScroll(page);
-      await screenshot(page, `compact-card-after-move-${theme}-${size}`);
+        await expect(submit).toBeInViewport();
+        await submit.click();
+        await expect(dialog.locator('.result-step')).toBeVisible();
+        const expectedLine =
+          action === 'move-org-unit'
+            ? `${NAME} is in ${longDestPath}.`
+            : actionDone[action];
+        await expect(dialog.locator('.result-line')).toContainText(
+          expectedLine,
+        );
+        await dialogState(
+          dialog,
+          `${action}-result-${theme}-${size}`,
+          viewport.width,
+          viewport.height,
+        );
+        await screenshot(page, `compact-${action}-result-${theme}-${size}`);
+        await dialog
+          .locator('.export-actions button', { hasText: 'Done' })
+          .click();
+        await expect(dialog).toBeHidden();
+        const saved = page.locator('section.account .saved-line');
+        await expect(saved).toContainText(actionSaved[action]);
+        if (action === 'move-org-unit')
+          await expect(page.locator('section.org')).toContainText(longDestPath);
+        if (action === 'suspend') {
+          await expect(
+            page.locator('section.account .facts-list > div', {
+              hasText: 'Status',
+            }),
+          ).toContainText('Suspended');
+          await expect(
+            page.locator('section.account .facts-list > div', {
+              hasText: 'Suspension reason',
+            }),
+          ).toContainText('Suspended by an administrator');
+        }
+        if (action === 'reactivate') {
+          await expect(
+            page.locator('section.account .facts-list > div', {
+              hasText: 'Status',
+            }),
+          ).toContainText('Active');
+        }
+        await expectNoSidewaysScroll(page);
+      }
+      await page.locator('section.account').scrollIntoViewIfNeeded();
+      await screenshot(page, `compact-card-after-all-${theme}-${size}`);
       await collisions(
         'section.account, section.org, section.attrs',
-        `compact-card-after-move-${theme}-${size}`,
+        `compact-card-after-all-${theme}-${size}`,
       );
     }
   writeFileSync(
@@ -1973,7 +2180,7 @@ test('collision check of built states 02, 10, 11, and 17 in both themes and widt
       resetState();
       await openDetails(page, width, theme);
       let menu = await openMenu(page);
-      for (const state of ['02', '17']) {
+      const check = async (state: string) => {
         const result = (await page.evaluate(inspectState, {
           rootsSelector: 'main, .mat-mdc-menu-panel',
         })) as {
@@ -1991,14 +2198,26 @@ test('collision check of built states 02, 10, 11, and 17 in both themes and widt
           result.clipped.filter((item) => item.container !== 'thead'),
           `state-${state}-${theme}-${width}`,
         ).toEqual([]);
-        if (state === '02') {
-          await page.keyboard.press('Escape');
-          await expect(menu).toBeHidden();
-          menu = await openMenu(page);
-        }
-      }
+      };
+      await check('02');
       await page.keyboard.press('Escape');
       await expect(menu).toBeHidden();
+
+      resetState({ actor: 'writer', grants: [] });
+      await openDetails(page, width, theme);
+      menu = await openMenu(page);
+      expect(state.answeredActions).toEqual([
+        'suspend',
+        'move-org-unit',
+        'sign-out',
+        'require-password-change',
+      ]);
+      await check('17');
+      await page.keyboard.press('Escape');
+      await expect(menu).toBeHidden();
+
+      resetState();
+      await openDetails(page, width, theme);
       const dialog = await clickAction(page, 'suspend');
       const state10 = (await page.evaluate(inspectState, {
         rootsSelector: 'main, [role="dialog"]',
@@ -2039,72 +2258,372 @@ test('collision check of built states 02, 10, 11, and 17 in both themes and widt
   );
 });
 
-test('the whole path runs with the keyboard alone, focus stays in the dialog and returns to Actions', async ({
+test('the keyboard path holds focus, honors Escape, and returns focus for Suspend and Move to OU in both themes and widths', async ({
+  page,
+}) => {
+  await install(page);
+  const actionsButton = page.locator('.actions-menu button');
+  const raf = () =>
+    page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() =>
+            requestAnimationFrame(() => resolve(null)),
+          ),
+        ),
+    );
+  for (const theme of ['light', 'dark'] as const)
+    for (const viewport of [
+      { width: 1440, height: 900 },
+      { width: 320, height: 800 },
+    ] as const)
+      for (const action of ['suspend', 'move-org-unit'] as const) {
+        const size = `${viewport.width}x${viewport.height}`;
+        const reach = async (target: Locator) => {
+          for (let press = 0; press < 80; press += 1) {
+            if (
+              await target.evaluate(
+                (element) => element === document.activeElement,
+              )
+            )
+              return;
+            await page.keyboard.press('Tab');
+          }
+          throw new Error('Tab does not reach the control.');
+        };
+        const inDialog = (dialog: Locator) =>
+          dialog.evaluate((root) => root.contains(document.activeElement));
+        const openByKeyboard = async (): Promise<Locator> => {
+          await reach(actionsButton);
+          await expect(actionsButton).toBeFocused();
+          await page.keyboard.press('Enter');
+          const menu = page.locator('.mat-mdc-menu-panel');
+          await expect(menu).toBeVisible();
+          await settleMenu(menu);
+          expect(
+            await page.evaluate(() =>
+              document.activeElement?.getAttribute('role'),
+            ),
+          ).toBe('menuitem');
+          if (action === 'move-org-unit') {
+            for (let press = 0; press < 8; press += 1) {
+              const text = await page.evaluate(
+                () =>
+                  (
+                    document.activeElement as HTMLElement | null
+                  )?.textContent?.trim() ?? '',
+              );
+              if (text === 'Move to OU') break;
+              await page.keyboard.press('ArrowDown');
+            }
+            await expect(
+              menu.locator('[mat-menu-item]', { hasText: 'Move to OU' }),
+            ).toBeFocused();
+          } else {
+            await expect(
+              menu.locator('[mat-menu-item]', { hasText: 'Suspend' }),
+            ).toBeFocused();
+          }
+          await page.keyboard.press('Enter');
+          await expect(menu).toBeHidden();
+          const dialog = page.getByRole('dialog');
+          await expect(dialog).toBeVisible();
+          await expect(dialog.locator('#account-title')).toBeFocused();
+          return dialog;
+        };
+        const chooseByKeyboard = async (dialog: Locator) => {
+          await expect(dialog.locator('[role="treeitem"]')).toHaveCount(4);
+          await reach(dialog.getByRole('searchbox'));
+          await page.keyboard.press('Tab');
+          const focusedOu = () =>
+            page.evaluate(() =>
+              (document.activeElement as HTMLElement | null)?.getAttribute(
+                'data-ou-id',
+              ),
+            );
+          for (
+            let press = 0;
+            press < 8 && (await focusedOu()) !== 'ou-students-middle';
+            press += 1
+          )
+            await page.keyboard.press('ArrowDown');
+          await expect(
+            dialog.locator(
+              '[role="treeitem"][data-ou-id="ou-students-middle"]',
+            ),
+          ).toBeFocused();
+          await page.keyboard.press('Enter');
+          await expect(dialog.locator('.selected-path')).toContainText(DEST);
+          await expect(dialog.locator('.change-line')).toContainText(DEST);
+        };
+        const staysInside = async (dialog: Locator) => {
+          for (let press = 0; press < 8; press += 1) {
+            expect(await inDialog(dialog), `${theme} ${size} ${action}`).toBe(
+              true,
+            );
+            await page.keyboard.press('Tab');
+          }
+        };
+
+        // A held preview: Escape closes, focus stays inside before Escape, and no confirm
+        // is sent when the answer arrives after the dialog closed.
+        const holdPrepare = deferred();
+        resetState({ holdPrepare });
+        await openDetails(page, viewport.width, theme, viewport.height);
+        let dialog = await openByKeyboard();
+        await staysInside(dialog);
+        if (action === 'move-org-unit') await chooseByKeyboard(dialog);
+        await reach(button(dialog, actionSubmit[action]));
+        await expect(button(dialog, actionSubmit[action])).toBeFocused();
+        await page.keyboard.press('Enter');
+        await expect.poll(() => state.prepareBodies.length).toBe(1);
+        await expect(dialog.locator('#account-title')).toBeFocused();
+        expect(await inDialog(dialog)).toBe(true);
+        await page.keyboard.press('Escape');
+        await expect(dialog).toBeHidden();
+        await expect(actionsButton).toBeFocused();
+        holdPrepare.release();
+        await expect.poll(() => state.prepareAnswers).toBe(1);
+        await raf();
+        await expect(dialog).toBeHidden();
+        expect(state.prepareBodies).toHaveLength(1);
+        expect(state.confirmBodies).toHaveLength(0);
+
+        // The complete keyboard path: preview, result, Done, and focus on Actions.
+        resetState();
+        await openDetails(page, viewport.width, theme, viewport.height);
+        dialog = await openByKeyboard();
+        await expect(dialog.locator('#account-title')).toBeFocused();
+        await staysInside(dialog);
+        if (action === 'move-org-unit') await chooseByKeyboard(dialog);
+        await reach(button(dialog, actionSubmit[action]));
+        await expect(button(dialog, actionSubmit[action])).toBeFocused();
+        await page.keyboard.press('Enter');
+        await expect(dialog.locator('.result-step')).toBeVisible();
+        await expect(dialog.locator('.result-step')).toBeFocused();
+        expect(await inDialog(dialog)).toBe(true);
+        await reach(button(dialog, 'Done'));
+        await expect(button(dialog, 'Done')).toBeFocused();
+        await page.keyboard.press('Enter');
+        await expect(dialog).toBeHidden();
+        await expect(actionsButton).toBeFocused();
+        expect(state.prepareBodies).toEqual([
+          {
+            userId: USER_ID,
+            action,
+            destination: action === 'move-org-unit' ? DEST : null,
+          },
+        ]);
+        expect(state.confirmBodies).toEqual([{ digest, typedPhrase: null }]);
+      }
+});
+
+test('a double click at real coordinates sends one preview and one confirm after a fast refusal', async ({
+  page,
+}) => {
+  await install(page);
+  resetState({ prepareOnce: [{ status: 409, reason: 'scope-changed' }] });
+  await openDetails(page);
+  const dialog = await clickAction(page, 'suspend');
+  const submit = button(dialog, 'Suspend user');
+  const box = (await submit.boundingBox())!;
+  await page.mouse.dblclick(box.x + box.width - 38, box.y + box.height / 2, {
+    delay: 100,
+  });
+  await expect(button(dialog, 'Try again')).toBeVisible();
+  expect(state.prepareBodies).toHaveLength(1);
+  expect(state.confirmBodies).toHaveLength(0);
+  await button(dialog, 'Try again').click();
+  await expect(dialog.locator('.result-step')).toBeVisible();
+  expect(state.prepareBodies).toHaveLength(2);
+  expect(state.confirmBodies).toHaveLength(1);
+});
+
+test('a double click at real coordinates sends one confirm after a fast unclear answer, and keyboard Retry works', async ({
+  page,
+}) => {
+  await install(page);
+  resetState({
+    confirmOnce: [{ status: 503, reason: 'orchestration-unavailable' }],
+  });
+  await openDetails(page);
+  const dialog = await clickAction(page, 'suspend');
+  const submit = button(dialog, 'Suspend user');
+  const box = (await submit.boundingBox())!;
+  await page.mouse.dblclick(box.x + box.width - 38, box.y + box.height / 2, {
+    delay: 100,
+  });
+  await expect(button(dialog, 'Retry')).toBeVisible();
+  expect(state.confirmBodies).toHaveLength(1);
+  expect(state.prepareBodies).toHaveLength(1);
+  const retry = button(dialog, 'Retry');
+  await retry.focus();
+  await page.keyboard.press('Enter');
+  await expect(dialog.locator('.result-step')).toBeVisible();
+  expect(state.confirmBodies).toHaveLength(2);
+  expect(state.prepareBodies).toHaveLength(1);
+  expect(state.confirmPaths).toHaveLength(2);
+  expect(state.confirmPaths[0]).toBe(state.confirmPaths[1]);
+  expect(state.confirmBodies[0]).toEqual(state.confirmBodies[1]);
+});
+
+test('a double click at real coordinates sends one preview and one confirm on fast success and keeps the result open', async ({
   page,
 }) => {
   await install(page);
   resetState();
-  await openDetails(page, 1440, 'light');
-  const heading = page.getByRole('heading', { name: NAME, exact: true });
-  await expect(heading).toBeFocused();
-  const actions = page.locator('.actions-menu button');
-  for (let step = 0; step < 6; step += 1) {
-    if (await actions.evaluate((element) => element === document.activeElement))
-      break;
-    await page.keyboard.press('Tab');
-  }
-  await expect(actions).toBeFocused();
-  await page.keyboard.press('Enter');
-  const menu = page.locator('.mat-mdc-menu-panel');
-  await expect(menu).toBeVisible();
-  await settleMenu(menu);
-  expect(
-    await page.evaluate(() => document.activeElement?.getAttribute('role')),
-  ).toBe('menuitem');
-  await page.keyboard.press('Enter');
-  await expect(menu).toBeHidden();
-  const dialog = page.getByRole('dialog');
-  await expect(dialog).toBeVisible();
-  for (let step = 0; step < 10; step += 1) {
-    expect(
-      await dialog.evaluate((root) => root.contains(document.activeElement)),
-    ).toBe(true);
-    await page.keyboard.press('Tab');
-  }
-  let onConfirm = false;
-  for (let step = 0; step < 15; step += 1) {
-    const text = await page.evaluate(
-      () =>
-        (document.activeElement as HTMLElement | null)?.textContent?.trim() ??
-        '',
-    );
-    if (
-      text === 'Suspend user' &&
-      (await dialog.evaluate((root) => root.contains(document.activeElement)))
-    ) {
-      onConfirm = true;
-      break;
-    }
-    await page.keyboard.press('Tab');
-  }
-  expect(onConfirm).toBe(true);
-  await page.keyboard.press('Enter');
+  await openDetails(page);
+  const dialog = await clickAction(page, 'suspend');
+  const submit = button(dialog, 'Suspend user');
+  const box = (await submit.boundingBox())!;
+  await page.mouse.dblclick(box.x + box.width - 38, box.y + box.height / 2, {
+    delay: 100,
+  });
   await expect(dialog.locator('.result-step')).toBeVisible();
-  let onDone = false;
-  for (let step = 0; step < 10; step += 1) {
-    const text = await page.evaluate(
-      () =>
-        (document.activeElement as HTMLElement | null)?.textContent?.trim() ??
-        '',
-    );
-    if (text === 'Done') {
-      onDone = true;
-      break;
-    }
-    await page.keyboard.press('Tab');
-  }
-  expect(onDone).toBe(true);
-  await page.keyboard.press('Enter');
+  await page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))),
+      ),
+  );
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('.result-step')).toBeVisible();
+  expect(state.prepareBodies).toHaveLength(1);
+  expect(state.confirmBodies).toHaveLength(1);
+});
+
+test('an older record answer does not replace a newer card while the Actions answer refreshes', async ({
+  page,
+}) => {
+  await install(page);
+  const hold = deferred();
+  resetState({ holdDetail: hold, holdDetailAt: 2 });
+  await openDetails(page);
+  let dialog = await clickAction(page, 'suspend');
+  await button(dialog, 'Suspend user').click();
+  await expect(dialog.locator('.result-step')).toBeVisible();
+  await button(dialog, 'Done').click();
   await expect(dialog).toBeHidden();
-  await expect(actions).toBeFocused();
+  await expect(page.locator('section.account .saved-line')).toContainText(
+    'Status saved to Google',
+  );
+  await expect.poll(() => state.detailReads).toBe(2);
+  const menu = await openMenu(page);
+  await expect(menu.locator('.refresh-menu-label')).toHaveText([
+    'Reactivate',
+    'Move to OU',
+    'Sign out',
+    'Require password change',
+  ]);
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+  const status = page.locator('section.account .facts-list > div', {
+    hasText: 'Status',
+  });
+  await expect(status).toContainText('Active');
+
+  dialog = await clickAction(page, 'reactivate');
+  await button(dialog, 'Reactivate user').click();
+  await expect(dialog.locator('.result-step')).toBeVisible();
+  await button(dialog, 'Done').click();
+  await expect(dialog).toBeHidden();
+  await expect.poll(() => state.detailReads).toBe(3);
+  await expect(status).toContainText('Active');
+  hold.release();
+  await expect.poll(() => state.detailReads).toBe(3);
+  await page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))),
+      ),
+  );
+  await expect(status).toContainText('Active');
+  await expect(page.locator('section.account')).not.toContainText(
+    'Suspension reason',
+  );
+});
+
+test('Close keeps one reader for each job while another action runs and results arrive out of order', async ({
+  page,
+}) => {
+  await install(page);
+  const suspendHold = deferred();
+  const signOutHold = deferred();
+  resetState({
+    displayQueue: ['UAC-002', 'UAC-003'],
+    jobOverrides: {
+      'UAC-002': { hold: suspendHold, outcome: 'succeeded' },
+      'UAC-003': { hold: signOutHold, outcome: 'succeeded' },
+    },
+  });
+  await openDetails(page);
+  let dialog = await clickAction(page, 'suspend');
+  await button(dialog, 'Suspend user').click();
+  await expect(dialog.locator('#account-sub')).toContainText(
+    'Job UAC-002 · Running',
+  );
+  await expect.poll(() => state.jobReadsByDisplay['UAC-002']).toBe(1);
+  await dialog.locator('.export-actions button', { hasText: 'Close' }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator('section.account .saved-line')).toContainText(
+    'The job is still running.',
+  );
+  await page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))),
+      ),
+  );
+  expect(state.jobReadsByDisplay['UAC-002']).toBe(1);
+
+  dialog = await clickAction(page, 'sign-out');
+  await button(dialog, 'Cancel').click();
+  await expect(dialog).toBeHidden();
+  expect(state.jobReadsByDisplay['UAC-002']).toBe(1);
+  expect(state.confirmBodies).toHaveLength(1);
+
+  dialog = await clickAction(page, 'sign-out');
+  await button(dialog, 'Sign out user').click();
+  await expect(dialog.locator('#account-sub')).toContainText(
+    'Job UAC-003 · Running',
+  );
+  await expect.poll(() => state.jobReadsByDisplay['UAC-003']).toBe(1);
+  expect(state.jobReadsByDisplay['UAC-002']).toBe(1);
+
+  signOutHold.release();
+  await expect(dialog.locator('.result-step')).toBeVisible();
+  await expect(dialog.locator('.result-line')).toContainText(
+    actionDone['sign-out'],
+  );
+  await button(dialog, 'Done').click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator('section.account .saved-line')).toContainText(
+    actionSaved['sign-out'],
+  );
+  const status = page.locator('section.account .facts-list > div', {
+    hasText: 'Status',
+  });
+  await expect(status).toContainText('Active');
+  await expect.poll(() => state.rowsReadsByDisplay['UAC-003']).toBe(1);
+
+  suspendHold.release();
+  await expect.poll(() => state.rowsReadsByDisplay['UAC-002']).toBe(1);
+  await expect(status).toContainText('Suspended');
+  await expect(
+    page.locator('section.account .facts-list > div', {
+      hasText: 'Suspension reason',
+    }),
+  ).toContainText('Suspended by an administrator');
+  await expect(page.locator('section.account .saved-line')).toContainText(
+    actionSaved['sign-out'],
+  );
+  expect(state.jobReadsByDisplay['UAC-002']).toBe(1);
+  const menu = await openMenu(page);
+  await expect(menu.locator('.refresh-menu-label')).toHaveText([
+    'Reactivate',
+    'Move to OU',
+    'Sign out',
+    'Require password change',
+  ]);
+  await page.keyboard.press('Escape');
 });

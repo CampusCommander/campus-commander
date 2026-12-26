@@ -21,6 +21,7 @@ import {
   type UserDetail,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { AccountJobRun } from './user-account-flow';
 import { UserAccountUserDialog } from './user-account-user-dialog';
 import {
   ACCOUNT_CONFIRMATION_PREFIX,
@@ -770,23 +771,6 @@ describe('the confirm of one user', () => {
     },
   );
 
-  it('sends no confirm with 0 proposed users and shows the exclusion reason', async () => {
-    const api = new Api();
-    api.reason = 'connection-account';
-    const { open } = setup(api);
-    const view = open('suspend');
-    view.click('Suspend user');
-    await view.until(() =>
-      expect(view.text('.action-note')).toContain('No user needs this change.'),
-    );
-    expect(view.text('.action-note')).toContain(
-      'Excluded · Used for the Google connection',
-    );
-    expect(api.of('confirm')).toEqual([]);
-    expect(api.of('targets')).toHaveLength(1);
-    expect(view.root.querySelector('.result-step')).toBeNull();
-  });
-
   it.each([
     ['suspend', 'already-suspended', 'Excluded · Already suspended'],
     ['reactivate', 'already-active', 'Excluded · Already active'],
@@ -795,7 +779,40 @@ describe('the confirm of one user', () => {
       'already-in-org-unit',
       'Excluded · Already in this organization unit',
     ],
+    [
+      'suspend',
+      'connection-account',
+      'Excluded · Used for the Google connection',
+    ],
+    [
+      'reactivate',
+      'connection-account',
+      'Excluded · Used for the Google connection',
+    ],
+    [
+      'move-org-unit',
+      'connection-account',
+      'Excluded · Used for the Google connection',
+    ],
+    [
+      'sign-out',
+      'connection-account',
+      'Excluded · Used for the Google connection',
+    ],
+    [
+      'require-password-change',
+      'connection-account',
+      'Excluded · Used for the Google connection',
+    ],
     ['suspend', 'outside-write-scope', 'Excluded · Outside your access'],
+    ['reactivate', 'outside-write-scope', 'Excluded · Outside your access'],
+    ['move-org-unit', 'outside-write-scope', 'Excluded · Outside your access'],
+    ['sign-out', 'outside-write-scope', 'Excluded · Outside your access'],
+    [
+      'require-password-change',
+      'outside-write-scope',
+      'Excluded · Outside your access',
+    ],
   ] as const)(
     'sends no confirm with 0 proposed users for %s and reason %s',
     async (action, reason, text) => {
@@ -812,11 +829,17 @@ describe('the confirm of one user', () => {
           ? 'Move user'
           : action === 'reactivate'
             ? 'Reactivate user'
-            : 'Suspend user',
+            : action === 'sign-out'
+              ? 'Sign out user'
+              : action === 'require-password-change'
+                ? 'Require password change'
+                : 'Suspend user',
       );
       await view.until(() => expect(view.text('.action-note')).toContain(text));
       expect(view.text('.action-note')).toContain('No user needs this change.');
       expect(api.of('confirm')).toEqual([]);
+      expect(api.of('targets')).toHaveLength(1);
+      expect(view.root.querySelector('.result-step')).toBeNull();
     },
   );
 
@@ -837,6 +860,144 @@ describe('the confirm of one user', () => {
       expect(view.text('.action-note')).toContain('No user needs this change.'),
     );
     expect(api.of('confirm')).toEqual([]);
+  });
+  it('never uses the row of another user as the result, and Retry reads again', async () => {
+    const api = new Api();
+    api.once.rows = [
+      () =>
+        Response.json(
+          jobAccountRowsPageSchema.parse({
+            rows: [
+              {
+                operation: 1,
+                userId: '110000000000000000099',
+                userName: 'Other Person',
+                primaryEmail: 'other@example.org',
+                currentValue: false,
+                newValue: true,
+                outcome: 'succeeded',
+                failureText: null,
+              },
+            ],
+            totals: {
+              all: 1,
+              succeeded: 1,
+              failed: 0,
+              unknown: 0,
+              skipped: 0,
+              cancelled: 0,
+              pending: 0,
+            },
+            nextCursor: null,
+          }),
+        ),
+    ];
+    const { open } = setup(api);
+    const view = open('suspend');
+    view.click('Suspend user');
+    await view.until(() =>
+      expect(view.text('.action-note')).toBe(
+        'Campus Commander could not read the results. Retry.',
+      ),
+    );
+    expect(view.root.textContent).not.toContain('Other Person');
+    expect(view.root.textContent).not.toContain(`${NAME} is suspended.`);
+    expect(view.root.querySelector('.result-step')).toBeNull();
+    expect(view.page.result).not.toHaveBeenCalled();
+    expect(api.of('rows')).toHaveLength(1);
+    view.click('Retry');
+    await view.result();
+    expect(view.text('.result-line')).toContain(`${NAME} is suspended.`);
+  });
+
+  it('never uses the reason of another user target when 0 proposed users', async () => {
+    const api = new Api();
+    api.reason = 'connection-account';
+    api.once.targets = [
+      () =>
+        Response.json(
+          userAccountTargetsPageSchema.parse({
+            targets: [
+              {
+                userId: '110000000000000000099',
+                userName: 'Other Person',
+                primaryEmail: 'other@example.org',
+                orgUnitPath: '/Students/High School',
+                googleRole: null,
+                currentValue: false,
+                newValue: true,
+                reason: 'already-suspended',
+              },
+            ],
+            nextCursor: null,
+          }),
+        ),
+    ];
+    const { open } = setup(api);
+    const view = open('suspend');
+    view.click('Suspend user');
+    await view.until(() =>
+      expect(view.text('.action-note')).toBe(
+        'Campus Commander could not read the results. Retry.',
+      ),
+    );
+    expect(view.root.textContent).not.toContain('Other Person');
+    expect(view.root.textContent).not.toContain('Already suspended');
+    expect(view.root.textContent).not.toContain('No user needs this change.');
+    expect(api.of('confirm')).toEqual([]);
+    view.click('Retry');
+    await view.until(() =>
+      expect(view.text('.action-note')).toContain(
+        'Excluded · Used for the Google connection',
+      ),
+    );
+    expect(api.of('confirm')).toEqual([]);
+  });
+
+  it('ignores the second click of a double click on Try again after a fast refusal', async () => {
+    const { api, open } = setup();
+    api.once.prepare = [refusal(409, 'scope-changed')];
+    const view = open('suspend');
+    view.click('Suspend user');
+    await view.until(() => expect(view.control('Try again')).toBeDefined());
+    const again = view.control('Try again')!;
+    again.dispatchEvent(new MouseEvent('click', { detail: 2 }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.of('prepare')).toHaveLength(1);
+    expect(api.of('confirm')).toEqual([]);
+    again.dispatchEvent(new MouseEvent('click', { detail: 1 }));
+    await view.result();
+    expect(api.of('prepare')).toHaveLength(2);
+    expect(api.of('confirm')).toHaveLength(1);
+  });
+
+  it('ignores the second click of a double click on Retry after a fast unclear answer', async () => {
+    const { api, open } = setup();
+    api.once.confirm = [refusal(503, 'orchestration-unavailable')];
+    const view = open('suspend');
+    view.click('Suspend user');
+    await view.until(() => expect(view.control('Retry')).toBeDefined());
+    const retry = view.control('Retry')!;
+    retry.dispatchEvent(new MouseEvent('click', { detail: 2 }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.of('confirm')).toHaveLength(1);
+    expect(view.control('Retry')).toBeDefined();
+    retry.dispatchEvent(new MouseEvent('click', { detail: 1 }));
+    await view.result();
+    expect(api.of('confirm')).toHaveLength(2);
+  });
+
+  it('sends nothing on the second click of a double click on the submit button', async () => {
+    const { api, open } = setup();
+    const view = open('suspend');
+    const submit = view.control('Suspend user')!;
+    submit.dispatchEvent(new MouseEvent('click', { detail: 2 }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.of('prepare')).toEqual([]);
+    submit.dispatchEvent(new MouseEvent('click', { detail: 1 }));
+    await view.result();
+    expect(api.of('prepare')).toHaveLength(1);
+    expect(api.of('confirm')).toHaveLength(1);
   });
 });
 
@@ -859,6 +1020,7 @@ describe('a confirm without a clear answer', () => {
       userId: USER_ID,
       displayId: 'UAC-002',
       action: 'suspend',
+      run: expect.any(AccountJobRun),
     });
     expect(sessionStorage.length).toBe(0);
   });
@@ -1098,6 +1260,7 @@ describe('a confirm without a clear answer', () => {
       userId: USER_ID,
       displayId: 'UAC-002',
       action: 'suspend',
+      run: expect.any(AccountJobRun),
     });
     expect(api.of('prepare')).toHaveLength(1);
   });
@@ -1142,6 +1305,7 @@ describe('a confirm without a clear answer', () => {
       userId: USER_ID,
       displayId: 'UAC-002',
       action: 'suspend',
+      run: expect.any(AccountJobRun),
     });
     release();
     await view.until(() => expect(api.of('job')).toHaveLength(1));

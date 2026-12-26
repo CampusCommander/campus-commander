@@ -1461,6 +1461,9 @@ class AccountApi {
   action: AccountBulkActionValue = 'suspend';
   destination: string | null = null;
   targetUserId = '110000000000000000001';
+  /** A controlled row that names another user, to prove the page never credits it. */
+  rowUserId: string | null = null;
+  rowName: string | null = null;
   previews = 0;
   outcomes: JobAccountOutcome[] = ['succeeded'];
   status: JobStatus = 'completed';
@@ -1635,8 +1638,8 @@ class AccountApi {
       rows: [
         {
           operation: 1,
-          userId: this.targetUserId,
-          userName: 'Amara Okafor',
+          userId: this.rowUserId ?? this.targetUserId,
+          userName: this.rowName ?? 'Amara Okafor',
           primaryEmail: 'amara.okafor@example.org',
           currentValue,
           newValue,
@@ -2478,6 +2481,199 @@ describe('the Account actions menu and card (S4-F3)', () => {
       fixture.detectChanges();
       expect(element.textContent).toContain('Ania Reyes');
     });
+    expect(element.querySelector('.account .saved-line')).toBeNull();
+  });
+
+  it('never treats the row of another user as the saved result after the dialog closes', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = [
+      { action: 'suspend', refusal: null },
+    ];
+    api.rowUserId = '110000000000000000099';
+    api.rowName = 'Other Person';
+    let release: () => void = () => undefined;
+    api.heldJob = new Promise((resolve) => (release = resolve));
+    const { fixture, element, fact } = await setup({ api: api.request });
+    await pickMenu(fixture, element, 'Suspend');
+    await waitDialog(fixture, element);
+    dialogControl(element, 'Suspend user')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        element.querySelector('app-user-account-user-dialog mat-progress-bar'),
+      ).not.toBeNull();
+    });
+    dialogControl(element, 'Close')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(element.querySelector('app-user-account-user-dialog')).toBeNull();
+    });
+    release();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        cleanText(element.querySelector('.account .saved-line')),
+      ).toContain('The job needs review.');
+    });
+    expect(element.textContent).not.toContain('Other Person');
+    expect(
+      cleanText(element.querySelector('.account .saved-line')),
+    ).not.toContain('Status saved to Google');
+    expect(fact('Status')).toBe('Active');
+  });
+
+  it('ignores an older record answer that lands after a newer one', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = [
+      { action: 'suspend', refusal: null },
+    ];
+    api.afterConfirm['110000000000000000001'] = [
+      { action: 'reactivate', refusal: null },
+    ];
+    const { fixture, element, store, fact } = await setup({
+      api: api.request,
+    });
+    let releaseOlder: () => void = () => undefined;
+    let detailCall = 0;
+    store.user.mockImplementation(async () => {
+      detailCall += 1;
+      if (detailCall === 1)
+        return new Promise((resolve) => {
+          releaseOlder = () =>
+            resolve({
+              kind: 'user',
+              user: user({ suspended: true, suspensionReason: 'ADMIN' }),
+            });
+        });
+      return { kind: 'user', user: user({ suspended: false }) };
+    });
+
+    await pickMenu(fixture, element, 'Suspend');
+    await waitDialog(fixture, element);
+    dialogControl(element, 'Suspend user')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        element.querySelector('app-user-account-user-dialog .result-step'),
+      ).not.toBeNull();
+    });
+    await vi.waitFor(() => expect(api.actionsCalls).toHaveLength(2));
+    dialogControl(element, 'Done')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(element.querySelector('app-user-account-user-dialog')).toBeNull();
+    });
+    await vi.waitFor(() => expect(api.actionsCalls).toHaveLength(3));
+    expect(fact('Status')).toBe('Active');
+
+    await pickMenu(fixture, element, 'Reactivate');
+    await waitDialog(fixture, element);
+    dialogControl(element, 'Reactivate user')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        element.querySelector('app-user-account-user-dialog .result-step'),
+      ).not.toBeNull();
+    });
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(detailCall).toBe(2);
+    });
+    expect(fact('Status')).toBe('Active');
+
+    releaseOlder();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    fixture.detectChanges();
+    expect(fact('Status')).toBe('Active');
+    expect(
+      element.querySelector('section.account')?.textContent ?? '',
+    ).not.toContain('Suspension reason');
+  });
+
+  it('closes the dialog when the record read fails after a result', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = [
+      { action: 'suspend', refusal: null },
+    ];
+    const { fixture, element, store } = await setup({ api: api.request });
+    store.user.mockResolvedValueOnce({ kind: 'failed' });
+    await pickMenu(fixture, element, 'Suspend');
+    await waitDialog(fixture, element);
+    dialogControl(element, 'Suspend user')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(element.textContent).toContain('User details are unavailable');
+    });
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(element.querySelector('app-user-account-user-dialog')).toBeNull();
+    });
+    expect(element.querySelector('section.account')).toBeNull();
+  });
+
+  it('keeps one job read after Close while another action opens and cancels', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = [
+      { action: 'suspend', refusal: null },
+      { action: 'sign-out', refusal: null },
+    ];
+    let release: () => void = () => undefined;
+    api.heldJob = new Promise((resolve) => (release = resolve));
+    const { fixture, element, store, fact } = await setup({
+      api: api.request,
+    });
+    store.user.mockResolvedValue({
+      kind: 'user',
+      user: user({ suspended: true, suspensionReason: 'ADMIN' }),
+    });
+    await pickMenu(fixture, element, 'Suspend');
+    await waitDialog(fixture, element);
+    dialogControl(element, 'Suspend user')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        element.querySelector('app-user-account-user-dialog mat-progress-bar'),
+      ).not.toBeNull();
+    });
+    expect(api.jobCalls).toHaveLength(1);
+    dialogControl(element, 'Close')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(element.querySelector('app-user-account-user-dialog')).toBeNull();
+    });
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        cleanText(element.querySelector('.account .saved-line')),
+      ).toContain('The job is still running.');
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(api.jobCalls).toHaveLength(1);
+
+    await pickMenu(fixture, element, 'Sign out');
+    await waitDialog(fixture, element);
+    dialogControl(element, 'Cancel')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(element.querySelector('app-user-account-user-dialog')).toBeNull();
+    });
+    expect(api.jobCalls).toHaveLength(1);
+    release();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(fact('Status')).toBe('Suspended');
+    });
+    expect(api.jobCalls).toHaveLength(1);
+    expect(api.rowsCalls).toHaveLength(1);
     expect(element.querySelector('.account .saved-line')).toBeNull();
   });
 });
