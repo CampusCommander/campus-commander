@@ -102,7 +102,12 @@ async function answerJobStep(body) {
           : { pollStep: scenario.pollStep }),
       },
     };
-  if (body.step === 'finalize')
+  if (body.step === 'finalize') {
+    if (scenario.finalizeStatus !== undefined)
+      return {
+        status: scenario.finalizeStatus,
+        answer: { reason: 'worker-unavailable' },
+      };
     return {
       status: 200,
       answer: {
@@ -116,6 +121,7 @@ async function answerJobStep(body) {
           : { followUpJobIds: scenario.followUpJobIds }),
       },
     };
+  }
   // One poll round of the job flow (card 6b ruling 3). The scenario answers `done` after its
   // number of rounds, and the round and attempt of the body stay in the record.
   if (scenario.pollStep !== undefined && body.step === scenario.pollStep) {

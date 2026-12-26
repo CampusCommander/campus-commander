@@ -485,10 +485,12 @@ test('stuck-jobs: one end check run executes at a time', async () => {
   const blocked = new Promise((done) => {
     release = done;
   });
+  let claims = 0;
   const database = databaseOf([
     [
       'SELECT cc.claim_open_executions($1) AS result',
       async () => {
+        claims += 1;
         await blocked;
         return [{ result: [] }];
       },
@@ -503,9 +505,25 @@ test('stuck-jobs: one end check run executes at a time', async () => {
     },
   });
   const first = service.finishEndedJobs();
-  assert.equal(await service.finishEndedJobs(), false);
-  release();
-  assert.equal(await first, true);
+  let second;
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(claims, 1, 'the first run reached its claim');
+    second = service.finishEndedJobs();
+    let timer;
+    const answer = await Promise.race([
+      second,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve('pending'), 200);
+      }),
+    ]);
+    clearTimeout(timer);
+    assert.equal(answer, false, 'a second run waits for the first to end');
+  } finally {
+    release();
+    await first;
+    await second?.catch(() => undefined);
+  }
 });
 
 test('stuck-jobs: a start that fails after the record counts as a try', async () => {

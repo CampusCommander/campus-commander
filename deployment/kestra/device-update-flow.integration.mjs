@@ -2688,3 +2688,56 @@ test('stuck-jobs: a job with 100 batches is read and starts one finalize after i
     'Kestra holds one job_finalize execution for this job',
   );
 });
+
+test('stuck-jobs: a 503 finalize makes one task attempt and two HTTP deliveries', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const jobId = randomUUID();
+  const correlationId = randomUUID();
+  await fixture.scenario(jobId, { finalizeStatus: 503, delay: 0 });
+  const before = (await fixture.executionsOf('job_finalize')).length;
+  const executionId = await fixture.start('job_finalize', {
+    customerId: 'C0123456',
+    jobId,
+    correlationId,
+    executionId: randomUUID(),
+  });
+  await fixture.waitForState(executionId, 'FAILED');
+  const callsOf = async () =>
+    (await fixture.records()).filter(
+      (record) =>
+        record.path === '/dispatch/job-step' &&
+        record.body?.step === 'finalize' &&
+        record.body?.jobId === jobId,
+    );
+  await waitFor(
+    async () => (await callsOf()).length >= 2,
+    'The second HTTP delivery of the one finalize task attempt',
+    30,
+  );
+  const calls = await callsOf();
+  assert.equal(calls.length, 2, 'one task attempt sends two HTTP deliveries');
+  assert.deepEqual(
+    calls.map((call) => call.status),
+    [503, 503],
+  );
+  assert.ok(
+    calls[1].startedAt - calls[0].startedAt >= 500,
+    'Kestra HTTP client repeats the 503 request about a second later',
+  );
+  const detail = await fixture.execution(executionId);
+  assert.equal(detail.state.current, 'FAILED');
+  const taskRuns = (detail.taskRunList ?? []).filter(
+    (run) => run.taskId === 'finalizeFailed',
+  );
+  assert.equal(taskRuns.length, 1, 'one task run');
+  assert.equal(
+    (taskRuns[0].attempts ?? []).length,
+    1,
+    'one task attempt with no task retry',
+  );
+  assert.equal(
+    (await fixture.executionsOf('job_finalize')).length,
+    before + 1,
+    'one flow start',
+  );
+});

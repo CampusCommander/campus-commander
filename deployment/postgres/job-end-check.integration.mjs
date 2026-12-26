@@ -342,6 +342,56 @@ export async function qualifyJobEndCheck({
       assert.equal(row.end_tries, 0);
     });
 
+    await check(
+      'the age boundary is ten minutes and a deleted job gets no claim',
+      async () => {
+        const job = await makeJob();
+        const young = await makeExecution(job, { number: 1 });
+        const old = await makeExecution(job, { number: 2 });
+        const deletedJob = await makeJob({ deleted: true });
+        const deleted = await makeExecution(deletedJob);
+        await admin(
+          `UPDATE cc.job_executions
+           SET begun_at=clock_timestamp()-interval '590 seconds',
+             end_check_at=clock_timestamp()-interval '1 second'
+           WHERE execution_id=$1`,
+          [young.executionId],
+        );
+        await admin(
+          `UPDATE cc.job_executions
+           SET begun_at=clock_timestamp()-interval '610 seconds',
+             end_check_at=clock_timestamp()-interval '1 second'
+           WHERE execution_id=$1`,
+          [old.executionId],
+        );
+        const claimed = await claim(runtime, 1000);
+        const byId = new Map(
+          claimed.map((entry) => [entry.executionId, entry]),
+        );
+        assert.equal(
+          byId.get(young.executionId)?.old,
+          false,
+          '590 seconds is not older than 10 minutes',
+        );
+        assert.equal(
+          byId.get(old.executionId)?.old,
+          true,
+          '610 seconds is older than 10 minutes',
+        );
+        assert.equal(
+          byId.has(deleted.executionId),
+          false,
+          'an execution of a deleted job is not due',
+        );
+        const deletedState = await adminRow(
+          `SELECT end_check_at,end_tries FROM cc.job_executions
+           WHERE execution_id=$1`,
+          [deleted.executionId],
+        );
+        assert.deepEqual(deletedState, { end_check_at: null, end_tries: 0 });
+      },
+    );
+
     await check('the fifth try is the last one', async () => {
       const job = await makeJob();
       const row = await makeExecution(job);
