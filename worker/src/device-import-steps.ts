@@ -218,7 +218,7 @@ export interface RejectionReason {
 }
 
 /** The accepted source domain bounds the streamed intermediate record file (review R10). */
-const SOURCE_RECORDS_MAX_BYTES = 256 * 1024 ** 3;
+export const SOURCE_RECORDS_MAX_BYTES = 256 * 1024 ** 3;
 
 /** One row of the file, in template order. */
 interface FileRow {
@@ -308,7 +308,7 @@ export async function* readSourceRecords(
 }
 
 /** Wrap streamed records in one valid JSON array of one record per line. */
-async function* sourceRecordChunks(
+export async function* sourceRecordChunks(
   records: AsyncIterable<SourceRecord>,
 ): AsyncGenerator<Buffer> {
   let chunk = '[\n';
