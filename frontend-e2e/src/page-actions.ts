@@ -60,4 +60,9 @@ export async function clickTwice(
   await settle(page);
   await page.mouse.down({ clickCount: 2 });
   await page.mouse.up({ clickCount: 2 });
+  // A wrong close is on screen after the next render.
+  await page.evaluate(
+    () =>
+      new Promise((drawn) => requestAnimationFrame(() => setTimeout(drawn))),
+  );
 }

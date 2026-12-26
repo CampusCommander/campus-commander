@@ -2312,10 +2312,15 @@ for (const width of [1440, 320])
           dialog.locator('.export-actions').getByText('Saving to Google…'),
         ).toBeVisible(),
     );
-    await expect(dialog).toBeVisible();
     await page.screenshot({
       path: `${scratch}/set-attributes-double-click-${width}.png`,
     });
+    // The focus stays in the dialog, so Escape still closes it.
+    expect(
+      await dialog.evaluate((element) =>
+        element.contains(document.activeElement),
+      ),
+    ).toBe(true);
     job.release();
     await expect(
       dialog.getByText('Job UAT-014 · Completed with errors'),

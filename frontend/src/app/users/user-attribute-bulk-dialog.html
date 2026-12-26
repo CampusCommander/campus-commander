@@ -1,4 +1,4 @@
-<!-- A press on the scrim keeps the focus in the dialog, so Escape still closes it. -->
+<!-- A press on the scrim or on plain text keeps the focus in the dialog, so Escape still closes it. -->
 <div
   class="picker-scrim"
   aria-hidden="true"
@@ -13,6 +13,7 @@
     aria-modal="true"
     aria-labelledby="bulk-title"
     aria-describedby="bulk-sub"
+    tabindex="-1"
     cdkTrapFocus
     [cdkTrapFocusAutoCapture]="true"
     (keydown.escape)="close()"
