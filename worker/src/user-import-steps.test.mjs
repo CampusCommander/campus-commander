@@ -21,7 +21,6 @@ import {
   matchUserEditHeaders,
   USER_IMPORT_REJECTION_TEXTS,
   USER_IMPORT_SPLIT_ROW_TEXTS,
-  userAttributeCategorySchema,
   userEditColumns,
   userEditRowChecksum,
   userEditUnguardCell,
@@ -193,7 +192,7 @@ async function exportFileOf(users, exportCategories = [studentData]) {
       displayId: 'EXP-001',
       options: { purpose: 'edit', columns: [], categories: exportCategories },
       signal: new AbortController().signal,
-      log: () => {},
+      log: () => undefined,
     },
   );
   assert.deepEqual(arrays.failure, []);
@@ -540,7 +539,7 @@ async function startImport({
     cache,
     now,
     backoff: () => 0,
-    sleep: async () => {},
+    sleep: async () => undefined,
   });
   const definition = userImportType(parts, stale);
   const frame = new JobStepFrame({
