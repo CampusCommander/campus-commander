@@ -89,7 +89,11 @@
           @if (treeNote(); as note) {
           <div class="action-note error" role="alert">
             <p>{{ note.text }}</p>
-            <button mat-stroked-button type="button" (click)="reloadTree()">
+            <button
+              mat-stroked-button
+              type="button"
+              (click)="reloadTree($event)"
+            >
               {{ ATTRIBUTE_RETRY_ROWS_LABEL }}
             </button>
           </div>
@@ -107,7 +111,7 @@
           <p class="selected-path">{{ accountSelectedPathText(unit.path) }}</p>
           @if (moveLine(); as line) {
           <p class="change-line" role="group" tabindex="0">{{ line }}</p>
-          } } @else {
+          } } } @else {
           <p class="units-loading" role="status">
             {{ ACCOUNT_UNITS_LOADING_TEXT }}
           </p>
@@ -118,7 +122,7 @@
             >
             <span>{{ ACCOUNT_GOOGLE_ADMIN_WARNING }}</span>
           </p>
-          } }
+          }
         </div>
         } @case ('progress') {
         <div class="step">
@@ -196,7 +200,7 @@
         mat-flat-button
         type="button"
         [disabled]="!moveReady()"
-        (click)="submit()"
+        (click)="submit($event)"
       >
         {{ text().submit }}
       </button>
@@ -212,7 +216,7 @@
         mat-flat-button
         type="button"
         [disabled]="checking()"
-        (click)="retry()"
+        (click)="retry($event)"
       >
         {{ ATTRIBUTE_RETRY_ROWS_LABEL }}
       </button>
@@ -222,7 +226,7 @@
         mat-flat-button
         type="button"
         [disabled]="checking()"
-        (click)="retry()"
+        (click)="retry($event)"
       >
         {{ ATTRIBUTE_RETRY_ROWS_LABEL }}
       </button>
@@ -232,7 +236,7 @@
         mat-flat-button
         type="button"
         [disabled]="checking()"
-        (click)="retry()"
+        (click)="retry($event)"
       >
         {{ ATTRIBUTE_RETRY_ROWS_LABEL }}
       </button>
@@ -253,7 +257,7 @@
         {{ BULK_CANCEL_LABEL }}
       </button>
       @if (canTryAgain()) {
-      <button mat-flat-button type="button" (click)="tryAgain()">
+      <button mat-flat-button type="button" (click)="tryAgain($event)">
         {{ ACCOUNT_TRY_AGAIN_LABEL }}
       </button>
       } } } } @default {
@@ -265,7 +269,7 @@
         type="button"
         [class.destructive]="destructive()"
         [disabled]="busy()"
-        (click)="submit()"
+        (click)="submit($event)"
       >
         {{ text().submit }}
       </button>

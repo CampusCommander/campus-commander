@@ -68,12 +68,15 @@ import {
   accountSavedText,
   type AccountBulkAction,
 } from './user-account-messages';
-import { UserAccountFlow } from './user-account-flow';
+import {
+  UserAccountFlow,
+  type AccountJobRun,
+  type AccountUserOutcome,
+} from './user-account-flow';
 import { UserAccountConfirmationStore } from './user-account-confirmation.store';
 import {
   UserAccountUserDialog,
   type AccountUserAccepted,
-  type AccountUserOutcome,
   type AccountUserResult,
 } from './user-account-user-dialog';
 
@@ -148,8 +151,18 @@ interface AccountContext {
   readonly seq: number;
   readonly userId: string;
   readonly takeover: () => boolean;
-  /** The jobs whose result this action already showed. */
-  readonly finished: Set<string>;
+}
+
+/** One accepted account job that the page follows. The dialog shares its one reader. */
+interface AccountJobRecord {
+  readonly userId: string;
+  readonly action: AccountBulkAction;
+  readonly displayId: string;
+  readonly seq: number;
+  readonly run: AccountJobRun;
+  readonly epoch: number;
+  unsubscribe: () => void;
+  finished: boolean;
 }
 
 /**
@@ -253,11 +266,17 @@ export class UserDetailPage {
   /** The opened action whose job the page can follow after the dialog closes. */
   private readonly accountContext = signal<AccountContext | null>(null);
   private accountSequence = 0;
-  private accountFollowSequence = 0;
-  /** The follow tokens of the running jobs of the page, by display ID. */
-  private readonly accountReaders = new Map<string, number>();
-  private acceptedJob: AccountUserAccepted | null = null;
+  /** The sequence that owns the saved line. A job of an older action never replaces it. */
+  private savedLineSeq = 0;
+  /** Bumps when the user, the person, or the page ends. Answers of an older epoch change nothing. */
+  private accountEpoch = 0;
+  /** The one observation of each accepted job of the user on screen, by display ID. */
+  private readonly accountJobs = new Map<string, AccountJobRecord>();
+  /** The job whose dialog is open now. The dialog shows its own failures and Retry. */
+  private dialogRun: AccountJobRun | null = null;
   private accountPerson: string | null = null;
+  /** Bumps per record read, so an older record answer never replaces a newer one. */
+  private detailReads = 0;
   /** The Actions menu of the server answer, without the entry that S4-F4 adds. */
   protected readonly accountMenuEntries = computed<readonly AccountMenuEntry[]>(
     () => {
@@ -397,9 +416,11 @@ export class UserDetailPage {
         this.accountDialog.set(null);
         this.accountContext.set(null);
         this.accountSaved.set(null);
-        this.acceptedJob = null;
+        this.dialogRun = null;
+        this.accountEpoch++;
         this.accountSequence++;
-        this.accountReaders.clear();
+        this.savedLineSeq = 0;
+        this.stopAccountJobs();
         void this.load(id);
       });
     });
@@ -448,18 +469,29 @@ export class UserDetailPage {
       const userId = this.userId();
       const record = this.accountConfirmations.pendingFor(userId);
       const dialogOpen = this.accountDialog() !== null;
-      const context = this.accountContext();
       const displayed = this.displayedUserId();
       untracked(() => {
-        if (dialogOpen || !context || context.userId !== userId) return;
-        if (displayed !== userId || this.leaving || context.takeover()) return;
+        if (dialogOpen || this.leaving || displayed !== userId) return;
         if (record?.phase !== 'accepted') return;
-        if (context.finished.has(record.displayId)) return;
-        this.showAccountRunning({
+        if (
+          this.accountJobs.has(
+            this.jobKey(record.preview.action, record.displayId),
+          )
+        )
+          return;
+        const seq = ++this.accountSequence;
+        this.savedLineSeq = seq;
+        this.watchAccountJob(
           userId,
-          displayId: record.displayId,
-          action: record.preview.action,
-        });
+          record.displayId,
+          record.preview.action,
+          seq,
+          this.accountFlow.runAccountJob(
+            userId,
+            record.displayId,
+            record.preview.action,
+          ),
+        );
       });
     });
     // A menu whose entries leave (another route, a failed list read) closes at once.
@@ -478,8 +510,10 @@ export class UserDetailPage {
       this.leaving = true;
       this.nextSequence++;
       this.accountSequence++;
+      this.accountEpoch++;
       this.accountContext.set(null);
-      this.accountReaders.clear();
+      this.dialogRun = null;
+      this.stopAccountJobs();
       this.accountDialog.set(null);
     });
   }
@@ -495,18 +529,42 @@ export class UserDetailPage {
     // Keep the current user visible while the next one loads, so focus stays on Next user.
     if (!this.user()) this.status.set('loading');
     this.busy.set(true);
-    const read = await this.store.user(id);
-    // A later route owns the page, or the answer belongs to the person who left (R1).
-    if (this.userId() !== id || read.kind === 'stale') return;
+    const read = ++this.detailReads;
+    const answer = await this.store.user(id);
+    // A later route owns the page, a newer read supersedes this answer, or the answer belongs
+    // to the person who left (R1). An old answer never replaces a newer card (S4-F3).
+    if (this.userId() !== id || answer.kind === 'stale') return;
+    if (read !== this.detailReads) return;
     this.busy.set(false);
-    if (read.kind === 'user') {
-      this.user.set(read.user);
+    if (answer.kind === 'user') {
+      this.user.set(answer.user);
       this.status.set('ready');
       return;
     }
     // A failed read is not a missing record. Each answer keeps its own state (R5).
     this.user.set(null);
-    this.status.set(read.kind);
+    this.status.set(answer.kind);
+    // A record that fails to read while its dialog is open closes the dialog: it no longer
+    // names the card on screen. A failed result read leaves the dialog there with its Retry.
+    this.closeAccountDialogForLostRecord(id, answer.kind);
+  }
+
+  /** Close the dialog when the record of its user leaves the card after a result. */
+  private closeAccountDialogForLostRecord(
+    id: string,
+    kind: 'failed' | 'missing' | 'offline' | 'denied' | 'connection',
+  ): void {
+    const target = this.accountDialog();
+    if (!target || target.userId !== id || target.userId !== this.userId())
+      return;
+    const record = this.dialogRun
+      ? (this.accountJobs.get(
+          this.jobKey(this.dialogRun.action, this.dialogRun.displayId),
+        ) ?? null)
+      : null;
+    if (record && !record.finished) return;
+    this.accountDialog.set(null);
+    void this.loadActions(id);
   }
 
   protected retry(): void {
@@ -549,53 +607,62 @@ export class UserDetailPage {
     )
       return;
     this.accountMenuOpen.set(false);
+    // A settled job of an earlier action keeps nothing to follow.
+    this.releaseFinishedAccountJobs();
     this.accountSequence++;
-    this.accountReaders.clear();
-    this.acceptedJob = null;
-    // The saved line leaves with the next action.
+    // The saved line leaves with the next action. A job of an earlier action never replaces it.
+    this.savedLineSeq = this.accountSequence;
     this.accountSaved.set(null);
     this.accountContext.set({
       seq: this.accountSequence,
       userId: current.userId,
       takeover: this.accountConfirmations.takeover(),
-      finished: new Set<string>(),
     });
     this.accountDialog.set({ userId: current.userId, action });
   }
 
-  /** The dialog follows a job of this user. The page keeps it for after the dialog closes. */
+  /** The dialog follows a job of this user. The page shares its one reader. */
   protected accountAccepted(event: AccountUserAccepted): void {
     const context = this.accountContext();
     if (
       !context ||
       context.userId !== event.userId ||
       context.takeover() ||
+      event.run.userId !== event.userId ||
+      event.run.displayId !== event.displayId ||
+      event.run.action !== event.action ||
       this.userId() !== event.userId ||
+      this.displayedUserId() !== event.userId ||
       this.leaving
     )
       return;
-    this.acceptedJob = event;
+    this.dialogRun = event.run;
+    const existing = this.accountJobs.get(
+      this.jobKey(event.action, event.displayId),
+    );
+    if (existing?.run === event.run && !existing.finished) return;
+    if (existing) this.releaseAccountJob(existing);
+    this.watchAccountJob(
+      event.userId,
+      event.displayId,
+      event.action,
+      context.seq,
+      event.run,
+    );
   }
 
   /** The one row of the job ended. The card shows its saved line and reads the record again. */
   protected accountResult(event: AccountUserResult): void {
-    const context = this.accountContext();
+    const record = this.accountJobs.get(
+      this.jobKey(event.action, event.displayId),
+    );
     if (
-      !context ||
-      context.userId !== event.userId ||
-      context.takeover() ||
-      this.userId() !== event.userId ||
-      this.leaving
+      !record ||
+      record.userId !== event.userId ||
+      record.action !== event.action
     )
       return;
-    context.finished.add(event.displayId);
-    this.accountSaved.set({
-      userId: event.userId,
-      action: event.action,
-      displayId: event.displayId,
-      outcome: event.outcome,
-    });
-    void this.load(event.userId);
+    this.finishAccountJob(record, event.outcome);
   }
 
   /** The dialog closed. Focus returns to Actions, and a running job moves to the page. */
@@ -614,23 +681,29 @@ export class UserDetailPage {
       this.abandonAccountOwner(true);
       return;
     }
-    const accepted = this.acceptedJob;
-    this.acceptedJob = null;
-    if (
-      context &&
-      accepted &&
-      accepted.userId === context.userId &&
-      !context.finished.has(accepted.displayId)
-    ) {
-      this.showAccountRunning(accepted);
-    } else if (context && !accepted) {
-      const kept = this.accountConfirmations.pendingFor(context.userId);
-      if (kept?.phase === 'accepted' && !context.finished.has(kept.displayId))
-        this.showAccountRunning({
-          userId: context.userId,
-          displayId: kept.displayId,
-          action: kept.preview.action,
-        });
+    const run = this.dialogRun;
+    this.dialogRun = null;
+    const record = run
+      ? (this.accountJobs.get(this.jobKey(run.action, run.displayId)) ?? null)
+      : null;
+    if (record && !record.finished && this.ownsAccountRecord(record)) {
+      const state = record.run.current();
+      if (state.phase === 'running') {
+        if (record.seq >= this.savedLineSeq) {
+          this.savedLineSeq = record.seq;
+          this.accountSaved.set({
+            userId: record.userId,
+            action: record.action,
+            displayId: record.displayId,
+            outcome: 'running',
+          });
+        }
+      } else if (state.phase === 'ended') {
+        this.finishAccountJob(record, state.outcome);
+      } else {
+        this.accountConfirmations.settle(record.displayId, record.userId);
+        this.finishAccountJob(record, 'unknown');
+      }
     }
     void this.loadActions(target.userId);
     this.focusAccountActions();
@@ -647,107 +720,117 @@ export class UserDetailPage {
     this.accountDialog.set(null);
     this.accountContext.set(null);
     this.accountSaved.set(null);
-    this.acceptedJob = null;
+    this.dialogRun = null;
     this.accountSequence++;
-    this.accountReaders.clear();
+    this.savedLineSeq = 0;
+    this.accountEpoch++;
+    this.stopAccountJobs();
     this.accountPerson = this.accountConfirmations.person();
     if (this.leaving) return;
     void this.loadActions(this.userId());
     if (focus) this.focusAccountActions();
   }
 
-  /** Name a running job of this user and follow it on the page. */
-  private showAccountRunning(job: {
-    readonly userId: string;
-    readonly displayId: string;
-    readonly action: AccountBulkAction;
-  }): void {
-    const context = this.accountContext();
-    if (!context || context.userId !== job.userId || this.leaving) return;
-    if (this.userId() !== job.userId || this.displayedUserId() !== job.userId)
-      return;
-    if (context.takeover() || context.finished.has(job.displayId)) return;
-    if (this.accountReaders.has(job.displayId)) return;
-    const current = this.accountSaved();
-    if (current?.displayId === job.displayId && current.outcome === 'running')
-      return;
-    this.accountSaved.set({ ...job, outcome: 'running' });
-    const token = ++this.accountFollowSequence;
-    this.accountReaders.set(job.displayId, token);
-    void this.observeAccountJob(context, job, token);
+  /** Whether this page still owns the job: same user, same person, and the page is open. */
+  private ownsAccountRecord(record: AccountJobRecord): boolean {
+    return (
+      !this.leaving &&
+      record.epoch === this.accountEpoch &&
+      this.userId() === record.userId &&
+      this.displayedUserId() === record.userId
+    );
   }
 
-  /** Follow one job after the dialog closed. No answer lands after the page ended or changed. */
-  private async observeAccountJob(
-    context: AccountContext,
-    job: {
-      readonly userId: string;
-      readonly displayId: string;
-      readonly action: AccountBulkAction;
-    },
-    token: number,
-  ): Promise<void> {
-    const seq = context.seq;
-    const active = () =>
-      !this.leaving &&
-      this.accountContext()?.seq === seq &&
-      this.accountReaders.get(job.displayId) === token &&
-      !context.takeover() &&
-      this.userId() === job.userId &&
-      this.displayedUserId() === job.userId;
-    const end = await this.accountFlow.follow(job.displayId, () => !active());
-    if (!active()) {
-      this.accountReaders.delete(job.displayId);
+  /** Stop every job reader of this page. The dialog shares the same runs. */
+  private stopAccountJobs(): void {
+    for (const record of this.accountJobs.values()) {
+      record.unsubscribe();
+      record.run.cancel();
+    }
+    this.accountJobs.clear();
+  }
+
+  /** Stop one job reader and forget it. */
+  private releaseAccountJob(record: AccountJobRecord): void {
+    record.unsubscribe();
+    record.run.cancel();
+    this.accountJobs.delete(this.jobKey(record.action, record.displayId));
+  }
+
+  /** Stop the readers of the jobs that already ended. A new action starts fresh readers. */
+  private releaseFinishedAccountJobs(): void {
+    for (const record of [...this.accountJobs.values()]) {
+      if (record.finished) this.releaseAccountJob(record);
+    }
+  }
+
+  /** The map key of one action's job. The display ID alone is not unique in fixtures. */
+  private jobKey(action: AccountBulkAction, displayId: string): string {
+    return `${action}:${displayId}`;
+  }
+
+  /** Attach the page as a listener of one job run. The run has one reader for all listeners. */
+  private watchAccountJob(
+    userId: string,
+    displayId: string,
+    action: AccountBulkAction,
+    seq: number,
+    run: AccountJobRun,
+  ): AccountJobRecord {
+    const record: AccountJobRecord = {
+      userId,
+      action,
+      displayId,
+      seq,
+      run,
+      epoch: this.accountEpoch,
+      unsubscribe: () => undefined,
+      finished: false,
+    };
+    record.unsubscribe = run.subscribe((state) =>
+      this.accountRunState(record, state),
+    );
+    this.accountJobs.set(this.jobKey(action, displayId), record);
+    run.start();
+    return record;
+  }
+
+  /** Handle the shared job state while the dialog is closed or after it closes. */
+  private accountRunState(
+    record: AccountJobRecord,
+    state: ReturnType<AccountJobRun['current']>,
+  ): void {
+    if (!this.ownsAccountRecord(record)) return;
+    if (state.phase === 'running') return;
+    // The receipt proves the job, so the store drops it before the result of the row.
+    this.accountConfirmations.settle(record.displayId, record.userId);
+    if (state.phase === 'ended') {
+      this.finishAccountJob(record, state.outcome);
       return;
     }
-    if (end === 'running') {
-      this.accountReaders.delete(job.displayId);
-      return;
-    }
-    // The receipt proves the job, so the store drops it before the read of the result rows.
-    this.accountConfirmations.settle(job.displayId, job.userId);
-    if (end === 'unreadable') {
-      this.accountReaders.delete(job.displayId);
-      this.finishAccountJob(context, job, 'unknown');
-      return;
-    }
-    const page = await this.accountFlow.readRows(job.displayId, 'all', null);
-    if (!active()) {
-      this.accountReaders.delete(job.displayId);
-      return;
-    }
-    this.accountReaders.delete(job.displayId);
-    const row =
-      page?.rows.find((entry) => entry.userId === job.userId) ??
-      page?.rows[0] ??
-      null;
-    const outcome: AccountUserOutcome = !row
-      ? 'unknown'
-      : row.outcome === 'succeeded'
-        ? 'succeeded'
-        : row.outcome === 'unknown' || row.outcome === 'pending'
-          ? 'unknown'
-          : 'failed';
-    this.finishAccountJob(context, job, outcome);
+    // The open dialog shows its own failure and Retry. After it closes, an unreadable result
+    // stays unconfirmed: the job exists, but this page never saw its row (S4-F3).
+    if (this.dialogRun === record.run && this.accountDialog() !== null) return;
+    this.finishAccountJob(record, 'unknown');
   }
 
   private finishAccountJob(
-    context: AccountContext,
-    job: {
-      readonly userId: string;
-      readonly displayId: string;
-      readonly action: AccountBulkAction;
-    },
+    record: AccountJobRecord,
     outcome: AccountUserOutcome,
   ): void {
-    context.finished.add(job.displayId);
-    this.accountSaved.set({
-      userId: job.userId,
-      action: job.action,
-      displayId: job.displayId,
-      outcome,
-    });
-    void this.load(job.userId);
+    if (record.finished) return;
+    if (!this.ownsAccountRecord(record)) return;
+    record.finished = true;
+    if (record.seq >= this.savedLineSeq) {
+      this.savedLineSeq = record.seq;
+      this.accountSaved.set({
+        userId: record.userId,
+        action: record.action,
+        displayId: record.displayId,
+        outcome,
+      });
+    }
+    void this.load(record.userId);
   }
 
   private focusAccountActions(): void {

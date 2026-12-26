@@ -31,7 +31,13 @@ import {
   UserAccountConfirmationStore,
   type AccountConfirmation,
 } from './user-account-confirmation.store';
-import { UserAccountFlow, type AccountPreview } from './user-account-flow';
+import {
+  UserAccountFlow,
+  type AccountJobRun,
+  type AccountJobRunState,
+  type AccountPreview,
+  type AccountUserOutcome,
+} from './user-account-flow';
 import { UserAccountOrgUnitTreeStore } from './user-account-org-unit-tree.store';
 import {
   ACCOUNT_FIND_UNIT_LABEL,
@@ -76,13 +82,15 @@ type AccountUserStep =
   | 'error';
 
 /** The three outcomes that one user result shows. */
-export type AccountUserOutcome = 'succeeded' | 'failed' | 'unknown';
+export type { AccountUserOutcome };
 
 /** The accepted job of this user. The page keeps following it after the dialog closes. */
 export interface AccountUserAccepted {
   readonly userId: string;
   readonly displayId: string;
   readonly action: AccountBulkAction;
+  /** The shared observation of this job, so the page and this dialog have one reader. */
+  readonly run: AccountJobRun;
 }
 
 /** The settled outcome of the one row of this user's job. */
@@ -283,6 +291,9 @@ export class UserAccountUserDialog implements OnInit, OnDestroy {
 
   private ready = false;
   private closing = false;
+  /** The one shared observation of the job of this dialog. The page keeps it after a close. */
+  private jobRun: AccountJobRun | null = null;
+  private runUnsubscribe: (() => void) | null = null;
 
   private get done(): boolean {
     return this.closing || this.takenOver();
@@ -322,6 +333,9 @@ export class UserAccountUserDialog implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.closing = true;
+    // The page holds its own listener on the shared run, so the job keeps one reader after Close.
+    this.runUnsubscribe?.();
+    this.runUnsubscribe = null;
   }
 
   /**
@@ -345,9 +359,10 @@ export class UserAccountUserDialog implements OnInit, OnDestroy {
     void this.tree.load();
   }
 
-  /** Choose a writable unit. An unavailable row never emits, and stays ignored here. */
+  /** Choose a writable unit. An unavailable row never emits, and stays ignored here. The choice
+   * stays frozen while a request runs, so Try again resends the destination that was sent. */
   protected chooseUnit(id: string): void {
-    if (this.done) return;
+    if (this.done || this.busy()) return;
     const unit = this.units()?.find((entry) => entry.id === id);
     if (!unit?.writable) return;
     this.destinationAlert.set(null);
@@ -355,18 +370,24 @@ export class UserAccountUserDialog implements OnInit, OnDestroy {
   }
 
   /** Read a failed tree again. Its Retry button leaves, so the title takes the focus. */
-  protected reloadTree(): void {
-    if (this.done) return;
+  protected reloadTree(click?: MouseEvent): void {
+    if (this.done || (click?.detail ?? 0) > 1) return;
     void this.tree.load();
     this.focusAfterRender(() => this.dialogTitle());
   }
 
-  /** The final button sends one preview of this user, then its confirm without a typed word. */
-  protected submit(): void {
-    if (this.done || this.busy()) return;
+  /**
+   * The final button sends one preview of this user, then its confirm without a typed word.
+   * The second click of a double click was meant for the step before, so it sends nothing.
+   */
+  protected submit(click?: MouseEvent): void {
+    if (this.done || this.busy() || (click?.detail ?? 0) > 1) return;
     const action = this.shownAction();
     const destination = action === 'move-org-unit' ? this.chosenPath() : null;
     if (action === 'move-org-unit' && !destination) return;
+    // Disabling the focused button would move focus to the page. The title keeps it inside the
+    // dialog and keeps Escape working while the preview runs (UI-09).
+    this.dialogTitle()?.nativeElement.focus();
     this.preview.set(null);
     void this.run(action, destination);
   }
@@ -428,11 +449,15 @@ export class UserAccountUserDialog implements OnInit, OnDestroy {
       }
       const target =
         answer.value.targets.find((entry) => entry.userId === this.userId()) ??
-        answer.value.targets[0] ??
         null;
+      // A row of another user never answers this user. An absent row is an unreadable read.
+      if (!target) {
+        this.fail({ kind: 'targets-unavailable' });
+        return;
+      }
       this.fail({
         kind: 'nothing-proposed',
-        reason: accountExclusionText(target?.reason ?? null),
+        reason: accountExclusionText(target.reason ?? null),
       });
     } finally {
       this.checking.set(false);
@@ -440,8 +465,8 @@ export class UserAccountUserDialog implements OnInit, OnDestroy {
   }
 
   /** Try again after a refusal that another preview can answer. */
-  protected tryAgain(): void {
-    if (this.done || this.busy()) return;
+  protected tryAgain(click?: MouseEvent): void {
+    if (this.done || this.busy() || (click?.detail ?? 0) > 1) return;
     const problem = this.problem();
     if (problem?.kind !== 'refusal' || !problem.again) return;
     const action = this.shownAction();
@@ -460,8 +485,8 @@ export class UserAccountUserDialog implements OnInit, OnDestroy {
   }
 
   /** Retry an unclear confirm, a failed target read, or a failed result read. */
-  protected retry(): void {
-    if (this.done) return;
+  protected retry(click?: MouseEvent): void {
+    if (this.done || (click?.detail ?? 0) > 1) return;
     const problem = this.problem();
     if (problem?.kind === 'unclear') {
       void this.confirmations.retry(this.userId());
@@ -473,8 +498,12 @@ export class UserAccountUserDialog implements OnInit, OnDestroy {
       return;
     }
     if (problem?.kind === 'rows-unavailable') {
-      const displayId = this.displayId();
-      if (displayId) void this.readResultRows(this.shownAction(), displayId);
+      const run = this.jobRun;
+      if (!run || this.checking()) return;
+      this.checking.set(true);
+      void run.retryRows().finally(() => {
+        if (!this.done) this.checking.set(false);
+      });
     }
   }
 
@@ -491,7 +520,7 @@ export class UserAccountUserDialog implements OnInit, OnDestroy {
     } else if (kept.phase === 'unclear') {
       this.fail({ kind: 'unclear' });
     } else if (kept.phase === 'accepted') {
-      void this.follow(kept.displayId, kept.preview.action);
+      this.follow(kept.displayId, kept.preview.action);
     } else {
       this.confirmations.dismissRefusal(this.userId());
       this.refuse(
@@ -502,80 +531,57 @@ export class UserAccountUserDialog implements OnInit, OnDestroy {
     }
   }
 
-  private async follow(
-    displayId: string,
-    action: AccountBulkAction,
-  ): Promise<void> {
+  /** Start or reuse the one observation of this job. The page shares its reader. */
+  private follow(displayId: string, action: AccountBulkAction): void {
     if (this.displayId() === displayId) return;
     this.displayId.set(displayId);
     if (this.step() !== 'progress') this.show('progress');
-    this.accepted.emit({ userId: this.userId(), displayId, action });
-    const end = await this.flow.follow(displayId, () => this.done);
-    if (this.done) return;
-    if (end === 'running') {
-      this.fail({ kind: 'still-running' });
-      return;
-    }
+    const run = this.flow.runAccountJob(this.userId(), displayId, action);
+    this.jobRun = run;
+    this.runUnsubscribe?.();
+    this.runUnsubscribe = run.subscribe((state) => this.onRunState(run, state));
+    this.accepted.emit({ userId: this.userId(), displayId, action, run });
+    run.start();
+  }
+
+  /** Show the phase that the shared observation of this job reports. */
+  private onRunState(run: AccountJobRun, state: AccountJobRunState): void {
+    if (this.done || this.jobRun !== run) return;
+    if (state.phase === 'running') return;
     // The receipt proves the job, so an unreadable job leaves nothing to repeat either.
-    this.confirmations.settle(displayId, this.userId());
-    if (end === 'unreadable') {
+    this.confirmations.settle(run.displayId, this.userId());
+    if (state.phase === 'job-unreadable') {
       this.fail({ kind: 'job-unreadable' });
       return;
     }
-    this.job.set(end);
-    await this.readResultRows(action, displayId);
-  }
-
-  /** Read the one row of the ended job and show its outcome. */
-  private async readResultRows(
-    action: AccountBulkAction,
-    displayId: string,
-  ): Promise<void> {
-    if (this.checking()) return;
-    this.checking.set(true);
-    try {
-      const page = await this.flow.readRows(displayId, 'all', null);
-      if (this.done) return;
-      const row =
-        page?.rows.find((entry) => entry.userId === this.userId()) ??
-        page?.rows[0] ??
-        null;
-      if (!row) {
-        this.fail({ kind: 'rows-unavailable' });
-        return;
-      }
-      const kind: AccountUserOutcome =
-        row.outcome === 'succeeded'
-          ? 'succeeded'
-          : row.outcome === 'unknown' || row.outcome === 'pending'
-            ? 'unknown'
-            : 'failed';
-      const name = row.userName || userName(this.user());
-      const destination =
-        this.preview()?.destination ??
-        this.moveDestination() ??
-        this.chosenPath();
-      const line =
-        kind === 'succeeded'
-          ? ACCOUNT_USER_ACTIONS[action].success(name, destination)
-          : kind === 'unknown'
-            ? ACCOUNT_RESULT_UNCONFIRMED_TEXT
-            : `${name} was not changed.`;
-      this.outcome.set({
-        kind,
-        line,
-        note: kind === 'succeeded' ? null : row.failureText,
-      });
-      this.show('result');
-      this.result.emit({
-        userId: this.userId(),
-        action,
-        displayId,
-        outcome: kind,
-      });
-    } finally {
-      this.checking.set(false);
+    this.job.set(state.job);
+    if (state.phase === 'rows-unavailable') {
+      this.fail({ kind: 'rows-unavailable' });
+      return;
     }
+    const name = state.userName || userName(this.user());
+    const destination =
+      this.preview()?.destination ??
+      this.moveDestination() ??
+      this.chosenPath();
+    const line =
+      state.outcome === 'succeeded'
+        ? ACCOUNT_USER_ACTIONS[run.action].success(name, destination)
+        : state.outcome === 'unknown'
+          ? ACCOUNT_RESULT_UNCONFIRMED_TEXT
+          : `${name} was not changed.`;
+    this.outcome.set({
+      kind: state.outcome,
+      line,
+      note: state.outcome === 'succeeded' ? null : state.failureText,
+    });
+    this.show('result');
+    this.result.emit({
+      userId: this.userId(),
+      action: run.action,
+      displayId: run.displayId,
+      outcome: state.outcome,
+    });
   }
 
   private refuse(

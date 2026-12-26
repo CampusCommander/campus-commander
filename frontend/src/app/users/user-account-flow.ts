@@ -1,6 +1,7 @@
 import { Injectable, inject } from '@angular/core';
 import {
   jobAccountRowsPageSchema,
+  jobDetailSchema,
   userAccountActionsSchema,
   userAccountJobReceiptSchema,
   userAccountPreviewSchema,
@@ -24,6 +25,7 @@ import { BULK_PAGE_SIZE } from './user-attribute-bulk-flow';
 import {
   USER_JOB_FOLLOW_READS,
   UserAttributeEditFlow,
+  isTerminalJobStatus,
 } from './user-attribute-edit-flow';
 import { ATTRIBUTE_UNSETTLED_TEXT } from './user-attribute-edit-messages';
 
@@ -59,6 +61,136 @@ export type AccountConfirmAnswer =
 
 /** The end of one followed job. */
 export type AccountJobEnd = JobDetail | 'running' | 'unreadable';
+
+/** The outcome of one user from the one row of the job. */
+export type AccountUserOutcome = 'succeeded' | 'failed' | 'unknown';
+
+/** What one shared observation of an accepted job says. */
+export type AccountJobRunState =
+  | { readonly phase: 'running' }
+  | {
+      readonly phase: 'ended';
+      readonly job: JobDetail;
+      readonly outcome: AccountUserOutcome;
+      readonly failureText: string | null;
+      readonly userName: string | null;
+    }
+  | { readonly phase: 'rows-unavailable'; readonly job: JobDetail }
+  | { readonly phase: 'job-unreadable' };
+
+export type AccountJobRunListener = (state: AccountJobRunState) => void;
+
+/**
+ * One observation of one accepted job. The dialog and the details page share one run, so each job
+ * has one reader while the page owns its user. The run stops when its last listener leaves or the
+ * page cancels it. A row of another user never answers this user's result (S4-F3).
+ */
+export class AccountJobRun {
+  private readonly listeners = new Set<AccountJobRunListener>();
+  private state: AccountJobRunState = { phase: 'running' };
+  private started = false;
+  private stopped = false;
+  private wake: (() => void) | null = null;
+
+  constructor(
+    private readonly flow: UserAccountFlow,
+    readonly userId: string,
+    readonly displayId: string,
+    readonly action: AccountBulkAction,
+    private readonly onStop: () => void = () => undefined,
+  ) {}
+
+  current(): AccountJobRunState {
+    return this.state;
+  }
+
+  subscribe(listener: AccountJobRunListener): () => void {
+    this.listeners.add(listener);
+    if (this.state.phase !== 'running') listener(this.state);
+    return () => {
+      this.listeners.delete(listener);
+      if (!this.listeners.size) this.cancel();
+    };
+  }
+
+  start(): void {
+    if (this.started || this.stopped) return;
+    this.started = true;
+    void this.loop();
+  }
+
+  cancel(): void {
+    if (!this.stopped) this.onStop();
+    this.stopped = true;
+    this.wake?.();
+  }
+
+  /** Read the row of the ended job again after a failed result read. */
+  async retryRows(): Promise<void> {
+    if (this.state.phase !== 'rows-unavailable' || this.stopped) return;
+    await this.readRows(this.state.job);
+  }
+
+  private publish(state: AccountJobRunState): void {
+    this.state = state;
+    for (const listener of [...this.listeners]) listener(state);
+  }
+
+  private async loop(): Promise<void> {
+    while (!this.stopped) {
+      const answer = await this.flow.readAccountJob(this.displayId);
+      if (this.stopped) return;
+      if (answer === 'unreadable') {
+        this.publish({ phase: 'job-unreadable' });
+        return;
+      }
+      if (answer !== 'retry' && isTerminalJobStatus(answer.job.status)) {
+        await this.readRows(answer.job);
+        return;
+      }
+      await this.wait();
+    }
+  }
+
+  private async readRows(job: JobDetail): Promise<void> {
+    const page = await this.flow.readRows(this.displayId, 'all', null);
+    if (this.stopped) return;
+    const row =
+      page?.rows.find((entry) => entry.userId === this.userId) ?? null;
+    if (!row) {
+      this.publish({ phase: 'rows-unavailable', job });
+      return;
+    }
+    const outcome: AccountUserOutcome =
+      row.outcome === 'succeeded'
+        ? 'succeeded'
+        : row.outcome === 'unknown' || row.outcome === 'pending'
+          ? 'unknown'
+          : 'failed';
+    this.publish({
+      phase: 'ended',
+      job,
+      outcome,
+      failureText: row.failureText,
+      userName: row.userName || null,
+    });
+  }
+
+  private wait(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.wake = null;
+        resolve();
+      }, 1000);
+      this.wake = () => {
+        clearTimeout(timer);
+        this.wake = null;
+        resolve();
+      };
+    });
+  }
+}
 
 /** The reasons of a 409 and a 422 answer (`api/src/app/users/user-account-previews.ts`). */
 const REFUSALS = new Map<unknown, AccountRefusal>([
@@ -135,6 +267,8 @@ export function isAccountPreview(
 export class UserAccountFlow {
   private readonly auth = inject(AuthStore);
   private readonly jobs = inject(UserAttributeEditFlow);
+  /** The one live observation of each accepted job, by user and display ID (S4-F3). */
+  private readonly accountRuns = new Map<string, AccountJobRun>();
 
   /**
    * `GET /api/users/:userId/account-actions`. An empty list, a 403, or a 404 shows no button.
@@ -181,13 +315,16 @@ export class UserAccountFlow {
     const preview = ok(answer)
       ? userAccountPreviewSchema.safeParse(answer.body)
       : null;
-    // A preview of another source or action never reaches the next step.
+    // A preview of another source or action never reaches the next step. A move answers the
+    // destination that was asked for, never another one.
     const source = one ? 'one-user' : 'selection';
+    const wanted = action === 'move-org-unit' ? destination : null;
     if (
       preview?.success &&
       isAccountPreview(preview.data) &&
       preview.data.source === source &&
-      preview.data.action === action
+      preview.data.action === action &&
+      preview.data.destination === wanted
     )
       return { ok: true, value: preview.data };
     const refusal = refusalOf(answer) ?? 'unavailable';
@@ -267,6 +404,35 @@ export class UserAccountFlow {
       ? jobAccountRowsPageSchema.safeParse(answer.body)
       : null;
     return page?.success ? page.data : null;
+  }
+
+  /** Create or reuse the one shared observation of an accepted job of one user. */
+  runAccountJob(
+    userId: string,
+    displayId: string,
+    action: AccountBulkAction,
+  ): AccountJobRun {
+    const key = `${userId}:${action}:${displayId}`;
+    const existing = this.accountRuns.get(key);
+    if (existing && existing.action === action) return existing;
+    const run = new AccountJobRun(this, userId, displayId, action, () => {
+      if (this.accountRuns.get(key) === run) this.accountRuns.delete(key);
+    });
+    this.accountRuns.set(key, run);
+    return run;
+  }
+
+  /** `GET /api/jobs/{displayId}` for one followed account job. */
+  async readAccountJob(
+    displayId: string,
+  ): Promise<{ readonly job: JobDetail } | 'retry' | 'unreadable'> {
+    const answer = await this.call(
+      `/api/jobs/${encodeURIComponent(displayId)}`,
+    );
+    if (answer.status === 0 || answer.status >= 500) return 'retry';
+    if (answer.status < 200 || answer.status >= 300) return 'unreadable';
+    const job = jobDetailSchema.safeParse(answer.body);
+    return job.success ? { job: job.data } : 'unreadable';
   }
 
   /** Follow one job to its end, in the shared poll of each user write job. */
