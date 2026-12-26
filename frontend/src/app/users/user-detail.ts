@@ -15,16 +15,23 @@ import {
 import { DatePipe } from '@angular/common';
 import { Router, RouterLink } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
-import type { UserDetail } from '@campus/application-contracts';
+import { MatMenuModule, MatMenuTrigger } from '@angular/material/menu';
+import type {
+  UserAccountActionEntry,
+  UserDetail,
+} from '@campus/application-contracts';
 import { covered } from '../access-scope/asset-coverage';
 import { AuthStore } from '../auth.store';
 import { EntityJobHistory } from '../audit/entity-job-history';
 import { auditReadable } from '../audit/audit-fields';
 import { UsersStore } from './users.store';
 import {
+  ADMIN_ROLE_LABELS,
   STATUS_LABELS,
   TWO_STEP_LABELS,
+  adminRoleValue,
   statusValue,
+  suspensionReasonText,
   twoStepValue,
   userName,
 } from './user-fields';
@@ -52,6 +59,23 @@ import {
   isTerminalJobStatus,
   type AttributeSaveOutcome,
 } from './user-attribute-edit-flow';
+import {
+  ACCOUNT_ACTIONS,
+  ACCOUNT_ACTIONS_FAILED_TEXT,
+  ACCOUNT_ACTIONS_LABEL,
+  ACCOUNT_USER_ACTIONS,
+  accountEntryReason,
+  accountSavedText,
+  type AccountBulkAction,
+} from './user-account-messages';
+import { UserAccountFlow } from './user-account-flow';
+import { UserAccountConfirmationStore } from './user-account-confirmation.store';
+import {
+  UserAccountUserDialog,
+  type AccountUserAccepted,
+  type AccountUserOutcome,
+  type AccountUserResult,
+} from './user-account-user-dialog';
 
 /** What the page shows, from the directory status and the record read (A section 11). */
 type DetailView =
@@ -84,6 +108,50 @@ export function readAge(iso: string, now = Date.now()): string {
   return `${Math.round(hours / 24)} d ago`;
 }
 
+/** One entry of the Actions menu. The server answer decides its presence, order, and refusal. */
+interface AccountMenuEntry {
+  readonly action: AccountBulkAction;
+  readonly label: string;
+  /** The support line of Require password change, or the reason of a refused entry. */
+  readonly support: string | null;
+  readonly disabled: boolean;
+}
+
+/** The account actions answer of the user of the route. */
+type AccountActionsState =
+  | {
+      readonly userId: string;
+      readonly kind: 'entries';
+      readonly entries: readonly UserAccountActionEntry[];
+    }
+  | { readonly userId: string; readonly kind: 'none' }
+  | { readonly userId: string; readonly kind: 'failed' };
+
+type AccountSavedOutcome = AccountUserOutcome | 'running';
+
+/** The saved line of the Account card, for one user and one job. */
+interface AccountSavedState {
+  readonly userId: string;
+  readonly action: AccountBulkAction;
+  readonly displayId: string;
+  readonly outcome: AccountSavedOutcome;
+}
+
+/** The user dialog that the page renders for the user on screen. */
+interface AccountDialogTarget {
+  readonly userId: string;
+  readonly action: AccountBulkAction;
+}
+
+/** The observations of one opened account action. */
+interface AccountContext {
+  readonly seq: number;
+  readonly userId: string;
+  readonly takeover: () => boolean;
+  /** The jobs whose result this action already showed. */
+  readonly finished: Set<string>;
+}
+
 /**
  * The user details page (A section 9). It reads the cached record, shows the Account,
  * Organization, and read-only Custom attributes cards, and walks the filtered order
@@ -95,8 +163,10 @@ export function readAge(iso: string, now = Date.now()): string {
     DatePipe,
     RouterLink,
     MatButtonModule,
+    MatMenuModule,
     UserAttributeEditor,
     EntityJobHistory,
+    UserAccountUserDialog,
   ],
   templateUrl: './user-detail.html',
   styleUrl: './user-detail.css',
@@ -145,6 +215,8 @@ export class UserDetailPage {
   /** The one Edit control and the saved-line separator of the card (compositions 4 and 13). */
   protected readonly editLabel = ATTRIBUTE_EDIT_LABEL;
   protected readonly jobSeparator = ATTRIBUTE_JOB_SEPARATOR;
+  protected readonly ACCOUNT_ACTIONS_LABEL = ACCOUNT_ACTIONS_LABEL;
+  protected readonly ACCOUNT_ACTIONS_FAILED_TEXT = ACCOUNT_ACTIONS_FAILED_TEXT;
   private readonly auth = inject(AuthStore);
   /** The card form edits every attribute of this user at once, and one save makes one job. */
   protected readonly editing = signal(false);
@@ -165,6 +237,90 @@ export class UserDetailPage {
   private readonly savedUserId = signal<string | null>(null);
   private readonly editFlow = inject(UserAttributeEditFlow);
   private readonly confirmations = inject(UserAttributeConfirmationStore);
+  /** The account action list, saved line, and dialog of the user of the route. */
+  private readonly accountFlow = inject(UserAccountFlow);
+  private readonly accountConfirmations = inject(UserAccountConfirmationStore);
+  protected readonly accountMenuOpen = signal(false);
+  protected readonly accountDialog = signal<AccountDialogTarget | null>(null);
+  private readonly actionsButton = viewChild('actionsButton', {
+    read: ElementRef,
+  });
+  private readonly actionsTrigger = viewChild<MatMenuTrigger>('actionsTrigger');
+  private readonly accountActions = signal<AccountActionsState | null>(null);
+  /** Bumps per actions read, so only the newest answer publishes. */
+  private accountActionsReads = 0;
+  private readonly accountSaved = signal<AccountSavedState | null>(null);
+  /** The opened action whose job the page can follow after the dialog closes. */
+  private readonly accountContext = signal<AccountContext | null>(null);
+  private accountSequence = 0;
+  private accountFollowSequence = 0;
+  /** The follow tokens of the running jobs of the page, by display ID. */
+  private readonly accountReaders = new Map<string, number>();
+  private acceptedJob: AccountUserAccepted | null = null;
+  private accountPerson: string | null = null;
+  /** The Actions menu of the server answer, without the entry that S4-F4 adds. */
+  protected readonly accountMenuEntries = computed<readonly AccountMenuEntry[]>(
+    () => {
+      const state = this.accountActions();
+      if (
+        state?.kind !== 'entries' ||
+        state.userId !== this.userId() ||
+        state.userId !== this.displayedUserId()
+      )
+        return [];
+      const entries: AccountMenuEntry[] = [];
+      for (const entry of state.entries) {
+        if (entry.action === 'reset-password') continue;
+        const action: AccountBulkAction = entry.action;
+        const refusal = entry.refusal;
+        entries.push({
+          action,
+          label: ACCOUNT_ACTIONS[action].label,
+          support: refusal
+            ? accountEntryReason(refusal)
+            : ACCOUNT_USER_ACTIONS[action].support,
+          disabled: refusal !== null,
+        });
+      }
+      return entries;
+    },
+  );
+  /** The actions list failed in a way that the Retry button can answer. */
+  protected readonly accountActionsFailed = computed(() => {
+    const state = this.accountActions();
+    return (
+      state?.kind === 'failed' &&
+      state.userId === this.userId() &&
+      state.userId === this.displayedUserId()
+    );
+  });
+  /** The saved line of the Account card, with the job link and its tone. */
+  protected readonly accountSavedLine = computed(() => {
+    const saved = this.accountSaved();
+    if (
+      !saved ||
+      saved.userId !== this.userId() ||
+      saved.userId !== this.displayedUserId()
+    )
+      return null;
+    return {
+      outcome: saved.outcome,
+      text: accountSavedText(saved.action, saved.outcome),
+      displayId: saved.displayId,
+      icon:
+        saved.outcome === 'succeeded'
+          ? 'check_circle'
+          : saved.outcome === 'unknown'
+            ? 'info'
+            : 'error',
+      tone:
+        saved.outcome === 'succeeded'
+          ? 'success'
+          : saved.outcome === 'unknown'
+            ? 'warning'
+            : 'error',
+    };
+  });
   /**
    * The accepted receipts whose job reads continue after the editor closed (R2-C, R4-A).
    * A token lets one owner take observation over from another without two readers.
@@ -224,6 +380,7 @@ export class UserDetailPage {
   private leaving = false;
 
   constructor() {
+    this.accountPerson = this.accountConfirmations.person();
     effect(() => {
       const id = this.userId();
       untracked(() => {
@@ -234,6 +391,15 @@ export class UserDetailPage {
           this.editingUserId.set(null);
         }
         if (this.savedUserId() !== id) this.saved.set(null);
+        // The account dialog, its result, and its job reads belong to the user of the route.
+        this.actionsTrigger()?.closeMenu();
+        this.accountMenuOpen.set(false);
+        this.accountDialog.set(null);
+        this.accountContext.set(null);
+        this.accountSaved.set(null);
+        this.acceptedJob = null;
+        this.accountSequence++;
+        this.accountReaders.clear();
         void this.load(id);
       });
     });
@@ -266,11 +432,55 @@ export class UserDetailPage {
         injector: this.injector,
       });
     });
+    // A person who takes this tab over without a reload sees none of the account action state
+    // of the former person. The open dialog closes, and the list is read for the new person.
+    effect(() => {
+      const person = this.accountConfirmations.person();
+      untracked(() => {
+        if (person === this.accountPerson) return;
+        const hadDialog = this.accountDialog() !== null;
+        this.abandonAccountOwner(hadDialog);
+      });
+    });
+    // A confirm that had no clear answer can become accepted after the dialog closed. The page
+    // then names the running job and follows it, also for this user alone.
+    effect(() => {
+      const userId = this.userId();
+      const record = this.accountConfirmations.pendingFor(userId);
+      const dialogOpen = this.accountDialog() !== null;
+      const context = this.accountContext();
+      const displayed = this.displayedUserId();
+      untracked(() => {
+        if (dialogOpen || !context || context.userId !== userId) return;
+        if (displayed !== userId || this.leaving || context.takeover()) return;
+        if (record?.phase !== 'accepted') return;
+        if (context.finished.has(record.displayId)) return;
+        this.showAccountRunning({
+          userId,
+          displayId: record.displayId,
+          action: record.preview.action,
+        });
+      });
+    });
+    // A menu whose entries leave (another route, a failed list read) closes at once.
+    effect(() => {
+      const entries = this.accountMenuEntries();
+      untracked(() => {
+        if (!entries.length && this.accountMenuOpen()) {
+          this.actionsTrigger()?.closeMenu();
+          this.accountMenuOpen.set(false);
+        }
+      });
+    });
     // Back to users, browser Back, and shell navigation all end this page. A deferred
     // Next answer must not navigate after that (R2).
     this.destroyRef.onDestroy(() => {
       this.leaving = true;
       this.nextSequence++;
+      this.accountSequence++;
+      this.accountContext.set(null);
+      this.accountReaders.clear();
+      this.accountDialog.set(null);
     });
   }
 
@@ -280,6 +490,8 @@ export class UserDetailPage {
       void this.store.loadSync();
     if (!this.store.categories() && !this.store.categoriesError())
       void this.store.loadCategories();
+    // The Actions menu comes from the same read of the record (S4-F3).
+    void this.loadActions(id);
     // Keep the current user visible while the next one loads, so focus stays on Next user.
     if (!this.user()) this.status.set('loading');
     this.busy.set(true);
@@ -304,6 +516,247 @@ export class UserDetailPage {
   /** A failed status read retries through the store, then the page reads its record again. */
   protected retryStatus(): void {
     void this.store.loadSync().then(() => this.load(this.userId()));
+  }
+
+  /** Read the Actions menu of one user. An answer for an earlier user changes nothing. */
+  private async loadActions(id: string): Promise<void> {
+    const read = ++this.accountActionsReads;
+    const answer = await this.accountFlow.actions(id);
+    if (this.leaving || read !== this.accountActionsReads) return;
+    if (this.userId() !== id) return;
+    if (answer.state === 'entries')
+      this.accountActions.set({
+        userId: id,
+        kind: 'entries',
+        entries: answer.actions,
+      });
+    else this.accountActions.set({ userId: id, kind: answer.state });
+  }
+
+  /** Read a failed Actions list again. */
+  protected retryActions(): void {
+    if (this.leaving) return;
+    void this.loadActions(this.userId());
+  }
+
+  /** Open the dialog of one entry for the user on screen. */
+  protected openAccountAction(action: AccountBulkAction): void {
+    const current = this.user();
+    if (
+      !current ||
+      current.userId !== this.userId() ||
+      current.userId !== this.displayedUserId()
+    )
+      return;
+    this.accountMenuOpen.set(false);
+    this.accountSequence++;
+    this.accountReaders.clear();
+    this.acceptedJob = null;
+    // The saved line leaves with the next action.
+    this.accountSaved.set(null);
+    this.accountContext.set({
+      seq: this.accountSequence,
+      userId: current.userId,
+      takeover: this.accountConfirmations.takeover(),
+      finished: new Set<string>(),
+    });
+    this.accountDialog.set({ userId: current.userId, action });
+  }
+
+  /** The dialog follows a job of this user. The page keeps it for after the dialog closes. */
+  protected accountAccepted(event: AccountUserAccepted): void {
+    const context = this.accountContext();
+    if (
+      !context ||
+      context.userId !== event.userId ||
+      context.takeover() ||
+      this.userId() !== event.userId ||
+      this.leaving
+    )
+      return;
+    this.acceptedJob = event;
+  }
+
+  /** The one row of the job ended. The card shows its saved line and reads the record again. */
+  protected accountResult(event: AccountUserResult): void {
+    const context = this.accountContext();
+    if (
+      !context ||
+      context.userId !== event.userId ||
+      context.takeover() ||
+      this.userId() !== event.userId ||
+      this.leaving
+    )
+      return;
+    context.finished.add(event.displayId);
+    this.accountSaved.set({
+      userId: event.userId,
+      action: event.action,
+      displayId: event.displayId,
+      outcome: event.outcome,
+    });
+    void this.load(event.userId);
+  }
+
+  /** The dialog closed. Focus returns to Actions, and a running job moves to the page. */
+  protected accountDialogClosed(): void {
+    const target = this.accountDialog();
+    if (!target) return;
+    const context = this.accountContext();
+    this.accountDialog.set(null);
+    // A route change owns its cleanup, and a person change closes without focusing for the
+    // former person's dialog.
+    if (this.leaving || this.userId() !== target.userId) return;
+    if (
+      context?.takeover() ||
+      this.accountConfirmations.person() !== this.accountPerson
+    ) {
+      this.abandonAccountOwner(true);
+      return;
+    }
+    const accepted = this.acceptedJob;
+    this.acceptedJob = null;
+    if (
+      context &&
+      accepted &&
+      accepted.userId === context.userId &&
+      !context.finished.has(accepted.displayId)
+    ) {
+      this.showAccountRunning(accepted);
+    } else if (context && !accepted) {
+      const kept = this.accountConfirmations.pendingFor(context.userId);
+      if (kept?.phase === 'accepted' && !context.finished.has(kept.displayId))
+        this.showAccountRunning({
+          userId: context.userId,
+          displayId: kept.displayId,
+          action: kept.preview.action,
+        });
+    }
+    void this.loadActions(target.userId);
+    this.focusAccountActions();
+  }
+
+  /**
+   * Another person took the tab over without a reload. The dialog closes, the former person's
+   * job reads stop, and the new person gets a fresh list. The former person's confirmation
+   * stays in the store for that person.
+   */
+  private abandonAccountOwner(focus: boolean): void {
+    this.actionsTrigger()?.closeMenu();
+    this.accountMenuOpen.set(false);
+    this.accountDialog.set(null);
+    this.accountContext.set(null);
+    this.accountSaved.set(null);
+    this.acceptedJob = null;
+    this.accountSequence++;
+    this.accountReaders.clear();
+    this.accountPerson = this.accountConfirmations.person();
+    if (this.leaving) return;
+    void this.loadActions(this.userId());
+    if (focus) this.focusAccountActions();
+  }
+
+  /** Name a running job of this user and follow it on the page. */
+  private showAccountRunning(job: {
+    readonly userId: string;
+    readonly displayId: string;
+    readonly action: AccountBulkAction;
+  }): void {
+    const context = this.accountContext();
+    if (!context || context.userId !== job.userId || this.leaving) return;
+    if (this.userId() !== job.userId || this.displayedUserId() !== job.userId)
+      return;
+    if (context.takeover() || context.finished.has(job.displayId)) return;
+    if (this.accountReaders.has(job.displayId)) return;
+    const current = this.accountSaved();
+    if (current?.displayId === job.displayId && current.outcome === 'running')
+      return;
+    this.accountSaved.set({ ...job, outcome: 'running' });
+    const token = ++this.accountFollowSequence;
+    this.accountReaders.set(job.displayId, token);
+    void this.observeAccountJob(context, job, token);
+  }
+
+  /** Follow one job after the dialog closed. No answer lands after the page ended or changed. */
+  private async observeAccountJob(
+    context: AccountContext,
+    job: {
+      readonly userId: string;
+      readonly displayId: string;
+      readonly action: AccountBulkAction;
+    },
+    token: number,
+  ): Promise<void> {
+    const seq = context.seq;
+    const active = () =>
+      !this.leaving &&
+      this.accountContext()?.seq === seq &&
+      this.accountReaders.get(job.displayId) === token &&
+      !context.takeover() &&
+      this.userId() === job.userId &&
+      this.displayedUserId() === job.userId;
+    const end = await this.accountFlow.follow(job.displayId, () => !active());
+    if (!active()) {
+      this.accountReaders.delete(job.displayId);
+      return;
+    }
+    if (end === 'running') {
+      this.accountReaders.delete(job.displayId);
+      return;
+    }
+    // The receipt proves the job, so the store drops it before the read of the result rows.
+    this.accountConfirmations.settle(job.displayId, job.userId);
+    if (end === 'unreadable') {
+      this.accountReaders.delete(job.displayId);
+      this.finishAccountJob(context, job, 'unknown');
+      return;
+    }
+    const page = await this.accountFlow.readRows(job.displayId, 'all', null);
+    if (!active()) {
+      this.accountReaders.delete(job.displayId);
+      return;
+    }
+    this.accountReaders.delete(job.displayId);
+    const row =
+      page?.rows.find((entry) => entry.userId === job.userId) ??
+      page?.rows[0] ??
+      null;
+    const outcome: AccountUserOutcome = !row
+      ? 'unknown'
+      : row.outcome === 'succeeded'
+        ? 'succeeded'
+        : row.outcome === 'unknown' || row.outcome === 'pending'
+          ? 'unknown'
+          : 'failed';
+    this.finishAccountJob(context, job, outcome);
+  }
+
+  private finishAccountJob(
+    context: AccountContext,
+    job: {
+      readonly userId: string;
+      readonly displayId: string;
+      readonly action: AccountBulkAction;
+    },
+    outcome: AccountUserOutcome,
+  ): void {
+    context.finished.add(job.displayId);
+    this.accountSaved.set({
+      userId: job.userId,
+      action: job.action,
+      displayId: job.displayId,
+      outcome,
+    });
+    void this.load(job.userId);
+  }
+
+  private focusAccountActions(): void {
+    afterNextRender(
+      () => {
+        if (!this.leaving) this.actionsButton()?.nativeElement.focus();
+      },
+      { injector: this.injector },
+    );
   }
 
   /**
@@ -434,6 +887,17 @@ export class UserDetailPage {
     afterNextRender(() => this.editButton()?.nativeElement.focus(), {
       injector: this.injector,
     });
+  }
+
+  /** The Admin role row of the Account card. A user without a role has no row. */
+  protected adminRole(current: UserDetail): string | null {
+    const role = adminRoleValue(current);
+    return role === 'none' ? null : ADMIN_ROLE_LABELS[role];
+  }
+
+  /** The readable suspension reason (UX-7). An empty value has no row. */
+  protected suspensionReason(current: UserDetail): string | null {
+    return suspensionReasonText(current.suspensionReason);
   }
 
   protected title(current: UserDetail): string {

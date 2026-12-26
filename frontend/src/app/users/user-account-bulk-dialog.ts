@@ -666,7 +666,13 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
   /** Send one confirm. The store ignores a second click. */
   protected submit(): void {
     const preview = this.preview();
-    if (this.done || !preview || !this.canSubmit()) return;
+    if (
+      this.done ||
+      !preview ||
+      preview.source !== 'selection' ||
+      !this.canSubmit()
+    )
+      return;
     void this.confirmations.confirm(
       preview,
       this.text().confirm && this.phrase().trim(),
@@ -689,7 +695,7 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
 
   /** Follow the kept confirmation from phase to phase. */
   private track(kept: AccountConfirmation | null): void {
-    if (!kept) return;
+    if (!kept || kept.preview.source !== 'selection') return;
     this.preview.set(kept.preview);
     this.shownAction.set(kept.preview.action);
     // A restored move keeps the destination of its preview, so Try again resends that path.

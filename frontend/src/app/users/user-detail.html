@@ -99,10 +99,69 @@
     >
       Next user
     </button>
+    @if (accountMenuEntries().length) {
+    <span class="actions-menu">
+      <button
+        mat-stroked-button
+        type="button"
+        class="actions-button"
+        #actionsButton
+        #actionsTrigger="matMenuTrigger"
+        [matMenuTriggerFor]="actionsMenu"
+        (menuOpened)="accountMenuOpen.set(true)"
+        (menuClosed)="accountMenuOpen.set(false)"
+      >
+        {{ ACCOUNT_ACTIONS_LABEL }}
+        <span
+          class="material-symbols-outlined dropdown-icon"
+          iconPositionEnd
+          aria-hidden="true"
+          [class.dropdown-icon-open]="accountMenuOpen()"
+          >arrow_drop_down</span
+        >
+      </button>
+      <mat-menu #actionsMenu="matMenu" xPosition="before" class="toolbar-menu">
+        @for (entry of accountMenuEntries(); track entry.action) {
+        <button
+          mat-menu-item
+          type="button"
+          [disabled]="entry.disabled"
+          (click)="openAccountAction(entry.action)"
+        >
+          <span class="refresh-menu-label">{{ entry.label }}</span>
+          @if (entry.support; as support) {
+          <span class="refresh-menu-support">{{ support }}</span>
+          }
+        </button>
+        }
+      </mat-menu>
+    </span>
+    } @else if (accountActionsFailed()) {
+    <span class="actions-status">
+      <span role="status">{{ ACCOUNT_ACTIONS_FAILED_TEXT }}</span>
+      <button mat-stroked-button type="button" (click)="retryActions()">
+        Retry
+      </button>
+    </span>
+    }
   </div>
   <div class="detail-layout">
     <section class="card account" aria-labelledby="user-account-title">
       <h2 id="user-account-title">Account</h2>
+      @if (accountSavedLine(); as line) {
+      <p
+        class="saved-line"
+        [class.is-error]="line.tone === 'error'"
+        [class.is-warning]="line.tone === 'warning'"
+        role="status"
+      >
+        <span class="material-symbols-outlined" aria-hidden="true"
+          >{{ line.icon }}</span
+        >
+        <span>{{ line.text }}{{ jobSeparator }}</span>
+        <a [routerLink]="['/jobs', line.displayId]">{{ line.displayId }}</a>
+      </p>
+      }
       <dl class="facts-list">
         <div>
           <dt>Primary email</dt>
@@ -112,10 +171,15 @@
           <dt>Status</dt>
           <dd>{{ statusLabel(current) }}</dd>
         </div>
-        @if (current.suspensionReason) {
+        @if (suspensionReason(current); as reason) {
         <div>
           <dt>Suspension reason</dt>
-          <dd>{{ current.suspensionReason }}</dd>
+          <dd>{{ reason }}</dd>
+        </div>
+        } @if (adminRole(current); as role) {
+        <div>
+          <dt>Admin role</dt>
+          <dd>{{ role }}</dd>
         </div>
         }
         <div>
@@ -236,7 +300,17 @@
       } }
     </section>
   </div>
-  @if (auditReadable()) {
+  @if (accountDialog(); as target) { @if (target.userId === current.userId &&
+  target.userId === userId()) {
+  <app-user-account-user-dialog
+    [userId]="target.userId"
+    [user]="current"
+    [action]="target.action"
+    (accepted)="accountAccepted($event)"
+    (result)="accountResult($event)"
+    (closed)="accountDialogClosed()"
+  />
+  } } @if (auditReadable()) {
   <app-entity-job-history
     entityType="user"
     [entityId]="userId()"

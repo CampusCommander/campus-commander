@@ -1,0 +1,49 @@
+/* The result step takes the focus, so the ring would only mark its text (S4-F1 does the same
+   for the heading of a step). */
+.result-step:focus {
+  outline: none;
+}
+.result-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cc-space-xs);
+  min-width: 0;
+}
+.result-line {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--cc-space-xs);
+  margin: 0;
+  color: var(--cc-text-primary);
+}
+.result-line > span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* The 18 px icon centers on the first 20 px line of the text within 1 px (R9). */
+.result-line .material-symbols-outlined {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  font-size: 18px;
+  color: var(--cc-status-success-text);
+}
+.result-block.is-error .result-line,
+.result-block.is-error .result-note {
+  color: var(--cc-status-error-text);
+}
+.result-block.is-error .result-line .material-symbols-outlined {
+  color: var(--cc-status-error-text);
+}
+.result-block.is-warning .result-line,
+.result-block.is-warning .result-note {
+  color: var(--cc-status-warning-text);
+}
+.result-block.is-warning .result-line .material-symbols-outlined {
+  color: var(--cc-status-warning-text);
+}
+.result-note {
+  margin: 0;
+  padding-inline-start: calc(18px + var(--cc-space-xs));
+  overflow-wrap: anywhere;
+}

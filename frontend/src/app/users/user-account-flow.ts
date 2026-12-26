@@ -1,12 +1,14 @@
 import { Injectable, inject } from '@angular/core';
 import {
   jobAccountRowsPageSchema,
+  userAccountActionsSchema,
   userAccountJobReceiptSchema,
   userAccountPreviewSchema,
   userAccountTargetsPageSchema,
   type JobAccountRowsPage,
   type JobAccountRowView,
   type JobDetail,
+  type UserAccountActionEntry,
   type UserAccountPreview,
   type UserAccountTargetsPage,
   type UserAccountTargetView,
@@ -25,8 +27,17 @@ import {
 } from './user-attribute-edit-flow';
 import { ATTRIBUTE_UNSETTLED_TEXT } from './user-attribute-edit-messages';
 
-/** One frozen preview of a bulk account action. */
+/** One frozen preview of an account action, of a selection or of one user. */
 export type AccountPreview = UserAccountPreview & { action: AccountBulkAction };
+
+/** The target of one account preview: the selection, or one user of the details page. */
+export type AccountTarget = UserSelectionKey | { userId: string };
+
+/** The actions of one user, or the answer that shows no button or the Retry button. */
+export type AccountActionsOutcome =
+  | { state: 'entries'; actions: readonly UserAccountActionEntry[] }
+  | { state: 'none' }
+  | { state: 'failed' };
 
 export type AccountAnswer<T> =
   | { ok: true; value: T }
@@ -106,11 +117,14 @@ function refusalOf(answer: RawAnswer): AccountRefusal | null {
   );
 }
 
-/** Whether one preview belongs to a bulk action that this app can show. */
+/** Whether one preview belongs to an account action that this app can show. */
 export function isAccountPreview(
   preview: UserAccountPreview,
 ): preview is AccountPreview {
-  return preview.source === 'selection' && preview.action in ACCOUNT_ACTIONS;
+  return (
+    (preview.source === 'selection' || preview.source === 'one-user') &&
+    preview.action in ACCOUNT_ACTIONS
+  );
 }
 
 /**
@@ -122,25 +136,57 @@ export class UserAccountFlow {
   private readonly auth = inject(AuthStore);
   private readonly jobs = inject(UserAttributeEditFlow);
 
-  /** `POST /api/users/account-previews`. A move carries the path of its chosen destination. */
+  /**
+   * `GET /api/users/:userId/account-actions`. An empty list, a 403, or a 404 shows no button.
+   * Any other failure shows the failed answer with its Retry button.
+   */
+  async actions(userId: string): Promise<AccountActionsOutcome> {
+    const answer = await this.call(
+      `/api/users/${encodeURIComponent(userId)}/account-actions`,
+    );
+    if (answer.status === 403 || answer.status === 404)
+      return { state: 'none' };
+    if (!ok(answer)) return { state: 'failed' };
+    const parsed = userAccountActionsSchema.safeParse(answer.body);
+    if (!parsed.success) return { state: 'failed' };
+    if (parsed.data.actions.length === 0) return { state: 'none' };
+    return { state: 'entries', actions: parsed.data.actions };
+  }
+
+  /**
+   * `POST /api/users/account-previews`. A selection carries its grid key, never a user ID. One user
+   * carries its user ID, never a grid key. A move carries the path of its chosen destination.
+   */
   async prepare(
-    { gridId, tabId }: UserSelectionKey,
+    target: AccountTarget,
     action: AccountBulkAction,
     destination: string | null = null,
   ): Promise<AccountAnswer<AccountPreview>> {
-    const answer = await this.call('/api/users/account-previews', {
-      gridId,
-      tabId,
-      action,
-      destination: action === 'move-org-unit' ? destination : null,
-    });
+    const one = 'userId' in target;
+    const answer = await this.call(
+      '/api/users/account-previews',
+      one
+        ? {
+            userId: target.userId,
+            action,
+            destination: action === 'move-org-unit' ? destination : null,
+          }
+        : {
+            gridId: target.gridId,
+            tabId: target.tabId,
+            action,
+            destination: action === 'move-org-unit' ? destination : null,
+          },
+    );
     const preview = ok(answer)
       ? userAccountPreviewSchema.safeParse(answer.body)
       : null;
-    // A preview of another action never reaches the review.
+    // A preview of another source or action never reaches the next step.
+    const source = one ? 'one-user' : 'selection';
     if (
       preview?.success &&
       isAccountPreview(preview.data) &&
+      preview.data.source === source &&
       preview.data.action === action
     )
       return { ok: true, value: preview.data };
