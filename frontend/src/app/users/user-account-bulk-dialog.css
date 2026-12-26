@@ -26,6 +26,22 @@
   color: var(--cc-text-secondary);
 }
 
+/* A long scope or organization unit path wraps inside its own box, also on a narrow dialog
+   (S4-F2). The short approved texts keep their geometry. */
+.export-sub,
+.change-line,
+.meta-line,
+.selected-path,
+.action-note p {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.action-note,
+.report-counts {
+  min-width: 0;
+}
+
 .move-step .action-note button {
   align-self: flex-start;
 }
@@ -150,6 +166,16 @@
   .report-panel {
     min-height: 240px;
   }
+}
+
+/* A move review or result shows the whole organization unit path; a long path wraps inside its
+   cell instead of a cut. The short approved paths keep their one-line rows. */
+.report-table.bulk.acct.acct-move .current-value.cut,
+.report-table.bulk.acct.acct-move .new-value.cut {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
 }
 
 /* The end time of the results stands under the counts of a narrow window. */

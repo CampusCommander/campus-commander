@@ -47,6 +47,10 @@ import {
   UserAccountConfirmationStore,
   type AccountConfirmation,
 } from './user-account-confirmation.store';
+import {
+  UserAccountDestinationStore,
+  type MoveDestinationRefusal,
+} from './user-account-destination.store';
 import { UserAccountFlow, type AccountPreview } from './user-account-flow';
 import { UserAccountOrgUnitTreeStore } from './user-account-org-unit-tree.store';
 import {
@@ -246,6 +250,7 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
 
   private readonly flow = inject(UserAccountFlow);
   private readonly confirmations = inject(UserAccountConfirmationStore);
+  private readonly destinations = inject(UserAccountDestinationStore);
   private readonly tree = inject(UserAccountOrgUnitTreeStore);
   private readonly injector = inject(Injector);
 
@@ -523,6 +528,15 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
       if (id && !units.some((unit) => unit.id === id && unit.writable))
         untracked(() => this.unitId.set(null));
     });
+    // A destination refusal that arrived after the previous dialog closed shows once here.
+    effect(() => {
+      const pending = this.destinations.pending();
+      const step = this.step();
+      if (!pending || step !== 'destination') return;
+      untracked(() => {
+        if (!this.done) this.showLateDestinationRefusal(pending);
+      });
+    });
   }
 
   ngOnInit(): void {
@@ -582,20 +596,32 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
   /** Prepare the preview, and open the review with its first rows. */
   private async prepare(): Promise<void> {
     const move = this.shownAction() === 'move-org-unit';
+    // Try again resends the path of its attempt, also after the tree renamed that unit.
     const destination = move
-      ? (this.chosenPath() ?? this.moveDestination())
+      ? (this.moveDestination() ?? this.chosenPath())
       : null;
     if (move && !destination) {
       this.openDestination();
       return;
     }
     this.preview.set(null);
+    const attempt = move ? this.destinations.beginPreview() : null;
     const answer = await this.flow.prepare(
       this.selection(),
       this.shownAction(),
       destination,
     );
-    if (this.done) return;
+    if (this.done) {
+      // A refusal after Close waits for the next dialog of its owner (S4-F2 section 6).
+      if (move && destination && !answer.ok)
+        this.destinations.keep(
+          attempt,
+          answer.refusal,
+          destination,
+          answer.orgUnitPath ?? null,
+        );
+      return;
+    }
     if (!answer.ok) {
       this.refuse(answer.refusal, destination, answer.orgUnitPath);
       return;
@@ -666,6 +692,9 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
     if (!kept) return;
     this.preview.set(kept.preview);
     this.shownAction.set(kept.preview.action);
+    // A restored move keeps the destination of its preview, so Try again resends that path.
+    if (kept.preview.action === 'move-org-unit' && kept.preview.destination)
+      this.moveDestination.set(kept.preview.destination);
     if (kept.phase === 'sending') this.show('progress');
     else if (kept.phase === 'unclear')
       this.fail({ text: ACCOUNT_UNCLEAR_TEXT, action: 'retry' });
@@ -738,13 +767,37 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
     this.unitId.set(null);
     this.moveDestination.set(null);
     this.query.set('');
+    this.destinationAlert.set(
+      this.destinationRefusalText(refusal, destination, orgUnitPath),
+    );
+    this.openDestination();
+  }
+
+  /** Show the refusal that waited for this person's next destination step, and clear it. */
+  private showLateDestinationRefusal(refusal: MoveDestinationRefusal): void {
+    this.unitId.set(null);
+    this.query.set('');
+    this.destinationAlert.set(
+      this.destinationRefusalText(
+        refusal.refusal,
+        refusal.destination,
+        refusal.orgUnitPath ?? null,
+      ),
+    );
+    this.destinations.take();
+  }
+
+  private destinationRefusalText(
+    refusal: AccountRefusal,
+    destination: string,
+    orgUnitPath: string | null,
+  ): string {
     // 400 names its orgUnitPath answer; 409 names the path of the request (S4-F2 section 6).
     const path =
       refusal === 'destination-outside-scope'
         ? (orgUnitPath ?? destination)
         : destination;
-    this.destinationAlert.set(accountRefusal(refusal, path).text);
-    this.openDestination();
+    return accountRefusal(refusal, path).text;
   }
 
   private fail(problem: AccountProblem): void {
