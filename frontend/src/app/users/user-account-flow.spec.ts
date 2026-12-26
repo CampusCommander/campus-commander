@@ -199,6 +199,126 @@ describe('the preview request', () => {
       refusal: 'unavailable',
     });
   });
+
+  it('sends one user ID with no grid key for one user', async () => {
+    const one = {
+      ...preview,
+      source: 'one-user' as const,
+      selected: 1,
+      proposed: 1,
+      excluded: 0,
+      outside: 0,
+      googleAdministrators: 0,
+    };
+    const { flow, request } = setup(() => answer(201, one));
+    const target = {
+      userId: '110000000000000000001',
+      gridId: 'users',
+      tabId: selection.tabId,
+    };
+    expect(await flow.prepare(target, 'suspend')).toEqual({
+      ok: true,
+      value: one,
+    });
+    const body = request.mock.calls[0][1];
+    expect(body).toEqual({
+      userId: '110000000000000000001',
+      action: 'suspend',
+      destination: null,
+    });
+    expect(userAccountPreviewRequestSchema.safeParse(body).success).toBe(true);
+  });
+
+  it('sends the destination of a one-user move, and no destination for another action', async () => {
+    const move: AccountPreview = {
+      ...preview,
+      source: 'one-user',
+      action: 'move-org-unit',
+      destination: '/Students/High School',
+      selected: 1,
+      proposed: 1,
+      excluded: 0,
+      outside: 0,
+      googleAdministrators: 0,
+    };
+    const { flow, request } = setup(() => answer(201, move));
+    const target = { userId: '110000000000000000001' };
+    expect(
+      await flow.prepare(target, 'move-org-unit', '/Students/High School'),
+    ).toEqual({ ok: true, value: move });
+    expect(request.mock.calls[0][1]).toEqual({
+      userId: '110000000000000000001',
+      action: 'move-org-unit',
+      destination: '/Students/High School',
+    });
+    request.mockResolvedValueOnce(
+      answer(201, { ...move, action: 'sign-out', destination: null }),
+    );
+    await flow.prepare(target, 'sign-out', '/Students/High School');
+    expect(request.mock.calls[1][1]).toEqual({
+      userId: '110000000000000000001',
+      action: 'sign-out',
+      destination: null,
+    });
+  });
+
+  it('refuses a selection preview for a one-user request, and a one-user preview for a selection', async () => {
+    const { flow } = setup(() => answer(201, preview));
+    expect(
+      await flow.prepare({ userId: '110000000000000000001' }, 'suspend'),
+    ).toEqual({ ok: false, refusal: 'unavailable' });
+  });
+});
+
+describe('the actions of one user', () => {
+  const entries = [
+    { action: 'suspend' as const, refusal: null },
+    {
+      action: 'move-org-unit' as const,
+      refusal: 'connection-account' as const,
+    },
+    { action: 'reset-password' as const, refusal: null },
+  ];
+
+  it('reads the entries in the order of the answer', async () => {
+    const { flow, request } = setup(() => answer(200, { actions: entries }));
+    expect(await flow.actions('110000000000000000001')).toEqual({
+      state: 'entries',
+      actions: entries,
+    });
+    expect(request.mock.calls[0][0]).toBe(
+      '/api/users/110000000000000000001/account-actions',
+    );
+  });
+
+  it.each([
+    [200, { actions: [] }],
+    [403, { reason: 'forbidden' }],
+    [404, { reason: 'user-not-found' }],
+  ])('shows no button for %i %o', async (status, body) => {
+    const { flow } = setup(() => answer(status, body));
+    expect(await flow.actions('110000000000000000001')).toEqual({
+      state: 'none',
+    });
+  });
+
+  it.each([
+    [503, { reason: 'users-unavailable' }],
+    [200, { actions: [{ action: 'suspend' }, { action: 'suspend' }] }],
+    [200, null],
+  ])('shows the failed answer for %i %o', async (status, body) => {
+    const { flow } = setup(() => answer(status, body));
+    expect(await flow.actions('110000000000000000001')).toEqual({
+      state: 'failed',
+    });
+  });
+
+  it('reads a lost connection as a failed answer', async () => {
+    const { flow } = setup(() => Promise.reject(new TypeError('offline')));
+    expect(await flow.actions('110000000000000000001')).toEqual({
+      state: 'failed',
+    });
+  });
 });
 
 describe('the rows of a preview', () => {
@@ -374,10 +494,10 @@ describe('the job', () => {
   });
 });
 
-it('knows the previews of a bulk action', () => {
+it('knows the previews of an account action of a selection or one user', () => {
   const of = (extra: Partial<UserAccountPreview>) =>
     isAccountPreview({ ...preview, ...extra });
   expect(of({})).toBe(true);
-  expect(of({ source: 'one-user' })).toBe(false);
+  expect(of({ source: 'one-user' })).toBe(true);
   expect(of({ action: 'move-org-unit', destination: '/Staff' })).toBe(true);
 });

@@ -408,6 +408,8 @@ async function world(page: Page, options: Options = {}): Promise<Scenario> {
       return route.fulfill({ json: { selected: {} } });
     if (routePath === '/api/users/selection/ops')
       return route.fulfill({ json: { selection: null } });
+    if (/^\/api\/users\/[^/]+\/account-actions$/.test(routePath))
+      return route.fulfill({ json: { actions: [] } });
     if (
       routePath === '/api/users/attribute-previews' &&
       request.method() === 'POST'
