@@ -1,11 +1,26 @@
 import { mkdirSync } from 'node:fs';
-import { expect, test, type Locator, type Page } from '@playwright/test';
+import {
+  expect,
+  test,
+  type Locator,
+  type Page,
+  type Request,
+} from '@playwright/test';
 import { userPageSchema } from '@campus/application-contracts';
 import { installLiveStreams, liveStreams } from './live-streams';
 import { settleMenu } from './menu-settling';
+import { clickTwice, settle, takeOver, type Person } from './page-actions';
 import { effectiveOpacity, menuTextContrast } from './ui-contrast';
 
 const customerId = 'C0123456';
+const operator: Person = {
+  id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+  displayName: 'District operator',
+};
+const kim: Person = {
+  id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+  displayName: 'Kim Ode',
+};
 // The hand-off screenshots land here. The default keeps the file inside the test output.
 const scratch = process.env['UM_SHOTS'] ?? 'test-results/um-k10-shots';
 
@@ -490,6 +505,10 @@ interface SignInOptions {
   holdConfirm?: HeldAnswer;
   /** The confirmation answers a definite 422 refusal (R2-A). */
   confirmFails?: boolean;
+  /** Holds the job answer until the test releases it, so the job still runs. */
+  holdJob?: HeldAnswer;
+  /** The signed-in person. A test changes it, and then `takeOver` reads the session again. */
+  person?: Person;
 }
 
 /** The part of a query body that a held answer test reads. */
@@ -557,8 +576,7 @@ async function signIn(page: Page, options: SignInOptions = {}) {
       return route.fulfill({
         json: {
           identity: {
-            id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-            displayName: 'District operator',
+            ...(options.person ?? operator),
             permissionVersion: 1,
             permissions: [],
             grants: sessionGrants,
@@ -731,8 +749,10 @@ async function signIn(page: Page, options: SignInOptions = {}) {
       }
       return route.fulfill({ json: bulkPreview(!!options.manyTargets) });
     }
-    if (path === `/api/jobs/${bulkJob.displayId}`)
+    if (path === `/api/jobs/${bulkJob.displayId}`) {
+      await options.holdJob?.gate;
       return route.fulfill({ json: bulkJob });
+    }
     if (path === `/api/jobs/${bulkJob.displayId}/attribute-rows`) {
       const view = new URL(request.url()).searchParams.get('view');
       return route.fulfill({
@@ -2147,10 +2167,24 @@ test('keeps focus on the preparing status while the preview is held (R1-G)', asy
   await expect(dialog.locator('tbody tr')).toHaveCount(4);
 });
 
+/** Every request that the page sends to one API path from now on. */
+function requestsTo(page: Page, path: string): Request[] {
+  const sent: Request[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === path) sent.push(request);
+  });
+  return sent;
+}
+
+const confirmPath = `/api/users/attribute-previews/${bulkPreviewId}/confirm`;
+const jobPath = `/api/jobs/${bulkJob.displayId}`;
+
 test('keeps the receipt when Escape dismisses a held confirmation (R1-B)', async ({
   page,
 }) => {
   const hold = heldAnswer();
+  const log: string[] = [];
+  page.on('console', (message) => log.push(message.text()));
   await openUsers(page, { holdConfirm: hold });
   const dialog = await openSetAttributes(page);
   await choosePrograms(page, dialog);
@@ -2163,17 +2197,131 @@ test('keeps the receipt when Escape dismisses a held confirmation (R1-B)', async
 
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toHaveCount(0);
+  const jobReads = requestsTo(page, jobPath);
+  const rows = page.waitForRequest('**/api/users/by-ids');
   hold.release();
 
-  // Reopening resumes the accepted receipt instead of a blank setup.
+  // The page follows the accepted job, and the grid reads its rows after it. The closed
+  // dialog reports nothing.
+  await rows;
+  expect(jobReads).toHaveLength(1);
+  expect(log.filter((text) => text.includes('NG0'))).toEqual([]);
+
+  // That job blocks no other change, so the next dialog starts at its setup.
   await page.getByRole('button', { name: 'Bulk Actions' }).click();
   await page.getByRole('menuitem', { name: 'Set attributes' }).click();
   const reopened = page.getByRole('dialog');
   await expect(
-    reopened.getByText('Job UAT-014 · Completed with errors'),
+    reopened.getByRole('button', { name: 'Review', exact: true }),
   ).toBeVisible();
-  await expect(reopened.locator('tbody tr')).toHaveCount(10);
+  await expect(reopened).not.toContainText(bulkJob.displayId);
 });
+
+test('closes Set attributes for another person during the preview', async ({
+  page,
+}) => {
+  const hold = heldAnswer();
+  const options: SignInOptions = { holdPreview: hold };
+  await openUsers(page, options);
+  const dialog = await openSetAttributes(page);
+  await choosePrograms(page, dialog);
+  await dialog.getByRole('button', { name: 'Review', exact: true }).click();
+  await hold.started;
+  await takeOver(page, options, kim);
+  await expect(dialog).toHaveCount(0);
+
+  // Kim works on the page when the preview of the operator arrives.
+  const tab = page.getByRole('tab', { name: 'Users', exact: true });
+  await tab.focus();
+  const late = page.waitForResponse('**/api/users/attribute-previews');
+  hold.release();
+  await (await late).finished();
+  await settle(page);
+  await expect(dialog).toHaveCount(0);
+  await expect(tab).toBeFocused();
+  expect(bulkTargetRequests).toEqual([]);
+});
+
+test('closes Set attributes for another person during the confirm, and keeps that confirm for its person', async ({
+  page,
+}) => {
+  const hold = heldAnswer();
+  const options: SignInOptions = { holdConfirm: hold };
+  await openUsers(page, options);
+  const [confirms, jobReads] = [confirmPath, jobPath].map((path) =>
+    requestsTo(page, path),
+  );
+  const dialog = await openSetAttributes(page);
+  await choosePrograms(page, dialog);
+  await dialog.getByRole('button', { name: 'Review', exact: true }).click();
+  await dialog
+    .getByRole('button', { name: 'Set attributes on 4 users' })
+    .click();
+  await hold.started;
+  await takeOver(page, options, kim);
+  await expect(dialog).toHaveCount(0);
+  await expect(
+    page.getByRole('heading', { name: 'Users', exact: true, level: 1 }),
+  ).toBeFocused();
+  await expect(userCell(page, 'Aaliyah Brooks')).toBeVisible();
+  await page.screenshot({
+    path: `${scratch}/set-attributes-another-person.png`,
+  });
+  const late = page.waitForResponse(`**${confirmPath}`);
+  hold.release();
+  await (await late).finished();
+  await settle(page);
+  await expect(dialog).toHaveCount(0);
+  expect(jobReads).toEqual([]);
+
+  // The next dialog sends that confirm again. It is the same preview, so no user gets the
+  // change twice.
+  await takeOver(page, options, operator);
+  await page.getByRole('button', { name: 'Bulk Actions' }).click();
+  await page.getByRole('menuitem', { name: 'Set attributes' }).click();
+  await expect(
+    dialog.getByText('Job UAT-014 · Completed with errors'),
+  ).toBeVisible();
+  const [first, second, ...more] = confirms.map((sent) => sent.postDataJSON());
+  expect(second).toEqual(first);
+  expect(more).toEqual([]);
+});
+
+for (const width of [1440, 320])
+  test(`keeps Set attributes on screen after slow double clicks at ${width}`, async ({
+    page,
+  }) => {
+    const [preview, job] = [heldAnswer(), heldAnswer()];
+    await openUsers(page, { holdPreview: preview, holdJob: job });
+    const confirms = requestsTo(page, confirmPath);
+    const dialog = await openSetAttributes(page);
+    await choosePrograms(page, dialog);
+    await page.setViewportSize({ width, height: 800 });
+    // Cancel takes the place of Review, and Close takes the place of the confirm button.
+    await clickTwice(
+      page,
+      dialog.getByRole('button', { name: 'Review', exact: true }),
+      () => expect(dialog.getByText('Preparing the preview…')).toBeFocused(),
+    );
+    preview.release();
+    await clickTwice(
+      page,
+      dialog.getByRole('button', { name: 'Set attributes on 4 users' }),
+      () =>
+        expect(
+          dialog.locator('.export-actions').getByText('Saving to Google…'),
+        ).toBeVisible(),
+    );
+    await expect(dialog).toBeVisible();
+    await page.screenshot({
+      path: `${scratch}/set-attributes-double-click-${width}.png`,
+    });
+    job.release();
+    await expect(
+      dialog.getByText('Job UAT-014 · Completed with errors'),
+    ).toBeVisible();
+    expect(confirms).toHaveLength(1);
+  });
 
 test('clears a reopened confirmation after a definite refusal (R2-A)', async ({
   page,

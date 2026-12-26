@@ -3,6 +3,7 @@ import AxeBuilder from '@axe-core/playwright';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { installLiveStreams, liveStreams } from './live-streams';
+import { clickTwice, takeOver, type Person } from './page-actions';
 
 /**
  * Design card K26: the in-grid attribute editors of the Users grid. The API is mocked; no
@@ -15,6 +16,11 @@ import { installLiveStreams, liveStreams } from './live-streams';
 const customerId = 'C0123456';
 const observedAt = '2026-11-24T12:00:00.000Z';
 const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const operator: Person = { id: principal, displayName: 'District operator' };
+const kim: Person = {
+  id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+  displayName: 'Kim Ode',
+};
 const storageKey = `cc.user-attribute-draft.${principal}`;
 const previewId = '2f1c6a0e-6d3b-4a1f-9f0e-3c4ce0b6a910';
 const secondPreviewId = '7c9e1a3b-5d2f-4e8a-9b1c-6d3e5f7a8b9c';
@@ -312,6 +318,8 @@ interface MockState {
   gradeLabel: string;
   /** The job answers completed-with-errors: the first edit succeeds and the rest fail. */
   partial: boolean;
+  /** The signed-in person. A test changes it, and then `takeOver` reads the session again. */
+  person: Person;
 }
 
 const state: MockState = {
@@ -326,6 +334,7 @@ const state: MockState = {
   lastPreview: null,
   gradeLabel: 'Grade level',
   partial: false,
+  person: operator,
 };
 
 function resetState(): void {
@@ -340,6 +349,7 @@ function resetState(): void {
   state.lastPreview = null;
   state.gradeLabel = 'Grade level';
   state.partial = false;
+  state.person = operator;
 }
 
 /** One edit of the preview request. */
@@ -503,8 +513,7 @@ async function mockApi(page: Page): Promise<void> {
       return route.fulfill({
         json: {
           identity: {
-            id: principal,
-            displayName: 'District operator',
+            ...state.person,
             permissionVersion: 1,
             permissions: [],
             grants,
@@ -999,6 +1008,81 @@ test('opens the Set attributes dialog at Review for two changes', async ({
   ).toContainText('216');
   await screenshot(page, 'um-k26-11-settled-cells.png');
 });
+
+/** Two pending changes, which one Save changes opens as a review. */
+async function openTwoChanges(page: Page): Promise<void> {
+  await openUsers(page);
+  await showAttributes(page);
+  await editText(page, 'Aisha Rahman', 'attr:Student.homeroom', '216');
+  await editText(page, 'Alejandro Ruiz', 'attr:Student.grade_level', '11');
+}
+
+test('closes the review of a grid save for another person, and opens it again for its person', async ({
+  page,
+}) => {
+  await openTwoChanges(page);
+  state.loseNextConfirm = true;
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  const dialog = page.getByRole('dialog');
+  const submit = dialog.getByRole('button', {
+    name: 'Set attributes on 2 users',
+  });
+  await submit.click();
+  const unclear = 'Retry the confirmation to keep the same preview.';
+  await expect(dialog).toContainText(unclear);
+
+  await takeOver(page, state, kim);
+  await expect(dialog).toHaveCount(0);
+  await expect(
+    page.getByRole('gridcell', { name: 'Aaliyah Brooks', exact: true }),
+  ).toBeVisible();
+  await expect(page.locator('#draft-count')).toHaveCount(0);
+  await expect(page.locator('.draft-line')).toHaveCount(0);
+  await screenshot(page, 'grid-review-another-person.png');
+
+  await takeOver(page, state, operator);
+  await expect(dialog).toContainText(unclear);
+  await expect(page.locator('#draft-count')).toHaveText(
+    '2 pending changes · 2 users',
+  );
+  await submit.click();
+  await expect(dialog).toContainText(jobDisplayId);
+  expect(state.previews).toHaveLength(1);
+  const path = `/api/users/attribute-previews/${previewId}/confirm`;
+  expect(state.confirmPaths).toEqual([path, path]);
+  expect(state.confirms[1]).toEqual(state.confirms[0]);
+});
+
+for (const width of [1440, 320])
+  test(`returns the focus after the review of a grid save at ${width}`, async ({
+    page,
+  }) => {
+    await openTwoChanges(page);
+    await page.setViewportSize({ width, height: 900 });
+    const save = page.getByRole('button', { name: 'Save changes' });
+    const dialog = page.getByRole('dialog');
+    const review = dialog.getByRole('heading', { name: 'Review' });
+    // The review covers Save changes when the second click arrives.
+    await clickTwice(page, save, () => expect(review).toBeVisible());
+    await expect(review).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+    await expect(save).toBeFocused();
+    await screenshot(page, `grid-review-focus-${width}.png`);
+
+    // The saved changes leave the draft, so Save changes is gone.
+    state.previews = [];
+    await page.keyboard.press('Enter');
+    await dialog
+      .getByRole('button', { name: 'Set attributes on 2 users' })
+      .press('Enter');
+    await dialog.getByRole('button', { name: 'Done' }).press('Enter');
+    await expect(dialog).toHaveCount(0);
+    await expect(save).toHaveCount(0);
+    await expect(
+      page.getByRole('heading', { name: 'Users', exact: true, level: 1 }),
+    ).toBeFocused();
+  });
 
 test('shows the authoritative value of a partial job without a feed (R2-C)', async ({
   page,

@@ -29,8 +29,9 @@ import {
   type UserAccountTarget,
   type UserRow,
 } from '@campus/application-contracts';
-import { installLiveStreams, liveStreams } from './live-streams';
+import { installLiveStreams } from './live-streams';
 import { settleMenu } from './menu-settling';
+import { clickTwice, readSession, settle, takeOver } from './page-actions';
 import { menuTextContrast, textContrast } from './ui-contrast';
 import { textBox } from './ui-geometry';
 
@@ -160,8 +161,9 @@ class Campus {
     [idOf('Aiden Murphy')]: ['failed', 'permission-denied'],
     [idOf('Alejandro Ruiz')]: ['unknown', 'network-failure'],
   };
-  /** The jobs run until a test ends them. */
+  /** The jobs run until a test ends them, all together or one job by its ID. */
   running = false;
+  readonly ended = new Set<string>();
   readonly faults: Partial<Record<AccountRoute, Fault[]>> = {};
   readonly previews: KeptPreview[] = [];
   readonly jobs: { displayId: string; kept: KeptPreview; applied: boolean }[] =
@@ -276,10 +278,11 @@ class Campus {
   private rowsOf(displayId: string) {
     const job = this.jobs.find((entry) => entry.displayId === displayId);
     if (!job) throw new Error(`No job ${displayId}`);
+    const running = this.running && !this.ended.has(displayId);
     const rows = job.kept.targets
       .filter((target) => !target.reason)
       .map((target, index) => {
-        const [outcome, failure] = this.running
+        const [outcome, failure] = running
           ? (['pending', ''] as const)
           : (this.outcomes[target.userId] ?? (['succeeded', ''] as const));
         return {
@@ -295,14 +298,14 @@ class Campus {
       });
     const count = (...wanted: JobAccountOutcome[]) =>
       rows.filter((row) => wanted.includes(row.outcome)).length;
-    return { job, rows, count };
+    return { job, running, rows, count };
   }
 
   /** The job answer counts an Unknown and a Cancelled user in `failed` (S4 design section 10). */
   private job(displayId: string) {
-    const { job, rows, count } = this.rowsOf(displayId);
+    const { job, running, rows, count } = this.rowsOf(displayId);
     const problems = count('failed', 'unknown', 'cancelled');
-    if (!this.running && !job.applied) {
+    if (!running && !job.applied) {
       job.applied = true;
       for (const row of rows)
         if (row.outcome === 'succeeded' && typeof row.newValue === 'boolean') {
@@ -314,20 +317,16 @@ class Campus {
     return jobDetailSchema.parse({
       jobId: '8f2b4b19-4c6a-47fd-8d0a-0f3ce4b0f2a1',
       displayId,
-      revision: this.running ? 1 : 2,
+      revision: running ? 1 : 2,
       action: jobActions[job.kept.preview.action as AccountAction],
-      status: this.running
-        ? 'running'
-        : problems
-          ? 'needs-review'
-          : 'completed',
+      status: running ? 'running' : problems ? 'needs-review' : 'completed',
       entityType: 'user',
       scope: { kind: 'devices', deviceCount: rows.length },
       requestedBy: this.person,
       confirmedBy: this.person,
       createdAt: at(-3),
       startedAt: at(-3),
-      finishedAt: this.running ? null : at(-1),
+      finishedAt: running ? null : at(-1),
       progress: {
         total: rows.length,
         succeeded: count('succeeded'),
@@ -349,7 +348,7 @@ class Campus {
       statusAction: null,
       deprovisionReason: null,
       targetOrgUnitPaths: null,
-      canCancel: this.running,
+      canCancel: running,
       correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
       latestActivity: {
         at: at(-1),
@@ -587,18 +586,6 @@ async function choose(page: Page, name: string): Promise<Locator> {
   await expect(dialog).toBeVisible();
   return dialog;
 }
-
-/**
- * Wait until no transition runs. The reduced-motion rule of `styles.scss` gives each change a
- * transition of 0.01 ms, so a new width or color is in place one frame later.
- */
-const settle = (page: Page) =>
-  page.waitForFunction(
-    () =>
-      !document
-        .getAnimations()
-        .some((animation) => animation instanceof CSSTransition),
-  );
 
 /** Open the review of one action. */
 async function review(page: Page, name: string): Promise<Locator> {
@@ -1064,18 +1051,6 @@ test.describe('one job', () => {
     expect(campus.jobs).toHaveLength(1);
   });
 
-  /** Click twice as a hand does: the next step is on screen when the second click arrives. */
-  async function clickTwice(page: Page, target: Locator, next: Locator) {
-    // A raw click does not wait for the button, and a typed word enables it one render later.
-    await expect(target).toBeEnabled();
-    const box = (await target.boundingBox())!;
-    await page.mouse.click(box.x + box.width - 12, box.y + box.height / 2);
-    await expect(next).toBeFocused();
-    await settle(page);
-    await page.mouse.down({ clickCount: 2 });
-    await page.mouse.up({ clickCount: 2 });
-  }
-
   for (const width of [1440, 320])
     for (const [name, submit, word] of [
       ['Suspend', 'Suspend 20 users', 'SUSPEND'],
@@ -1094,14 +1069,12 @@ test.describe('one job', () => {
           await clickTwice(
             page,
             button(dialog, 'Continue to confirmation'),
-            step(dialog, submit),
+            () => expect(step(dialog, submit)).toBeFocused(),
           );
           await dialog.getByRole('textbox').fill(word);
         }
-        await clickTwice(
-          page,
-          button(dialog, submit),
-          step(dialog, 'Saving to Google…'),
+        await clickTwice(page, button(dialog, submit), () =>
+          expect(step(dialog, 'Saving to Google…')).toBeFocused(),
         );
         campus.running = false;
         await expect(step(dialog, 'Results')).toBeFocused();
@@ -1181,29 +1154,6 @@ test.describe('one job', () => {
   });
 
   test.describe('while the tab stays open', () => {
-    /** The app reads the session again, as after a change of the access or of the person. */
-    async function readSession(page: Page) {
-      const streams = liveStreams(page);
-      await streams.waitForOpen('/api/events');
-      const opened = await streams.constructedCount('/api/events');
-      await streams.send('/api/events', 'access-changed', {
-        type: 'access-changed',
-      });
-      // The app opens its stream again after it holds the new session.
-      await expect
-        .poll(() => streams.constructedCount('/api/events'))
-        .toBeGreaterThan(opened);
-    }
-
-    /** Another person takes this tab over. No page loads again. */
-    async function takeOver(page: Page, campus: Campus, person: typeof lee) {
-      campus.person = person;
-      await readSession(page);
-      await expect(
-        page.getByRole('button', { name: person.displayName, exact: true }),
-      ).toBeVisible();
-    }
-
     /** Send the confirm of Suspend, and lose its answer. */
     async function loseAnswer(page: Page, campus: Campus): Promise<Locator> {
       campus.faults.confirm = [{ after: 503 }];
@@ -1290,12 +1240,12 @@ test.describe('one job', () => {
       // Lee follows the job again, and the grid shows its values.
       await takeOver(page, campus, lee);
       await expect.poll(() => campus.of('job').length).toBeGreaterThan(reads);
-      dialog = await choose(page, 'Reactivate');
-      await expect(dialog.locator('#account-sub')).toHaveText(
-        'Job UAC-001 · Running',
-      );
+      dialog = await review(page, 'Reactivate');
+      await expect(
+        dialog.getByRole('heading', { name: 'Reactivate users', level: 2 }),
+      ).toBeVisible();
+      expect(campus.of('prepare')).toHaveLength(2);
       campus.running = false;
-      await expect(step(dialog, 'Results')).toBeFocused();
       await expect(statusCell(page, 'Aaliyah Brooks')).toHaveText('Suspended');
       expect(campus.jobs).toHaveLength(1);
     });
@@ -1336,7 +1286,7 @@ test.describe('one job', () => {
     expect(campus.jobs).toHaveLength(1);
   });
 
-  test('stays first until it ends, also after Close and a reload', async ({
+  test('blocks no other action while it runs, also after Close and a reload', async ({
     page,
   }) => {
     const campus = await openUsers(page);
@@ -1347,15 +1297,51 @@ test.describe('one job', () => {
     await expect(step(dialog, 'Saving to Google…')).toBeFocused();
     await button(dialog, 'Close').last().click();
     await loadUsers(page);
-    dialog = await choose(page, 'Reactivate');
-    await expect(dialog.locator('#account-sub')).toHaveText(
-      'Job UAC-001 · Running',
-    );
-    await button(dialog, 'Close').last().click();
+    dialog = await review(page, 'Reactivate');
+    await expect(
+      dialog.getByRole('heading', { name: 'Reactivate users', level: 2 }),
+    ).toBeVisible();
+    await button(dialog, 'Close').click();
     campus.running = false;
     await expect(statusCell(page, 'Aaliyah Brooks')).toHaveText('Suspended');
     await review(page, 'Reactivate');
     expect(campus.jobs).toHaveLength(1);
+  });
+
+  test('runs beside a second job, and the grid shows both results', async ({
+    page,
+  }) => {
+    const campus = await openUsers(page);
+    campus.running = true;
+    let dialog = await review(page, 'Suspend');
+    await confirmWith(dialog, 'SUSPEND');
+    await button(dialog, 'Suspend 20 users').click();
+    await expect(dialog.locator('#account-sub')).toHaveText(
+      'Job UAC-001 · Running',
+    );
+    await button(dialog, 'Close').last().click();
+
+    dialog = await review(page, 'Reactivate');
+    await button(dialog, 'Reactivate 2 users').click();
+    await expect(dialog.locator('#account-sub')).toHaveText(
+      'Job UAC-002 · Running',
+    );
+    await expect(statusCell(page, 'Aaliyah Brooks')).toHaveText('Active');
+    await expect(statusCell(page, 'Adam Novak')).toHaveText('Suspended');
+    await page.screenshot({ path: join(shots, 'two-jobs-running.png') });
+
+    // The first job ends. The dialog and the page still follow the second one.
+    campus.ended.add('UAC-001');
+    await expect(statusCell(page, 'Aaliyah Brooks')).toHaveText('Suspended');
+    await expect(statusCell(page, 'Adam Novak')).toHaveText('Suspended');
+    await expect(step(dialog, 'Saving to Google…')).toBeVisible();
+    await button(dialog, 'Close').last().click();
+    campus.ended.add('UAC-002');
+    await expect(statusCell(page, 'Adam Novak')).toHaveText('Active');
+    await expect(statusCell(page, 'Aaliyah Brooks')).toHaveText('Suspended');
+    await page.screenshot({ path: join(shots, 'two-jobs-ended.png') });
+    expect(campus.of('confirm')).toHaveLength(2);
+    expect(campus.jobs).toHaveLength(2);
   });
 });
 
