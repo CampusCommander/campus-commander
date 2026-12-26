@@ -809,59 +809,49 @@ class UserValidateRowsStep implements JobExternalStep {
       await context.result(FETCH_FROM_API),
     );
     const stored = new Map<string, StoredRow>();
+    let rowValues: readonly unknown[];
     try {
-      const rows = (
+      rowValues = (
         await this.dependencies.database.query(USER_VALIDATE_SQL, [
           context.customerId,
           context.executionId,
           ids,
         ])
       ).rows;
-      for (const raw of rows) {
-        const parsed = storedRowSchema.safeParse(raw);
-        if (!parsed.success)
-          throw new Error('The user import read answered an invalid row.');
-        if (stored.has(parsed.data.userId))
-          throw new Error('The user import read answered an invalid row.');
-        stored.set(parsed.data.userId, parsed.data);
-      }
     } catch (error) {
-      if (
-        error instanceof Error &&
-        error.message === 'The user import read answered an invalid row.'
-      )
-        throw error;
       throw readFault(error, 'The user import read failed.');
     }
-    let liveUnits: readonly string[] = [];
+    for (const raw of rowValues) {
+      const parsed = storedRowSchema.safeParse(raw);
+      if (!parsed.success)
+        throw new Error('The user import read answered an invalid row.');
+      if (stored.has(parsed.data.userId))
+        throw new Error('The user import read answered an invalid row.');
+      stored.set(parsed.data.userId, parsed.data);
+    }
+    let unitValues: readonly unknown[];
     try {
-      const rows = (
+      unitValues = (
         await this.dependencies.database.query(USER_UNITS_SQL, [
           context.customerId,
         ])
       ).rows;
-      const parsed: string[] = [];
-      for (const row of rows) {
-        const unit = unitRowSchema.safeParse(row);
-        if (!unit.success)
-          throw new Error(
-            'The user import could not read the organization units.',
-          );
-        parsed.push(unit.data.orgUnitPath);
-      }
-      liveUnits = parsed;
     } catch (error) {
-      if (
-        error instanceof Error &&
-        error.message ===
-          'The user import could not read the organization units.'
-      )
-        throw error;
       throw readFault(
         error,
         'The user import could not read the organization units.',
       );
     }
+    const parsedUnits: string[] = [];
+    for (const row of unitValues) {
+      const unit = unitRowSchema.safeParse(row);
+      if (!unit.success)
+        throw new Error(
+          'The user import could not read the organization units.',
+        );
+      parsedUnits.push(unit.data.orgUnitPath);
+    }
+    const liveUnits: readonly string[] = parsedUnits;
     const liveByPath = new Map<string, string>();
     const liveByCanonical = new Map<string, string>();
     for (const path of liveUnits) {

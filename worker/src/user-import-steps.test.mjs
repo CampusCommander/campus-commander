@@ -11,7 +11,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { format } from 'node:util';
+import { format, inspect } from 'node:util';
+import pg from 'pg';
 import {
   createCsvReader,
   createCsvWriter,
@@ -3894,14 +3895,160 @@ async function caughtQuietly(work) {
   }
 }
 
+/** The driver fields that a fixed query fault does not keep. */
+const DRIVER_ERROR_FIELDS = [
+  'cause',
+  'column',
+  'constraint',
+  'dataType',
+  'detail',
+  'file',
+  'hint',
+  'internalPosition',
+  'internalQuery',
+  'length',
+  'line',
+  'position',
+  'routine',
+  'schema',
+  'severity',
+  'table',
+  'where',
+];
+
+/** One PostgreSQL driver error with code 57014 and planted fields. */
+function driverFault(message, fields) {
+  const error = new pg.DatabaseError(message, 30, 'error');
+  error.code = '57014';
+  return Object.assign(error, fields);
+}
+
+/** Every readable part of a thrown error: own keys, serialized form, and inspect. */
+function errorSurface(error) {
+  const parts = [String(error), JSON.stringify(error)];
+  for (const key of Reflect.ownKeys(error)) {
+    const descriptor = Object.getOwnPropertyDescriptor(error, key);
+    if (descriptor === undefined) continue;
+    parts.push(
+      `${String(key)}:${'value' in descriptor ? format(descriptor.value) : 'accessor'}`,
+    );
+  }
+  parts.push(
+    inspect(error, { depth: 10, showHidden: true, breakLength: Infinity }),
+  );
+  return parts.join('\n');
+}
+
+/** Check the whole thrown object of a fixed fault. */
+function assertFixedFault(error, { text, code }) {
+  assert.ok(error instanceof Error);
+  assert.equal(error.message, text);
+  assert.equal(error.name, 'Error');
+  for (const field of DRIVER_ERROR_FIELDS)
+    assert.equal(field in error, false, `kept field ${field}`);
+  assert.equal('code' in error, code !== undefined);
+  if (code === undefined) {
+    assert.equal(error.code, undefined);
+    assert.deepEqual(Reflect.ownKeys(error).map(String).toSorted(), [
+      'message',
+      'stack',
+    ]);
+    assert.deepEqual(error, new Error(text));
+  } else {
+    assert.equal(error.code, code);
+    assert.deepEqual(Reflect.ownKeys(error).map(String).toSorted(), [
+      'code',
+      'message',
+      'stack',
+    ]);
+    assert.deepEqual(error, Object.assign(new Error(text), { code }));
+  }
+}
+
+/** No planted value appears in a console line, a context log line, or the thrown error. */
+function assertNoPlantedValue(planted, surfaces, label) {
+  for (const [surface, text] of Object.entries(surfaces)) {
+    const lower = text.toLowerCase();
+    for (const value of new Set(planted))
+      assert.equal(
+        text.includes(value) || lower.includes(value.toLowerCase()),
+        false,
+        `${label}: ${surface} holds ${value}`,
+      );
+  }
+}
+
 test('S5-W2b faults a failed query keeps its database code and every fault hides planted values', async () => {
-  const marker = 'MARKER-PLANT-8321';
-  const user = freshUser(1, {
-    fullName: `${marker} Name`,
-    primaryEmail: `${marker.toLowerCase()}@example.org`,
-    customSchemas: { Student_Data: { Room: marker } },
+  const plant = (name) => `s5w2b-plant-${name}-4f9a`;
+  const columns = userEditColumns([studentData]);
+  const columnOf = (key) => columns.findIndex((column) => column.key === key);
+  const fileMarkers = columns.map((column) =>
+    plant(
+      column.attribute === null
+        ? `file-${column.key.toLowerCase()}`
+        : `file-attr-${column.key.toLowerCase()}`,
+    ),
+  );
+  const markerAt = (key) => fileMarkers[columnOf(key)];
+  const fileCells = columns.map((column, index) => {
+    const marker = fileMarkers[index];
+    if (column.key === 'userId') return userEditUserIdCell(marker);
+    if (column.key === 'primaryEmail') return `${marker}@example.org`;
+    if (column.key === 'orgUnitPath') return `/${marker}`;
+    return marker;
   });
-  const file = await exportFileOf([user], [studentData]);
+  const storedId = plant('stored-id');
+  const storedEmail = plant('stored-email');
+  const storedEmailCell = `${storedEmail}@example.org`;
+  const storedName = plant('stored-name');
+  const storedUnit = plant('stored-unit');
+  const storedUnitCell = `/${storedUnit}`;
+  const storedExtra = plant('stored-extra');
+  const storedAttributeMarkers = studentData.fields.map((field) => ({
+    field: field.fieldName,
+    marker: plant(`stored-attr-${field.fieldName.toLowerCase()}`),
+  }));
+  const storedAttributes = Object.fromEntries(
+    storedAttributeMarkers.map(({ field, marker }) => [
+      field,
+      field === 'Clubs' ? [marker] : marker,
+    ]),
+  );
+  const storedRow = {
+    userId: storedId,
+    primaryEmail: storedEmailCell,
+    fullName: storedName,
+    orgUnitPath: storedUnitCell,
+    suspended: false,
+    archived: false,
+    customSchemas: { Student_Data: storedAttributes },
+    lastEntitySync: new Date(observedAt),
+    writeOutside: false,
+    bulkOutside: false,
+  };
+  const planted = [
+    ...fileMarkers,
+    ...fileCells,
+    storedId,
+    storedEmail,
+    storedEmailCell,
+    storedName,
+    storedUnit,
+    storedUnitCell,
+    storedExtra,
+    ...storedAttributeMarkers.flatMap(({ field, marker }) => [
+      marker,
+      ...(field === 'Clubs' ? [`["${marker}"]`] : []),
+    ]),
+  ];
+  const file = csvOf([columns.map(({ header }) => header), fileCells]);
+  const user = freshUser(1, {
+    userId: storedId,
+    primaryEmail: storedEmailCell,
+    fullName: storedName,
+    orgUnitPath: storedUnitCell,
+    customSchemas: { Student_Data: storedAttributes },
+  });
   const setup = await startImport({
     production: true,
     file,
@@ -3909,122 +4056,146 @@ test('S5-W2b faults a failed query keeps its database code and every fault hides
     mode: 'sync-all-rows',
     users: [user],
   });
-  await setup.readSource();
+  assert.equal((await setup.readSource()).outcome, 'succeeded');
+  assert.equal((await sourceEntry(setup)).candidates, 1);
   await setup.split();
-  const item = (await setup.batchFile(0)).users[0];
+  const batchItem = (await setup.batchFile(0)).users[0];
+  const fileUserId = markerAt('userId');
+  assert.deepEqual(Object.keys(batchItem), [fileUserId]);
+  const batchValue = Object.values(batchItem)[0];
+  // The batch item holds the submitted cells of the file row. The User ID cell is also the item
+  // ID, and every user-unknown reason names it.
+  const item = { [fileUserId]: { row: batchValue.row, cells: fileCells } };
   const base = {
     jobId: setup.job.jobId,
     executionId: setup.executionId,
     customerId,
     options: setup.options,
     store: setup.store,
+    signal: new AbortController().signal,
     result: async () => ({ success: [], failure: [] }),
   };
-  const failing = (
-    await userImportJobTypes({
-      database: {
-        async query() {
-          throw Object.assign(new Error(`database text ${marker}`), {
-            code: '57014',
-          });
-        },
+  const runFault = async (database) => {
+    const definition = (await userImportJobTypes({ database }))[0];
+    const contextLines = [];
+    const call = await caughtQuietly(() =>
+      definition.handlers.validateRows.sendRound([item], {
+        ...base,
+        log: (message) => contextLines.push(String(message)),
+      }),
+    );
+    return { ...call, contextLines };
+  };
+  const check = (call, label, expected) => {
+    assert.ok(call.error, label);
+    assertFixedFault(call.error, expected);
+    assertNoPlantedValue(
+      planted,
+      {
+        console: call.lines.join('\n'),
+        log: call.contextLines.join('\n'),
+        error: errorSurface(call.error),
       },
-    })
-  )[0];
-  const failingCall = await caughtQuietly(() =>
-    failing.handlers.validateRows.sendRound([item], base),
-  );
-  const caught = failingCall.error;
-  assert.ok(caught);
-  assert.equal(caught.code, '57014');
-  assert.equal(caught.message, 'The user import read failed.');
-  assert.equal(String(caught.message).includes(marker), false);
-  assert.equal('cause' in caught, false);
-  assert.equal(failingCall.lines.join('\n').includes(marker), false);
+      label,
+    );
+  };
 
-  // A broken row throws a fixed text, keeps no value, and has no database code.
-  const broken = (
-    await userImportJobTypes({
-      database: {
-        async query(_text, values) {
-          return {
-            rows: [
-              {
-                userId: values[2][0],
-                primaryEmail: `broken.${marker}@example.org`,
-                fullName: `Broken ${marker}`,
-                orgUnitPath: '/Students',
-                suspended: false,
-                archived: false,
-                customSchemas: { Student_Data: { Room: marker } },
-                lastEntitySync: new Date(observedAt),
-                writeOutside: false,
-                bulkOutside: false,
-                unexpected: marker,
-              },
-            ],
-          };
-        },
-      },
-    })
-  )[0];
-  const brokenCall = await caughtQuietly(() =>
-    broken.handlers.validateRows.sendRound([item], base),
-  );
-  const brokenError = brokenCall.error;
-  assert.ok(brokenError);
-  assert.equal(
-    brokenError.message,
+  // A database fault with another text hides every planted value and keeps the code.
+  const userQuery = await runFault({
+    async query() {
+      throw driverFault(`database text ${markerAt('primaryEmail')}`, {
+        detail: fileCells[columnOf('primaryEmail')],
+        hint: storedEmailCell,
+        where: storedName,
+      });
+    },
+  });
+  check(userQuery, 'user query', {
+    text: 'The user import read failed.',
+    code: '57014',
+  });
+
+  // A driver error with the exact local invalid-row text becomes the fixed query fault.
+  const userCollisionDriver = driverFault(
     'The user import read answered an invalid row.',
+    {
+      detail: fileCells[columnOf('checksum')],
+      hint: storedEmailCell,
+      where: storedName,
+    },
   );
-  assert.equal(String(brokenError.message).includes(marker), false);
-  assert.equal('code' in brokenError, false);
-  assert.equal('cause' in brokenError, false);
-  assert.equal(brokenCall.lines.join('\n').includes(marker), false);
+  const userCollision = await runFault({
+    async query() {
+      throw userCollisionDriver;
+    },
+  });
+  assert.notEqual(userCollision.error, userCollisionDriver);
+  check(userCollision, 'user query collision', {
+    text: 'The user import read failed.',
+    code: '57014',
+  });
 
-  // A failed units read keeps its database code and hides the database text.
-  const unitFault = (
-    await userImportJobTypes({
-      database: {
-        async query(text, values) {
-          if (text.includes('"writeOutside"')) {
-            return {
-              rows: [
-                {
-                  userId: values[2][0],
-                  primaryEmail: `units.${marker}@example.org`,
-                  fullName: `Units ${marker}`,
-                  orgUnitPath: '/Students',
-                  suspended: false,
-                  archived: false,
-                  customSchemas: {},
-                  lastEntitySync: new Date(observedAt),
-                  writeOutside: false,
-                  bulkOutside: false,
-                },
-              ],
-            };
-          }
-          throw Object.assign(new Error(`database text ${marker}`), {
-            code: '57014',
-          });
-        },
-      },
-    })
-  )[0];
-  const unitsCall = await caughtQuietly(() =>
-    unitFault.handlers.validateRows.sendRound([item], base),
-  );
-  const unitsError = unitsCall.error;
-  assert.ok(unitsError);
-  assert.equal(unitsError.code, '57014');
-  assert.equal(
-    unitsError.message,
+  // A row outside its schema throws the invalid row text without a database code.
+  const broken = await runFault({
+    async query() {
+      return { rows: [{ ...storedRow, unexpected: storedExtra }] };
+    },
+  });
+  check(broken, 'broken row', {
+    text: 'The user import read answered an invalid row.',
+    code: undefined,
+  });
+
+  // A valid user row reaches the units read. A driver fault hides every planted value.
+  const unitsQuery = await runFault({
+    async query(text) {
+      if (text.includes('"writeOutside"')) return { rows: [storedRow] };
+      throw driverFault(`database text ${markerAt('orgUnitPath')}`, {
+        detail: fileCells[columnOf('orgUnitPath')],
+        hint: storedEmailCell,
+        where: storedUnitCell,
+      });
+    },
+  });
+  check(unitsQuery, 'units query', {
+    text: 'The user import could not read the organization units.',
+    code: '57014',
+  });
+
+  // A driver error with the exact units text also becomes the fixed units fault.
+  const unitsCollisionDriver = driverFault(
     'The user import could not read the organization units.',
+    {
+      detail: fileCells[columnOf('orgUnitPath')],
+      hint: storedEmailCell,
+      where: storedName,
+    },
   );
-  assert.equal(String(unitsError.message).includes(marker), false);
-  assert.equal('cause' in unitsError, false);
-  assert.equal(unitsCall.lines.join('\n').includes(marker), false);
+  const unitsCollision = await runFault({
+    async query(text) {
+      if (text.includes('"writeOutside"')) return { rows: [storedRow] };
+      throw unitsCollisionDriver;
+    },
+  });
+  assert.notEqual(unitsCollision.error, unitsCollisionDriver);
+  check(unitsCollision, 'units query collision', {
+    text: 'The user import could not read the organization units.',
+    code: '57014',
+  });
+
+  // A malformed units row has no database code and hides every planted value.
+  const brokenUnits = await runFault({
+    async query(text) {
+      if (text.includes('"writeOutside"')) return { rows: [storedRow] };
+      return {
+        rows: [{ orgUnitPath: storedUnitCell, unexpected: storedExtra }],
+      };
+    },
+  });
+  check(brokenUnits, 'broken units row', {
+    text: 'The user import could not read the organization units.',
+    code: undefined,
+  });
 });
 
 test('S5-W2b split a tab-split row leaves every other user unchanged (R26)', async () => {
