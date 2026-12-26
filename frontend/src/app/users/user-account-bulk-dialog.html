@@ -17,7 +17,7 @@
         <h2 id="account-title" #dialogTitle tabindex="-1" cdkFocusInitial>
           {{ text().title }}
         </h2>
-        <p id="account-sub" class="export-sub">
+        <p id="account-sub" class="export-sub" role="group" tabindex="0">
           @if (displayId(); as id) { {{ BULK_JOB_PREFIX }}<a
             [routerLink]="['/jobs', id]"
             >{{ id }}</a
@@ -196,7 +196,7 @@
             } @if (step() === 'results') { @if (finishedLine()) {
             <p class="rs-ended">{{ finishedLine() }}</p>
             } } @else { @if (changeLine(); as line) {
-            <p class="change-line">
+            <p class="change-line" role="group" tabindex="0">
               {{ line }} @if (text().aside; as aside) {
               <span class="aside">{{ aside }}</span>
               }
