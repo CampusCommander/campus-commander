@@ -4598,18 +4598,25 @@ export class JobStepFrame implements JobStepRunner {
   }
 
   /**
-   * One result file with the success items that `finalize` keeps. The full file has no reference
-   * after this read, so the large values of a batch leave the memory before the next read.
+   * One result file with the success and failure items that `finalize` keeps. The full file has no
+   * reference after this read, so the large values of a batch leave the memory before the next read.
    */
   private async keptArrays(
     definition: JobTypeDefinition,
     path: string,
   ): Promise<JobStepArrays> {
     const file = await this.readArrays(path);
-    if (definition.keepItem === undefined) return file;
-    const success: JobItem[] = [];
-    for (const item of file.success) success.push(definition.keepItem(item));
-    return { ...file, success };
+    const { keepItem, keepFailure } = definition;
+    if (keepItem === undefined && keepFailure === undefined) return file;
+    const success =
+      keepItem === undefined
+        ? file.success
+        : file.success.map((item) => keepItem(item));
+    const failure =
+      keepFailure === undefined
+        ? file.failure
+        : file.failure.map((item) => keepFailure(item));
+    return { ...file, success, failure };
   }
 
   private async readResults(path: string): Promise<ResultsFile> {
