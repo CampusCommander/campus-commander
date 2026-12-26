@@ -3156,6 +3156,101 @@ test('S5-W2b order user-unknown comes before current-values-unavailable, which c
   );
 });
 
+test('S5-W2b order a failed refresh user who leaves the read access reads as user-unknown like an unknown ID', async () => {
+  // Test 1 before test 2: both stale users fail their refresh, then one is removed and one is
+  // hidden before validateRows. Their rows equal an unknown ID row except the ID, row, and cells.
+  const removed = {
+    ...storedUser(1),
+    fullName: 'Stored Removed Marker',
+    primaryEmail: 'removed.stored@example.org',
+  };
+  const hidden = {
+    ...storedUser(2),
+    fullName: 'Stored Hidden Marker',
+    primaryEmail: 'hidden.stored@example.org',
+  };
+  const unknown = freshUser(3, {
+    fullName: 'Stored Unknown Marker',
+    primaryEmail: 'unknown.stored@example.org',
+  });
+  const reader = googleDouble(async (userIds) =>
+    read(
+      {},
+      [],
+      Object.fromEntries(userIds.map((id) => [id, failure('auth', 403)])),
+    ),
+  );
+  const run = await startImport({
+    production: true,
+    file: await buildUserFile(
+      [removed, hidden, unknown].map((user) => ({
+        user,
+        edits: {
+          name: 'File Identity',
+          primaryEmail: 'file.identity@example.org',
+        },
+      })),
+      [studentData],
+    ),
+    fileCategories: [studentData],
+    mode: 'sync-changes',
+    users: [removed, hidden],
+    reader,
+    state: {
+      hidden: new Set(),
+      at: async (name) => {
+        if (name !== 'user_validate') return;
+        run.state.removed.add(removed.userId);
+        run.state.hidden.add(hidden.userId);
+      },
+    },
+  });
+  const { outputs, validate } = await finishValidation(run);
+  assert.deepEqual(
+    run.reader.calls.flatMap(({ userIds }) => userIds),
+    [removed.userId, hidden.userId],
+  );
+  assert.equal(outputs.counts.rows, 3);
+  assert.equal(outputs.counts.rejected, 3);
+  assert.equal(outputs.refresh.staleUsersRead, 0);
+  assert.equal(validate.success.length, 0);
+  assert.equal(validate.failure.length, 3);
+  const refused = new Map(
+    validate.failure.map((item) => {
+      const [id, value] = Object.entries(item)[0];
+      return [id, value];
+    }),
+  );
+  const unknownRow = refused.get(unknown.userId);
+  assert.deepEqual(unknownRow.reasons, [
+    {
+      code: 'user-unknown',
+      column: 'User ID',
+      submittedValue: userEditUserIdCell(unknown.userId),
+      text: USER_IMPORT_REJECTION_TEXTS['user-unknown'],
+    },
+  ]);
+  for (const id of [removed.userId, hidden.userId]) {
+    const row = refused.get(id);
+    assert.equal(row.read, false);
+    assert.equal(row.userName, 'File Identity');
+    assert.equal(row.primaryEmail, 'file.identity@example.org');
+    assert.equal(row.reasons.length, 1);
+    assert.equal(row.reasons[0].submittedValue, userEditUserIdCell(id));
+    assert.deepEqual(
+      {
+        ...row,
+        row: unknownRow.row,
+        reasons: row.reasons.map((reason) => ({
+          ...reason,
+          submittedValue: unknownRow.reasons[0].submittedValue,
+        })),
+      },
+      unknownRow,
+    );
+  }
+});
+
 test('S5-W2b order one row lists every refused cell in order and the file identity', async () => {
   const stored = freshUser(1, {
     fullName: 'Stored Name Marker',
@@ -3585,6 +3680,107 @@ test('S5-W2b end keeps only the allowed fields, cuts a suspended name at 256, an
   assert.equal(JSON.stringify(outputs.summary).includes('Room 77'), false);
 });
 
+test('S5-W2b end keepItem and keepFailure keep only their allowed fields', async () => {
+  const proposed = freshUser(1, {
+    fullName: 'Keep Name Marker',
+    primaryEmail: 'keep.email@example.org',
+    customSchemas: { Student_Data: { Room: 'Stored Room Marker' } },
+  });
+  const change = freshUser(2, {
+    fullName: 'Change Name Marker',
+    primaryEmail: 'change.email@example.org',
+  });
+  const refused = freshUser(3, {
+    fullName: 'Refused Name Marker',
+    primaryEmail: 'refused.email@example.org',
+  });
+  const run = await startImport({
+    production: true,
+    file: await buildUserFile(
+      [
+        {
+          user: proposed,
+          edits: {
+            newStatus: 'SUSPENDED',
+            orgUnitPath: '/Staff',
+            attributes: { 'Student_Data.Room': 'File Room Marker' },
+          },
+        },
+        { user: change },
+        { user: refused, edits: { newStatus: 'NOPE' } },
+      ],
+      [studentData],
+    ),
+    fileCategories: [studentData],
+    mode: 'sync-changes',
+    users: [proposed, change, refused],
+    state: {
+      units: ['/Students', '/Staff'],
+      googleRoles: new Map([[proposed.userId, 'super']]),
+    },
+  });
+  const { validate } = await finishValidation(run);
+  const keptSuccess = validate.success.map((item) =>
+    run.definition.keepItem(item),
+  );
+  const keptFailure = validate.failure.map((item) =>
+    run.definition.keepFailure(item),
+  );
+  assert.deepEqual(keptSuccess, [
+    {
+      [proposed.userId]: {
+        row: 2,
+        attributeChanges: 1,
+        changes: [
+          { type: 'status', currentValue: 'active', newValue: 'suspended' },
+          { type: 'org-unit' },
+        ],
+        googleRole: 'super',
+        warnings: 1,
+        read: false,
+        observedAt,
+        name: 'Keep Name Marker',
+      },
+    },
+    {
+      [change.userId]: {
+        row: 3,
+        attributeChanges: 0,
+        changes: [],
+        googleRole: null,
+        warnings: 0,
+        read: false,
+        observedAt,
+      },
+    },
+  ]);
+  assert.deepEqual(keptFailure, [
+    {
+      [refused.userId]: {
+        error: 'row-rejected',
+        row: 4,
+        read: false,
+        observedAt,
+      },
+    },
+  ]);
+  const kept = JSON.stringify({ keptSuccess, keptFailure });
+  for (const marker of [
+    'keep.email@example.org',
+    'change.email@example.org',
+    'Change Name Marker',
+    'refused.email@example.org',
+    'Refused Name Marker',
+    'Stored Room Marker',
+    'File Room Marker',
+    '/Students',
+    '/Staff',
+    'SUSPENDED',
+    'NOPE',
+  ])
+    assert.equal(kept.includes(marker), false, marker);
+});
+
 test('S5-W2b outputs counts are null when a candidate row has no answer, and the refusal keeps the fixed text', async () => {
   const [definition] = userImportJobTypes({
     database: { query: async () => ({ rows: [] }) },
@@ -3678,6 +3874,26 @@ test('S5-W2b outputs counts are null when a candidate row has no answer, and the
   assert.deepEqual(userImportOutputsSchema.parse(refused), refused);
 });
 
+/** Run one step call while capturing console lines, and return its error. */
+async function caughtQuietly(work) {
+  const lines = [];
+  const original = {
+    log: console.log,
+    warn: console.warn,
+    error: console.error,
+  };
+  for (const name of ['log', 'warn', 'error'])
+    console[name] = (...args) => lines.push(format(...args));
+  try {
+    await work();
+    return { error: undefined, lines };
+  } catch (error) {
+    return { error, lines };
+  } finally {
+    Object.assign(console, original);
+  }
+}
+
 test('S5-W2b faults a failed query keeps its database code and every fault hides planted values', async () => {
   const marker = 'MARKER-PLANT-8321';
   const user = freshUser(1, {
@@ -3715,16 +3931,16 @@ test('S5-W2b faults a failed query keeps its database code and every fault hides
       },
     })
   )[0];
-  let caught;
-  try {
-    await failing.handlers.validateRows.sendRound([item], base);
-  } catch (error) {
-    caught = error;
-  }
+  const failingCall = await caughtQuietly(() =>
+    failing.handlers.validateRows.sendRound([item], base),
+  );
+  const caught = failingCall.error;
   assert.ok(caught);
   assert.equal(caught.code, '57014');
   assert.equal(caught.message, 'The user import read failed.');
   assert.equal(String(caught.message).includes(marker), false);
+  assert.equal('cause' in caught, false);
+  assert.equal(failingCall.lines.join('\n').includes(marker), false);
 
   // A broken row throws a fixed text, keeps no value, and has no database code.
   const broken = (
@@ -3752,12 +3968,10 @@ test('S5-W2b faults a failed query keeps its database code and every fault hides
       },
     })
   )[0];
-  let brokenError;
-  try {
-    await broken.handlers.validateRows.sendRound([item], base);
-  } catch (error) {
-    brokenError = error;
-  }
+  const brokenCall = await caughtQuietly(() =>
+    broken.handlers.validateRows.sendRound([item], base),
+  );
+  const brokenError = brokenCall.error;
   assert.ok(brokenError);
   assert.equal(
     brokenError.message,
@@ -3765,6 +3979,52 @@ test('S5-W2b faults a failed query keeps its database code and every fault hides
   );
   assert.equal(String(brokenError.message).includes(marker), false);
   assert.equal('code' in brokenError, false);
+  assert.equal('cause' in brokenError, false);
+  assert.equal(brokenCall.lines.join('\n').includes(marker), false);
+
+  // A failed units read keeps its database code and hides the database text.
+  const unitFault = (
+    await userImportJobTypes({
+      database: {
+        async query(text, values) {
+          if (text.includes('"writeOutside"')) {
+            return {
+              rows: [
+                {
+                  userId: values[2][0],
+                  primaryEmail: `units.${marker}@example.org`,
+                  fullName: `Units ${marker}`,
+                  orgUnitPath: '/Students',
+                  suspended: false,
+                  archived: false,
+                  customSchemas: {},
+                  lastEntitySync: new Date(observedAt),
+                  writeOutside: false,
+                  bulkOutside: false,
+                },
+              ],
+            };
+          }
+          throw Object.assign(new Error(`database text ${marker}`), {
+            code: '57014',
+          });
+        },
+      },
+    })
+  )[0];
+  const unitsCall = await caughtQuietly(() =>
+    unitFault.handlers.validateRows.sendRound([item], base),
+  );
+  const unitsError = unitsCall.error;
+  assert.ok(unitsError);
+  assert.equal(unitsError.code, '57014');
+  assert.equal(
+    unitsError.message,
+    'The user import could not read the organization units.',
+  );
+  assert.equal(String(unitsError.message).includes(marker), false);
+  assert.equal('cause' in unitsError, false);
+  assert.equal(unitsCall.lines.join('\n').includes(marker), false);
 });
 
 test('S5-W2b split a tab-split row leaves every other user unchanged (R26)', async () => {
