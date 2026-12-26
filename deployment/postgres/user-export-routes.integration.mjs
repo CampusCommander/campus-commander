@@ -251,7 +251,7 @@ export async function qualifyUserExportRoutes({
     return id;
   };
   const addDevice = async (path) => {
-    const id = `ur-dev-${randomUUID()}`;
+    const id = randomUUID();
     made.devices.push(id);
     await admin(
       `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,last_entity_sync,removed_at)
