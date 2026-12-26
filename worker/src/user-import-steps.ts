@@ -504,7 +504,9 @@ const USER_PROTECTION_SQL = `WITH person AS MATERIALIZED (
 SELECT u.user_id AS "userId",u.connection_account AS "connectionAccount",
     u.google_role AS "googleRole"
   FROM person CROSS JOIN LATERAL
-    cc.user_protection(person.id,person.permission_version,$3::jsonb) u`;
+    cc.user_protection(person.id,person.permission_version,$3::jsonb) u
+  JOIN cc.users live ON live.customer_id=$1 AND live.user_id=u.user_id
+    AND live.removed_at IS NULL`;
 
 /** One time of the database as ISO 8601 UTC text. */
 const storedTime = z.union([
@@ -767,6 +769,8 @@ interface RowWork {
   readonly read: boolean;
   /** The reasons of tests 4 to 6, in the order of the table. */
   readonly reasons: UserImportReason[];
+  /** Where the attribute reasons start, so a late unit refusal keeps its place. */
+  readonly attributeReasonStart: number;
   readonly statusChange:
     | { currentValue: 'active' | 'suspended'; newValue: 'active' | 'suspended' }
     | null;
@@ -996,6 +1000,7 @@ class UserValidateRowsStep implements JobExternalStep {
       const blankChecksum =
         header.fixed.checksum !== undefined &&
         (identity.cells[header.fixed.checksum] ?? '').trim() === '';
+      const attributeReasonStart = reasons.length;
       for (const mapping of header.attributes) {
         const attribute = mapping.attribute;
         if (attribute === null) continue;
@@ -1043,6 +1048,7 @@ class UserValidateRowsStep implements JobExternalStep {
         stored: storedRow,
         read: readIds.has(id),
         reasons,
+        attributeReasonStart,
         statusChange,
         changes,
         unitDestination,
@@ -1091,7 +1097,9 @@ class UserValidateRowsStep implements JobExternalStep {
         if (isOutside === undefined)
           throw new Error('The user import read answered an invalid row.');
         if (isOutside) {
-          work.reasons.push(
+          work.reasons.splice(
+            work.attributeReasonStart,
+            0,
             rowReason(
               'org-unit-outside',
               fixedHeader('orgUnitPath'),
@@ -1101,7 +1109,9 @@ class UserValidateRowsStep implements JobExternalStep {
           );
           work.unitDestination = null;
         } else if (!work.unitMatched) {
-          work.reasons.push(
+          work.reasons.splice(
+            work.attributeReasonStart,
+            0,
             rowReason(
               'org-unit-unknown',
               fixedHeader('orgUnitPath'),
