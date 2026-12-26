@@ -757,10 +757,7 @@ test(
     };
     for (const [label, items] of [
       ['empty retry', []],
-      [
-        'group-only retry',
-        [{ assignedTo: 'group-1', assigneeType: 'group' }],
-      ],
+      ['group-only retry', [{ assignedTo: 'group-1', assigneeType: 'group' }]],
     ]) {
       let subjectAttempts = 0;
       const subjectRequests = [];
