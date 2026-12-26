@@ -19,6 +19,7 @@ import { qualifyDeviceStatusJobs } from './device-status-jobs.integration.mjs';
 import { qualifyEntityEntries } from './entity-entries.integration.mjs';
 import { qualifyJobsApi } from './jobs-api.integration.mjs';
 import { qualifyJobService } from './job-service.integration.mjs';
+import { qualifyJobEndCheck } from './job-end-check.integration.mjs';
 import { qualifyFileJobCleanup } from './file-job-cleanup.integration.mjs';
 import { qualifyBatchPipelineCleanup } from './batch-pipeline-cleanup.integration.mjs';
 import { qualifyExportJobs } from './export-jobs.integration.mjs';
@@ -845,6 +846,14 @@ try {
       runtime,
       migrator: migrators[0],
       issuer,
+    })),
+  );
+  results.push(
+    ...(await qualifyJobEndCheck({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
     })),
   );
   results.push(
