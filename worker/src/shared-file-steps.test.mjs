@@ -254,24 +254,14 @@ test('each rejected row holds the reason of its rule with the code, and its iden
     },
     rejected(2, '', 'Ada Lovelace', reasonOf('key-missing', null)),
     rejected(3, '17', 'Ben Carter', reasonOf('key-malformed', '17')),
-    rejected(
-      4,
-      'KEY-3.1',
-      'Cara Diaz',
-      reasonOf('key-repeated', 'KEY-3.1'),
-    ),
+    rejected(4, 'KEY-3.1', 'Cara Diaz', reasonOf('key-repeated', 'KEY-3.1')),
     {
       k: 'candidate',
       deviceId: '4.0',
       row: 5,
       cells: ['Dan Kwan', '', '', '', ''],
     },
-    rejected(
-      6,
-      'KEY-03.1',
-      'Eve Hart',
-      reasonOf('key-repeated', 'KEY-03.1'),
-    ),
+    rejected(6, 'KEY-03.1', 'Eve Hart', reasonOf('key-repeated', 'KEY-03.1')),
   ]);
   assert.equal(entry.rejected, 4);
   assert.equal(entry.rejectedReasons, 4);
@@ -303,7 +293,9 @@ test('the hash of the rule decides which row is unchanged, in Sync changes only'
 });
 
 test('a header refusal carries the reason of the rule', async () => {
-  const job = await sourceJob(csv(['Key', 'Name'], [['KEY-1.0', 'Ada Lovelace']]));
+  const job = await sourceJob(
+    csv(['Key', 'Name'], [['KEY-1.0', 'Ada Lovelace']]),
+  );
   const { answer } = await job.call();
   assert.deepEqual(answer, {
     success: [],

@@ -1500,7 +1500,10 @@ test('S5-W2a the outputs hold the counts, the refresh, the summary, and one sour
   passes(userImportOutputsSchema, { ...importOutputs, refusal: null });
   passes(userImportOutputsSchema, {
     ...importOutputs,
-    refusal: { code: 'source-expired', text: 'The uploaded file is no longer stored.' },
+    refusal: {
+      code: 'source-expired',
+      text: 'The uploaded file is no longer stored.',
+    },
   });
   passes(userImportOutputsSchema, {
     ...importOutputs,

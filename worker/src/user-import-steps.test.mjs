@@ -39,7 +39,10 @@ import {
 import { readSourceRecords } from './device-import-steps.ts';
 import { JobStepFrame } from './job-steps.ts';
 import { userExportJobTypes } from './user-export-steps.ts';
-import { userImportParts, USER_IMPORT_BATCH_MAX_BYTES } from './user-import-steps.ts';
+import {
+  userImportParts,
+  USER_IMPORT_BATCH_MAX_BYTES,
+} from './user-import-steps.ts';
 import {
   libreOfficeRecord,
   seeded,
@@ -134,7 +137,8 @@ const exportRowOf = (user) => ({
   fullName: user.fullName,
   suspended: user.suspended,
   archived: user.archived,
-  lastLoginTime: user.lastLoginTime === null ? null : new Date(user.lastLoginTime),
+  lastLoginTime:
+    user.lastLoginTime === null ? null : new Date(user.lastLoginTime),
   creationTime: user.creationTime === null ? null : new Date(user.creationTime),
   twoStepEnrolled: user.twoStepEnrolled,
   isAdmin: user.isAdmin,
@@ -202,7 +206,12 @@ async function exportFileOf(users, exportCategories = [studentData]) {
  * What the candidate record of a row holds: each kept column once unguarded with the kind of its
  * column, each other column blank. It reads the header as the source step does.
  */
-function mappedCells(headerCells, cells, fileCategories, mode = 'sync-changes') {
+function mappedCells(
+  headerCells,
+  cells,
+  fileCategories,
+  mode = 'sync-changes',
+) {
   const columns = userEditColumns(fileCategories);
   const answer = matchUserEditHeaders(headerCells, columns, mode);
   assert.equal(answer.ok, true, answer.reason);
@@ -271,7 +280,10 @@ function jobDatabase(job, state) {
     read_job_execution: () => structuredClone(execution),
     start_job_execution_step([, , name, counts]) {
       execution.status = 'running';
-      Object.assign(stepOf(name), { status: 'running', batchCount: counts.length });
+      Object.assign(stepOf(name), {
+        status: 'running',
+        batchCount: counts.length,
+      });
       for (const batch of counts.keys())
         batches.set(`${name}:${batch}`, { status: 'pending', attempt: null });
       return { outcome: 'running', statusChanged: true, publication };
@@ -478,7 +490,9 @@ function userImportType(parts, stale = new Set()) {
         rounds: (items) => (items.length === 0 ? [] : [items]),
         async sendRound(group) {
           return {
-            success: group.map((item) => ({ [idOfItem(item)]: { id: idOfItem(item) } })),
+            success: group.map((item) => ({
+              [idOfItem(item)]: { id: idOfItem(item) },
+            })),
             failure: [],
           };
         },
@@ -510,7 +524,9 @@ async function startImport({
     batchSize,
   };
   const state = {
-    records: new Map(users.map((user) => [user.userId, { version: 1, record: { ...user } }])),
+    records: new Map(
+      users.map((user) => [user.userId, { version: 1, record: { ...user } }]),
+    ),
     removed: new Set(),
     calls: [],
     at: undefined,
@@ -547,13 +563,25 @@ async function startImport({
     { ...job, correlationId: randomUUID(), options, data: { users: [] } },
     maximumBytes,
   );
-  await store.write(uploadPath(job.jobId), [Buffer.from(file, 'utf8')], maximumBytes);
+  await store.write(
+    uploadPath(job.jobId),
+    [Buffer.from(file, 'utf8')],
+    maximumBytes,
+  );
   const call = (step, extra = {}, signal = new AbortController().signal) =>
     frame.run(
-      { step, customerId, jobId: job.jobId, correlationId: randomUUID(), ...extra },
+      {
+        step,
+        customerId,
+        jobId: job.jobId,
+        correlationId: randomUUID(),
+        ...extra,
+      },
       signal,
     );
-  const { executionId } = await call('begin', { kestraExecutionId: randomUUID() });
+  const { executionId } = await call('begin', {
+    kestraExecutionId: randomUUID(),
+  });
   return {
     job,
     state,
@@ -566,7 +594,8 @@ async function startImport({
     cache,
     cipher,
     call,
-    readSource: (attempt = 0) => call('readSource', { executionId, batch: 0, attempt }),
+    readSource: (attempt = 0) =>
+      call('readSource', { executionId, batch: 0, attempt }),
     split: () => call('split', { executionId }),
     batch: (step, batch = 0, attempt = 0) =>
       call(step, { executionId, batch, attempt }),
@@ -597,7 +626,10 @@ async function startImport({
 async function sourceEntry(run) {
   const file = await run.stepFile(READ_SOURCE);
   const entry = file.success[0]?.['upload.csv'];
-  assert.ok(entry, `The source step refused the file: ${JSON.stringify(file.failure)}`);
+  assert.ok(
+    entry,
+    `The source step refused the file: ${JSON.stringify(file.failure)}`,
+  );
   return entry;
 }
 
@@ -656,7 +688,14 @@ function randomUsers(count) {
   return Array.from({ length: count }, (_, index) => {
     const number = index + 1;
     const clubs = [
-      pick([[], ['Art'], ['x; y', '004521'], ['a,b', '=1+1'], ['Room\t4'], ['']]),
+      pick([
+        [],
+        ['Art'],
+        ['x; y', '004521'],
+        ['a,b', '=1+1'],
+        ['Room\t4'],
+        [''],
+      ]),
     ];
     return userObs(number, {
       fullName: pick(names),
@@ -689,7 +728,11 @@ test('S5-W2a source a file of an export without an edit gives no refused row for
   const [header, ...rows] = recordsOf(file);
   const run = await startImport({ file, fileCategories: categories });
   const entry = await run.readSource();
-  assert.deepEqual(entry, { outcome: 'succeeded', successCount: 1, failureCount: 0 });
+  assert.deepEqual(entry, {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 0,
+  });
   assert.deepEqual(await sourceEntry(run), {
     rows: 2_000,
     unchanged: 2_000,
@@ -700,7 +743,11 @@ test('S5-W2a source a file of an export without an edit gives no refused row for
     records: batchPath(run.job.jobId, run.executionId, READ_SOURCE, 0),
   });
   const records = await run.readRecords(READ_SOURCE);
-  assert.equal(records.length, 0, 'A row of the edited file is unchanged or refused.');
+  assert.equal(
+    records.length,
+    0,
+    'A row of the edited file is unchanged or refused.',
+  );
   const split = await run.split();
   assert.deepEqual(split.batches, []);
   const report = await run.readRecords(READ_SOURCE, 1);
@@ -733,13 +780,22 @@ test('S5-W2a source the same file gives each row as a candidate in Sync all rows
   const split = await run.split();
   assert.equal(split.batches.length, 4);
   const items = await planItems(run, split.batches);
-  assert.equal(items.length, 2_000, 'Each candidate stands once in the batch files.');
+  assert.equal(
+    items.length,
+    2_000,
+    'Each candidate stands once in the batch files.',
+  );
   assert.equal(new Set(items.map((item) => Object.keys(item)[0])).size, 2_000);
   for (const [index, item] of items.entries()) {
     const id = Object.keys(item)[0];
     const user = users[index];
     assert.equal(id, user.userId, 'The batch files keep file order.');
-    const expected = mappedCells(header, rows[index], categories, 'sync-all-rows');
+    const expected = mappedCells(
+      header,
+      rows[index],
+      categories,
+      'sync-all-rows',
+    );
     assert.deepEqual(item[id].cells, expected, `Row ${index + 2}`);
     assert.equal(item[id].row, index + 2);
     assert.equal(records[index].k, 'candidate');
@@ -791,7 +847,9 @@ test('S5-W2a source one edited cell gives one candidate with its kept cells and 
   const checksumIndex = columns.findIndex(({ key }) => key === 'checksum');
   assert.equal(candidate.cells[checksumIndex], rows[1][checksumIndex]);
   const userIdIndex = columns.findIndex(({ key }) => key === 'userId');
-  const currentStatusIndex = columns.findIndex(({ key }) => key === 'currentStatus');
+  const currentStatusIndex = columns.findIndex(
+    ({ key }) => key === 'currentStatus',
+  );
   assert.equal(candidate.cells[userIdIndex], '');
   assert.equal(candidate.cells[currentStatusIndex], '');
   const split = await run.split();
@@ -831,7 +889,11 @@ test('S5-W2a source a refused row holds no ID when its cell holds none, in both 
   refused[checksumIndex] = '';
   const file = csvOf([header, good, refused]);
   for (const mode of ['sync-changes', 'sync-all-rows']) {
-    const run = await startImport({ file, fileCategories: [roomCategory()], mode });
+    const run = await startImport({
+      file,
+      fileCategories: [roomCategory()],
+      mode,
+    });
     const entry = await run.readSource();
     assert.equal(entry.outcome, 'succeeded');
     const counts = await sourceEntry(run);
@@ -877,12 +939,44 @@ test('S5-W2a source each of the five refusals has its column, value, and text', 
   const row = (cells) => [...cells];
   const rows = [
     // Row 2: a blank User ID cell.
-    row(['', 'Ana Lee', 'ana.lee@example.org', 'ACTIVE', '', '/Students', 'Room 2']),
+    row([
+      '',
+      'Ana Lee',
+      'ana.lee@example.org',
+      'ACTIVE',
+      '',
+      '/Students',
+      'Room 2',
+    ]),
     // Row 3: a User ID without its prefix.
-    row([idOf(3), 'Ben Carter', 'ben.carter@example.org', 'ACTIVE', '', '/Students', 'Room 3']),
+    row([
+      idOf(3),
+      'Ben Carter',
+      'ben.carter@example.org',
+      'ACTIVE',
+      '',
+      '/Students',
+      'Room 3',
+    ]),
     // Rows 4 and 5: one User ID twice.
-    row([userEditUserIdCell(idOf(4)), 'Cara Diaz', 'cara.diaz@example.org', 'ACTIVE', '', '/Students', 'Room 4']),
-    row([userEditUserIdCell(idOf(4)), 'Dan Ellis', 'dan.ellis@example.org', 'ACTIVE', '', '/Students', 'Room 5']),
+    row([
+      userEditUserIdCell(idOf(4)),
+      'Cara Diaz',
+      'cara.diaz@example.org',
+      'ACTIVE',
+      '',
+      '/Students',
+      'Room 4',
+    ]),
+    row([
+      userEditUserIdCell(idOf(4)),
+      'Dan Ellis',
+      'dan.ellis@example.org',
+      'ACTIVE',
+      '',
+      '/Students',
+      'Room 5',
+    ]),
   ];
   const run = await startImport({
     file: csvOf([header, ...rows]),
@@ -956,7 +1050,10 @@ test('S5-W2a source each of the five refusals has its column, value, and text', 
 
   // R26: a row that splits at a Tab.
   const tab = await tabSplitFile();
-  const tabRun = await startImport({ file: tab.file, fileCategories: [roomCategory()] });
+  const tabRun = await startImport({
+    file: tab.file,
+    fileCategories: [roomCategory()],
+  });
   assert.equal((await tabRun.readSource()).outcome, 'succeeded');
   const [tabRow] = (await tabRun.readRecords(READ_SOURCE)).filter(
     (record) => record.k === 'rejected',
@@ -1036,7 +1133,10 @@ async function slashSplitFile() {
 
 test('S5-W2a source a row that splits at a Tab gives the R26 refusal, with the name and email of the file', async () => {
   const tab = await tabSplitFile();
-  const run = await startImport({ file: tab.file, fileCategories: [roomCategory()] });
+  const run = await startImport({
+    file: tab.file,
+    fileCategories: [roomCategory()],
+  });
   assert.equal((await run.readSource()).outcome, 'succeeded');
   const counts = await sourceEntry(run);
   assert.equal(counts.rows, 1);
@@ -1172,7 +1272,11 @@ test('S5-W2a source each guard comes off once with the kind of its column', asyn
   const split = await allRowsRun.split();
   const [item] = await planItems(allRowsRun, split.batches);
   const mapped = item[idOf(5)].cells;
-  assert.equal(mapped[gradeIndex], ' 12345', 'The number column keeps the space.');
+  assert.equal(
+    mapped[gradeIndex],
+    ' 12345',
+    'The number column keeps the space.',
+  );
   assert.equal(mapped[roomIndex], '67890', 'The text column drops the space.');
   assert.equal(mapped[indexOf('Student_Data.Student_ID')], '004521');
   assert.equal(mapped[indexOf('Student_Data.Phone')], '+1 555 0100');
@@ -1180,7 +1284,11 @@ test('S5-W2a source each guard comes off once with the kind of its column', asyn
 
 test('S5-W2a source a removed attribute column stays in the checksum hash', async () => {
   const exportCategories = [
-    category('Student_Data', field('Room'), field('Former', 'STRING', { displayName: 'Former value' })),
+    category(
+      'Student_Data',
+      field('Room'),
+      field('Former', 'STRING', { displayName: 'Former value' }),
+    ),
   ];
   const importCategories = [roomCategory()];
   const user = userObs(6, {
@@ -1216,9 +1324,15 @@ test('S5-W2a source a removed attribute column stays in the checksum hash', asyn
   const formerIndex = recordsOf(file)[0].findIndex((cell) =>
     cell.startsWith('Former value'),
   );
-  assert.equal(item[idOf(6)].cells[formerIndex], '', 'A removed attribute column is not kept.');
   assert.equal(
-    item[idOf(6)].cells[columns.findIndex(({ key }) => key === 'Student_Data.Room')],
+    item[idOf(6)].cells[formerIndex],
+    '',
+    'A removed attribute column is not kept.',
+  );
+  assert.equal(
+    item[idOf(6)].cells[
+      columns.findIndex(({ key }) => key === 'Student_Data.Room')
+    ],
     'Room 6',
   );
 });
@@ -1244,7 +1358,8 @@ test('S5-W2a source batch1.json holds the warnings and the refused rows, and a r
       'Student_Data.Phone',
     ])
       cells[indexOf(key)] = '';
-    for (const [key, value] of Object.entries(overrides)) cells[indexOf(key)] = value;
+    for (const [key, value] of Object.entries(overrides))
+      cells[indexOf(key)] = value;
     return cells;
   };
   const checksumOf = (cells) =>
@@ -1258,8 +1373,13 @@ test('S5-W2a source batch1.json holds the warnings and the refused rows, and a r
     });
   const unchanged = rowOf(1, { 'Student_Data.Room': 'Room 4' });
   unchanged[indexOf('checksum')] = await checksumOf(unchanged);
-  const edited = rowOf(2, { 'Student_Data.Room': 'Room 5', newStatus: 'SUSPENDED' });
-  edited[indexOf('checksum')] = await checksumOf(rowOf(2, { 'Student_Data.Room': 'Room 5' }));
+  const edited = rowOf(2, {
+    'Student_Data.Room': 'Room 5',
+    newStatus: 'SUSPENDED',
+  });
+  edited[indexOf('checksum')] = await checksumOf(
+    rowOf(2, { 'Student_Data.Room': 'Room 5' }),
+  );
   const refused = rowOf(3);
   refused[indexOf('userId')] = '';
   const badChecksum = rowOf(4, { 'Student_Data.Room': 'Room 6' });
@@ -1269,7 +1389,9 @@ test('S5-W2a source batch1.json holds the warnings and the refused rows, and a r
     file,
     fileCategories: [studentData],
     users: [1, 2, 3, 4].map((number) =>
-      userObs(number, { customSchemas: { Student_Data: { Room: `Room ${number}` } } }),
+      userObs(number, {
+        customSchemas: { Student_Data: { Room: `Room ${number}` } },
+      }),
     ),
   });
   const first = await run.readSource();
@@ -1284,8 +1406,14 @@ test('S5-W2a source batch1.json holds the warnings and the refused rows, and a r
   const kinds = batch0.map((record) => record.k);
   assert.deepEqual(kinds, ['candidate', 'rejected', 'warning', 'candidate']);
   const report = await run.readRecords(READ_SOURCE, 1);
-  assert.deepEqual(report, batch0.filter((record) => record.k !== 'candidate'));
-  assert.equal(report.some((record) => record.k === 'candidate'), false);
+  assert.deepEqual(
+    report,
+    batch0.filter((record) => record.k !== 'candidate'),
+  );
+  assert.equal(
+    report.some((record) => record.k === 'candidate'),
+    false,
+  );
   assert.equal(report.length, 2);
   assert.deepEqual(
     report.map((record) => record.k),
@@ -1293,7 +1421,12 @@ test('S5-W2a source batch1.json holds the warnings and the refused rows, and a r
   );
   // A retry after a lost result file and a lost batch1.json writes the report again.
   const reportPath = batchPath(run.job.jobId, run.executionId, READ_SOURCE, 1);
-  const resultPath = batchResultsPath(run.job.jobId, run.executionId, READ_SOURCE, 0);
+  const resultPath = batchResultsPath(
+    run.job.jobId,
+    run.executionId,
+    READ_SOURCE,
+    0,
+  );
   await rm(join(location, 'jobs', reportPath), { force: true });
   await rm(join(location, 'jobs', resultPath), { force: true });
   run.database.retry(READ_SOURCE, 0);
@@ -1333,7 +1466,9 @@ function allRowsFile(users, fileCategories = [roomCategory()]) {
 
 test('S5-W2a batches the plan splits at the batch size and holds each candidate once in file order', async () => {
   const users = [1, 2, 3, 4, 5].map((number) =>
-    userObs(number, { customSchemas: { Student_Data: { Room: `Room ${number}` } } }),
+    userObs(number, {
+      customSchemas: { Student_Data: { Room: `Room ${number}` } },
+    }),
   );
   const run = await startImport({
     file: allRowsFile(users),
@@ -1351,16 +1486,14 @@ test('S5-W2a batches the plan splits at the batch size and holds each candidate 
     assert.equal(file.batch, number);
     files.push(file.users.map((item) => Object.keys(item)[0]));
   }
-  assert.deepEqual(files, [
-    [idOf(1), idOf(2)],
-    [idOf(3), idOf(4)],
-    [idOf(5)],
-  ]);
+  assert.deepEqual(files, [[idOf(1), idOf(2)], [idOf(3), idOf(4)], [idOf(5)]]);
 });
 
 test('S5-W2a batches a repeat of split keeps each present file and gives the same counts', async () => {
   const users = [1, 2, 3, 4, 5].map((number) =>
-    userObs(number, { customSchemas: { Student_Data: { Room: `Room ${number}` } } }),
+    userObs(number, {
+      customSchemas: { Student_Data: { Room: `Room ${number}` } },
+    }),
   );
   const run = await startImport({
     file: allRowsFile(users),
@@ -1381,9 +1514,16 @@ test('S5-W2a batches a repeat of split keeps each present file and gives the sam
   for (let number = 0; number < 3; number += 1)
     assert.deepEqual(await run.batchFile(number), firstFiles[number]);
   // A split that stopped after batch 1 writes batch 2 on the next call.
-  await rm(join(location, 'jobs', batchPath(run.job.jobId, run.executionId, 'selectStale', 2)), {
-    force: true,
-  });
+  await rm(
+    join(
+      location,
+      'jobs',
+      batchPath(run.job.jobId, run.executionId, 'selectStale', 2),
+    ),
+    {
+      force: true,
+    },
+  );
   const resumed = await run.split();
   assert.deepEqual(resumed.batches, first.batches);
   const items = await planItems(run, resumed.batches);
@@ -1422,11 +1562,14 @@ test('S5-W2a batches the byte limit ends a batch and a larger single row is a ba
   assert.equal(byteLength(second) <= USER_IMPORT_BATCH_MAX_BYTES, true);
   // The plan counts the header of a batch file and one byte for each item line.
   const itemBytes = (item) => byteLength(item) + 1;
-  const headerBytes = Buffer.byteLength(JSON.stringify({ batch: 0, users: [] }));
+  const headerBytes = Buffer.byteLength(
+    JSON.stringify({ batch: 0, users: [] }),
+  );
   const held = first.users.reduce((total, item) => total + itemBytes(item), 0);
   assert.equal(headerBytes + held <= USER_IMPORT_BATCH_MAX_BYTES, true);
   assert.equal(
-    headerBytes + held + itemBytes(second.users[0]) > USER_IMPORT_BATCH_MAX_BYTES,
+    headerBytes + held + itemBytes(second.users[0]) >
+      USER_IMPORT_BATCH_MAX_BYTES,
     true,
     'The next row would pass the byte limit.',
   );
@@ -1463,10 +1606,7 @@ test('S5-W2a batches the byte limit ends a batch and a larger single row is a ba
       true,
       `Batch ${number} holds one row above the byte limit.`,
     );
-    assert.deepEqual(
-      Object.keys(file.users[0])[0],
-      idOf(number + 1),
-    );
+    assert.deepEqual(Object.keys(file.users[0])[0], idOf(number + 1));
   }
 });
 
@@ -1586,7 +1726,9 @@ test('S5-W2a refresh Google sees only the stale users of a batch', async () => {
 
 test('S5-W2a refresh a good, a missing, a refused, and an unanswered user in one batch give a value, a removal, and a failure', async () => {
   const stored = [1, 2, 3, 4].map((number) => storedUser(number));
-  const [good, missing, refused, unanswered] = stored.map((user) => user.userId);
+  const [good, missing, refused, unanswered] = stored.map(
+    (user) => user.userId,
+  );
   const fresh = userObs(1, { orgUnitPath: '/Students/Grade 9' });
   const reader = googleDouble(async () =>
     read({ [good]: fresh }, [missing], {
@@ -1619,10 +1761,18 @@ test('S5-W2a refresh a good, a missing, a refused, and an unanswered user in one
   });
   // Google saw each stale user once, in batch order, with the opened credential.
   assert.equal(reader.calls.length, 1);
-  assert.deepEqual(reader.calls[0].userIds, [good, missing, refused, unanswered]);
+  assert.deepEqual(reader.calls[0].userIds, [
+    good,
+    missing,
+    refused,
+    unanswered,
+  ]);
   assert.deepEqual(reader.calls[0].credential, { token: 'made-up-token' });
   assert.deepEqual(cipher.calls, [
-    [{ key: 'envelope-1' }, { recordId: 'credential-1', customerId, generation: 1 }],
+    [
+      { key: 'envelope-1' },
+      { recordId: 'credential-1', customerId, generation: 1 },
+    ],
   ]);
   // The fetch answers a value, a removal, and the failures of the refused and unanswered users.
   assert.deepEqual(await run.stepFile('fetchFromApi'), {
@@ -1638,7 +1788,12 @@ test('S5-W2a refresh a good, a missing, a refused, and an unanswered user in one
   // The cache answers the changed fields, the removal, and carries the two failures.
   assert.deepEqual(await run.stepFile('updateEntityCache'), {
     success: [
-      { [good]: { orgUnitPath: '/Students/Grade 9', lastEntitySync: observedAt } },
+      {
+        [good]: {
+          orgUnitPath: '/Students/Grade 9',
+          lastEntitySync: observedAt,
+        },
+      },
       { [missing]: { removed: true } },
     ],
     failure: [
@@ -1675,7 +1830,9 @@ test('S5-W2a refresh a good, a missing, a refused, and an unanswered user in one
     record: { ...fresh, lastEntitySync: observedAt },
   });
   assert.equal(typeof entry.seconds, 'number');
-  assert.deepEqual(cache.calls.remove, [[entityKey('user', customerId, missing)]]);
+  assert.deepEqual(cache.calls.remove, [
+    [entityKey('user', customerId, missing)],
+  ]);
   assert.equal(cache.calls.publish.length, 1);
   const [channel, message] = cache.calls.publish[0];
   assert.equal(channel, entityEventsChannel(customerId));
@@ -1770,7 +1927,9 @@ test('S5-W2a refresh a quota answer is retried with the claims kept, and a refus
 });
 
 test('S5-W2a refresh 1,000 users in one batch keep each present state and release each claim', async () => {
-  const stored = Array.from({ length: 1_000 }, (_, index) => storedUser(index + 1));
+  const stored = Array.from({ length: 1_000 }, (_, index) =>
+    storedUser(index + 1),
+  );
   const ids = stored.map((user) => user.userId);
   const absent = [200, 400, 600, 800, 1_000].map(idOf);
   const absentSet = new Set(absent);
@@ -1824,7 +1983,10 @@ test('S5-W2a refresh 1,000 users in one batch keep each present state and releas
   const dataCalls = run.state.calls.filter(
     ({ name }) => name === 'upsert_users' || name === 'soft_delete_users',
   );
-  assert.deepEqual(dataCalls.map(({ name }) => name), ['upsert_users']);
+  assert.deepEqual(
+    dataCalls.map(({ name }) => name),
+    ['upsert_users'],
+  );
   assert.equal(JSON.parse(dataCalls[0].values[1]).length, 995);
   assert.equal(run.state.removed.size, 0);
   assert.equal(run.state.records.get(idOf(1)).version, 2);
@@ -1968,21 +2130,24 @@ test('S5-W2a no log line, error, or step answer holds a cell, a name, or an emai
     shown.push(JSON.stringify(answer));
     return answer;
   };
-  assert.deepEqual(
-    await record(READ_SOURCE, { batch: 0, attempt: 0 }),
-    { outcome: 'succeeded', successCount: 1, failureCount: 0 },
-  );
+  assert.deepEqual(await record(READ_SOURCE, { batch: 0, attempt: 0 }), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 0,
+  });
   shown.push(JSON.stringify(await run.stepFile(READ_SOURCE)));
   const split = await record('split', {});
   assert.deepEqual(split.batches, [0]);
-  assert.deepEqual(
-    await record('selectStale', { batch: 0, attempt: 0 }),
-    { outcome: 'succeeded', successCount: 2, failureCount: 0 },
-  );
-  assert.deepEqual(
-    await record('fetchFromApi', { batch: 0, attempt: 0 }),
-    { outcome: 'succeeded', successCount: 1, failureCount: 1 },
-  );
+  assert.deepEqual(await record('selectStale', { batch: 0, attempt: 0 }), {
+    outcome: 'succeeded',
+    successCount: 2,
+    failureCount: 0,
+  });
+  assert.deepEqual(await record('fetchFromApi', { batch: 0, attempt: 0 }), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 1,
+  });
   const fetched = await run.stepFile('fetchFromApi');
   assert.deepEqual(fetched.failure, [
     { [planted2.stored.userId]: { error: 'permission-denied' } },
@@ -2032,7 +2197,12 @@ test('S5-W2a no log line, error, or step answer holds a cell, a name, or an emai
     (error) => {
       assert.equal(error.message, 'The user import could not store users.');
       assert.equal(error.code, '22P02');
-      shown.push(error.name, error.message, String(error.code), error.stack ?? '');
+      shown.push(
+        error.name,
+        error.message,
+        String(error.code),
+        error.stack ?? '',
+      );
       return true;
     },
   );
@@ -2113,26 +2283,26 @@ async function writeHeapImport(rows, attributes) {
     }
   })();
   await store.write(uploadPath(job.jobId), chunks, 1_000_000_000);
-    await store.writeJson(
-      jobConfigPath(job.jobId),
-      {
-        ...job,
-        correlationId: randomUUID(),
-        options: {
-          mode: 'sync-all-rows',
-          source: {
-            type: 'csv',
-            path: uploadPath(job.jobId),
-            name: 'users-for-editing-IMP-001.csv',
-            sizeBytes: bytes,
-          },
-          categories: [bigCategory],
+  await store.writeJson(
+    jobConfigPath(job.jobId),
+    {
+      ...job,
+      correlationId: randomUUID(),
+      options: {
+        mode: 'sync-all-rows',
+        source: {
+          type: 'csv',
+          path: uploadPath(job.jobId),
+          name: 'users-for-editing-IMP-001.csv',
+          sizeBytes: bytes,
         },
-        data: { users: [] },
+        categories: [bigCategory],
       },
-      1_000_000_000,
-    );
-    return { job };
+      data: { users: [] },
+    },
+    1_000_000_000,
+  );
+  return { job };
 }
 
 test('S5-W2a heap readSource and split of 50,000 rows with 100 attributes end in a heap of 259 MB', async (context) => {

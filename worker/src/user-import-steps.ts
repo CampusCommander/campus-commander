@@ -137,8 +137,8 @@ export function readUserImportHeader(
   const { match } = answer;
   const kindOf = new Map(columns.map(({ key, kind }) => [key, kind]));
   const kinds = headers.map((): UserEditCellKind => 'text');
+  // The template holds no column of a removed attribute, so its cells stay `text`.
   for (const { key, index } of [...match.columns, ...match.attributes])
-    // The template holds no column of a removed attribute, so its cells stay `text`.
     kinds[index] = kindOf.get(key) ?? 'text';
   return {
     ok: true,

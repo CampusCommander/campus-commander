@@ -6,10 +6,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { getHeapStatistics } from 'node:v8';
-import {
-  batchResultsPath,
-  createJobFileStore,
-} from '@campus/job-files';
+import { batchResultsPath, createJobFileStore } from '@campus/job-files';
 import { JobStepFrame } from './job-steps.ts';
 import { userImportParts } from './user-import-steps.ts';
 
@@ -98,7 +95,10 @@ const database = {
 };
 database.transaction = async (work) => await work(database);
 
-const stub = { rounds: () => [], sendRound: async () => ({ success: [], failure: [] }) };
+const stub = {
+  rounds: () => [],
+  sendRound: async () => ({ success: [], failure: [] }),
+};
 const parts = userImportParts({
   database,
   cipher: { open: () => ({}) },
@@ -143,8 +143,14 @@ const mark = () => {
   globalThis.gc?.();
   highest = Math.max(highest, process.memoryUsage().heapUsed);
 };
-const { executionId } = await call('begin', { kestraExecutionId: randomUUID() });
-const readSource = await call('readSource', { executionId, batch: 0, attempt: 0 });
+const { executionId } = await call('begin', {
+  kestraExecutionId: randomUUID(),
+});
+const readSource = await call('readSource', {
+  executionId,
+  batch: 0,
+  attempt: 0,
+});
 mark();
 const entry = (
   await store.readJson(

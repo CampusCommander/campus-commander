@@ -2609,18 +2609,30 @@ test('S5-W2a: userStates answers the state, the removal, and the refusal of each
   const { google, scopes } = stubBatch(t, ({ key, query }) => {
     if (key === 'unreadable') return { status: 200, raw: '{"id":' };
     if (key === 'no-unit')
-      return { status: 200, body: { id: key, primaryEmail: `${key}@example.org` } };
+      return {
+        status: 200,
+        body: { id: key, primaryEmail: `${key}@example.org` },
+      };
     if (key === 'plain') return { status: 200, body: userState(key) };
     if (key in refusals) {
       const [status, reason] = refusals[key];
-      return { status, body: { error: { code: status, errors: [{ reason }] } } };
+      return {
+        status,
+        body: { error: { code: status, errors: [{ reason }] } },
+      };
     }
     const body = userState(key, {
-      name: { givenName: 'Ada', familyName: 'Lovelace', fullName: 'Ada Lovelace' },
+      name: {
+        givenName: 'Ada',
+        familyName: 'Lovelace',
+        fullName: 'Ada Lovelace',
+      },
       suspended: true,
       suspensionReason: 'ADMIN',
       isAdmin: true,
-      organizations: [{ primary: true, department: 'Science', title: 'Teacher' }],
+      organizations: [
+        { primary: true, department: 'Science', title: 'Teacher' },
+      ],
       aliases: [`${key}.alias@example.org`],
       customSchemas: { Student },
     });
@@ -2633,7 +2645,12 @@ test('S5-W2a: userStates answers the state, the removal, and the refusal of each
   assert.deepEqual(scopes, [userScope]);
   assert.deepEqual(
     google.sent.map((parts) =>
-      parts.map(({ method, path, query, body }) => ({ method, path, query, body })),
+      parts.map(({ method, path, query, body }) => ({
+        method,
+        path,
+        query,
+        body,
+      })),
     ),
     [
       users.map((userId) => ({
@@ -2664,32 +2681,29 @@ test('S5-W2a: userStates answers the state, the removal, and the refusal of each
     aliases: ['whole.alias@example.org'],
     customSchemas: { Student },
   });
-  assert.deepEqual(
-    Object.fromEntries(read.values),
-    {
-      whole: read.values.get('whole'),
-      plain: {
-        userId: 'plain',
-        primaryEmail: 'plain@example.org',
-        orgUnitPath: '/Students',
-        givenName: null,
-        familyName: null,
-        fullName: null,
-        suspended: false,
-        suspensionReason: null,
-        archived: false,
-        lastLoginTime: null,
-        creationTime: null,
-        twoStepEnrolled: false,
-        isAdmin: false,
-        isDelegatedAdmin: false,
-        department: null,
-        title: null,
-        aliases: [],
-        customSchemas: {},
-      },
+  assert.deepEqual(Object.fromEntries(read.values), {
+    whole: read.values.get('whole'),
+    plain: {
+      userId: 'plain',
+      primaryEmail: 'plain@example.org',
+      orgUnitPath: '/Students',
+      givenName: null,
+      familyName: null,
+      fullName: null,
+      suspended: false,
+      suspensionReason: null,
+      archived: false,
+      lastLoginTime: null,
+      creationTime: null,
+      twoStepEnrolled: false,
+      isAdmin: false,
+      isDelegatedAdmin: false,
+      department: null,
+      title: null,
+      aliases: [],
+      customSchemas: {},
     },
-  );
+  });
   assert.deepEqual(read.missing, ['gone']);
   assert.deepEqual(failures(read), [
     ['denied', 'auth', 403],
@@ -2709,7 +2723,10 @@ test('S5-W2a: userStates reads 100 users with 100 attributes of 500 characters i
     body: userState(key, { customSchemas: { Student: attributes } }),
   }));
   const read = await userStateReads(users);
-  assert.deepEqual(google.sent.map((parts) => parts.length), [50, 50]);
+  assert.deepEqual(
+    google.sent.map((parts) => parts.length),
+    [50, 50],
+  );
   assert.deepEqual(scopes, [userScope, userScope]);
   same(
     [...read.values.keys()],
