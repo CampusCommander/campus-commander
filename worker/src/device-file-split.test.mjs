@@ -19,6 +19,7 @@ import {
 import { exportPath, uploadPath } from '@campus/job-files';
 import {
   inUsAscii,
+  joinsNextRow,
   libreOfficeRecord,
   ordinaryTexts,
   quotedFormulas,
@@ -550,6 +551,13 @@ test('ordinary device values with a semicolon, a comma, or two lines stay in bot
         ...refusedTexts.map(() => '[read only]'),
       ],
     );
+  // Nobody edited the file, so it asks for no change. A token never becomes a value.
+  const file = await exportFile(rows);
+  const { unchanged, rejected } = await importFile(file, rows);
+  assert.deepEqual([unchanged, rejected], [rows.length, []]);
+  const all = await importFile(file, rows, 'sync-all-rows');
+  assert.equal(all.candidates.length, rows.length);
+  assert.deepEqual(Object.values(all.changes).flat(), []);
 });
 
 test('10,000 random devices with separators and formulas read as unchanged, and Excel runs none', async () => {
@@ -579,6 +587,11 @@ test('10,000 random devices with separators and formulas read as unchanged, and 
   for (const file of [edit, await exportFile(rows, files.report)]) {
     const running = runningCells(file.slice(1));
     assert.equal(running.length, 0, running[0]);
+    // At `;`, no row takes the next one, so no cell grows to the cut of Excel.
+    const joined = cellsOf(file).find((row) =>
+      joinsNextRow(csvRecordText(row)),
+    );
+    assert.equal(joined, undefined);
   }
   const { unchanged, rejected } = await importFile(edit, rows);
   assert.deepEqual([unchanged, rejected], [10000, []]);

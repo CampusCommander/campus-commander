@@ -12,6 +12,7 @@ import { after, before, test } from 'node:test';
 import { inspect } from 'node:util';
 import {
   createCsvReader,
+  csvRecordText,
   csvTextBytes,
   matchUserEditHeaders,
   USER_REPORT_FIELD_IDS,
@@ -36,6 +37,7 @@ import {
 import { JobStepFrame } from './job-steps.ts';
 import { userExportJobTypes } from './user-export-steps.ts';
 import {
+  joinsNextRow,
   libreOfficeRecord,
   ordinaryTexts,
   quotedFormulas,
@@ -854,6 +856,11 @@ test('10,000 random users with hostile values read as unchanged', async () => {
   for (const text of [file, await report.complete()]) {
     const running = runningCells(text.slice(1));
     assert.equal(running.length, 0, running[0]);
+    // At `;`, no row takes the next one, so the limit of a line holds for each cell of Excel.
+    const joined = recordsOf(text).find((row) =>
+      joinsNextRow(csvRecordText(row)),
+    );
+    assert.equal(joined, undefined);
     const lines = text.split(/[\r\n]/);
     const longest = (sizeOf) =>
       lines.reduce((most, line) => Math.max(most, sizeOf(line)), 0);
@@ -1150,14 +1157,16 @@ test('ordinary user values with a semicolon, a comma, or two lines stay in both 
       custom_schemas: { Info: { Room: value } },
     }),
   );
-  for (const options of Object.values(bothFiles)) {
+  for (const [title, options] of Object.entries(bothFiles)) {
     const run = await startExport({ users, options });
-    const records = recordsOf(await run.complete());
+    const text = await run.complete();
     for (const label of ['Name', 'Room'])
-      assert.deepEqual(columnOf(records, label), [
+      assert.deepEqual(columnOf(recordsOf(text), label), [
         ...ordinaryTexts,
         ...refusedTexts.map(() => '[read only]'),
       ]);
+    // Nobody edited the file, so it asks for no change. A token never becomes a value.
+    if (title === 'edit file') await assertUnchanged(text, [info], users);
   }
 });
 

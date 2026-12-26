@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
+import { csvRecordText } from './csv.ts';
 import * as device from './device-edit-template.ts';
 import * as rules from './edit-template-rules.ts';
-import { ordinaryTexts } from './spreadsheet.fixture.mjs';
+import { joinsNextRow, ordinaryTexts } from './spreadsheet.fixture.mjs';
 
 const columns = [
   { key: 'id', header: 'Row ID' },
@@ -144,7 +145,7 @@ test('the canonical text, the clear token, and the formula starts are the device
     assert.equal(rules.FORMULA_START.test(other), false, other);
 });
 
-test('a split runs a formula behind a semicolon, and behind a last line that opens a quote', () => {
+test('a split runs a formula behind a semicolon, and behind an end that opens a quote', () => {
   const holds = (expected, cells) => {
     for (const cell of cells)
       assert.equal(rules.editSplitRuns(cell), expected, JSON.stringify(cell));
@@ -160,13 +161,39 @@ test('a split runs a formula behind a semicolon, and behind a last line that ope
     ...['\n', '\r', '\r\n', '\nx,', '\rx;', '\nx,y,', '\n,', '\n\t', '\nx\t'],
   ])
     holds(true, [`Room 4${end}`, `Room 4${end}"`, `Room 4${end}""`]);
+  // At `;`, a cell with one line opens a quote too. The model gives the same answer.
+  for (const cell of [
+    ';',
+    'x;',
+    'x;"',
+    'x;""',
+    'x;;',
+    'x;y;',
+    '=A2;',
+    'x;+;',
+  ]) {
+    holds(true, [cell]);
+    assert.equal(joinsNextRow(csvRecordText(['a', cell, 'b'])), true, cell);
+  }
   holds(false, ordinaryTexts);
   // A phone number and a number with a sign are no formula.
-  holds(false, ['x; +1 (555) 010-0100', 'x;-0.5', 'x;-1.5e-7', 'x;', ';#1']);
-  // The guard covers the start of a cell, and a cell with one line keeps its quotes.
-  holds(false, ['=A2', '=A2;x', '', 'x,', 'x;', 'x,"', '"', 'x,=A2,y', 'x\t']);
+  holds(false, ['x; +1 (555) 010-0100', 'x;-0.5', 'x;-1.5e-7', ';#1']);
+  // The guard covers the start of a cell. At a comma and at a tab, a cell with one line keeps its quotes.
+  holds(false, ['=A2', '=A2;x', '', 'x,', 'x,"', '"', 'x,=A2,y', 'x\t']);
   // Excel opened no quote behind another character, or on a line in the middle.
   holds(false, ['x\n ', 'x\ny, ', "x\n'", 'x\n"y', 'x\ny,"z', 'x\ny\tz']);
+  for (const cell of [
+    'x; ',
+    'x;\t',
+    "x;'",
+    'x;y"',
+    'x;"y',
+    'x; "',
+    'x;\u00a0',
+  ]) {
+    holds(false, [cell]);
+    assert.equal(joinsNextRow(csvRecordText(['a', cell, 'b'])), false, cell);
+  }
   holds(false, [
     '\nx',
     'x\n\ny',
@@ -191,7 +218,7 @@ test('a split joins the last part of a cell to the next cell when an operator en
   holds(false, ['x;+5', 'x; +(5)', 'x;+5. ', 'x\n-0.5', 'x;-1e5', 'x\n+5\t5']);
   holds(false, ['x\n- a', 'x\n- a ', 'x\n- \u5b66', 'x\n- Cafe\u0301']);
   // Only the last part meets the next cell, and the first part never starts a cell.
-  holds(false, ['x;+;y', 'x;+;', 'x\n+\ny', 'x\r-\ry', '+', 'x +', 'x,+']);
+  holds(false, ['x;+;y', 'x\n+\ny', 'x\r-\ry', '+', 'x +', 'x,+']);
   holds(false, ['x;+5;y-', 'x;-5;+5', 'x\n+5\ny-', 'x\n+5\r-5']);
 });
 
