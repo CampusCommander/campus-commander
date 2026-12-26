@@ -355,11 +355,11 @@ flowchart TD
 ### 6.4 CSV file
 
 - UTF-8 with a byte order mark, a comma separator, CRLF record ends, and RFC 4180 quoting.
-- Quoted cells keep commas, quotes, and line feeds.
+- Quoted cells keep commas, quotes, and line feeds. A cell with a `;` or a tab has quotes too, because Excel can split a file at these signs.
 - The writer streams into the artifact store. Memory stays bounded.
 - A cell that starts with `=`, `+`, `-`, `@`, a tab, or CR gets a leading tab, also behind spaces. Import removes exactly that tab, or one leading space in its place.
 - The row checksum covers the value without the added tab.
-- A cell that can name another device after a split leaves as `[read only]`. The [workflow record](../workflows/batch-update-export-import.md#a-split-file) holds the rule. It covers a Google Sheet too.
+- A cell that can name another device or run a formula after a split leaves as `[read only]`. The [workflow record](../workflows/batch-update-export-import.md#a-split-file) holds the rules. They cover a Google Sheet too.
 - The download uses an authorized short-lived link. The file expires after 30 days.
 
 ### 6.5 Google Sheet

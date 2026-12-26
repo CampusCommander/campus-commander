@@ -1151,6 +1151,7 @@ describe('the Import entry ownership and report facts', () => {
               columns: 10,
               expiresAt: future(),
               sheetUrl: null,
+              canDownload: true,
             }
           : null,
       importSummary: null,

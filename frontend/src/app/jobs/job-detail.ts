@@ -282,6 +282,7 @@ export class JobDetailPage implements OnChanges, OnDestroy {
         line: ready ? '' : 'The report file is not ready yet.',
         href: `/api/audit/reports/${job.displayId}/file`,
         downloadLabel: 'Download report',
+        canDownload: true,
       };
     }
     const file = job.exportFile;
@@ -307,6 +308,8 @@ export class JobDetailPage implements OnChanges, OnDestroy {
             : `Available until ${formatTimestamp(expiresAt)}`,
       href: exportFileHref(job.displayId),
       downloadLabel: 'Download CSV',
+      // The server decides who gets the file. Without the right, the card shows no download.
+      canDownload: file.canDownload,
     };
   });
   protected readonly activity = computed(() => {

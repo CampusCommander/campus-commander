@@ -221,9 +221,13 @@ export function createCsvReader(): CsvReader {
   };
 }
 
-/** One cell in RFC 4180 form. A comma, a quote, or a line end quotes the cell. */
+/**
+ * One cell in RFC 4180 form. A comma, a quote, or a line end quotes the cell. A tab does too, because
+ * the text import of Excel can split there, and the guard of a formula is a tab. A `;` does too: in a
+ * region with a decimal comma, `x;+5` and `&A2` would give the number `5,` and the formula `+5,&A2`.
+ */
 export function csvCellText(cell: string): string {
-  if (!/[",\r\n]/.test(cell)) return cell;
+  if (!/[",;\r\n\t]/.test(cell)) return cell;
   return `"${cell.replaceAll('"', '""')}"`;
 }
 

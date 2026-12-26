@@ -387,6 +387,7 @@ const exportJob = {
     columns: 10,
     expiresAt: future(),
     sheetUrl: null,
+    canDownload: true,
   },
   importSummary: null,
   cancelRequest: null,

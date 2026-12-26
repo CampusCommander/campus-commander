@@ -12,7 +12,10 @@ import {
   editCanonicalText,
   editChecksumIsWellFormed,
   editLaterLines,
+  editLineStart,
   editRowChecksum,
+  editSplitRuns,
+  editStartsFormula,
   FORMULA_START,
   isEditClearToken,
   isEditReadOnlyToken,
@@ -203,43 +206,44 @@ function needsGuard(cell: string, kind: UserEditCellKind): boolean {
   return isConvertedStart(text) || CONVERTED_TEXT.test(text);
 }
 
-/** A phone number, or a number with a sign. A program can run each other text with such a start. */
-const SIGNED_NUMBER = /^[+-](?:[\d\s().+/-]*|[\d.]+e[+-]?\d+)$/i;
-
 /**
  * Whether a split of the row can name another user. The text import of Excel starts a new row at
  * each line end of a cell, so a later line can stand in the User ID column (the record, "A planted
  * line"). A person who can edit one user can plant such a line in a value or in a name.
  *
- * A comma starts the next cell of a line. A cell names a user with `ID-`, or with a formula: Excel
- * turned `=2:2` into the User ID of row 2. A program can drop the spaces, tabs, and quotes before
- * it.
+ * A comma or a tab starts the next cell of a line, and a split at `;` keeps both in the first cell. A
+ * cell names a user with `ID-`, or with a formula: Excel turned `=2:2` into the User ID of row 2. A
+ * program can drop the spaces, tabs, and quotes before it.
  *
  * The first line of a cell stays editable, because it never starts a row. A split puts it into the
  * User ID column only when a person moved that column, and the header match refuses such a file.
  */
-function canNameAnotherUser(cell: string): boolean {
+export function canNameAnotherUser(cell: string): boolean {
   return editLaterLines(cell)
-    .flatMap((line) => line.split(','))
+    .flatMap((line) => [...line.split(/[,\t]/), editLineStart(line)])
     .map((part) => part.replace(/^[\s"']+/, ''))
     .some(
       (part) =>
         part.toUpperCase().startsWith(USER_ID_PREFIX) ||
-        (FORMULA_START.test(part) && !SIGNED_NUMBER.test(part)),
+        editStartsFormula(part),
     );
 }
 
 /**
  * Write the guard of one cell: a leading tab that makes a spreadsheet store the cell as text. A
  * cell leaves as `[read only]` instead when a program drops one of its characters, or when it can
- * name another user after a split. This covers each cell of a file, also a name and an
- * organization unit.
+ * name another user or run a formula after a split. This covers each cell of a file, also a name
+ * and an organization unit.
  */
 export function userEditGuardCell(
   cell: string,
   kind: UserEditCellKind = 'text',
 ): string {
-  if (EDIT_DROPPED_CHARACTER.test(cell) || canNameAnotherUser(cell))
+  if (
+    EDIT_DROPPED_CHARACTER.test(cell) ||
+    canNameAnotherUser(cell) ||
+    editSplitRuns(cell)
+  )
     return EDIT_READ_ONLY_TOKEN;
   return needsGuard(cell, kind) ? `\t${cell}` : cell;
 }
@@ -430,8 +434,8 @@ export function userEditCanonicalPath(path: string): string {
 
 /**
  * The meaning of an Organization unit cell beside the fresh path of the user. The guard writes
- * `[read only]` for a path that can name another user after a split. A split leaves the first line
- * of each other path with a line end, so that line keeps the unit.
+ * `[read only]` for a path that can name another user or run a formula after a split. A split leaves
+ * the first line of each other path with a line end, so that line keeps the unit.
  */
 export function userEditOrgUnitAnswer(
   cell: string,
@@ -542,8 +546,8 @@ function storedCell(
  * The export cell of one attribute. A list gives one value on each line. No value gives an empty
  * cell. `[read only]` stands for a value that a cell cannot hold: it reads blank, a line reads as a
  * token, an entry is unreadable, a line end breaks its form, a program drops one of its characters,
- * or the guarded cell is above a cell limit. It also stands for a value with a later line that can
- * name another user. The cost: a person cannot edit a list with such a line through the file.
+ * or the guarded cell is above a cell limit. It also stands for a value that can name another user or
+ * run a formula after a split. The cost: a person cannot edit such a value through the file.
  */
 export function userEditAttributeCell(
   schemas: UserCustomSchemas,
@@ -708,9 +712,7 @@ export interface UserEditRowCells {
  * The row checksum. The hash covers the version, the word `user`, and the canonical cells. Each
  * attribute stands beside its key, in the code unit order of the keys, so the column order and the
  * labels play no part. The path counts as the file holds it, so a path that the guard replaced
- * hashes as `[read only]`. LibreOffice drops a line feed at the end of a cell, so the line feeds at
- * the end of the path play no part. The checksum marks an edited row. It proves nothing about a
- * permission.
+ * hashes as `[read only]`. The checksum marks an edited row. It proves nothing about a permission.
  */
 export async function userEditRowChecksum(
   row: UserEditRowCells,
@@ -718,16 +720,14 @@ export async function userEditRowChecksum(
   const pairs = row.attributes
     .map(([key, cell]) => [key, editCanonicalText(cell)] as const)
     .sort(([left], [right]) => (left < right ? -1 : 1));
-  const path = userEditCanonicalPath(
-    userEditUnguardCell(userEditGuardCell(row.orgUnitPath), 'text'),
-  );
   return await editRowChecksum([
     USER_EDIT_TEMPLATE_VERSION,
     'user',
     editCanonicalText(row.userId),
     deviceEditCanonicalStatusCell(row.newStatus),
-    // The lookbehind keeps the match fast in a cell with thousands of line feeds.
-    path.replace(/(?<!\n)\n+$/, ''),
+    userEditCanonicalPath(
+      userEditUnguardCell(userEditGuardCell(row.orgUnitPath), 'text'),
+    ),
     ...pairs,
   ]);
 }
