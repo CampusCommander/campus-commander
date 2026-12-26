@@ -9,6 +9,7 @@ import {
   USER_REPORT_FIELD_LABELS,
   USER_STATUS_LABELS,
   USER_TWO_STEP_LABELS,
+  userEditHeaders,
   userEditRowWithinLimit,
   userExportFileName,
   userExportJobOptionsSchema,
@@ -25,7 +26,11 @@ import {
   savedFile,
   savedText,
 } from './spreadsheet.fixture.mjs';
-import { userEditColumns, userEditGuardCell } from './user-edit-template.ts';
+import {
+  matchUserEditHeaders,
+  userEditColumns,
+  userEditGuardCell,
+} from './user-edit-template.ts';
 import { userRowSchema, userSortFieldSchema } from './users.ts';
 
 const refuses = (schema, value, message) =>
@@ -353,6 +358,134 @@ test('a report header takes no guard, so an unsafe label leaves as its key', () 
   );
 });
 
+/** The headers of both files, for the first attributes of one category. */
+const bothHeaders = {
+  edit: (attributes) => userEditHeaders([attributes]),
+  report: (attributes, count) =>
+    userReportHeaders({
+      columns: [
+        ...USER_REPORT_FIELD_IDS,
+        ...attributes.fields
+          .slice(0, count)
+          .map(({ fieldName }) => `attr:${attributes.schemaName}.${fieldName}`),
+      ],
+      categories: [attributes],
+    }),
+};
+/** The names of so many attributes, each with an equal length. */
+const fieldNames = (count, end = '') =>
+  Array.from({ length: count }, (_, index) => `F${100 + index}${end}`);
+
+test('a header line of 32,758 units keeps each label, and one unit more takes the longest label alone', () => {
+  for (const [file, count] of [
+    ['edit', 80],
+    ['report', 82],
+  ]) {
+    // Each quote counts twice in the file. `F105` has the longest label, and the last label has `rest` letters.
+    const headersOf = (rest) =>
+      bothHeaders[file](
+        category(
+          'S',
+          'S',
+          ...fieldNames(count).map((name) =>
+            field(name, `${name}${'"'.repeat(name === 'F105' ? 196 : 195)}`),
+          ),
+          field('Last', 'x'.repeat(rest)),
+        ),
+      );
+    const units = (rest) => csvRecordText(headersOf(rest)).length - 2;
+    const rest = 32_759 - units(1);
+    assert.equal(units(rest), 32_758, file);
+    const whole = headersOf(rest);
+    assert.equal(whole.includes('[S.F105]'), false);
+    const longest = whole.findIndex((header) => header.startsWith('F105'));
+    assert.deepEqual(
+      headersOf(rest + 1),
+      whole
+        .map((header) => header.replace(/^x/, 'xx'))
+        .with(longest, '[S.F105]'),
+    );
+  }
+});
+
+test('the longest label in the file leaves first, by its units and by its bytes', () => {
+  const quotes = (count) => '"'.repeat(count);
+  const letters = (count) => '学'.repeat(count);
+  for (const [file, first, second, names, end] of [
+    // The file holds each quote twice, so `B` is longer than the 200 letters of `A`.
+    ['edit', 'x'.repeat(200), quotes(190), fieldNames(94), quotes(163)],
+    ['report', 'x'.repeat(200), quotes(190), fieldNames(97), quotes(163)],
+    // This line is too long by its bytes alone. `B` has more bytes than the quotes of `A`.
+    [
+      'edit',
+      quotes(190),
+      letters(200),
+      fieldNames(96, 'k'.repeat(90)),
+      letters(190),
+    ],
+  ]) {
+    const headers = bothHeaders[file](
+      category(
+        'S',
+        'S',
+        field('A', first),
+        field('B', second),
+        ...names.map((name) => field(name, `${name.slice(0, 4)}${end}`)),
+      ),
+    );
+    const keys = headers.filter((header) => header.startsWith('[S.'));
+    assert.deepEqual(keys, ['[S.B]'], `${file}, ${names.length} more labels`);
+  }
+});
+
+test('a header line above 65,534 bytes takes its longest labels too', () => {
+  // `学` has three bytes, so both lines reach the bytes before the units. A report adds the name of the
+  // category to an equal label.
+  const letters = '学'.repeat(200);
+  const labels = category(
+    'S',
+    letters,
+    ...fieldNames(100, 'x'.repeat(60)).map((name) => field(name, letters)),
+  );
+  for (const [file, headersOf] of Object.entries(bothHeaders)) {
+    const text = csvRecordText(headersOf(labels, 60)).slice(0, -2);
+    assert.ok(text.length < 32_758, `${file}: ${text.length} units`);
+    // One more label has 600 bytes in the edit file, and 1,206 bytes in a report.
+    const bytes = csvTextBytes(text);
+    assert.ok(bytes <= 65_534 && bytes > 64_300, `${file}: ${bytes} bytes`);
+  }
+});
+
+test('with keys that fill the line alone, each label leaves, and the import reads each key', () => {
+  // Each quote counts twice, so the labels fill the line too. Each key is longer than its label.
+  const names = fieldNames(100, 'k'.repeat(196));
+  const long = category(
+    'S'.repeat(200),
+    'S',
+    ...names.map((name, index) =>
+      field(name, `${100 + index}${'"'.repeat(165)}`),
+    ),
+  );
+  const keys = names.map((name) => `[${long.schemaName}.${name}]`);
+  assert.deepEqual(bothHeaders.report(long), [
+    ...userReportHeaders({ columns: USER_REPORT_FIELD_IDS, categories: [] }),
+    ...keys,
+  ]);
+  const headers = bothHeaders.edit(long);
+  const fixed = userEditHeaders([]);
+  assert.deepEqual(headers, [...fixed.slice(0, -1), ...keys, 'Checksum']);
+  const { ok, match } = matchUserEditHeaders(headers, userEditColumns([long]));
+  assert.equal(ok, true);
+  assert.deepEqual(match.warnings, []);
+  assert.deepEqual(
+    match.attributes.map(({ key, attribute }) => [key, attribute.field]),
+    long.fields.map((entry) => [
+      `${long.schemaName}.${entry.fieldName}`,
+      entry,
+    ]),
+  );
+});
+
 /** The columns of an edit file with the attributes `A`, `B`, and `C`. */
 const limitColumns = userEditColumns([
   category('S', 'S', field('A'), field('B'), field('C')),
@@ -376,7 +509,7 @@ const rowBytes = (cells, record = csvRecordText) =>
       ),
     ),
   ) - 2;
-const limited = (cells) => userEditRowWithinLimit(limitColumns, cells);
+const limited = (cells) => userEditRowWithinLimit(limitColumns, cells, 'edit');
 
 test('a line of 65,534 bytes stays whole, and one byte more takes the longest attribute cell', () => {
   assert.equal(USER_EDIT_LINE_MAX_BYTES, 65_534);
@@ -397,39 +530,67 @@ test('a line of 65,534 bytes stays whole, and one byte more takes the longest at
   // The quotes around a guard and around a `;` count, and a cell has one pair at most. A separator in
   // quotes, a doubled quote, and a letter of three bytes count too.
   const values = ['Room 12', 'Lee, "Ana" 2', `Mon; ${'\u5b66'.repeat(9_000)}`];
+  /** A name of so many bytes, in letters of three bytes. So the line stays far below the units. */
+  const name = (bytes) =>
+    `${'\u5b66'.repeat(Math.floor(bytes / 3))}${'n'.repeat(bytes % 3)}`;
   const space = 65_534 - rowBytes(limitRow('', ...values));
-  const whole = limitRow('n'.repeat(space), ...values);
+  const whole = limitRow(name(space), ...values);
   assert.equal(rowBytes(whole), 65_534);
   assert.deepEqual(limited(whole), whole);
   // A save adds no byte. Excel drops the quotes around the `;`, and LibreOffice those of the guard too.
   assert.equal(rowBytes(whole, excelRecord), 65_532);
   assert.equal(rowBytes(whole, libreOfficeRecord), 65_530);
-  const long = limitRow('n'.repeat(space + 1), ...values);
+  const long = limitRow(name(space + 1), ...values);
   assert.deepEqual(
     limited(long),
-    limitRow('n'.repeat(space + 1), 'Room 12', 'Lee, "Ana" 2', '[read only]'),
+    limitRow(name(space + 1), 'Room 12', 'Lee, "Ana" 2', '[read only]'),
   );
 });
 
-test('the longest attribute cell leaves until the line fits, and no other cell leaves', () => {
-  // The count is bytes: `B` has fewer letters than `A` and more bytes.
-  const row = limitRow(
-    'n'.repeat(30_000),
-    'a'.repeat(16_000),
-    '\u5b66'.repeat(8_000),
-    'c'.repeat(15_000),
+test('a line of 32,758 units stays whole, and one unit more takes the longest attribute cell', () => {
+  // An emoji has two units and four bytes, and `\u0436` has one unit and two bytes.
+  const values = [
+    ...['Room 12', 'Lee, "Ana" 2', `Mon; ${'\u{1f916}\u0436'.repeat(3_000)}`],
+  ];
+  const units = (cells) =>
+    csvRecordText(
+      cells.map((cell, index) =>
+        userEditGuardCell(cell, limitColumns[index].kind),
+      ),
+    ).length - 2;
+  const space = 32_758 - units(limitRow('', ...values));
+  const whole = limitRow('\u0436'.repeat(space), ...values);
+  assert.equal(units(whole), 32_758);
+  assert.deepEqual(limited(whole), whole);
+  const long = limitRow('\u0436'.repeat(space + 1), ...values);
+  assert.deepEqual(
+    limited(long),
+    limitRow(long[1], 'Room 12', 'Lee, "Ana" 2', '[read only]'),
   );
-  const [a, b, c] = row.slice(6, 9);
-  assert.deepEqual(limited(row), limitRow(row[1], a, '[read only]', c));
-  const wide = limitRow('n'.repeat(45_000), a, b, c);
+});
+
+test('the longest attribute cell leaves until the line fits, and no other cell of the edit file leaves', () => {
+  const [a, b, c] = ['a'.repeat(16_000), '\u5b66'.repeat(8_000), 'c'];
+  // `A` has the most units, and `B` has the most bytes. Each limit counts its own.
+  const units = limitRow('n'.repeat(10_000), a, b, c);
+  assert.deepEqual(limited(units), limitRow(units[1], '[read only]', b, c));
+  const bytes = limitRow('\u5b66'.repeat(14_000), a.slice(0, 9_000), b, c);
+  assert.deepEqual(
+    limited(bytes),
+    limitRow(bytes[1], bytes[6], '[read only]', c),
+  );
+  const wide = limitRow('n'.repeat(20_000), a, b, 'c'.repeat(15_000));
   assert.deepEqual(
     limited(wide),
-    limitRow(wide[1], '[read only]', '[read only]', c),
+    limitRow(wide[1], '[read only]', b, '[read only]'),
   );
   // No attribute cell makes this line short enough, and a short cell stays.
+  const name = limitRow('n'.repeat(70_000), a, 'Room', '');
+  assert.deepEqual(limited(name), limitRow(name[1], '[read only]', 'Room', ''));
+  // No import reads a report, so its longest other cell leaves then.
   assert.deepEqual(
-    limited(limitRow('n'.repeat(70_000), a, 'Room', '')),
-    limitRow('n'.repeat(70_000), '[read only]', 'Room', ''),
+    userEditRowWithinLimit(limitColumns, name, 'report'),
+    limitRow('[read only]', '[read only]', 'Room', ''),
   );
 });
 

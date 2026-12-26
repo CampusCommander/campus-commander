@@ -10,6 +10,7 @@ import {
 import {
   canNameAnotherUser,
   USER_EDIT_READ_ONLY_TOKEN,
+  userEditColumns,
   userEditGuardCell,
   userEditLabelIsSafe,
   type UserEditColumn,
@@ -274,8 +275,12 @@ export const userExportJobOptionsSchema = z
   );
 export type UserExportJobOptions = z.infer<typeof userExportJobOptionsSchema>;
 
-/** The most UTF-16 units of a report cell with its guard. Excel ends the row behind them (the record, "A long cell"). */
-const USER_REPORT_CELL_MAX_UNITS = 32_758;
+/**
+ * The most UTF-16 units of a cell that Excel reads whole. It ends the row inside a longer cell, and the
+ * rest can run as a formula (the record, "A long cell"). In a Windows region with `;` as its list
+ * separator, a whole line is one cell (the record, "A long line at a semicolon").
+ */
+const EXCEL_CELL_MAX_UNITS = 32_758;
 
 /**
  * Whether a program runs or cuts a part of this report cell. A report with one column holds no
@@ -285,7 +290,7 @@ const USER_REPORT_CELL_MAX_UNITS = 32_758;
 export function userReportCellBreaks(text: string, columns: number): boolean {
   const [, ...parts] = text.split(',');
   return (
-    userEditGuardCell(text).length > USER_REPORT_CELL_MAX_UNITS ||
+    userEditGuardCell(text).length > EXCEL_CELL_MAX_UNITS ||
     // This line feed is not a part of the cell, so the rule for a last line does not read it.
     (columns === 1 && canNameAnotherUser(`\n${parts.join(',')}`))
   );
@@ -301,19 +306,38 @@ export function userReportCellBreaks(text: string, columns: number): boolean {
  *   key, for example `[Family.Contact]`, as in the edit file.
  * - Each space of a label leaves as a no-break space, because each name can hold one space. A person
  *   reads the label of the grid. A lookup that types a plain space does not find the header.
+ * - The longest labels leave as their keys while the line is too long (`headersWithinLimit`).
  */
 export function userReportHeaders({
   columns,
   categories,
 }: Pick<UserExportJobOptions, 'columns' | 'categories'>): string[] {
   const labels = reportLabels(categories);
-  return columns.map((column) => {
-    const label = labels.get(column) ?? column;
-    return userEditLabelIsSafe(label) &&
-      !userReportCellBreaks(label, columns.length)
-      ? label.replaceAll(' ', '\u00a0')
-      : `[${column.slice('attr:'.length)}]`;
-  });
+  return headersWithinLimit(
+    columns.map((column) => {
+      const label = labels.get(column) ?? column;
+      const key = `[${column.slice('attr:'.length)}]`;
+      const isSafe =
+        userEditLabelIsSafe(label) &&
+        !userReportCellBreaks(label, columns.length);
+      return [
+        isSafe ? label.replaceAll(' ', '\u00a0') : key,
+        column.startsWith('attr:') ? key : null,
+      ];
+    }),
+  );
+}
+
+/** The headers of the edit file, in column order and under both limits of a line. */
+export function userEditHeaders(
+  categories: readonly UserAttributeCategory[],
+): string[] {
+  return headersWithinLimit(
+    userEditColumns(categories).map(({ header, key, attribute }) => [
+      header,
+      attribute && `[${key}]`,
+    ]),
+  );
 }
 
 /**
@@ -322,32 +346,77 @@ export function userReportHeaders({
  */
 export const USER_EDIT_LINE_MAX_BYTES = 65_534;
 
-/** The bytes of each line of a cell, as the file holds the cell. A save in Excel adds no byte. */
-function lineBytes(cell: string): number[] {
-  return csvCellText(cell)
-    .split(/[\r\n]/)
-    .map((line) => csvTextBytes(line));
-}
+/** The lines of a cell, from its text in the file. */
+const linesOf = (text: string): string[] => text.split(/[\r\n]/);
 
-/** The bytes of the longest line of a row, from the bytes of each line of its cells. */
-function longestLineBytes(cells: readonly (readonly number[])[]): number {
+/** The two limits of a line: the size of each line of a cell, and the most that a line can have. */
+const LINE_LIMITS: readonly [
+  sizesOf: (text: string, index: number) => number[],
+  most: number,
+][] = [
+  // Excel reads over a line end in the quotes of the first cell, so that cell counts whole.
+  [
+    (text, index) =>
+      (index === 0 ? [text] : linesOf(text)).map((line) => line.length),
+    EXCEL_CELL_MAX_UNITS,
+  ],
+  [(text) => linesOf(text).map(csvTextBytes), USER_EDIT_LINE_MAX_BYTES],
+];
+
+/** The size of the longest line of a row, from the size of each line of its cells. */
+function longestLine(cells: readonly (readonly number[])[]): number {
   let longest = 0;
   // A separator stands before each cell but the first one.
   let open = -1;
   for (const [first, ...rest] of cells) {
     open += 1 + first;
-    for (const bytes of rest) {
+    for (const size of rest) {
       longest = Math.max(longest, open);
-      open = bytes;
+      open = size;
     }
   }
   return Math.max(longest, open);
 }
 
 /**
- * The cells of one row of the edit file under that limit. While a line of the row is longer, the
- * longest attribute cell leaves as `[read only]`. A list ends a line after each value, so a row with
- * long lists can hold more bytes than one line.
+ * The header line of an export under both limits. No header takes a guard, so Excel can run a label
+ * behind its cut. While the line is longer, the longest label leaves as its key, as an unsafe label does,
+ * and the import still reads each key. Each column gives its header, and its key or null for a fixed one.
+ *
+ * The keys of 100 attributes alone can pass the limit of units. Excel ran nothing behind the cut of such a
+ * line (the record, "A long line at a semicolon").
+ */
+function headersWithinLimit(
+  columns: readonly (readonly [header: string, key: string | null])[],
+): string[] {
+  const headers = columns.map(([header]) => header);
+  for (const [sizesOf, most] of LINE_LIMITS) {
+    // No header holds a line end, so it has one size.
+    const sizeOf = (header: string) => sizesOf(csvCellText(header), 0)[0];
+    const labels = columns
+      .flatMap(([header, key], index) => {
+        if (key === null || headers[index] === key) return [];
+        // The edit file writes the key behind the label.
+        const rest = header.endsWith(key) ? sizeOf(key) : 0;
+        return [{ index, key, size: sizeOf(header) - rest }];
+      })
+      .sort((left, right) => right.size - left.size);
+    for (const { index, key } of labels) {
+      if (longestLine(headers.map((header) => [sizeOf(header)])) <= most) break;
+      headers[index] = key;
+    }
+  }
+  return headers;
+}
+
+/**
+ * The cells of one row of an export under both limits. While a line of the row is longer, the longest
+ * attribute cell leaves as `[read only]`. In a report the longest other cell leaves after them, because
+ * four long texts can fill a line and no import reads a report. A list of the edit file ends a line
+ * after each value, so a row with long lists can hold more than one line.
+ *
+ * Both limits hold together. A cell with line ends joins the lines around it when it leaves, so the
+ * limits are checked again after each replacement.
  *
  * This function takes and gives the cells without their guard, one for each column. It counts the
  * quotes, the separators, and the guards. Compute the checksum after it, because the checksum covers
@@ -356,24 +425,40 @@ function longestLineBytes(cells: readonly (readonly number[])[]): number {
 export function userEditRowWithinLimit(
   columns: readonly Pick<UserEditColumn, 'kind' | 'attribute'>[],
   cells: readonly string[],
+  purpose: JobExportPurpose,
 ): string[] {
   const row = [...cells];
-  // The bytes of a cell count once. A row of 100 long cells is slow when each step counts them again.
-  const lines = cells.map((cell, index) =>
-    lineBytes(userEditGuardCell(cell, columns[index].kind)),
+  // Each cell is written once. A row of 100 long cells is slow when each step writes them again.
+  const texts = cells.map((cell, index) =>
+    csvCellText(userEditGuardCell(cell, columns[index].kind)),
   );
-  const sizes = lines.map((bytes, index) =>
-    columns[index].attribute === null
-      ? 0
-      : bytes.reduce((sum, size) => sum + 1 + size, -1),
-  );
-  while (longestLineBytes(lines) > USER_EDIT_LINE_MAX_BYTES) {
-    const longest = sizes.indexOf(Math.max(...sizes));
-    // No attribute cell is left that the token makes shorter.
-    if (sizes[longest] <= USER_EDIT_READ_ONLY_TOKEN.length) break;
-    row[longest] = USER_EDIT_READ_ONLY_TOKEN;
-    lines[longest] = lineBytes(USER_EDIT_READ_ONLY_TOKEN);
-    sizes[longest] = USER_EDIT_READ_ONLY_TOKEN.length;
+  const isFixed = (index: number) => columns[index].attribute === null;
+  // A replacement can take a cell with line ends and join the lines around it. So each limit is
+  // checked again until a whole turn replaces no cell.
+  for (let replaced = true; replaced; ) {
+    replaced = false;
+    for (const [sizesOf, most] of LINE_LIMITS) {
+      const lines = texts.map(sizesOf);
+      if (longestLine(lines) <= most) continue;
+      const sizes = lines.map((cell) =>
+        cell.reduce((sum, size) => sum + 1 + size, -1),
+      );
+      const leaving = [...sizes.keys()]
+        // The token makes no shorter cell shorter.
+        .filter((index) => sizes[index] > USER_EDIT_READ_ONLY_TOKEN.length)
+        .filter((index) => purpose === 'report' || !isFixed(index))
+        .sort(
+          (left, right) =>
+            Number(isFixed(left)) - Number(isFixed(right)) ||
+            sizes[right] - sizes[left],
+        );
+      for (const index of leaving) {
+        if (longestLine(lines) <= most) break;
+        row[index] = texts[index] = USER_EDIT_READ_ONLY_TOKEN;
+        lines[index] = [USER_EDIT_READ_ONLY_TOKEN.length];
+        replaced = true;
+      }
+    }
   }
   return row;
 }
