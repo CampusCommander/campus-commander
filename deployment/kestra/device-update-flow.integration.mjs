@@ -17,10 +17,21 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import esbuild from 'esbuild';
 import { kestraImage, postgresImage } from '../profiles/all-docker/render.mjs';
+import '../../libs/application-contracts/test-register.mjs';
 
 registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('.') && context.parentURL?.includes('/api/src/')) {
+      try {
+        return nextResolve(`${specifier}.ts`, context);
+      } catch {
+        /* An explicit extension or a non-file specifier takes the default path. */
+      }
+    }
+    return nextResolve(specifier, context);
+  },
   load(url, context, nextLoad) {
-    if (url.endsWith('/api/src/app/jobs/job-schedule-flow.ts')) {
+    if (url.includes('/api/src/') && url.endsWith('.ts')) {
       const file = fileURLToPath(url);
       const { code } = esbuild.transformSync(readFileSync(file, 'utf8'), {
         loader: 'ts',
@@ -36,6 +47,10 @@ registerHooks({
 const { scheduleFlowDocument, scheduleFlowId } = await import(
   '../../api/src/app/jobs/job-schedule-flow.ts'
 );
+const { OrchestrationService } = await import(
+  '../../api/src/app/orchestration/orchestration.service.ts'
+);
+const { JobService } = await import('../../api/src/app/jobs/job-service.ts');
 
 /**
  * Runs the device update flows on the pinned Kestra version against a stub
@@ -46,6 +61,7 @@ const flows = [
   'job-execution-poll.yaml',
   'job-execution-batch.yaml',
   'job-execution.yaml',
+  'job-finalize.yaml',
   'job-detail-expiry.yaml',
 ];
 const runtime = JSON.parse(
@@ -2326,5 +2342,349 @@ test('the Kestra lane passes trigger schedule to begin through job_execution_pol
     calls.some((record) => record.body?.step === 'pollCommands'),
     true,
     'The schedule flow ran the poll workflow, not job_execution.',
+  );
+});
+
+// ---------------------------------------------------------------------------------------------
+// Jobs: a job whose Kestra execution has ended never stays running (R41 (c)). The check reads
+// live Kestra executions and the search child filter, and starts job_finalize only after the
+// flow ended. The database is a double whose rows hold a created_at 40 days back, so the 404 and
+// age path sees an old row.
+// ---------------------------------------------------------------------------------------------
+
+function orchestrationFor(live) {
+  const authFile = join(live.directory, 'auth.json');
+  return new OrchestrationService({
+    deployment: {
+      services: {
+        kestra: {
+          endpoint: { url: live.origin, tls: { mode: 'disabled' } },
+          authSecretRef: { provider: 'file', path: authFile },
+        },
+      },
+    },
+    secret: (reference) => readFileSync(reference.path),
+  });
+}
+
+/**
+ * One JobService whose claim double answers one open execution row. `created_at` is 40 days back,
+ * so the row is old. Each claim drains the queue; `queue()` makes the row due again.
+ */
+function endCheckProbe(live, { jobId, correlationId, kestraExecutionId }) {
+  const createdAt = Date.now() - 40 * 24 * 60 * 60 * 1000;
+  const row = {
+    customerId: 'C0123456',
+    jobId,
+    correlationId,
+    executionId: randomUUID(),
+    kestraExecutionId,
+    tries: 0,
+    old: createdAt < Date.now() - 10 * 60 * 1000,
+    open: true,
+  };
+  let pending = [{ ...row }];
+  const logged = [];
+  const starts = [];
+  const real = orchestrationFor(live);
+  const orchestration = {
+    jobFlowEnded: (id, old) => real.jobFlowEnded(id, old),
+    startJobFinalize: async (ids) => {
+      starts.push(ids);
+      return real.startJobFinalize(ids);
+    },
+  };
+  const database = {
+    connection: {
+      query: async (text, values = []) => {
+        if (text.includes('claim_open_executions')) {
+          const answer = pending.map((entry) => ({ ...entry }));
+          pending = [];
+          return { rows: [{ result: answer }] };
+        }
+        if (text.includes('record_end_try')) {
+          if (row.open && row.tries === Number(values[1])) {
+            row.tries += 1;
+            return { rows: [{ result: true }] };
+          }
+          return { rows: [{ result: false }] };
+        }
+        throw new Error(`Unexpected probe query: ${text}`);
+      },
+    },
+  };
+  const service = new JobService({
+    database,
+    cache: {
+      publish: async () => 1,
+      increment: async () => 1,
+    },
+    orchestration,
+    logger: { log: (message) => logged.push(message) },
+  });
+  return {
+    service,
+    row,
+    logged,
+    starts,
+    queue: () => {
+      pending = [{ ...row }];
+    },
+  };
+}
+
+async function failedFinalizeCalls(jobId, applicationExecutionId) {
+  return (await fixture.records()).filter(
+    (record) =>
+      record.path === '/dispatch/job-step' &&
+      record.body?.step === 'finalize' &&
+      record.body?.failed === true &&
+      record.body?.jobId === jobId &&
+      record.body?.executionId === applicationExecutionId,
+  );
+}
+
+test('stuck-jobs: a poll job in its pause gets no try and no start', async (t) => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const jobId = randomUUID();
+  const correlationId = randomUUID();
+  await fixture.scenario(jobId, {
+    batches: 1,
+    steps: ['issueCommands'],
+    pollStep: 'pollCommands',
+    pollRounds: 1,
+    waitSeconds: 5,
+    itemsPerBatch: 2,
+  });
+  const recordsBefore = (await fixture.records()).length;
+  const executionId = await fixture.start('job_execution_poll', {
+    customerId: 'C0123456',
+    jobId,
+    correlationId,
+  });
+  await waitFor(async () => {
+    const records = (await fixture.records()).slice(recordsBefore);
+    return records.some(
+      (record) =>
+        record.path === '/dispatch/job-step' &&
+        record.body?.step === 'pollCommands' &&
+        record.body?.round === 0,
+    );
+  }, 'The poll round of the paused job');
+  const stateWord = (await fixture.execution(executionId)).state.current;
+  t.diagnostic(`stuck-jobs poll pause state word: ${stateWord}`);
+  const beforeFinalize = (await fixture.executionsOf('job_finalize')).length;
+  const probe = endCheckProbe(fixture, {
+    jobId,
+    correlationId,
+    kestraExecutionId: executionId,
+  });
+  assert.equal(await probe.service.finishEndedJobs(), true);
+  assert.equal(probe.row.tries, 0, 'the paused poll job takes no try');
+  assert.deepEqual(probe.starts, []);
+  assert.deepEqual(probe.logged, []);
+  await delay(1000);
+  assert.equal(
+    (await failedFinalizeCalls(jobId, probe.row.executionId)).length,
+    0,
+    'no job_finalize request was posted for the paused poll job',
+  );
+  assert.equal(
+    (await fixture.executionsOf('job_finalize')).length,
+    beforeFinalize,
+    'no job_finalize execution started while the poll job paused',
+  );
+  await fixture.waitForState(executionId, 'SUCCESS');
+});
+
+test('stuck-jobs: an errors branch in its poll wait gets no try and no start', async (t) => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const jobId = randomUUID();
+  const correlationId = randomUUID();
+  await fixture.scenario(jobId, {
+    batches: 1,
+    steps: ['updateApiData'],
+    pollStep: 'verifyApiData',
+    pollRounds: 2,
+    waitSeconds: 4,
+    itemsPerBatch: 1,
+    fail: { batch: 0, step: 'updateApiData', calls: 99, status: 503 },
+  });
+  const recordsBefore = (await fixture.records()).length;
+  const executionId = await fixture.start('job_execution_poll', {
+    customerId: 'C0123456',
+    jobId,
+    correlationId,
+  });
+  await waitFor(async () => {
+    const records = (await fixture.records()).slice(recordsBefore);
+    return records.some(
+      (record) =>
+        record.path === '/dispatch/job-step' &&
+        record.body?.step === 'verifyApiData' &&
+        record.body?.failed === true &&
+        record.body?.round === 0,
+    );
+  }, 'The first failed poll of the errors branch');
+  const stateWord = (await fixture.execution(executionId)).state.current;
+  t.diagnostic(`stuck-jobs errors branch state word: ${stateWord}`);
+  const beforeFinalize = (await fixture.executionsOf('job_finalize')).length;
+  const probe = endCheckProbe(fixture, {
+    jobId,
+    correlationId,
+    kestraExecutionId: executionId,
+  });
+  assert.equal(await probe.service.finishEndedJobs(), true);
+  assert.equal(
+    probe.row.tries,
+    0,
+    'the errors branch takes no try during its wait',
+  );
+  assert.deepEqual(probe.starts, []);
+  assert.deepEqual(probe.logged, []);
+  await delay(1000);
+  assert.equal(
+    (await failedFinalizeCalls(jobId, probe.row.executionId)).length,
+    0,
+    'no job_finalize request was posted for the errors branch',
+  );
+  assert.equal(
+    (await fixture.executionsOf('job_finalize')).length,
+    beforeFinalize,
+    'no job_finalize execution started during the errors branch',
+  );
+  await fixture.waitForState(executionId, 'FAILED');
+});
+
+test('stuck-jobs: a failed parent with a living batch flow gets no try', async (t) => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const jobId = randomUUID();
+  const correlationId = randomUUID();
+  await fixture.scenario(jobId, {
+    batches: 2,
+    steps: ['updateApiData'],
+    itemsPerBatch: 1,
+    delay: 50,
+    delays: { '1:updateApiData': 20_000 },
+    fail: { batch: 0, step: 'updateApiData', calls: 99, status: 503 },
+  });
+  const executionId = await fixture.start('job_execution', {
+    customerId: 'C0123456',
+    jobId,
+    correlationId,
+  });
+  await fixture.waitForState(executionId, 'FAILED');
+  const parent = await fixture.execution(executionId);
+  const living = await fetch(
+    `${fixture.origin}/api/v1/main/executions/search?triggerExecutionId=${executionId}&state=RUNNING&size=10`,
+    {
+      headers: { authorization: fixture.authorization },
+      signal: AbortSignal.timeout(5000),
+    },
+  ).then((answer) => answer.json());
+  t.diagnostic(
+    `stuck-jobs failed parent state word: ${parent.state.current}; living batch search total: ${living.total}`,
+  );
+  assert.ok(
+    living.total >= 1,
+    `a living batch flow outlives the failed parent: ${JSON.stringify(living)}`,
+  );
+  const beforeFinalize = (await fixture.executionsOf('job_finalize')).length;
+  const probe = endCheckProbe(fixture, {
+    jobId,
+    correlationId,
+    kestraExecutionId: executionId,
+  });
+  assert.equal(await probe.service.finishEndedJobs(), true);
+  assert.equal(
+    probe.row.tries,
+    0,
+    'the failed parent with a living batch flow takes no try',
+  );
+  assert.deepEqual(probe.starts, []);
+  await delay(1000);
+  assert.equal(
+    (await fixture.executionsOf('job_finalize')).length,
+    beforeFinalize,
+    'no job_finalize execution started while the batch flow lives',
+  );
+  // Let the batch flow end, then repeat the check until the one start occurs.
+  for (
+    let attempt = 0;
+    attempt < 120 && probe.starts.length === 0;
+    attempt += 1
+  ) {
+    await delay(500);
+    probe.queue();
+    await probe.service.finishEndedJobs();
+  }
+  assert.equal(probe.starts.length, 1, 'one start after the batch flow ended');
+  await delay(1000);
+  assert.equal(probe.starts.length, 1, 'a second check starts nothing more');
+  await waitFor(
+    async () =>
+      (await failedFinalizeCalls(jobId, probe.row.executionId)).length === 1,
+    'The one failed finalize request of the ended batch job',
+    60,
+  );
+  assert.equal(
+    (await failedFinalizeCalls(jobId, probe.row.executionId)).length,
+    1,
+  );
+});
+
+test('stuck-jobs: a job with 100 batches is read and starts one finalize after it ends', async (t) => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const jobId = randomUUID();
+  const correlationId = randomUUID();
+  await fixture.scenario(jobId, {
+    batches: 100,
+    steps: ['updateApiData'],
+    itemsPerBatch: 1,
+    delay: 0,
+  });
+  const executionId = await fixture.start('job_execution', {
+    customerId: 'C0123456',
+    jobId,
+    correlationId,
+  });
+  await fixture.waitForState(executionId, 'SUCCESS');
+  const response = await fetch(
+    `${fixture.origin}/api/v1/main/executions/${executionId}`,
+    {
+      headers: { authorization: fixture.authorization },
+      signal: AbortSignal.timeout(10000),
+    },
+  );
+  const text = await response.text();
+  const bytes = Buffer.byteLength(text);
+  t.diagnostic(`stuck-jobs response size of a 100-batch job: ${bytes} bytes`);
+  assert.ok(
+    bytes > 65536,
+    `a job with 100 batches exceeds the 64 KB default (${bytes} bytes)`,
+  );
+  const probe = endCheckProbe(fixture, {
+    jobId,
+    correlationId,
+    kestraExecutionId: executionId,
+  });
+  assert.equal(await probe.service.finishEndedJobs(), true);
+  assert.equal(probe.starts.length, 1, 'the ended job starts one finalize');
+  await waitFor(
+    async () =>
+      (await failedFinalizeCalls(jobId, probe.row.executionId)).length === 1,
+    'The failed finalize request of the 100-batch job',
+    60,
+  );
+  const runs = await fixture.executionsOf('job_finalize');
+  const matching = [];
+  for (const run of runs) {
+    const detail = await fixture.execution(run.id);
+    if (detail.inputs?.jobId === jobId) matching.push(detail);
+  }
+  assert.equal(
+    matching.length,
+    1,
+    'Kestra holds one job_finalize execution for this job',
   );
 });
