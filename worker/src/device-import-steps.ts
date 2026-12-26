@@ -218,7 +218,7 @@ export interface RejectionReason {
 }
 
 /** The accepted source domain bounds the streamed intermediate record file (review R10). */
-const SOURCE_RECORDS_MAX_BYTES = 256 * 1024 ** 3;
+export const SOURCE_RECORDS_MAX_BYTES = 256 * 1024 ** 3;
 
 /** One row of the file, in template order. */
 interface FileRow {
@@ -308,7 +308,7 @@ export async function* readSourceRecords(
 }
 
 /** Wrap streamed records in one valid JSON array of one record per line. */
-async function* sourceRecordChunks(
+export async function* sourceRecordChunks(
   records: AsyncIterable<SourceRecord>,
 ): AsyncGenerator<Buffer> {
   let chunk = '[\n';
@@ -677,11 +677,19 @@ export function importJobType(
               reason,
             }),
           ),
-          warnings,
+          warnings: Array.isArray(warnings) ? warnings.length : 0,
           read,
           observedAt,
         },
       };
+    },
+    // The refusal text stays in the validateRows batchResults files, so results.json holds the
+    // refusal fields alone.
+    keepFailure: (item) => {
+      const value = valueOf(item);
+      if (!('reasons' in value)) return item;
+      const { error, row, read, observedAt } = value;
+      return { [deviceIdOf(item)]: { error, row, read, observedAt } };
     },
     // The row lines stay in the validateRows batchResults files, so results.json holds one small
     // entry per row (design 5.5, guard G19).
@@ -1777,10 +1785,13 @@ function importOutputs(context: JobOutputsContext): Record<string, unknown> {
     const lines = Array.isArray(value['lines'])
       ? (value['lines'] as ChangeLine[])
       : [];
-    const itemWarnings = Array.isArray(value['warnings'])
-      ? (value['warnings'] as string[])
-      : [];
-    warnings += itemWarnings.length;
+    const itemWarnings = value['warnings'];
+    warnings +=
+      typeof itemWarnings === 'number'
+        ? itemWarnings
+        : Array.isArray(itemWarnings)
+          ? itemWarnings.length
+          : 0;
     staleDevicesRead += value['read'] === true ? 1 : 0;
     const observedAt = timestampText(value['observedAt']);
     if (observedAt !== null && (oldest === null || observedAt < oldest))

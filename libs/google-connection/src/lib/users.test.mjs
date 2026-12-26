@@ -2568,3 +2568,227 @@ test('an abort during a hinted user quota wait rejects with quota', async (t) =>
     { name: 'GoogleConnectionError', code: 'quota' },
   );
 });
+
+/* ---- S5-W2a: the refresh read of a user import ---- */
+
+/** One user, as the Directory API answers a full projection. */
+const userState = (id, extra = {}) => ({
+  id,
+  primaryEmail: `${id}@example.org`,
+  orgUnitPath: '/Students',
+  suspended: false,
+  ...extra,
+});
+/** The fields query of a user state read: every field that the cache holds. */
+const userStateFields =
+  'id,primaryEmail,name(givenName,familyName,fullName),orgUnitPath,suspended,suspensionReason,archived,lastLoginTime,creationTime,isEnrolledIn2Sv,isAdmin,isDelegatedAdmin,organizations(primary,department,title),aliases,customSchemas';
+/** Read the state of each user as the worker does. A long list needs more time than the signal. */
+const userStateReads = (
+  userIds,
+  abort = AbortSignal.timeout(60_000),
+  batch = fastBatch(),
+) => new GoogleUserReader({ batch }).userStates(credential, userIds, abort);
+
+/** Read as the worker does. The test clock ends the read after 25 seconds. */
+function workerStateReads(userIds, clock = testClock()) {
+  const deadline = new AbortController();
+  const batch = new GoogleBatchService({
+    now: clock.now,
+    random: clock.random,
+    sleep: async (milliseconds, abort) => {
+      await clock.sleep(milliseconds, abort);
+      if (clock.time >= 25_000) deadline.abort();
+    },
+  });
+  return userStateReads(userIds, deadline.signal, batch);
+}
+
+test('S5-W2a userStates answers the state, the removal, and the refusal of each user', async (t) => {
+  const Student = { Student_ID: '00123', Programs: [{ value: 'Band' }] };
+  const refusals = { gone: [404, 'notFound'], denied: [403, 'forbidden'] };
+  const { google, scopes } = stubBatch(t, ({ key, query }) => {
+    if (key === 'unreadable') return { status: 200, raw: '{"id":' };
+    if (key === 'no-unit')
+      return {
+        status: 200,
+        body: { id: key, primaryEmail: `${key}@example.org` },
+      };
+    if (key === 'plain') return { status: 200, body: userState(key) };
+    if (key in refusals) {
+      const [status, reason] = refusals[key];
+      return {
+        status,
+        body: { error: { code: status, errors: [{ reason }] } },
+      };
+    }
+    const body = userState(key, {
+      name: {
+        givenName: 'Ada',
+        familyName: 'Lovelace',
+        fullName: 'Ada Lovelace',
+      },
+      suspended: true,
+      suspensionReason: 'ADMIN',
+      isAdmin: true,
+      organizations: [
+        { primary: true, department: 'Science', title: 'Teacher' },
+      ],
+      aliases: [`${key}.alias@example.org`],
+      customSchemas: { Student },
+    });
+    // The attributes come to the full projection alone.
+    if (query.fields !== userStateFields) delete body.customSchemas;
+    return { status: 200, body };
+  });
+  const users = ['whole', 'plain', 'gone', 'denied', 'unreadable', 'no-unit'];
+  const read = await userStateReads(users);
+  assert.deepEqual(scopes, [userScope]);
+  assert.deepEqual(
+    google.sent.map((parts) =>
+      parts.map(({ method, path, query, body }) => ({
+        method,
+        path,
+        query,
+        body,
+      })),
+    ),
+    [
+      users.map((userId) => ({
+        method: 'GET',
+        path: `/admin/directory/v1/users/${userId}`,
+        query: { projection: 'full', fields: userStateFields },
+        body: undefined,
+      })),
+    ],
+  );
+  assert.deepEqual(read.values.get('whole'), {
+    userId: 'whole',
+    primaryEmail: 'whole@example.org',
+    orgUnitPath: '/Students',
+    givenName: 'Ada',
+    familyName: 'Lovelace',
+    fullName: 'Ada Lovelace',
+    suspended: true,
+    suspensionReason: 'ADMIN',
+    archived: false,
+    lastLoginTime: null,
+    creationTime: null,
+    twoStepEnrolled: false,
+    isAdmin: true,
+    isDelegatedAdmin: false,
+    department: 'Science',
+    title: 'Teacher',
+    aliases: ['whole.alias@example.org'],
+    customSchemas: { Student },
+  });
+  assert.deepEqual(Object.fromEntries(read.values), {
+    whole: read.values.get('whole'),
+    plain: {
+      userId: 'plain',
+      primaryEmail: 'plain@example.org',
+      orgUnitPath: '/Students',
+      givenName: null,
+      familyName: null,
+      fullName: null,
+      suspended: false,
+      suspensionReason: null,
+      archived: false,
+      lastLoginTime: null,
+      creationTime: null,
+      twoStepEnrolled: false,
+      isAdmin: false,
+      isDelegatedAdmin: false,
+      department: null,
+      title: null,
+      aliases: [],
+      customSchemas: {},
+    },
+  });
+  assert.deepEqual(read.missing, ['gone']);
+  assert.deepEqual(failures(read), [
+    ['denied', 'auth', 403],
+    ['unreadable', 'invalid-response', 200],
+    ['no-unit', 'invalid-response', 200],
+  ]);
+});
+
+test('S5-W2a userStates reads 100 users with 100 attributes of 500 characters in two requests', async (t) => {
+  const text = 'x'.repeat(500);
+  const attributes = Object.fromEntries(
+    Array.from({ length: 100 }, (_, index) => [`Field_${index}`, text]),
+  );
+  const users = importUsers(100);
+  const { google, scopes } = await stubConnection(t, ({ key }) => ({
+    status: 200,
+    body: userState(key, { customSchemas: { Student: attributes } }),
+  }));
+  const read = await userStateReads(users);
+  assert.deepEqual(
+    google.sent.map((parts) => parts.length),
+    [50, 50],
+  );
+  assert.deepEqual(scopes, [userScope, userScope]);
+  same(
+    [...read.values.keys()],
+    users,
+    'each user of both requests is read, in order',
+  );
+  same(
+    [...read.values.values()].map((state) => state.customSchemas),
+    users.map(() => ({ Student: attributes })),
+    'each user holds its 100 attributes',
+  );
+  assert.deepEqual(read.missing, []);
+  assert.deepEqual(failures(read), []);
+  // The first user again, and one user more than one read admits.
+  for (const refused of [[...users.slice(0, 60), 'u1'], importUsers(1001)])
+    await assert.rejects(userStateReads(refused), {
+      name: 'GoogleConnectionError',
+      code: 'invalid-response',
+    });
+  assert.deepEqual(await userStateReads([]), {
+    values: new Map(),
+    missing: [],
+    failed: new Map(),
+  });
+  assert.equal(google.sent.length, 2, 'a refused list sends no batch');
+  assert.equal(scopes.length, 2, 'a refused list takes no token');
+});
+
+test('S5-W2a userStates repeats a faulty user in turns and hides no user of a later part', async (t) => {
+  const fault = (code, headers) => ({
+    status: code,
+    headers,
+    body: { error: { code } },
+  });
+  // A lasting 429, a lasting 503, and a user that never answers.
+  const lasting = { 'a 429': fault(429), 'a 503': fault(503), nothing: null };
+  for (const [name, reply] of Object.entries(lasting)) {
+    const users = importUsers(250);
+    const { google } = stubBatch(t, ({ key }) =>
+      key === 'u1' ? reply : { status: 200, body: userState(key) },
+    );
+    const read = await workerStateReads(users);
+    same([...read.values.keys()], users.slice(1), `${name} hides no user`);
+    assert.deepEqual(failures(read), [['u1', 'aborted', 0]], name);
+    assert.deepEqual(
+      google.keys().slice(5),
+      Array(6).fill(['u1']),
+      `${name}: after the five first requests, only this user repeats`,
+    );
+    t.mock.restoreAll();
+  }
+  // Two requests: a lasting fault in the first request hides no user of the second.
+  const users = importUsers(99);
+  stubBatch(t, ({ key }) =>
+    key === 'u1' ? fault(503) : { status: 200, body: userState(key) },
+  );
+  const read = await workerStateReads(users);
+  same(
+    [...read.values.keys()],
+    users.slice(1),
+    'each other user of both requests is read',
+  );
+  assert.deepEqual(failures(read), [['u1', 'aborted', 0]]);
+  t.mock.restoreAll();
+});

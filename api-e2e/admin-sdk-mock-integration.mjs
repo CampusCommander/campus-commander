@@ -10,7 +10,7 @@ import { GOOGLE_SETUP_SCOPES } from '../libs/application-contracts/src/lib/googl
 import { qualifyDeviceWritesOnMock } from './device-write-mock.mjs';
 import { qualifyDeviceWriteScopeOnMock } from './device-write-scope-mock.mjs';
 import { qualifyUserAccountsOnMock } from './user-account-mock.mjs';
-import { qualifyUserPasswordResetsOnMock } from './user-password-reset-mock.mjs';
+import { qualifyPasswordSearchOnMock } from './user-password-search-mock.mjs';
 import { qualifyUserExportOnMock } from './user-export-mock.mjs';
 import {
   DEVICE_WRITE_ACCESS_DENIED_MESSAGE,
@@ -283,6 +283,10 @@ async function runAdminSdkMockIntegration({
   restartRedis,
   baseCommit,
   groupRoleUserIds,
+  runDirectory,
+  containers,
+  apiLog,
+  readRedis,
 }) {
   // Every step below depends on the running mock. A stopped container fails
   // this flow with the mock log instead of a later connection error.
@@ -2190,7 +2194,8 @@ async function runAdminSdkMockIntegration({
     control,
     groupRoleUserIds,
   });
-  const resetResults = await qualifyUserPasswordResetsOnMock({
+  // The password resets run inside the password search. It gives each case its own password.
+  const resetResults = await qualifyPasswordSearchOnMock({
     mock,
     migrator,
     customer,
@@ -2200,6 +2205,11 @@ async function runAdminSdkMockIntegration({
     control,
     restartApi,
     groupRoleUserIds,
+    redis,
+    runDirectory,
+    containers,
+    apiLog,
+    readRedis,
   });
   const exportResults = await qualifyUserExportOnMock({
     migrator,

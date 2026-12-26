@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomInt } from 'node:crypto';
 import test from 'node:test';
+import { jobFailureSchema } from './job-failures.ts';
 import {
   USER_ATTRIBUTE_CATEGORY_LIMIT,
   USER_ATTRIBUTE_EDITS_LIMIT,
@@ -2363,7 +2364,7 @@ test('a reset has its own text where the account text is wrong for it', () => {
     assert.equal(userPasswordResetFailureText(outcome, reason), text);
     assert.notEqual(userAccountFailureText(reason), text);
   }
-  // Each other code keeps the account text, also an unreadable answer after the send.
+  // An Unknown reset keeps the account text for an unreadable answer after the send.
   assert.equal(
     userPasswordResetFailureText('unknown', 'invalid-response'),
     userAccountFailureText('invalid-response'),
@@ -2377,16 +2378,46 @@ test('a reset has its own text where the account text is wrong for it', () => {
     'network-failure',
     'provider-unavailable',
     'delegation-not-authorized',
-  ])
-    for (const outcome of ['failed', 'unknown']) {
-      assert.equal(
-        userPasswordResetFailureText(outcome, reason),
-        userAccountFailureText(reason),
-      );
-      assert.equal(typeof userAccountFailureText(reason), 'string', reason);
-    }
+  ]) {
+    assert.equal(
+      userPasswordResetFailureText('failed', reason),
+      userAccountFailureText(reason),
+    );
+    assert.equal(typeof userAccountFailureText(reason), 'string', reason);
+    assert.equal(
+      userPasswordResetFailureText('unknown', reason),
+      ['network-failure', 'provider-unavailable'].includes(reason)
+        ? userAccountFailureText(reason)
+        : 'Google did not confirm the new password.',
+      reason,
+    );
+  }
   for (const outcome of USER_PASSWORD_RESET_OUTCOMES)
     assert.equal(userPasswordResetFailureText(outcome, null), null);
+});
+
+test('an Unknown reset never says that Google refused it', () => {
+  const codesOf = (schema) =>
+    schema.type === 'enum' ? schema.options : schema.options.flatMap(codesOf);
+  const kept = {
+    interrupted: 'Campus Commander stopped before it recorded the result.',
+    'network-failure': 'The network failed before Google answered.',
+    'provider-unavailable': 'Google was unavailable.',
+    'invalid-response':
+      'Campus Commander could not confirm this change in Google.',
+  };
+  const codes = codesOf(jobFailureSchema);
+  assert.equal(new Set(codes).size, codes.length);
+  assert.deepEqual(
+    Object.keys(kept).filter((code) => !codes.includes(code)),
+    [],
+  );
+  for (const code of codes)
+    assert.equal(
+      userPasswordResetFailureText('unknown', code),
+      kept[code] ?? 'Google did not confirm the new password.',
+      code,
+    );
 });
 
 test('every value failure code has a drafted text, and a Google reason fills a gap', () => {

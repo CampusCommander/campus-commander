@@ -1,11 +1,13 @@
 /**
- * The child process of `finalize-memory.test.mjs`. It ends one user export with the real step frame,
- * the real type, and a real file store. PostgreSQL is a double. The parent sets the heap limit.
+ * The child process of `finalize-memory.test.mjs`. It ends one user export or one import validation
+ * with the real step frame, the real type, and a real file store. PostgreSQL is a double. The
+ * parent sets the heap limit.
  */
 import { getHeapStatistics } from 'node:v8';
 import { createJobFileStore } from '@campus/job-files';
 import { JobStepFrame } from './job-steps.ts';
 import { userExportJobTypes } from './user-export-steps.ts';
+import { importJobType } from './device-import-steps.ts';
 
 const { location, job, executionId, batches, failed } = JSON.parse(
   process.argv[2],
@@ -15,11 +17,23 @@ const print = (value) => console.log(JSON.stringify(value));
 print({ heapLimit: getHeapStatistics().heap_size_limit });
 
 const step = (name, batchCount) => ({ name, status: 'running', batchCount });
+const importSteps = [
+  'readSource',
+  'selectStale',
+  'fetchFromApi',
+  'updateEntityCache',
+  'validateRows',
+];
 const execution = {
   jobId: job.jobId,
   startedAt: null,
   cancelRequested: false,
-  steps: [step('buildExport', batches), step('aggregateDataset', 1)],
+  steps:
+    job.type === 'deviceImportValidate'
+      ? importSteps.map((name) =>
+          step(name, name === 'readSource' ? 1 : batches),
+        )
+      : [step('buildExport', batches), step('aggregateDataset', 1)],
 };
 const database = {
   async query(text, values) {
@@ -44,7 +58,19 @@ const measured = {
     return await store.readJson(path, maxBytes);
   },
 };
-const [definition] = userExportJobTypes({ database });
+const definition =
+  job.type === 'deviceImportValidate'
+    ? importJobType({
+        database,
+        cipher: {},
+        reader: {},
+        cache: {},
+        orgUnits: {},
+        drive: () => {
+          throw new Error('no drive');
+        },
+      })
+    : userExportJobTypes({ database })[0];
 const frame = new JobStepFrame({
   database,
   store: measured,

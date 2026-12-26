@@ -543,8 +543,9 @@ export class UserAttributeEditor implements OnInit {
     if (!receipt.ok) {
       // A definite refusal releases the preview identity. A form that reopens after this
       // answer shows the sentence and its editors again (R3-A). A first confirm that
-      // answers scope-changed returns to the fields with text 2 (S2-F2).
-      this.confirmations.refuse(
+      // answers scope-changed returns to the fields with text 2 (S2-F2). A refusal of one
+      // request releases nothing while another attempt for the same preview is live.
+      const released = this.confirmations.refuse(
         submittedBy,
         this.subjectUserId,
         preview,
@@ -552,7 +553,7 @@ export class UserAttributeEditor implements OnInit {
         receipt.message,
       );
       if (this.destroyed) return;
-      this.confirmations.resolve(preview.previewId);
+      if (released) this.confirmations.resolve(preview.previewId);
       this.preview.set(null);
       this.targets.set([]);
       this.reviewError.set('');

@@ -11,6 +11,7 @@ import {
   deviceImportNotRunSchema,
   deviceImportReceiptSchema,
   deviceImportRefreshSchema,
+  deviceImportRefusalSchema,
   deviceImportReportQuerySchema,
 } from './device-import';
 import {
@@ -34,6 +35,7 @@ import {
   USER_ACCOUNT_CONFIRM_PHRASES,
   USER_ATTRIBUTE_FIELD_LIMIT,
   userAccountGoogleRoleSchema,
+  userAttributeCategoriesSchema,
   userAttributeFieldSchema,
   userAttributeKeySchema,
   userAttributeRowValueSchema,
@@ -135,6 +137,23 @@ export const USER_IMPORT_REJECTION_TEXTS: Readonly<
   'account-protected':
     'Used for the Google connection. An import cannot change its status or organization unit.',
 });
+
+/**
+ * The two reasons of a row that a spreadsheet split at a sign other than the comma. Both have the
+ * code `value-damaged`, and both read the file alone.
+ */
+export const USER_IMPORT_SPLIT_ROW_TEXTS = Object.freeze({
+  /** A filled cell stands under a blank header. */
+  outsideColumns:
+    'This row has a value outside the columns. Open the CSV file with the comma as its only separator.',
+  /** The Organization unit cell is blank beside an unknown column. */
+  blankUnit:
+    'The Organization unit cell is blank, and the file has an unknown column. Write the unit path, and open the CSV file with the comma as its only separator.',
+});
+
+/** The warning of a row that suspends or moves a Google administrator. It never blocks Execute. */
+export const USER_IMPORT_ADMINISTRATOR_WARNING =
+  'This user is a Google administrator. Review the change before you execute.';
 
 /** The reason of a user that the person can read and cannot change. An import needs both
  * permissions, and the text names the missing one and the unit of the user. */
@@ -351,7 +370,7 @@ export const userImportSummarySchema = z
     moves: count,
     reactivations: count,
     suspensions: count,
-    /** The Google administrators among the proposed users. */
+    /** The Google administrators with a proposed suspension or move. */
     googleAdministrators: count,
     /** The Google administrators among the suspended users. */
     suspendedAdministrators: count,
@@ -396,6 +415,105 @@ export const userImportReportSchema = z
     pageRule,
   );
 export type UserImportReport = z.infer<typeof userImportReportSchema>;
+
+/**
+ * The options of a validation job. The import route writes them into `jobConfig.json`, and each step
+ * reads them. `categories` holds the category cache at the time of the upload, so each step reads the
+ * same attributes. Execute compares its etags (design section 6).
+ */
+export const userImportJobOptionsSchema = z.strictObject({
+  mode: editImportModeSchema,
+  source: z.strictObject({
+    type: z.literal('csv'),
+    /** The stored upload. A file that is validated again stays in the folder of its first job. */
+    path: z.string().min(1).max(512),
+    name: deviceImportReceiptSchema.shape.name,
+    sizeBytes: deviceImportReceiptSchema.shape.sizeBytes,
+  }),
+  categories: userAttributeCategoriesSchema.shape.categories,
+});
+export type UserImportJobOptions = z.infer<typeof userImportJobOptionsSchema>;
+
+/** What a row of `validateRows` holds in both of its forms. */
+const checkedRowShape = {
+  row: fileRow,
+  /** Whether this validation read the user from Google. */
+  read: z.boolean(),
+};
+
+/**
+ * A row that passed each test, as `validateRows` stores it under its user ID. A row without a change
+ * is one too. The name, the email, and the unit are the stored ones, and Execute compares with them.
+ */
+export const userImportValidatedRowSchema = z.strictObject({
+  ...checkedRowShape,
+  userName: userRowSchema.shape.fullName,
+  primaryEmail,
+  orgUnitPath,
+  googleRole: userImportReportRowSchema.shape.googleRole,
+  changes: userImportReportRowSchema.shape.changes,
+  warnings: userImportReportRowSchema.shape.warnings,
+  observedAt: userRowSchema.shape.lastEntitySync,
+});
+export type UserImportValidatedRow = z.infer<
+  typeof userImportValidatedRowSchema
+>;
+
+/**
+ * A row that a test refused, as `validateRows` stores it under its user ID. The name and the email
+ * are cells of the file, never of the stored user.
+ */
+export const userImportRefusedRowSchema = z.strictObject({
+  ...checkedRowShape,
+  error: z.literal('row-rejected'),
+  userName: fileCell,
+  primaryEmail: fileCell,
+  reasons: z.array(userImportReasonSchema).min(1),
+  /** Null when no stored user was compared. */
+  observedAt: userRowSchema.shape.lastEntitySync.nullable(),
+});
+export type UserImportRefusedRow = z.infer<typeof userImportRefusedRowSchema>;
+
+/**
+ * The index of the result files of `validateRows`, with one entry for each batch. A report page finds
+ * its rows here, so it opens the files of its own rows alone (design section 12).
+ */
+export const userImportStepIndexSchema = z.strictObject({
+  version: z.literal(1),
+  batches: z.array(
+    z.strictObject({
+      /** Null when a cancel request ended the batch before a row had an answer. */
+      firstRow: fileRow.nullable(),
+      changes: count,
+      rejected: count,
+      warnings: count,
+    }),
+  ),
+});
+export type UserImportStepIndex = z.infer<typeof userImportStepIndexSchema>;
+
+/** The `outputs` of `results.json` of a validation job. */
+export const userImportOutputsSchema = z.strictObject({
+  /** Null when the job stopped before each candidate row had an answer. */
+  counts: deviceImportCountsSchema.nullable(),
+  refresh: userImportRefreshSchema,
+  summary: userImportSummarySchema,
+  /** The warnings of the header row and of each row. */
+  warnings: count,
+  /** The fault that stopped the file before a row check, or null. */
+  refusal: z
+    .strictObject({
+      code: z.union([deviceImportRefusalSchema, z.literal('source-expired')]),
+      text: z.string().min(1),
+    })
+    .nullable(),
+  source: z.strictObject({
+    name: deviceImportReceiptSchema.shape.name,
+    sizeBytes: deviceImportReceiptSchema.shape.sizeBytes,
+    mode: editImportModeSchema,
+  }),
+});
+export type UserImportOutputs = z.infer<typeof userImportOutputsSchema>;
 
 /** The word that a person types before Execute runs a plan that suspends a user. */
 export const USER_IMPORT_CONFIRM_PHRASE = USER_ACCOUNT_CONFIRM_PHRASES.suspend;
