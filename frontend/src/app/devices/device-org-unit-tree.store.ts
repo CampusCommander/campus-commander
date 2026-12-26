@@ -42,12 +42,26 @@ export interface OrgUnitTreeRow {
  */
 @Injectable({ providedIn: 'root' })
 export class DeviceOrgUnitTreeStore {
-  private readonly auth = inject(AuthStore);
-  private readonly refreshes = inject(DEVICE_ORG_UNIT_TREE_REFRESH);
-  readonly tree = signal<DeviceOrgUnitTree | null>(null);
+  protected readonly auth = inject(AuthStore);
+  protected readonly refreshes = inject(DEVICE_ORG_UNIT_TREE_REFRESH);
+  /** The route that answers the picker tree. The users store sets its own path. */
+  protected readonly path: string = '/api/devices/updates/org-units';
+  /** The last granted tree and the person whose read it was. */
+  private readonly held = signal<DeviceOrgUnitTree | null>(null);
+  private readonly holder = signal<string | null>(null);
+  /** The message of the last failed read and the person whose read it was. */
+  private readonly heldMessage = signal('');
+  private readonly messageHolder = signal<string | null>(null);
+  /** The tree, when the person of this moment may see the tree that one person read. */
+  readonly tree = computed<DeviceOrgUnitTree | null>(() => {
+    const tree = this.held();
+    return tree && this.visible(tree, this.holder()) ? tree : null;
+  });
   readonly loading = signal(false);
   /** A recovery message for the last failed read. */
-  readonly message = signal('');
+  readonly message = computed(() =>
+    this.visibleMessage(this.heldMessage(), this.messageHolder()),
+  );
   readonly state = computed(() => this.tree()?.state ?? null);
   /** True while the last granted answer came from a stale tree. */
   readonly stale = computed(() => this.tree()?.stale === true);
@@ -74,14 +88,35 @@ export class DeviceOrgUnitTreeStore {
     return answer;
   }
 
+  /**
+   * The person whose reads this store holds. The device store names no person, so its tree
+   * stays for any person of the tab. The users store adds the ownership test.
+   */
+  protected person(): string | null {
+    return null;
+  }
+
+  /** Whether the person of this moment may see a tree that one person read. */
+  protected visible(_tree: DeviceOrgUnitTree, _holder: string | null): boolean {
+    return true;
+  }
+
+  /** Whether the person of this moment may see the message of one failed read. */
+  protected visibleMessage(message: string, _holder: string | null): string {
+    return message;
+  }
+
   private async read(): Promise<DeviceOrgUnitTree | null> {
+    const owner = this.person();
+    const fail = (message: string) => {
+      this.heldMessage.set(message);
+      this.messageHolder.set(owner);
+    };
     try {
-      const response = await this.auth.request(
-        '/api/devices/updates/org-units',
-      );
+      const response = await this.auth.request(this.path);
       const body: unknown = await response.json().catch(() => null);
       if (!response.ok) {
-        this.message.set(
+        fail(
           response.status === 403
             ? 'You do not have permission to read the organization units.'
             : response.status === 409
@@ -92,13 +127,15 @@ export class DeviceOrgUnitTreeStore {
       }
       const tree = deviceOrgUnitTreeSchema.safeParse(body);
       if (!tree.success) {
-        this.message.set(
-          'The organization unit answer was not readable. Check it again.',
-        );
+        fail('The organization unit answer was not readable. Check it again.');
         return null;
       }
-      this.message.set('');
-      this.tree.set(tree.data);
+      // Another person took the tab over while the read ran. This answer belongs to the reader.
+      if (this.person() !== owner) return null;
+      this.holder.set(owner);
+      this.held.set(tree.data);
+      this.heldMessage.set('');
+      this.messageHolder.set(owner);
       if (tree.data.refreshJobId && !this.followingReplacement) {
         this.refreshes.follow(tree.data.refreshJobId, () => {
           void this.reloadAfterFollow();
@@ -106,7 +143,7 @@ export class DeviceOrgUnitTreeStore {
       }
       return tree.data;
     } catch {
-      this.message.set(
+      fail(
         'Cannot reach Campus Commander. Check organization units when the connection returns.',
       );
       return null;
