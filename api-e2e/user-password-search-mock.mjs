@@ -693,11 +693,11 @@ export async function qualifyPasswordSearchOnMock({
         rm(join(runDirectory, folder, MARKER_FILE), { force: true }),
       );
   };
-  /** Print the held output. After a hit it stays back. A line with a marker stays back each time. */
+  /** Print the held output once. After a hit it stays back. A line with a marker always stays back. */
   const release = (output) => {
     output.end();
     if (searchHeld(output)) return;
-    for (const { stream, bytes } of output.held)
+    for (const { stream, bytes } of output.held.splice(0))
       if (!holdsSecret(bytes)) stream.write(bytes);
   };
   /** An error with a secret in its text stays back, and a fixed text replaces it. */
@@ -714,6 +714,8 @@ export async function qualifyPasswordSearchOnMock({
     const commands = [];
     await monitor.monitor((command) => commands.push(command));
     const output = holdOutput();
+    // At its time limit the test process reports the failed step and ends, also during the cases.
+    process.once('exit', () => release(output));
     const results = [];
     let failure = null;
     let resetMs = 0;
