@@ -53,6 +53,8 @@ test.use({
 const USER_ID = '110000000000000000001';
 const NAME = 'Amara Okafor';
 const EMAIL = 'amara.okafor@example.org';
+const LEE_ID = '110000000000000000002';
+const LEE_NAME = 'Lee Tran';
 const JOB_ID = '8f2b4b19-4c6a-47fd-8d0a-0f3ce4b0f2b1';
 const DISPLAY_ID = 'UAC-002';
 const DEST = '/Students/Middle School';
@@ -367,14 +369,15 @@ const sync = {
   stale: false,
 };
 
-function detail(): UserDetail {
+function detail(subjectId = USER_ID): UserDetail {
+  const lee = subjectId === LEE_ID;
   return {
-    userId: USER_ID,
-    primaryEmail: EMAIL,
+    userId: lee ? LEE_ID : USER_ID,
+    primaryEmail: lee ? 'lee.tran@example.org' : EMAIL,
     orgUnitPath: state.orgPath,
-    givenName: 'Amara',
-    familyName: 'Okafor',
-    fullName: NAME,
+    givenName: lee ? 'Lee' : 'Amara',
+    familyName: lee ? 'Tran' : 'Okafor',
+    fullName: lee ? LEE_NAME : NAME,
     suspended: state.suspended,
     suspensionReason: state.suspended
       ? (state.suspensionReason ?? 'ADMIN')
@@ -661,7 +664,10 @@ async function answer(route: Route): Promise<void> {
         expiredAt: null,
       }),
     });
-  if (path === `/api/users/${USER_ID}/account-actions`) {
+  if (
+    path === `/api/users/${USER_ID}/account-actions` ||
+    path === `/api/users/${LEE_ID}/account-actions`
+  ) {
     state.actionsReads += 1;
     if (!state.grants.includes('users:write'))
       return json({ reason: 'forbidden' }, 403);
@@ -733,6 +739,10 @@ async function answer(route: Route): Promise<void> {
     state.detailReads += 1;
     return json({ user: detail() });
   }
+  if (path === `/api/users/${LEE_ID}`) {
+    state.detailReads += 1;
+    return json({ user: detail(LEE_ID) });
+  }
   if (path === '/api/customer') return json({ customer: null });
   if (path === '/api/google-connection') return json({ connection: null });
   if (path === '/api/google-connection/health') return json({ health: null });
@@ -753,15 +763,17 @@ async function openDetails(
   width = 1440,
   colorScheme: 'light' | 'dark' = 'light',
   height?: number,
+  subjectId = USER_ID,
+  subjectName = NAME,
 ): Promise<void> {
   await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
   await page.setViewportSize({
     width,
     height: height ?? (width === 320 ? 800 : 900),
   });
-  await page.goto(`/users/${USER_ID}`);
+  await page.goto(`/users/${subjectId}`);
   await expect(
-    page.getByRole('heading', { name: NAME, exact: true }),
+    page.getByRole('heading', { name: subjectName, exact: true }),
   ).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
   await settle(page);
@@ -854,6 +866,22 @@ test('states 02, 10, 11, and 17 in both themes at 1440 and 320 pixels', async ({
       await page.keyboard.press('Escape');
       await expect(menu).toBeHidden();
 
+      resetState();
+      await openDetails(page, width, theme, undefined, LEE_ID, LEE_NAME);
+      const state17 = await openMenu(page);
+      await expect(state17.locator('.refresh-menu-label')).toHaveText(
+        menuLabels,
+      );
+      await expect(state17.getByRole('menuitem')).toHaveCount(4);
+      await screenshot(
+        page,
+        `state-17-actions-without-reset-${theme}-${width}`,
+      );
+      await page.keyboard.press('Escape');
+      await expect(state17).toBeHidden();
+
+      resetState();
+      await openDetails(page, width, theme);
       const dialog = await clickAction(page, 'suspend');
       await expect(dialog.locator('#account-sub')).toHaveText(
         `${NAME} · ${EMAIL}`,
