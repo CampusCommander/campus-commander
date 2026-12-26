@@ -4063,8 +4063,13 @@ test('S5-W2b faults a failed query keeps its database code and every fault hides
   const fileUserId = markerAt('userId');
   assert.deepEqual(Object.keys(batchItem), [fileUserId]);
   const batchValue = Object.values(batchItem)[0];
-  // The batch item holds the submitted cells of the file row. The User ID cell is also the item
-  // ID, and every user-unknown reason names it.
+  // The candidate keeps every submitted cell of the file row except User ID and Current status.
+  // The validation call gets the submitted cells, with the User ID cell also as the item ID.
+  const blanked = new Set([columnOf('userId'), columnOf('currentStatus')]);
+  assert.deepEqual(
+    batchValue.cells,
+    fileCells.map((cell, index) => (blanked.has(index) ? '' : cell)),
+  );
   const item = { [fileUserId]: { row: batchValue.row, cells: fileCells } };
   const base = {
     jobId: setup.job.jobId,
