@@ -1844,6 +1844,25 @@ function workerReads(userIds, clock = testClock()) {
   return importReads(userIds, deadline.signal, batch);
 }
 
+/** Read values as the worker does. The test clock ends the read after 25 seconds. */
+function workerValueReads(userIds, clock = testClock()) {
+  const deadline = new AbortController();
+  const batch = new GoogleBatchService({
+    now: clock.now,
+    random: clock.random,
+    sleep: async (milliseconds, abort) => {
+      await clock.sleep(milliseconds, abort);
+      if (clock.time >= 25_000) deadline.abort();
+    },
+  });
+  return new GoogleUserWriter({ batch }).valueReads(
+    credential,
+    userIds,
+    ['Student'],
+    deadline.signal,
+  );
+}
+
 test('S5-G1: an import read answers the state of each user', async (t) => {
   const Student = { Student_ID: '00123', Programs: [{ value: 'Band' }] };
   const answers = {
@@ -2035,6 +2054,98 @@ test('S5-G1: one user with a lasting fault leaves 249 of 250 users read', async 
   }
 });
 
+test('batch-size-limit: a read of 99 users with one lasting fault reads the other 98', async (t) => {
+  const users = importUsers(99);
+  const fault = { status: 503, body: { error: { code: 503 } } };
+  const { google } = stubBatch(t, ({ key }) =>
+    key === 'u1'
+      ? fault
+      : {
+          status: 200,
+          body: { customSchemas: { Student: { Notes: 'ok' } } },
+        },
+  );
+  const read = await workerValueReads(users);
+  same([...read.values.keys()], users.slice(1), 'each other user is read');
+  assert.deepEqual(failures(read), [['u1', 'aborted', 0]]);
+  assert.deepEqual(
+    google.keys().slice(2),
+    Array(6).fill(['u1']),
+    'after the two first requests, only the faulty user repeats',
+  );
+});
+
+test('batch-size-limit: each write with an answer above the limit leaves once and answers invalid-response', async (t) => {
+  const large = { Student: { Notes: 'x'.repeat(4 * 1024 * 1024) } };
+  const writes = {
+    writeValues: () =>
+      new GoogleUserWriter({ batch: fastBatch() }).writeValues(
+        credential,
+        [valueWrite('u1', { StudentInfo: { Homeroom: 'B12' } })],
+        signal(),
+      ),
+    writeAccounts: () =>
+      writeAccounts([{ userId: 'u1', body: { suspended: true } }]),
+    writeImports: () =>
+      writeImports([{ userId: 'u1', body: { suspended: true } }]),
+  };
+  for (const [name, write] of Object.entries(writes))
+    for (const form of ['declared', 'chunked', 'gzip']) {
+      const { google } = await stubConnection(
+        t,
+        () => ({ status: 200, body: { customSchemas: large } }),
+        form,
+      );
+      await assert.rejects(
+        write(),
+        { name: 'GoogleConnectionError', code: 'invalid-response' },
+        `${name} ${form}`,
+      );
+      assert.equal(google.sent.length, 1, `${name} ${form}: one request`);
+      t.mock.restoreAll();
+    }
+});
+
+test('batch-size-limit: valueReads leaves 200 users with values when one answer is above the limit', async (t) => {
+  const users = importUsers(250);
+  const large = { Student: { Notes: 'x'.repeat(4 * 1024 * 1024) } };
+  const value = { Student: { Notes: 'ok' } };
+  for (const form of ['declared', 'chunked', 'gzip']) {
+    const { google } = await stubConnection(
+      t,
+      ({ key }) => ({
+        status: 200,
+        body: { customSchemas: key === 'u60' ? large : value },
+      }),
+      form,
+    );
+    const read = await new GoogleUserWriter({
+      batch: fastBatch(),
+    }).valueReads(credential, users, ['Student'], signal());
+    same(
+      [...read.values.keys()],
+      [...users.slice(0, 50), ...users.slice(100)],
+      `${form}: each user of the other requests keeps its values`,
+    );
+    same(
+      [...read.values.values()],
+      Array(200).fill(value),
+      `${form}: each other user holds its values`,
+    );
+    same(
+      failures(read),
+      users.slice(50, 100).map((userId) => [userId, 'invalid-response', 200]),
+      `${form}: each user of the large answer fails`,
+    );
+    assert.deepEqual(
+      google.sent.map((parts) => parts.length),
+      [50, 50, 50, 50, 50],
+      `${form}: 5 requests leave`,
+    );
+    t.mock.restoreAll();
+  }
+});
+
 test('S5-G1: an answer above the limit fails its own 50 users', async (t) => {
   const users = importUsers(120);
   const large = { Student: { Notes: 'x'.repeat(4 * 1024 * 1024) } };
@@ -2080,7 +2191,8 @@ test('S5-G1: an answer above the limit fails its own 50 users', async (t) => {
 });
 
 test('S5-G1: a chunked or a gzip answer above the limit leaves the 200 other users read', async (t) => {
-  // The client counts the bytes of these answers, and the batch service sees a lost request.
+  // The client counts the bytes of these answers and ends them as max-size. The batch service
+  // sees a malformed answer, as in the declared form.
   const users = importUsers(250);
   const large = { Student: { Notes: 'x'.repeat(4 * 1024 * 1024) } };
   for (const form of ['chunked', 'gzip']) {
@@ -2100,10 +2212,10 @@ test('S5-G1: a chunked or a gzip answer above the limit leaves the 200 other use
     );
     same(
       failures(read),
-      users.slice(50, 100).map((userId) => [userId, 'aborted', 0]),
+      users.slice(50, 100).map((userId) => [userId, 'invalid-response', 200]),
       `${form}: each user of the large answer fails`,
     );
-    assert.equal(google.sent.length, 11, `${form}: 5 requests and 6 repeats`);
+    assert.equal(google.sent.length, 5, `${form}: 5 requests`);
     t.mock.restoreAll();
   }
 });

@@ -787,13 +787,13 @@ export class GoogleUserReader {
     customFieldMask: readonly string[],
     signal: AbortSignal,
   ): Promise<UserReads<UserCustomSchemas>> {
-    return await this.maskedReads(
+    return await this.readsInTurns(
       credential,
       userIds,
-      () => ({
+      {
         projection: 'custom',
         customFieldMask: maskOf(customFieldMask),
-      }),
+      },
       userValuesAnswer,
       signal,
     );
@@ -862,8 +862,10 @@ export class GoogleUserReader {
   /**
    * One request holds 50 users, one request after the other. Each user has its first request
    * before any repeat leaves. A repeat holds only users of one first request, and the requests take
-   * turns (see `IMPORT_READ_WAITS`). So a lasting fault or a large answer hides no user of another
-   * request. The last request with an open user keeps every repeat of the batch service.
+   * turns (see `IMPORT_READ_WAITS`). One batch answer is limited to 4 MiB. So one lasting fault or
+   * one answer above that limit hides no user of another request. A request that hangs for its
+   * full time during a long quota stall, or two or more lasting faults, can still hide a user of
+   * another request. The last request with an open user keeps every repeat of the batch service.
    *
    * An answer above the response limit fails the users of its own request (see `turnRequest`), and
    * each other thrown fault ends the read. After an abort the finished requests keep their answers,
@@ -923,11 +925,9 @@ export class GoogleUserReader {
   }
 
   /**
-   * One request of `readsInTurns`. An answer above the response limit fails each of its users, in
-   * one of two ways. When the answer declares a length above the limit, the call throws
-   * `invalid-response`, and no repeat leaves. In a chunked or a gzip answer, the client counts the
-   * bytes, and the batch service sees a request without an answer. Then each user fails as a server
-   * fault with status 0, and the caller repeats it.
+   * One request of `readsInTurns`. An answer above the response limit fails each of its users in
+   * the declared, the chunked, and the gzip form. The client ends that answer, and the call throws
+   * `invalid-response`, so no repeat leaves.
    */
   private async turnRequest<T>(
     credential: DelegatedCredential,
