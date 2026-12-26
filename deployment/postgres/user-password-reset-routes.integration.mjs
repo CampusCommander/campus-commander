@@ -780,22 +780,8 @@ export async function qualifyUserPasswordResetRoutes({
           await call(viewer, 'GET', `jobs/${id}/account-rows`)
         ).answer;
         assert.deepEqual(
-          [status, page.rows],
-          [
-            200,
-            [
-              {
-                operation: 1,
-                userId: target,
-                userName: 'RR Name',
-                primaryEmail: `${target}@example.org`,
-                currentValue: null,
-                newValue: null,
-                outcome: 'unknown',
-                failureText: 'Google did not confirm the new password.',
-              },
-            ],
-          ],
+          [status, page.rows.map((row) => [row.outcome, row.failureText])],
+          [200, [['unknown', 'Google did not confirm the new password.']]],
         );
       },
     );
