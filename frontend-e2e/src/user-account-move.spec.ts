@@ -915,6 +915,322 @@ async function expectWrapped(
   await page.setViewportSize({ width: 1440, height: 900 });
 }
 
+/** A deep tree under /Students with a Terminal leaf, for the long-path layout checks. */
+function deepCampus(segment: string, depth: number) {
+  const campus = new MoveCampus(MOVE_NAMES, 0);
+  let path = '/Students';
+  let parent = 'ou-students';
+  const tree: NonNullable<DeviceOrgUnitTree['orgUnits']> = [
+    ...orgUnits.filter((unit) => unit.orgUnitId === 'ou-students'),
+  ];
+  let leafId = '';
+  for (let i = 0; i < depth; i += 1) {
+    const name = `${segment}${i === depth - 1 ? 'Terminal' : i}`;
+    path += `/${name}`;
+    const id = `ou-unit-${i}`;
+    tree.push({
+      orgUnitId: id,
+      name,
+      orgUnitPath: path,
+      parentOrgUnitId: parent,
+      writable: true,
+    });
+    parent = id;
+    leafId = id;
+  }
+  campus.treeAnswer = () => freshTree({ orgUnits: tree });
+  return { campus, path, leafId };
+}
+
+/**
+ * The boxes, scroll reach, and hit tests of one long-path dialog step. It scrolls each path
+ * line to its end, then the body and table to the last row, and restores every scroll.
+ */
+const deepLayout = (dialog: Locator) =>
+  dialog.evaluate((root) => {
+    const query = <T extends HTMLElement>(selector: string) =>
+      root.querySelector<T>(selector);
+    const tailLine = (element: HTMLElement) => {
+      const walk = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      let last: Text | null = null;
+      for (let node = walk.nextNode(); node; node = walk.nextNode())
+        if (node.nodeValue?.trim()) last = node as Text;
+      if (!last?.nodeValue) return null;
+      const length = last.nodeValue.trimEnd().length;
+      const range = document.createRange();
+      range.setStart(last, Math.max(0, length - 1));
+      range.setEnd(last, length);
+      const line = range.getBoundingClientRect();
+      return line.width > 0 ? line : null;
+    };
+    const tailInBox = (element: HTMLElement, box: DOMRect) => {
+      const line = tailLine(element);
+      return (
+        !!line &&
+        line.top >= box.top - 0.5 &&
+        line.bottom <= box.bottom + 0.5 &&
+        line.left >= box.left - 0.5 &&
+        line.right <= box.right + 0.5
+      );
+    };
+    const hit = (element: HTMLElement) => {
+      const box = element.getBoundingClientRect();
+      const target = document.elementFromPoint(
+        box.left + box.width / 2,
+        box.top + box.height / 2,
+      );
+      return !!target && (target === element || element.contains(target));
+    };
+    const boxIn = (inner: DOMRect, outer: DOMRect) =>
+      inner.top >= outer.top - 0.5 &&
+      inner.bottom <= outer.bottom + 0.5 &&
+      inner.left >= outer.left - 0.5 &&
+      inner.right <= outer.right + 0.5;
+
+    const dialogBox = root.getBoundingClientRect();
+    const title = query('h2')!;
+    const sub = query<HTMLElement>('.export-sub')!;
+    const body = query<HTMLElement>('.export-body')!;
+    const actions = query<HTMLElement>('.export-actions')!;
+    const change = query<HTMLElement>('.change-line');
+    const wrap = query<HTMLElement>('.report-table-wrap');
+    const selected = query<HTMLElement>('.selected-path');
+    const note = query<HTMLElement>('.step .action-note p');
+    const wait = query<HTMLElement>('.wait');
+
+    const subBox = sub.getBoundingClientRect();
+    const subStart = {
+      clientHeight: sub.clientHeight,
+      scrollHeight: sub.scrollHeight,
+      overflowX: sub.scrollWidth - sub.clientWidth,
+      box: boxIn(subBox, dialogBox),
+      tail: tailInBox(sub, subBox),
+    };
+    sub.scrollTop = sub.scrollHeight;
+    const subScrolled = sub.scrollTop;
+    const subTail = tailInBox(sub, subBox);
+    sub.scrollTop = 0;
+
+    let changeReport = null;
+    if (change) {
+      const box = change.getBoundingClientRect();
+      const values = {
+        clientHeight: change.clientHeight,
+        scrollHeight: change.scrollHeight,
+        overflowX: change.scrollWidth - change.clientWidth,
+        box: boxIn(box, dialogBox),
+        tail: tailInBox(change, box),
+      };
+      change.scrollTop = change.scrollHeight;
+      changeReport = {
+        ...values,
+        scrolled: change.scrollTop,
+        tail: tailInBox(change, box),
+      };
+      change.scrollTop = 0;
+    }
+
+    const bodyBox = body.getBoundingClientRect();
+    let lastReport = null;
+    let tableReport = null;
+    let selectedReport = null;
+    if (wrap) {
+      const wrapBox = wrap.getBoundingClientRect();
+      tableReport = {
+        clientHeight: wrap.clientHeight,
+        scrollHeight: wrap.scrollHeight,
+      };
+      body.scrollTop = body.scrollHeight;
+      wrap.scrollTop = wrap.scrollHeight;
+      const last =
+        root.querySelector<HTMLElement>(
+          'tbody tr:last-child td:last-child .new-value',
+        ) ?? root.querySelector<HTMLElement>('tbody tr:last-child');
+      if (last) {
+        const box = last.getBoundingClientRect();
+        const top = Math.max(box.top, wrapBox.top, bodyBox.top, dialogBox.top);
+        const bottom = Math.min(
+          box.bottom,
+          wrapBox.bottom,
+          bodyBox.bottom,
+          dialogBox.bottom,
+        );
+        const visible = Math.max(0, bottom - top);
+        const y = bottom - Math.min(5, Math.max(1, visible / 2));
+        const owner = document.elementFromPoint(box.left + box.width / 2, y);
+        lastReport = {
+          visible,
+          hit: !!owner && (owner === last || last.contains(owner)),
+          text: last.textContent?.trim() ?? '',
+        };
+      }
+    } else if (selected) {
+      body.scrollTop = body.scrollHeight;
+      const box = selected.getBoundingClientRect();
+      const now = body.getBoundingClientRect();
+      const line = tailLine(selected);
+      selectedReport = {
+        overflowX: selected.scrollWidth - selected.clientWidth,
+        scrolled: body.scrollTop,
+        tail:
+          !!line &&
+          line.top >= now.top - 0.5 &&
+          line.bottom <= now.bottom + 0.5 &&
+          line.top >= dialogBox.top - 0.5 &&
+          line.bottom <= dialogBox.bottom + 0.5,
+      };
+    }
+    // The footer stays reachable while the body and the table are at their end.
+    const buttons = [...actions.querySelectorAll<HTMLElement>('button')].map(
+      (button) => {
+        const box = button.getBoundingClientRect();
+        return {
+          text: button.innerText.trim(),
+          enabled: !(button as HTMLButtonElement).disabled,
+          bottom: box.bottom,
+          left: box.left,
+          right: box.right,
+          hit: hit(button),
+        };
+      },
+    );
+    if (wrap) {
+      wrap.scrollTop = 0;
+      body.scrollTop = 0;
+    } else if (selected) {
+      body.scrollTop = 0;
+    }
+    const actionBox = actions.getBoundingClientRect();
+    const noteBox = note ? note.getBoundingClientRect() : null;
+    const waitBox = wait ? wait.getBoundingClientRect() : null;
+    const bodyNow = body.getBoundingClientRect();
+    return {
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      dialog: {
+        width: dialogBox.width,
+        top: dialogBox.top,
+        bottom: dialogBox.bottom,
+        overflowX: root.scrollWidth - root.clientWidth,
+        scrollTop: root.scrollTop,
+      },
+      headHeight: query('.export-head')!.getBoundingClientRect().height,
+      titleInside: boxIn(title.getBoundingClientRect(), dialogBox),
+      sub: {
+        ...subStart,
+        scrolled: subScrolled,
+        tail: subTail,
+      },
+      change: changeReport,
+      body: {
+        overflowX: body.scrollWidth - body.clientWidth,
+        box: boxIn(bodyNow, dialogBox),
+      },
+      table: tableReport,
+      last: lastReport,
+      selected: selectedReport,
+      actions: {
+        contained:
+          actionBox.top >= dialogBox.top - 0.5 &&
+          actionBox.bottom <= dialogBox.bottom + 0.5 &&
+          actionBox.bottom <= window.innerHeight + 0.5 &&
+          actionBox.left >= dialogBox.left - 0.5 &&
+          actionBox.right <= dialogBox.right + 0.5,
+      },
+      buttons,
+      errorVisible: noteBox && note ? boxIn(noteBox, bodyNow) : null,
+      waitVisible: waitBox && wait ? boxIn(waitBox, bodyNow) : null,
+      pageOverflow:
+        document.documentElement.scrollWidth -
+        document.documentElement.clientWidth,
+    };
+  });
+
+/** Assert one long-path step: bounded title, complete path, contained actions, hit targets. */
+async function expectDeepLayout(
+  dialog: Locator,
+  state: string,
+  review: boolean,
+) {
+  const layout = await deepLayout(dialog);
+  const wide = layout.viewport.width > 599;
+  expect(layout.pageOverflow, state).toBe(0);
+  expect(layout.dialog.overflowX, state).toBe(0);
+  expect(layout.body.overflowX, state).toBe(0);
+  expect(layout.dialog.top, state).toBeGreaterThanOrEqual(0);
+  expect(layout.dialog.bottom, state).toBeLessThanOrEqual(
+    layout.viewport.height + 0.5,
+  );
+  expect(layout.titleInside, state).toBe(true);
+  expect(layout.sub.box, state).toBe(true);
+  expect(layout.sub.overflowX, state).toBe(0);
+  expect(layout.sub.clientHeight, state).toBeLessThanOrEqual(wide ? 80 : 64);
+  // The complete destination is reachable by scrolling its line.
+  expect(layout.sub.scrollHeight, state).toBeGreaterThan(
+    layout.sub.clientHeight,
+  );
+  expect(layout.sub.scrolled, state).toBeGreaterThan(0);
+  expect(layout.sub.tail, state).toBe(true);
+  expect(layout.actions.contained, state).toBe(true);
+  expect(layout.buttons.length, state).toBeGreaterThan(0);
+  for (const button of layout.buttons) {
+    expect(button.hit, `${state} ${button.text} hit`).toBe(true);
+    expect(button.bottom, `${state} ${button.text} bottom`).toBeLessThanOrEqual(
+      layout.dialog.bottom + 0.5,
+    );
+    expect(
+      button.bottom,
+      `${state} ${button.text} viewport`,
+    ).toBeLessThanOrEqual(layout.viewport.height + 0.5);
+    expect(button.left, `${state} ${button.text} left`).toBeGreaterThanOrEqual(
+      0,
+    );
+    expect(button.right, `${state} ${button.text} right`).toBeLessThanOrEqual(
+      layout.viewport.width,
+    );
+  }
+  if (review) {
+    expect(layout.table, `${state} table`).not.toBeNull();
+    expect(layout.table!.clientHeight, `${state} table`).toBeGreaterThanOrEqual(
+      150,
+    );
+    expect(layout.last, `${state} last row`).not.toBeNull();
+    expect(layout.last!.visible, `${state} last row pixels`).toBeGreaterThan(0);
+    expect(layout.last!.hit, `${state} last row hit`).toBe(true);
+    expect(layout.last!.text, `${state} last row text`).toContain('Terminal');
+    expect(layout.change, `${state} change line`).not.toBeNull();
+    expect(layout.change!.box, `${state} change line box`).toBe(true);
+    expect(layout.change!.overflowX, `${state} change line overflow`).toBe(0);
+    expect(
+      layout.change!.clientHeight,
+      `${state} change line height`,
+    ).toBeLessThanOrEqual(wide ? 80 : 72);
+    expect(
+      layout.change!.scrollHeight,
+      `${state} change line scroll`,
+    ).toBeGreaterThan(layout.change!.clientHeight);
+    expect(
+      layout.change!.scrolled,
+      `${state} change line scrollTop`,
+    ).toBeGreaterThan(0);
+    expect(layout.change!.tail, `${state} change line tail`).toBe(true);
+  }
+  return layout;
+}
+
+/** Axe finds no violation inside the open dialog. */
+async function expectNoAxe(page: Page, state: string) {
+  const { violations } = await new AxeBuilder({ page })
+    .include('[role="dialog"]')
+    .analyze();
+  expect(
+    violations.map((violation) => [
+      violation.id,
+      violation.nodes.map((node) => node.html),
+    ]),
+    state,
+  ).toEqual([]);
+}
+
 /** The computed styles of the first match, as one object. */
 const styles = (target: Locator, ...names: string[]) =>
   target.first().evaluate((element, wanted) => {
@@ -1082,6 +1398,20 @@ test.describe('the browser states of Move to OU', () => {
     await expect(dialog.locator('.phrase')).toHaveCount(0);
     // No typed word and no third step exist.
     await expect(dialog.locator('.action-note')).toHaveCount(0);
+    // The long-path caps do not change the approved short-path header or lines.
+    expect((await boxOf(dialog.locator('.export-head'))).height).toBe(88);
+    expect((await boxOf(dialog.locator('.export-sub'))).height).toBe(20);
+    expect((await boxOf(dialog.locator('.change-line'))).height).toBe(20);
+    expect(
+      await dialog.evaluate((root) => {
+        const sub = root.querySelector<HTMLElement>('.export-sub')!;
+        const change = root.querySelector<HTMLElement>('.change-line')!;
+        return [
+          sub.scrollHeight - sub.clientHeight,
+          change.scrollHeight - change.clientHeight,
+        ];
+      }),
+    ).toEqual([0, 0]);
     await inspect(page, 'move-review', dialog);
   });
 
@@ -1133,6 +1463,154 @@ test.describe('the browser states of Move to OU', () => {
     await expectWrapped(page, dialog, 'move-long-refusal', [480, 304]);
     await inspect(page, 'move-long-refusal', dialog);
   });
+
+  for (const deepCase of [
+    {
+      width: 1440,
+      height: 900,
+      segment:
+        'SoutheasternSchoolDistrictStudentAccounts2026SecondaryPrograms-',
+      depth: 16,
+      length: 1061,
+    },
+    {
+      width: 320,
+      height: 800,
+      segment:
+        'NorthCentralDistrictMiddleAndHighSchoolInternationalBaccalaureateDiplomaProgramStudentsCampus',
+      depth: 12,
+      length: 1157,
+    },
+    {
+      width: 320,
+      height: 568,
+      segment:
+        'NorthCentralDistrictMiddleAndHighSchoolInternationalBaccalaureateDiplomaProgramStudentsCampus',
+      depth: 12,
+      length: 1157,
+    },
+  ])
+    test(`deep destination paths keep the ${deepCase.width}x${deepCase.height} px dialog controls and rows in reach`, async ({
+      page,
+    }) => {
+      const { width, height, segment, depth, length } = deepCase;
+      const label = `${width}x${height}`;
+      await page.setViewportSize({ width, height });
+      const { campus, path, leafId } = deepCampus(segment, depth);
+      expect(path.length).toBe(length);
+      let releaseError: (answer: [number, unknown]) => void = () => undefined;
+      const held = new Promise<[number, unknown]>((resolve) => {
+        releaseError = resolve;
+      });
+      campus.prepareAnswer = () => held;
+      await openUsers(page, campus);
+      const menu = await openMenu(page);
+      await menuItem(menu, 'Move to OU').click();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog.locator('[role="treeitem"]')).toHaveCount(2);
+      await dialog.getByRole('searchbox').fill('Terminal');
+      const leaf = treeItem(dialog, leafId);
+      await leaf.click();
+      await expect(dialog.locator('.selected-path')).toHaveText(
+        `Selected: ${path}`,
+      );
+      await expect(button(dialog, 'Review')).toBeEnabled();
+
+      // The destination step reaches the end of the chosen path and its controls.
+      const destination = await deepLayout(dialog);
+      expect(destination.selected, 'destination selected line').not.toBeNull();
+      expect(
+        destination.selected!.overflowX,
+        'destination selected overflow',
+      ).toBe(0);
+      expect(destination.selected!.tail, 'destination selected tail').toBe(
+        true,
+      );
+      expect(
+        destination.actions.contained,
+        'destination actions contained',
+      ).toBe(true);
+      expect(destination.pageOverflow, 'destination page overflow').toBe(0);
+      expect(destination.dialog.overflowX, 'destination dialog overflow').toBe(
+        0,
+      );
+      expect(destination.body.overflowX, 'destination body overflow').toBe(0);
+      for (const control of destination.buttons) {
+        expect(control.hit, `destination ${control.text} hit`).toBe(true);
+        expect(
+          control.bottom,
+          `destination ${control.text} bottom`,
+        ).toBeLessThanOrEqual(destination.dialog.bottom + 0.5);
+        expect(
+          control.left,
+          `destination ${control.text} left`,
+        ).toBeGreaterThanOrEqual(0);
+        expect(
+          control.right,
+          `destination ${control.text} right`,
+        ).toBeLessThanOrEqual(width);
+      }
+
+      // Preparing, with the preview request held.
+      await button(dialog, 'Review').click();
+      await expect(dialog.locator('.wait')).toHaveText(
+        'Preparing the preview…',
+      );
+      for (const colorScheme of ['light', 'dark'] as const) {
+        const state = `move-deep-${label}-preparing-${colorScheme}`;
+        await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+        await settle(page);
+        await page.screenshot({ path: join(shots, `${state}.png`) });
+        const layout = await expectDeepLayout(dialog, state, false);
+        expect(layout.waitVisible, `${state} wait visible`).toBe(true);
+        expect(
+          layout.buttons.map((entry) => entry.text),
+          state,
+        ).toEqual(['Cancel']);
+        await expectNoAxe(page, state);
+      }
+
+      // A 503 orchestration-unavailable answer shows its message and both actions.
+      releaseError([503, { reason: 'orchestration-unavailable' }]);
+      await expect(button(dialog, 'Try again')).toBeVisible();
+      for (const colorScheme of ['light', 'dark'] as const) {
+        const state = `move-deep-${label}-error-${colorScheme}`;
+        await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+        await settle(page);
+        await page.screenshot({ path: join(shots, `${state}.png`) });
+        const layout = await expectDeepLayout(dialog, state, false);
+        expect(layout.errorVisible, `${state} error visible`).toBe(true);
+        expect(
+          layout.buttons.map((entry) => entry.text),
+          state,
+        ).toEqual(['Cancel', 'Try again']);
+        await expectNoAxe(page, state);
+      }
+
+      // Try again prepares the same path and opens the review.
+      campus.prepareAnswer = null;
+      await button(dialog, 'Try again').click();
+      await expect(step(dialog, 'Review')).toBeFocused();
+      await settle(page);
+      expect(campus.of('prepare')).toHaveLength(2);
+      expect(campus.of('prepare')[1]!.body).toMatchObject({
+        action: 'move-org-unit',
+        destination: path,
+      });
+      await expect(dialog.locator('tbody tr')).toHaveCount(6);
+      await expect(dialog.locator('tbody .new-value')).toHaveText(
+        Array(6).fill(path),
+      );
+      await expect(button(dialog, 'Move 6 users')).toBeEnabled();
+      for (const colorScheme of ['light', 'dark'] as const) {
+        const state = `move-deep-${label}-review-${colorScheme}`;
+        await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+        await settle(page);
+        await page.screenshot({ path: join(shots, `${state}.png`) });
+        await expectDeepLayout(dialog, state, true);
+        await expectNoAxe(page, state);
+      }
+    });
 
   test('a preview refusal that arrives after Close shows at the next destination step once', async ({
     page,
