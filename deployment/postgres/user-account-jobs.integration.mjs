@@ -2843,14 +2843,28 @@ export async function qualifyUserAccountJobs({
         const lose = (where) =>
           `DELETE FROM cc.access_scope_paths WHERE principal_id=$1 AND ${where}`;
         const losses = {
-          'the OU of the users': lose(`org_unit_path='${inside}'`),
-          'the destination': lose(`org_unit_path='${outside}'`),
-          'User Write': lose("action='users:write'"),
-          'User Bulk Actions': lose("action='users:bulk-actions'"),
-          'the account':
-            'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+          'the OU of the users': {
+            sql: lose(`org_unit_path='${inside}'`),
+            changes: [importChanges.unit(inside, outside)],
+          },
+          'the destination': {
+            sql: lose(`org_unit_path='${outside}'`),
+            changes: [importChanges.unit(inside, outside)],
+          },
+          'User Write': {
+            sql: lose("action='users:write'"),
+            changes: [importChanges.status()],
+          },
+          'User Bulk Actions': {
+            sql: lose("action='users:bulk-actions'"),
+            changes: [importChanges.status()],
+          },
+          'the account': {
+            sql: 'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+            changes: [importChanges.status()],
+          },
         };
-        for (const [label, sql] of Object.entries(losses)) {
+        for (const [label, loss] of Object.entries(losses)) {
           const rights = ['users:write', 'users:bulk-actions'];
           const actor = await person(`import ${label}`, [], {
             scoped: rights,
@@ -2858,10 +2872,10 @@ export async function qualifyUserAccountJobs({
           });
           const [first, second] = [await addUser(), await addUser()];
           const run = await importRun(actor, [first, second], {
-            changes: [importChanges.unit(inside, outside)],
+            changes: loss.changes,
             fields: [],
             roundSize: 1,
-            between: () => admin(sql, [actor]),
+            between: () => admin(loss.sql, [actor]),
           });
           await run.step('updateApiData');
           const entries = await run.entries('updateApiData');
@@ -2876,14 +2890,27 @@ export async function qualifyUserAccountJobs({
             text.includes('screen_job_batch_scope'),
           );
           const firstScreen = JSON.parse(screens[0].values[2]);
-          assert.equal(
-            firstScreen.find(({ id }) => id === first).destination,
-            outside,
-            label,
-          );
+          if (loss.changes[0].type === 'org-unit')
+            assert.equal(
+              firstScreen.find(({ id }) => id === first).destination,
+              outside,
+              label,
+            );
+          else
+            assert.equal(
+              firstScreen.find(({ id }) => id === first).destination,
+              undefined,
+              label,
+            );
           const writes = run.directory.writes();
           assert.equal(writes.length, 1, label);
-          assert.equal(writes[0].body.orgUnitPath, outside, label);
+          assert.deepEqual(
+            writes[0].body,
+            loss.changes[0].type === 'org-unit'
+              ? { orgUnitPath: outside }
+              : { suspended: true },
+            label,
+          );
         }
       },
     );
