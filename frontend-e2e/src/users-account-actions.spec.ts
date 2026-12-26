@@ -1874,6 +1874,8 @@ test.describe('the measures of the spacing review', () => {
 
     const field = dialog.getByRole('textbox');
     await field.fill('suspend');
+    // `fill` returns before the app draws the error and floats the label.
+    await expect(at('#account-phrase-error')).toBeVisible();
     await settle(page);
     const outline = await boxOf(at('.mat-mdc-text-field-wrapper'));
     expect([outline.width, outline.height]).toEqual([432, 56]);
