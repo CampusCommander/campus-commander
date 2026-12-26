@@ -612,40 +612,152 @@ test('the edit file holds each cell form, with its guard and without a value', a
   await assertUnchanged(text, options.categories, users);
 });
 
-test('a row of 65,534 bytes stays whole, and one byte more takes its longest attribute alone', async () => {
-  const names = ['A', 'B', 'C', 'D', 'E'];
-  const categories = [category('S', ...names.map((name) => field(name)))];
-  /** Five values. The second one is the longest, and the last one has `rest` letters. */
-  const values = (rest) =>
-    [16_000, 16_001, 16_000, 15_000, rest].map((size) => 'x'.repeat(size));
-  const exported = async (row) => {
-    // The unit path holds a digit, so its guard and its quotes count.
+/** Five attributes `A` to `E` with one text each. */
+const lineNames = ['A', 'B', 'C', 'D', 'E'];
+const lineCategories = [category('S', ...lineNames.map((name) => field(name)))];
+/**
+ * The second line of one export with one user. `values` are the five texts, and `line` has the size of
+ * the line in units and in bytes. An edit file is read back too, and it asks for no change.
+ */
+async function exportedLine(purpose, values, overrides = {}) {
+  const users = [
+    userRow(1, {
+      // The unit path holds a digit, so its guard and its quotes count.
+      org_unit_path: '/Students/Grade 9',
+      custom_schemas: {
+        S: Object.fromEntries(
+          lineNames.map((name, index) => [name, values[index]]),
+        ),
+      },
+      ...overrides,
+    }),
+  ];
+  const options =
+    purpose === 'edit'
+      ? edit(...lineCategories)
+      : {
+          purpose,
+          columns: [
+            ...['primaryEmail', 'fullName', 'orgUnitPath'],
+            ...['department', 'title'],
+            ...lineNames.map((name) => `attr:S.${name}`),
+          ],
+          categories: lineCategories,
+        };
+  const text = await (await startExport({ users, options })).complete();
+  if (purpose === 'edit') await assertUnchanged(text, lineCategories, users);
+  const line = text.split('\r\n')[1];
+  const cells = recordsOf(text)[1];
+  return {
+    units: line.length,
+    bytes: csvTextBytes(line),
+    cells,
+    attributes: purpose === 'edit' ? cells.slice(6, 11) : cells.slice(5),
+  };
+}
+
+for (const [purpose, name, letter, last] of [
+  // `ж` has one unit and two bytes, and `学` has one unit and three bytes.
+  ['edit', 'the edit file', 'ж', 'ж'],
+  ['report', 'a report', 'x', '学'],
+])
+  test(`a line of 32,758 units stays whole in ${name}, and one unit more takes its longest attribute alone`, async () => {
+    /** Five values. The second one is the longest, and the last one has `rest` letters. */
+    const values = (rest) => [
+      ...[8_200, 8_201, 8_200].map((size) => letter.repeat(size)),
+      // A quote counts twice, and the guard and the quotes around the cell count too.
+      'Lee, "Ana"; 2',
+      last.repeat(rest),
+    ];
+    // A stored empty text leaves as `[read only]`, so the first measurement has one letter.
+    const rest = 32_759 - (await exportedLine(purpose, values(1))).units;
+    const whole = await exportedLine(purpose, values(rest));
+    assert.equal(whole.units, 32_758);
+    assert.ok(whole.bytes > whole.units + 15_000, 'The bytes differ.');
+    const [a, b, c, , e] = values(rest);
+    assert.deepEqual(whole.attributes, [a, b, c, '\tLee, "Ana"; 2', e]);
+    const cut = await exportedLine(purpose, values(rest + 1));
+    assert.deepEqual(cut.attributes, [
+      ...[a, '[read only]', c, '\tLee, "Ana"; 2', `${e}${last}`],
+    ]);
+  });
+
+test('a line of 65,534 bytes stays whole, and one byte more takes its longest attribute alone', async () => {
+  // Each letter has three bytes and one unit, so the line reaches this limit long before the units.
+  const values = (rest) => [
+    ...[5_400, 5_401, 5_400, 5_000].map((size) => '学'.repeat(size)),
+    'x'.repeat(rest),
+  ];
+  for (const purpose of ['edit', 'report']) {
+    const rest = 65_535 - (await exportedLine(purpose, values(1))).bytes;
+    const whole = await exportedLine(purpose, values(rest));
+    assert.equal(whole.bytes, 65_534);
+    assert.ok(whole.units < 32_758);
+    assert.deepEqual(whole.attributes, values(rest));
+    const cut = await exportedLine(purpose, values(rest + 1));
+    assert.deepEqual(
+      cut.attributes,
+      values(rest + 1).toSpliced(1, 1, '[read only]'),
+    );
+  }
+});
+
+test('the first cell of a report counts whole, because Excel reads over its line ends', async () => {
+  const report = async (columns, name, size) => {
     const users = [
       userRow(1, {
-        org_unit_path: '/Students/Grade 9',
-        custom_schemas: {
-          S: Object.fromEntries(names.map((name, index) => [name, row[index]])),
-        },
+        full_name: name,
+        custom_schemas: { S: { A: 'x'.repeat(size), B: 'short' } },
       }),
     ];
-    const run = await startExport({ users, options: edit(...categories) });
-    const text = await run.complete();
-    await assertUnchanged(text, categories, users);
-    return {
-      bytes: csvTextBytes(text.split('\r\n')[1]),
-      attributes: recordsOf(text)[1].slice(6, 11),
+    const options = {
+      purpose: 'report',
+      columns: [...columns, 'attr:S.A', 'attr:S.B'],
+      categories: lineCategories,
     };
+    const text = await (await startExport({ users, options })).complete();
+    return text.split('\r\n')[1];
   };
-  // A stored empty text leaves as `[read only]`, so the first measurement has one letter.
-  const rest = 65_535 - (await exported(values(1))).bytes;
-  const whole = await exported(values(rest));
-  assert.equal(whole.bytes, 65_534);
-  assert.deepEqual(whole.attributes, values(rest));
-  const cut = await exported(values(rest + 1));
-  assert.deepEqual(
-    cut.attributes,
-    values(rest + 1).toSpliced(1, 1, '[read only]'),
+  const name = Array(1_000).fill('Ana').join('\n');
+  const space = 32_758 - `"${name}",,short`.length;
+  assert.equal(
+    await report(['fullName'], name, space),
+    `"${name}",${'x'.repeat(space)},short`,
   );
+  assert.equal(
+    await report(['fullName'], name, space + 1),
+    `"${name}",[read only],short`,
+  );
+  // The line ends of each other cell end a line.
+  assert.equal(
+    await report(['status', 'fullName'], name, space + 1),
+    `Active,"${name}",${'x'.repeat(space + 1)},short`,
+  );
+});
+
+test('a report without a long attribute gives its longest other cell, and the edit file none', async () => {
+  // Each of these signs counts twice in the file, and a unit path starts with `/`.
+  const long = '"'.repeat(4_096);
+  const person = {
+    primary_email: `${'a'.repeat(64)}@${'b'.repeat(63)}.example.org`,
+    full_name: long,
+    org_unit_path: `/${long.slice(1)}`,
+    department: long,
+    title: `${long.slice(1)}x`,
+  };
+  const short = ['Room', 'x', 'x', 'x', 'x'.repeat(20)];
+  const report = await exportedLine('report', short, person);
+  // The attribute leaves first, and it is not enough. Then the first one of the longest cells leaves.
+  assert.deepEqual(report.cells, [
+    ...[person.primary_email, '[read only]', person.org_unit_path],
+    ...[long, person.title, 'Room', 'x', 'x', 'x', '[read only]'],
+  ]);
+  assert.ok(report.units <= 32_758, `The line has ${report.units} units.`);
+  const file = await exportedLine('edit', short, person);
+  assert.deepEqual(file.cells.slice(1, 6), [
+    ...[long, person.primary_email, 'ACTIVE', '', person.org_unit_path],
+  ]);
+  assert.deepEqual(file.attributes, short);
 });
 
 /** A seeded source of numbers from 0 to 1, so a failed run repeats. */
@@ -727,11 +839,7 @@ test('10,000 random users with hostile values read as unchanged', async () => {
   const run = await startExport({ users, options: edit(...categories) });
   const file = await run.complete();
   const records = await assertUnchanged(file, categories, users);
-  const longest = file
-    .split(/[\r\n]/)
-    .reduce((most, line) => Math.max(most, csvTextBytes(line)), 0);
-  assert.ok(longest <= 65_534, `A line has ${longest} bytes.`);
-  // No split runs a formula, in this file and in a report with each column.
+  // No split runs a formula, in this file and in a report with each column. No line passes a limit.
   const report = await startExport({
     users,
     options: {
@@ -746,6 +854,13 @@ test('10,000 random users with hostile values read as unchanged', async () => {
   for (const text of [file, await report.complete()]) {
     const running = runningCells(text.slice(1));
     assert.equal(running.length, 0, running[0]);
+    const lines = text.split(/[\r\n]/);
+    const longest = (sizeOf) =>
+      lines.reduce((most, line) => Math.max(most, sizeOf(line)), 0);
+    const units = longest((line) => line.length);
+    assert.ok(units <= 32_758, `A line has ${units} units.`);
+    const bytes = longest(csvTextBytes);
+    assert.ok(bytes <= 65_534, `A line has ${bytes} bytes.`);
   }
   // The line limit replaced cells that their attribute can hold, so the run reached that limit.
   const columns = userEditColumns(categories);
@@ -923,16 +1038,19 @@ test('no program cuts a cell or a line of a report', async () => {
     });
     return (await run.complete()).split('[read only]').length - 1;
   };
+  /** A text of `size` units with many short lines, so the limit of a line does not meet it. */
+  const lines = (size) => `${'x'.repeat(999)}\n`.repeat(33).slice(0, size - 1);
   // Excel ends the row behind 32,758 units and reads the rest of the cell as new cells.
-  assert.equal(await report(['x'.repeat(32_758)]), 0);
-  assert.equal(await report(['x'.repeat(32_759)]), 1);
+  assert.equal(await report([`${lines(32_758)}x`]), 0);
+  assert.equal(await report([`${lines(32_759)}x`]), 1);
   // LibreOffice cuts a line at 65,534 bytes. Each list here is within the cell limit.
   const list = Array(21).fill('学'.repeat(500));
   assert.equal(await report(list, list, list), 1);
   // The guard counts, and an emoji has two units.
-  assert.equal(await report([`=${'x'.repeat(32_756)}`]), 0);
-  assert.equal(await report([`=${'x'.repeat(32_757)}`]), 1);
-  assert.equal(await report(Array(50).fill('\u{1f600}x'.repeat(250))), 1);
+  assert.equal(await report([`=${lines(32_756)}x`]), 0);
+  assert.equal(await report([`=${lines(32_757)}x`]), 1);
+  const faces = `${'\u{1f600}'.repeat(250)}\n${'\u{1f600}'.repeat(100)}`;
+  assert.equal(await report(Array(50).fill(faces)), 1);
   // The limit holds in a report with one column too.
   columns = ['attr:Info.One'];
   assert.equal(await report(['x'.repeat(32_759)]), 1);

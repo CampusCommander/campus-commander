@@ -397,39 +397,67 @@ test('a line of 65,534 bytes stays whole, and one byte more takes the longest at
   // The quotes around a guard and around a `;` count, and a cell has one pair at most. A separator in
   // quotes, a doubled quote, and a letter of three bytes count too.
   const values = ['Room 12', 'Lee, "Ana" 2', `Mon; ${'\u5b66'.repeat(9_000)}`];
+  /** A name of so many bytes, in letters of three bytes. So the line stays far below the units. */
+  const name = (bytes) =>
+    `${'\u5b66'.repeat(Math.floor(bytes / 3))}${'n'.repeat(bytes % 3)}`;
   const space = 65_534 - rowBytes(limitRow('', ...values));
-  const whole = limitRow('n'.repeat(space), ...values);
+  const whole = limitRow(name(space), ...values);
   assert.equal(rowBytes(whole), 65_534);
   assert.deepEqual(limited(whole), whole);
   // A save adds no byte. Excel drops the quotes around the `;`, and LibreOffice those of the guard too.
   assert.equal(rowBytes(whole, excelRecord), 65_532);
   assert.equal(rowBytes(whole, libreOfficeRecord), 65_530);
-  const long = limitRow('n'.repeat(space + 1), ...values);
+  const long = limitRow(name(space + 1), ...values);
   assert.deepEqual(
     limited(long),
-    limitRow('n'.repeat(space + 1), 'Room 12', 'Lee, "Ana" 2', '[read only]'),
+    limitRow(name(space + 1), 'Room 12', 'Lee, "Ana" 2', '[read only]'),
   );
 });
 
-test('the longest attribute cell leaves until the line fits, and no other cell leaves', () => {
-  // The count is bytes: `B` has fewer letters than `A` and more bytes.
-  const row = limitRow(
-    'n'.repeat(30_000),
-    'a'.repeat(16_000),
-    '\u5b66'.repeat(8_000),
-    'c'.repeat(15_000),
+test('a line of 32,758 units stays whole, and one unit more takes the longest attribute cell', () => {
+  // An emoji has two units and four bytes, and `\u0436` has one unit and two bytes.
+  const values = [
+    ...['Room 12', 'Lee, "Ana" 2', `Mon; ${'\u{1f916}\u0436'.repeat(3_000)}`],
+  ];
+  const units = (cells) =>
+    csvRecordText(
+      cells.map((cell, index) =>
+        userEditGuardCell(cell, limitColumns[index].kind),
+      ),
+    ).length - 2;
+  const space = 32_758 - units(limitRow('', ...values));
+  const whole = limitRow('\u0436'.repeat(space), ...values);
+  assert.equal(units(whole), 32_758);
+  assert.deepEqual(limited(whole), whole);
+  const long = limitRow('\u0436'.repeat(space + 1), ...values);
+  assert.deepEqual(
+    limited(long),
+    limitRow(long[1], 'Room 12', 'Lee, "Ana" 2', '[read only]'),
   );
-  const [a, b, c] = row.slice(6, 9);
-  assert.deepEqual(limited(row), limitRow(row[1], a, '[read only]', c));
-  const wide = limitRow('n'.repeat(45_000), a, b, c);
+});
+
+test('the longest attribute cell leaves until the line fits, and no other cell of the edit file leaves', () => {
+  const [a, b, c] = ['a'.repeat(16_000), '\u5b66'.repeat(8_000), 'c'];
+  // `A` has the most units, and `B` has the most bytes. Each limit counts its own.
+  const units = limitRow('n'.repeat(10_000), a, b, c);
+  assert.deepEqual(limited(units), limitRow(units[1], '[read only]', b, c));
+  const bytes = limitRow('\u5b66'.repeat(14_000), a.slice(0, 9_000), b, c);
+  assert.deepEqual(
+    limited(bytes),
+    limitRow(bytes[1], bytes[6], '[read only]', c),
+  );
+  const wide = limitRow('n'.repeat(20_000), a, b, 'c'.repeat(15_000));
   assert.deepEqual(
     limited(wide),
-    limitRow(wide[1], '[read only]', '[read only]', c),
+    limitRow(wide[1], '[read only]', b, '[read only]'),
   );
   // No attribute cell makes this line short enough, and a short cell stays.
+  const name = limitRow('n'.repeat(70_000), a, 'Room', '');
+  assert.deepEqual(limited(name), limitRow(name[1], '[read only]', 'Room', ''));
+  // No import reads a report, so its longest other cell leaves then.
   assert.deepEqual(
-    limited(limitRow('n'.repeat(70_000), a, 'Room', '')),
-    limitRow('n'.repeat(70_000), '[read only]', 'Room', ''),
+    userEditRowWithinLimit(limitColumns, name, 'report'),
+    limitRow('[read only]', '[read only]', 'Room', ''),
   );
 });
 

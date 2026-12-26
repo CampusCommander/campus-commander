@@ -232,7 +232,7 @@ function cellsFor({
         ? USER_EDIT_READ_ONLY_TOKEN
         : text;
     });
-    return userEditRowWithinLimit(shown, cells).map((cell, index) =>
+    return userEditRowWithinLimit(shown, cells, purpose).map((cell, index) =>
       userEditGuardCell(cell, shown[index].kind),
     );
   };
