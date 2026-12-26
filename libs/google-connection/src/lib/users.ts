@@ -237,15 +237,15 @@ function maskOf(names: readonly string[]): string {
 /**
  * The users of one import read request (S5 design section 7). `batchResponseLimit` ends a larger
  * answer, and then no user of that request has an answer. So each user has 83,886 bytes. That
- * holds 100 attributes of 500 characters, or one list of 150 such values.
+ * holds 100 attributes of 500 one-byte characters, or one list of 150 such values.
  */
 const IMPORT_READ_USERS = 50;
 
 /**
  * The rounds of an import read with more than one request. Each request with an open user has one
  * turn in each round, so no request takes the time of another one. The first round repeats nothing.
- * In each later round a request repeats each kind of fault once, after at most this wait in
- * milliseconds. A longer `Retry-After` does not extend the wait.
+ * In each later round a request leaves again, and then it repeats each kind of fault once, after at
+ * most this wait in milliseconds. A longer `Retry-After` does not extend the wait.
  */
 const IMPORT_READ_WAITS: readonly number[] = [
   0, 1_000, 2_000, 4_000, 8_000, 16_000,
