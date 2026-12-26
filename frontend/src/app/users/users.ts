@@ -48,11 +48,19 @@ import {
   BULK_SET_ATTRIBUTES_LABEL,
 } from './user-attribute-bulk-messages';
 import { UserAttributeBulkDialog } from './user-attribute-bulk-dialog';
+import { UserAccountBulkDialog } from './user-account-bulk-dialog';
+import { UserAccountConfirmationStore } from './user-account-confirmation.store';
+import {
+  ACCOUNT_ACTIONS,
+  ACCOUNT_MENU,
+  type AccountBulkAction,
+} from './user-account-messages';
 import {
   UserAttributeConfirmationStore,
   type PendingAttributeConfirmation,
 } from './user-attribute-confirmation';
 import {
+  USER_JOB_FOLLOW_READS,
   UserAttributeEditFlow,
   attributeJobOutcome,
 } from './user-attribute-edit-flow';
@@ -87,6 +95,7 @@ import { UsersStore } from './users.store';
     MatTabsModule,
     RouterLink,
     ScopeCaption,
+    UserAccountBulkDialog,
     UserAttributeBulkDialog,
     UserAttributeCategories,
     UserFilter,
@@ -177,13 +186,22 @@ export class UsersPage implements OnInit, OnDestroy {
     tabId: this.store.selectionTab,
   };
   protected readonly selectedCount = this.store.selectedCount;
-  /** Bulk Actions needs both the selection and the value write (B section 11). */
-  protected readonly canSetAttributes = computed(
+  /** Each entry of Bulk Actions needs both the selection and the user write (B section 11). */
+  protected readonly canBulkAct = computed(
     () =>
       this.coveredHere('users:write') && this.coveredHere('users:bulk-actions'),
   );
   protected readonly bulkOpen = signal(false);
   protected readonly bulkMenuOpen = signal(false);
+  /** The account entries of Bulk Actions, after Set attributes (S4 state 01). */
+  protected readonly accountMenu = ACCOUNT_MENU.map((action) => ({
+    action,
+    label: ACCOUNT_ACTIONS[action].label,
+  }));
+  /** The account action whose dialog is open. */
+  protected readonly accountAction = signal<AccountBulkAction | null>(null);
+  /** The account confirmation that outlives its dialog. */
+  private readonly accountConfirmations = inject(UserAccountConfirmationStore);
   protected readonly bulkCategories = computed(
     () => this.store.categories()?.categories ?? [],
   );
@@ -193,8 +211,12 @@ export class UsersPage implements OnInit, OnDestroy {
   }));
   protected readonly BULK_ACTIONS_LABEL = BULK_ACTIONS_LABEL;
   protected readonly BULK_SET_ATTRIBUTES_LABEL = BULK_SET_ATTRIBUTES_LABEL;
-  private readonly bulkButton =
-    viewChild<ElementRef<HTMLButtonElement>>('bulkButton');
+  private readonly bulkButton = viewChild<
+    unknown,
+    ElementRef<HTMLButtonElement>
+  >('bulkButton', { read: ElementRef });
+  private readonly heading =
+    viewChild.required<ElementRef<HTMLElement>>('heading');
   /** Refresh Domain needs the Google connection check (design section 5). */
   protected readonly canDiagnose = computed(() =>
     this.authorized('connection:diagnose'),
@@ -297,6 +319,13 @@ export class UsersPage implements OnInit, OnDestroy {
       const entry = this.gridConfirmation();
       if (!entry) return;
       untracked(() => this.applyConfirmation(entry));
+    });
+    // An account job of this tab ends without its dialog after a Close or a reload. The page
+    // follows that job, so the grid still shows the new values.
+    effect(() => {
+      const kept = this.accountConfirmations.pending();
+      if (kept?.phase === 'accepted')
+        untracked(() => this.followAccountJob(kept.displayId));
     });
     // An empty draft has no pending view to show, so the grid returns to the query.
     effect(() => {
@@ -781,6 +810,20 @@ export class UsersPage implements OnInit, OnDestroy {
     void this.observeReceipt(displayId, [], 'selection');
   }
 
+  /**
+   * An account job reads the rows on screen again when it ends. The selection stays. The page
+   * follows the job for the person who confirmed it, and for no other person of this tab.
+   */
+  protected followAccountJob(displayId: string): void {
+    const owner = this.accountConfirmations.person();
+    void this.observeReceipt(
+      displayId,
+      [],
+      'selection',
+      () => this.accountConfirmations.person() !== owner,
+    );
+  }
+
   private acceptSubmitted(
     displayId: string,
     edits: readonly UserAttributeEdit[],
@@ -800,27 +843,30 @@ export class UsersPage implements OnInit, OnDestroy {
    * Follow one accepted receipt to its terminal answer. A completed job keeps the
    * submitted value until an authoritative row lands, and a failed or unknown job returns
    * the cell to its row at once. The final read covers a feed publication that the grid
-   * missed, and it never reloads the grid (R1-C).
+   * missed, and it never reloads the grid (R1-C). The page stops early when `left` answers true.
    */
   private async observeReceipt(
     displayId: string | null,
     edits: readonly UserAttributeEdit[],
     source: 'draft' | 'selection',
+    left: () => boolean = () => false,
   ): Promise<void> {
     if (!displayId || this.observing.has(displayId)) return;
+    const ended = () => this.destroyed || left();
     this.observing.add(displayId);
     const answer = await this.editFlow.waitForJob(
       displayId,
-      120,
+      USER_JOB_FOLLOW_READS,
       1000,
-      () => this.destroyed,
+      ended,
       'grid',
     );
     this.observing.delete(displayId);
-    if (this.destroyed) return;
+    if (ended()) return;
     // A job that still runs keeps its receipt. The next Save or the next page resumes it.
     if (!answer.ok) return;
     this.confirmations.resolveReceipt(displayId);
+    this.accountConfirmations.settle(displayId);
     if (source === 'selection') {
       await this.store.refreshHeldRowsOnScreen();
       return;
@@ -902,16 +948,32 @@ export class UsersPage implements OnInit, OnDestroy {
 
   /** Open the Set attributes dialog for the selection of this tab (state 08). */
   protected openSetAttributes(): void {
-    if (!this.canSetAttributes() || this.selectedCount() === 0) return;
+    if (!this.canBulkAct() || this.selectedCount() === 0) return;
     this.bulkOpen.set(true);
   }
 
-  /** The dialog closed. Focus returns to the Bulk Actions control (UI-09). */
+  /** Open the dialog of one account action for the selection of this tab (S4 state 01). */
+  protected openAccountAction(action: AccountBulkAction): void {
+    if (!this.canBulkAct() || this.selectedCount() === 0) return;
+    this.accountAction.set(action);
+  }
+
+  /**
+   * The dialog closed. Focus returns to the Bulk Actions control. After a change of the person or
+   * of the access that control can be gone, and then the page heading takes the focus (UI-09).
+   */
   protected closeBulk(): void {
     this.bulkOpen.set(false);
-    afterNextRender(() => this.bulkButton()?.nativeElement?.focus(), {
-      injector: this.injector,
-    });
+    this.accountAction.set(null);
+    afterNextRender(
+      () => {
+        const button = this.bulkButton()?.nativeElement;
+        const target =
+          button && !button.disabled ? button : this.heading().nativeElement;
+        target.focus();
+      },
+      { injector: this.injector },
+    );
   }
 
   /** GRID-03: the details control records the row, then opens that user (A section 4). */

@@ -1,0 +1,304 @@
+import { TestBed } from '@angular/core/testing';
+import { vi } from 'vitest';
+import {
+  userAccountPreviewConfirmRequestSchema,
+  userAccountPreviewRequestSchema,
+  type JobAccountRowsPage,
+  type UserAccountPreview,
+  type UserAccountTargetsPage,
+} from '@campus/application-contracts';
+import { AuthStore } from '../auth.store';
+import {
+  UserAccountFlow,
+  isAccountPreview,
+  type AccountPreview,
+} from './user-account-flow';
+import { UserAttributeEditFlow } from './user-attribute-edit-flow';
+import {
+  ATTRIBUTE_OFFLINE_TEXT,
+  ATTRIBUTE_UNSETTLED_TEXT,
+} from './user-attribute-edit-messages';
+
+const previewId = '2f1c6a0e-6d3b-4a1f-9f0e-3c4ce0b6a910';
+const digest = 'a'.repeat(64);
+const selection = {
+  gridId: 'users' as const,
+  tabId: '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+};
+const preview: AccountPreview = {
+  previewId,
+  source: 'selection',
+  action: 'suspend',
+  destination: null,
+  preparedAt: '2026-11-01T13:12:00.000Z',
+  expiresAt: '2026-11-01T13:27:00.000Z',
+  digest,
+  selected: 25,
+  proposed: 20,
+  excluded: 5,
+  outside: 2,
+  googleAdministrators: 1,
+};
+const targets: UserAccountTargetsPage = {
+  targets: [
+    {
+      userId: '110000000000000000001',
+      userName: 'Ana Ruiz',
+      primaryEmail: 'ana.ruiz@example.org',
+      orgUnitPath: '/Staff',
+      googleRole: null,
+      currentValue: false,
+      newValue: true,
+      reason: null,
+    },
+  ],
+  nextCursor: '10',
+};
+const rows: JobAccountRowsPage = {
+  rows: [],
+  totals: {
+    all: 0,
+    succeeded: 0,
+    failed: 0,
+    unknown: 0,
+    skipped: 0,
+    cancelled: 0,
+    pending: 0,
+  },
+  nextCursor: null,
+};
+const receipt = {
+  jobId: '8f2b4b19-4c6a-47fd-8d0a-0f3ce4b0f2a1',
+  displayId: 'UAC-001',
+};
+
+const answer = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status });
+
+function setup(response: () => Response | Promise<Response>) {
+  const request = vi.fn(async (path: string, body?: unknown) => {
+    void path;
+    void body;
+    return response();
+  });
+  const waitForJob = vi.fn();
+  TestBed.configureTestingModule({
+    providers: [
+      { provide: AuthStore, useValue: { request } },
+      { provide: UserAttributeEditFlow, useValue: { waitForJob } },
+    ],
+  });
+  return { flow: TestBed.inject(UserAccountFlow), request, waitForJob };
+}
+
+describe('the preview request', () => {
+  it('sends the grid key and the action, and no user', async () => {
+    const { flow, request } = setup(() => answer(201, preview));
+    // An extra key of the selection never reaches the request.
+    const held = { ...selection, userIds: ['110000000000000000001'] };
+    expect(await flow.prepare(held, 'suspend')).toEqual({
+      ok: true,
+      value: preview,
+    });
+    const [path, body] = request.mock.calls[0];
+    expect(path).toBe('/api/users/account-previews');
+    expect(body).toEqual({
+      ...selection,
+      action: 'suspend',
+      destination: null,
+    });
+    expect(userAccountPreviewRequestSchema.safeParse(body).success).toBe(true);
+  });
+
+  it.each([
+    ['another action', { ...preview, action: 'sign-out' }],
+    ['one user', { ...preview, source: 'one-user' }],
+    ['counts that do not add up', { ...preview, selected: 24 }],
+    ['no preview', null],
+  ])('refuses an answer with %s', async (_name, body) => {
+    const { flow } = setup(() => answer(201, body));
+    expect(await flow.prepare(selection, 'suspend')).toEqual({
+      ok: false,
+      refusal: 'unavailable',
+    });
+  });
+
+  it.each([
+    [409, { reason: 'selection-expired' }, 'selection-expired'],
+    [422, { reason: 'nothing-selected' }, 'nothing-selected'],
+    [422, { reason: 'selection-too-large' }, 'selection-too-large'],
+    [401, { reason: 'session-required' }, 'forbidden'],
+    [403, { reason: 'forbidden' }, 'forbidden'],
+    [409, { reason: 'scope-changed' }, 'scope-changed'],
+    [409, { reason: 'access-reloaded' }, 'scope-changed'],
+    [410, { reason: 'preview-expired' }, 'preview-expired'],
+    [409, { reason: 'connection-required' }, 'not-connected'],
+    [409, { reason: 'connection-changed' }, 'not-connected'],
+    [409, { reason: 'something-else' }, 'unavailable'],
+    [422, { reason: 'something-else' }, 'unavailable'],
+    [409, null, 'unavailable'],
+    [400, { reason: 'invalid' }, 'unavailable'],
+    [404, { reason: 'preview-not-found' }, 'unavailable'],
+    [503, { reason: 'users-unavailable' }, 'unavailable'],
+  ])('reads %i %o as %s', async (status, body, refusal) => {
+    const { flow } = setup(() => answer(status, body));
+    expect(await flow.prepare(selection, 'suspend')).toEqual({
+      ok: false,
+      refusal,
+    });
+  });
+
+  it('reads a lost connection as an unavailable preview', async () => {
+    const { flow } = setup(() => Promise.reject(new TypeError('offline')));
+    expect(await flow.prepare(selection, 'suspend')).toEqual({
+      ok: false,
+      refusal: 'unavailable',
+    });
+  });
+});
+
+describe('the rows of a preview', () => {
+  it('reads ten rows of one view, and the next page by its cursor', async () => {
+    const { flow, request } = setup(() => answer(200, targets));
+    expect(await flow.readTargets(previewId, 'all', null)).toEqual({
+      ok: true,
+      value: targets,
+    });
+    await flow.readTargets(previewId, 'excluded', '10');
+    expect(request.mock.calls.map(([path]) => path)).toEqual([
+      `/api/users/account-previews/${previewId}/targets?view=all&limit=10`,
+      `/api/users/account-previews/${previewId}/targets?view=excluded&limit=10&cursor=10`,
+    ]);
+  });
+
+  it('separates a read that can succeed again from a refusal', async () => {
+    const { flow, request } = setup(() => answer(503, null));
+    expect(await flow.readTargets(previewId, 'all', null)).toBeNull();
+    request.mockResolvedValueOnce(answer(200, { targets: 'broken' }));
+    expect(await flow.readTargets(previewId, 'all', null)).toBeNull();
+    request.mockResolvedValueOnce(answer(410, { reason: 'preview-expired' }));
+    expect(await flow.readTargets(previewId, 'all', null)).toEqual({
+      ok: false,
+      refusal: 'preview-expired',
+    });
+  });
+});
+
+describe('the confirm', () => {
+  it('sends the digest and the word, and answers the job', async () => {
+    const { flow, request } = setup(() => answer(201, receipt));
+    expect(await flow.confirm(preview, 'SUSPEND')).toEqual({
+      ok: true,
+      displayId: 'UAC-001',
+    });
+    const [path, body] = request.mock.calls[0];
+    expect(path).toBe(`/api/users/account-previews/${previewId}/confirm`);
+    expect(body).toEqual({ digest, typedPhrase: 'SUSPEND' });
+    expect(userAccountPreviewConfirmRequestSchema.safeParse(body).success).toBe(
+      true,
+    );
+  });
+
+  it('reads the job of a repeated confirm from a 200', async () => {
+    const { flow } = setup(() => answer(200, receipt));
+    expect(await flow.confirm(preview, null)).toEqual({
+      ok: true,
+      displayId: 'UAC-001',
+    });
+  });
+
+  it.each([
+    ['a 500', () => answer(500, null)],
+    ['a 502', () => answer(502, null)],
+    ['a 503', () => answer(503, { reason: 'orchestration-unavailable' })],
+    // The launch answers this after the job row exists.
+    ['an unknown 409', () => answer(409, { reason: 'job-type-unavailable' })],
+    ['a lost connection', () => Promise.reject(new TypeError('offline'))],
+    ['a broken body', () => new Response('{"jobId":', { status: 201 })],
+    ['another job type', () => answer(201, { ...receipt, displayId: 'UAT-1' })],
+  ])('reads %s as no clear answer', async (_name, response) => {
+    const { flow } = setup(response);
+    expect(await flow.confirm(preview, 'SUSPEND')).toEqual({
+      ok: false,
+      refusal: null,
+      final: false,
+    });
+  });
+
+  // The API answers these before it looks for the job, so an earlier confirm can still hold one.
+  it.each([
+    [401, 'session-required', 'forbidden'],
+    [403, 'forbidden', 'forbidden'],
+    [404, 'preview-not-found', 'unavailable'],
+    [409, 'scope-changed', 'scope-changed'],
+    [409, 'connection-required', 'not-connected'],
+  ])('%i %s proves no missing job', async (status, reason, refusal) => {
+    const { flow } = setup(() => answer(status, { reason }));
+    expect(await flow.confirm(preview, 'SUSPEND')).toEqual({
+      ok: false,
+      refusal,
+      final: false,
+    });
+  });
+
+  it.each([
+    [410, 'preview-expired', 'preview-expired'],
+    [409, 'preview-changed', 'preview-changed'],
+    [409, 'connection-changed', 'not-connected'],
+    [422, 'phrase-mismatch', 'phrase-mismatch'],
+    [422, 'nothing-to-update', 'nothing-to-update'],
+  ])('%i %s is final', async (status, reason, refusal) => {
+    const { flow } = setup(() => answer(status, { reason }));
+    expect(await flow.confirm(preview, 'SUSPEND')).toEqual({
+      ok: false,
+      refusal,
+      final: true,
+    });
+  });
+});
+
+describe('the job', () => {
+  it('reads one page of its rows, or null', async () => {
+    const { flow, request } = setup(() => answer(200, rows));
+    expect(await flow.readRows('UAC-001', 'failed', null)).toEqual(rows);
+    expect(request.mock.calls[0][0]).toBe(
+      '/api/jobs/UAC-001/account-rows?view=failed&limit=10',
+    );
+    request.mockResolvedValueOnce(answer(503, null));
+    expect(await flow.readRows('UAC-001', 'all', '10')).toBeNull();
+    request.mockResolvedValueOnce(answer(200, { rows: [] }));
+    expect(await flow.readRows('UAC-001', 'all', null)).toBeNull();
+  });
+
+  it('follows for ten minutes, and separates a running job from an unreadable one', async () => {
+    const { flow, waitForJob } = setup(() => answer(200, null));
+    const cancelled = () => false;
+    waitForJob.mockResolvedValueOnce({ ok: true, value: { displayId: 'x' } });
+    expect(await flow.follow('UAC-001', cancelled)).toEqual({ displayId: 'x' });
+    expect(waitForJob).toHaveBeenCalledWith(
+      'UAC-001',
+      600,
+      1000,
+      cancelled,
+      'grid',
+    );
+    waitForJob.mockResolvedValueOnce({
+      ok: false,
+      message: ATTRIBUTE_UNSETTLED_TEXT,
+    });
+    expect(await flow.follow('UAC-001', cancelled)).toBe('running');
+    waitForJob.mockResolvedValueOnce({
+      ok: false,
+      message: ATTRIBUTE_OFFLINE_TEXT,
+    });
+    expect(await flow.follow('UAC-001', cancelled)).toBe('unreadable');
+  });
+});
+
+it('knows the previews of a bulk action', () => {
+  const of = (extra: Partial<UserAccountPreview>) =>
+    isAccountPreview({ ...preview, ...extra });
+  expect(of({})).toBe(true);
+  expect(of({ source: 'one-user' })).toBe(false);
+  expect(of({ action: 'move-org-unit', destination: '/Staff' })).toBe(false);
+});

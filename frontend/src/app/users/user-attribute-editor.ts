@@ -33,6 +33,7 @@ import type {
   UserDetail,
 } from '@campus/application-contracts';
 import {
+  USER_JOB_FOLLOW_READS,
   UserAttributeEditFlow,
   attributeJobOutcome,
   type AttributeSaveOutcome,
@@ -576,7 +577,7 @@ export class UserAttributeEditor implements OnInit {
     this.step.set('saving');
     const job = await this.flow.waitForJob(
       displayId,
-      120,
+      USER_JOB_FOLLOW_READS,
       1000,
       () => this.destroyed,
     );
@@ -657,7 +658,7 @@ export class UserAttributeEditor implements OnInit {
     if (!displayId) return;
     const job = await this.flow.waitForJob(
       displayId,
-      120,
+      USER_JOB_FOLLOW_READS,
       1000,
       () => this.destroyed,
     );
