@@ -14,12 +14,14 @@ import {
   userEditUserIdAnswer,
 } from './user-edit-template.ts';
 import {
+  USER_IMPORT_ADMINISTRATOR_WARNING,
   USER_IMPORT_CHANGE_LIMIT,
   USER_IMPORT_CONFIRM_PHRASE,
   USER_IMPORT_NOT_RUN_TEXTS,
   USER_IMPORT_PAGE_SIZE,
   USER_IMPORT_REJECTIONS,
   USER_IMPORT_REJECTION_TEXTS,
+  USER_IMPORT_SPLIT_ROW_TEXTS,
   USER_IMPORT_WARNING_MAX_LENGTH,
   userImportChangeRowsPageSchema,
   userImportChangeRowsQuerySchema,
@@ -27,18 +29,23 @@ import {
   userImportExecuteAnswerSchema,
   userImportExecuteRequestSchema,
   userImportJobItemSchema,
+  userImportJobOptionsSchema,
   userImportNotRunSchema,
+  userImportOutputsSchema,
   userImportOutsideAccessText,
   userImportPlanCancelAnswerSchema,
   userImportPlanCancelRequestSchema,
   userImportReasonSchema,
   userImportReceiptSchema,
+  userImportRefusedRowSchema,
   userImportReportQuerySchema,
   userImportReportRowSchema,
   userImportReportSchema,
   userImportRevalidateRequestSchema,
+  userImportStepIndexSchema,
   userImportUnitRejectionText,
   userImportUploadQuerySchema,
+  userImportValidatedRowSchema,
 } from './user-import.ts';
 
 const passes = (schema, value, message) =>
@@ -1277,4 +1284,269 @@ test('a job item holds each change once and at most 102 of them', () => {
     refuses(userImportJobItemSchema, {
       '100000000000000000006': { ...entry, ...values },
     });
+});
+
+/* ---- S5-W2a: the job file contracts of a validation ---- */
+
+const jobCategories = [
+  {
+    schemaId: 'sch-1',
+    schemaName: 'Student_Data',
+    displayName: 'Student Data',
+    etag: 'etag-1',
+    fields: [
+      {
+        fieldId: 'fld-1',
+        fieldName: 'Grade',
+        displayName: 'Grade level',
+        fieldType: 'INT64',
+        multiValued: false,
+        indexed: true,
+        readAccessType: 'ADMINS_AND_SELF',
+        numericIndexingSpec: { minValue: 1, maxValue: 12 },
+        holders: 4,
+      },
+    ],
+    holders: 4,
+    readAt: at,
+  },
+];
+const jobOptions = {
+  mode: 'sync-changes',
+  source: {
+    type: 'csv',
+    path: `jobs/${jobId}/upload.csv`,
+    name: 'users-for-editing-EXP-001.csv',
+    sizeBytes: 12493,
+  },
+  categories: jobCategories,
+};
+const validatedRow = {
+  row: 2,
+  read: true,
+  userName: 'Aaliyah Brooks',
+  primaryEmail: 'aaliyah.brooks@example.org',
+  orgUnitPath: '/Students/Middle School',
+  googleRole: 'delegated',
+  changes: [suspend, move, grade],
+  warnings: [USER_IMPORT_ADMINISTRATOR_WARNING],
+  observedAt: at,
+};
+const refusedRow = {
+  row: 3,
+  read: true,
+  error: 'row-rejected',
+  userName: 'Aaron Whitfield',
+  primaryEmail: 'aaron.whitfield@example.org',
+  reasons: [
+    reason(
+      'user-unknown',
+      'User ID',
+      'ID-100000000000000000003',
+      'No user with this ID in your access.',
+    ),
+  ],
+  observedAt: at,
+};
+const stepIndex = {
+  version: 1,
+  batches: [
+    { firstRow: 2, changes: 14, rejected: 8, warnings: 3 },
+    { firstRow: null, changes: 0, rejected: 0, warnings: 0 },
+  ],
+};
+const importOutputs = {
+  counts: report.counts,
+  refresh: report.refresh,
+  summary: report.summary,
+  warnings: 3,
+  refusal: {
+    code: 'header-refused',
+    text: 'The file is missing these columns: User ID.',
+  },
+  source: {
+    name: 'users-for-editing-EXP-001.csv',
+    sizeBytes: 12493,
+    mode: 'sync-changes',
+  },
+};
+
+/** The five shapes of the job files of a validation, each with a full value. */
+const FILE_CONTRACTS = {
+  'the job options': [userImportJobOptionsSchema, jobOptions],
+  'a validated row': [userImportValidatedRowSchema, validatedRow],
+  'a refused row': [userImportRefusedRowSchema, refusedRow],
+  'the step index': [userImportStepIndexSchema, stepIndex],
+  'the outputs': [userImportOutputsSchema, importOutputs],
+};
+
+for (const [name, [schema, value]] of Object.entries(FILE_CONTRACTS))
+  test(`S5-W2a ${name} passes with a full value and refuses an unknown field`, () => {
+    passes(schema, value);
+    let copies = 0;
+    for (const copy of withUnknownKey(value)) {
+      refuses(schema, copy);
+      copies += 1;
+    }
+    assert.ok(copies > 0, 'The example holds an object.');
+  });
+
+test('S5-W2a the job options hold a mode, a csv source, and the frozen categories', () => {
+  passes(userImportJobOptionsSchema, { ...jobOptions, mode: 'sync-all-rows' });
+  for (const fault of [
+    { mode: 'sync' },
+    { source: { ...jobOptions.source, type: 'drive-csv' } },
+    { source: { ...jobOptions.source, path: '' } },
+    { source: { ...jobOptions.source, path: 'x'.repeat(513) } },
+    { source: { ...jobOptions.source, name: '' } },
+    { source: { ...jobOptions.source, sizeBytes: -1 } },
+    { categories: [{ ...jobCategories[0], fields: [] }] },
+    { categories: [{ ...jobCategories[0], etag: '' }] },
+  ])
+    refuses(
+      userImportJobOptionsSchema,
+      { ...jobOptions, ...fault },
+      JSON.stringify(fault).slice(0, 80),
+    );
+});
+
+test('S5-W2a a validated row holds the stored values, its changes, and the read time', () => {
+  passes(userImportValidatedRowSchema, {
+    ...validatedRow,
+    googleRole: null,
+    changes: [],
+    warnings: [],
+  });
+  passes(userImportValidatedRowSchema, {
+    ...validatedRow,
+    read: false,
+    userName: null,
+    changes: [set('Homeroom', null, '305')],
+  });
+  for (const fault of [
+    { row: 1 },
+    { row: null },
+    { read: 'yes' },
+    { userName: 42 },
+    { primaryEmail: 'no' },
+    { orgUnitPath: 'Students' },
+    { orgUnitPath: null },
+    { googleRole: 'admin' },
+    { changes: manyChanges(103) },
+    { warnings: [''] },
+    { x: null, warnings: ['x'.repeat(USER_IMPORT_WARNING_MAX_LENGTH + 1)] },
+    { observedAt: null },
+    { error: 'row-rejected' },
+  ])
+    refuses(
+      userImportValidatedRowSchema,
+      { ...validatedRow, ...fault },
+      JSON.stringify(fault).slice(0, 80),
+    );
+});
+
+test('S5-W2a a refused row holds the cells of the file and at least one reason', () => {
+  passes(userImportRefusedRowSchema, { ...refusedRow, observedAt: null });
+  passes(userImportRefusedRowSchema, {
+    ...refusedRow,
+    read: false,
+    userName: '',
+    primaryEmail: '',
+    reasons: [
+      reason(
+        'user-id-missing',
+        'User ID',
+        null,
+        'This row has no User ID. Import changes existing users only.',
+      ),
+    ],
+  });
+  for (const fault of [
+    { error: 'failed' },
+    { reasons: [] },
+    { userName: null },
+    { primaryEmail: null },
+    { userName: 7 },
+    { read: 'true' },
+    { row: 1 },
+    { something: 1 },
+  ])
+    refuses(
+      userImportRefusedRowSchema,
+      { ...refusedRow, ...fault },
+      JSON.stringify(fault).slice(0, 80),
+    );
+});
+
+test('S5-W2a the step index holds the four values of one batch and only version 1', () => {
+  for (const fault of [
+    { version: 2 },
+    { version: '1' },
+    { batches: [{ firstRow: 1, changes: 0, rejected: 0, warnings: 0 }] },
+    { batches: [{ firstRow: null, changes: -1, rejected: 0, warnings: 0 }] },
+    { batches: [{ firstRow: null, changes: 0, rejected: 0 }] },
+    { batches: [{ firstRow: 2, changes: 1.5, rejected: 0, warnings: 0 }] },
+  ])
+    refuses(
+      userImportStepIndexSchema,
+      { ...stepIndex, ...fault },
+      JSON.stringify(fault).slice(0, 80),
+    );
+  passes(userImportStepIndexSchema, { version: 1, batches: [] });
+});
+
+test('S5-W2a the outputs hold the counts, the refresh, the summary, and one source', () => {
+  passes(userImportOutputsSchema, { ...importOutputs, counts: null });
+  passes(userImportOutputsSchema, { ...importOutputs, refusal: null });
+  passes(userImportOutputsSchema, {
+    ...importOutputs,
+    refusal: { code: 'source-expired', text: 'The uploaded file is no longer stored.' },
+  });
+  passes(userImportOutputsSchema, {
+    ...importOutputs,
+    source: { ...importOutputs.source, mode: 'sync-all-rows' },
+  });
+  for (const fault of [
+    { counts: { ...report.counts, proposed: 11 } },
+    { counts: { ...report.counts, unchanged: -1 } },
+    { refresh: { staleUsersRead: -1, oldestObservedAt: null } },
+    { summary: { ...report.summary, googleAdministrators: -1 } },
+    { warnings: -1 },
+    { refusal: { code: 'other', text: 'No.' } },
+    { refusal: { code: 'header-refused', text: '' } },
+    { refusal: { code: 'header-refused' } },
+    { source: { ...importOutputs.source, name: '' } },
+    { source: { ...importOutputs.source, mode: 'sync' } },
+    { source: { ...importOutputs.source, sizeBytes: -1 } },
+  ])
+    refuses(
+      userImportOutputsSchema,
+      { ...importOutputs, ...fault },
+      JSON.stringify(fault).slice(0, 80),
+    );
+});
+
+test('S5-W2a the split row texts and the administrator warning hold their drafted words', () => {
+  assert.deepEqual(USER_IMPORT_SPLIT_ROW_TEXTS, {
+    outsideColumns:
+      'This row has a value outside the columns. Open the CSV file with the comma as its only separator.',
+    blankUnit:
+      'The Organization unit cell is blank, and the file has an unknown column. Write the unit path, and open the CSV file with the comma as its only separator.',
+  });
+  assert.equal(
+    USER_IMPORT_ADMINISTRATOR_WARNING,
+    'This user is a Google administrator. Review the change before you execute.',
+  );
+  passes(userImportReasonSchema, {
+    code: 'value-damaged',
+    column: null,
+    submittedValue: 'tail',
+    text: USER_IMPORT_SPLIT_ROW_TEXTS.outsideColumns,
+  });
+  passes(userImportReasonSchema, {
+    code: 'value-damaged',
+    column: 'Organization unit',
+    submittedValue: null,
+    text: USER_IMPORT_SPLIT_ROW_TEXTS.blankUnit,
+  });
 });
