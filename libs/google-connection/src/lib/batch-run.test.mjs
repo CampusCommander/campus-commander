@@ -218,6 +218,62 @@ test('a transport failure after a 2xx answer names the cause', async () => {
   );
 });
 
+test('batch-size-limit: a max-size error ends the call as malformed-response and names nothing else', async () => {
+  const address =
+    'https://www.googleapis.com/batch/admin/directory_v1?value=private';
+  const secret = Object.assign(
+    new Error(`content size at ${address} over limit`),
+    { type: 'max-size' },
+  );
+  let deep = secret;
+  for (let level = 0; level < 5; level += 1)
+    deep = new Error(`${address} wrapper`, { cause: deep });
+  for (const failure of [
+    secret,
+    new Error(`${address} failed`, { cause: secret }),
+    deep,
+  ]) {
+    const google = fakeGoogle((part) => ok(part.key), {
+      outer: () => failure,
+    });
+    await assert.rejects(
+      setup().batch.execute(call(google, [thing('private-request')])),
+      (error) =>
+        error.name === 'BatchServiceError' &&
+        error.code === 'malformed-response' &&
+        !/https?:|private|over limit/.test(error.message),
+    );
+    assert.equal(google.sent.length, 1, 'one request leaves');
+  }
+});
+
+test('batch-size-limit: a max-size cause past the depth bound keeps the lost-request path', async () => {
+  let deep = Object.assign(new Error('content size over limit'), {
+    type: 'max-size',
+  });
+  for (let level = 0; level < 6; level += 1)
+    deep = new Error('wrapper', { cause: deep });
+  const google = fakeGoogle((part) => ok(part.key), {
+    outer: (round) => (round === 0 ? deep : undefined),
+  });
+  const result = await setup().batch.execute(call(google, [thing('a')]));
+  assert.deepEqual(google.keys(), [['a'], ['a']]);
+  assert.deepEqual(result.succeeded.get('a'), [{ name: 'a' }]);
+});
+
+test('batch-size-limit: a cause chain that points to itself keeps the lost-request path', async () => {
+  const lost = Object.assign(new Error('socket hang up'), {
+    code: 'ECONNRESET',
+  });
+  lost.cause = lost;
+  const google = fakeGoogle((part) => ok(part.key), {
+    outer: (round) => (round === 0 ? lost : undefined),
+  });
+  const result = await setup().batch.execute(call(google, [thing('a')]));
+  assert.deepEqual(google.keys(), [['a'], ['a']]);
+  assert.deepEqual(result.succeeded.get('a'), [{ name: 'a' }]);
+});
+
 /** The retry rules of design section 3, proved through the device calls that send them. */
 const { privateKey } = generateKeyPairSync('rsa', {
   modulusLength: 2048,

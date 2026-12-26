@@ -1299,6 +1299,64 @@ test('S4-W3: a connection that changes before the read-back leaves a sent user U
   assert.equal(scenario.writer.calls.length, 1);
 });
 
+test('batch-size-limit: a write answer above the limit leaves each user to the read-back', async () => {
+  const maxSize = Object.assign(
+    new Error(
+      'content size at https://example.invalid/batch?value=private over limit',
+    ),
+    { type: 'max-size' },
+  );
+  const google = fakeGoogle(
+    () => ({ status: 200, body: userResourceOf('u1') }),
+    {
+      outer: () =>
+        new Error('the answer is above the limit', { cause: maxSize }),
+    },
+  );
+  const scenario = await frameScenario({
+    writer: productionUserWriter(google, testClock()),
+  });
+  const executionId = await startFrameRun(scenario);
+  assert.deepEqual(await frameStep(scenario, executionId, 'updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 2,
+  });
+  const update = await frameResultFile(scenario, executionId, 'updateApiData');
+  assert.deepEqual(update.success, []);
+  assert.deepEqual(
+    update.failure.map((entry) => {
+      const [userId, value] = Object.entries(entry)[0];
+      return [userId, value.outcome, value.error, value.fallback];
+    }),
+    [
+      ['u1', 'unknown', 'unknown', 'invalid-response'],
+      ['u2', 'unknown', 'unknown', 'invalid-response'],
+    ],
+  );
+  assert.equal(google.sent.length, 1, 'no second write leaves');
+  assert.deepEqual(await frameReadBack(scenario, executionId), {
+    outcome: 'succeeded',
+    successCount: 2,
+    failureCount: 0,
+  });
+  const verify = await frameResultFile(scenario, executionId, 'verifyApiData');
+  assert.deepEqual(
+    verify.success.map((entry) => {
+      const [userId, value] = Object.entries(entry)[0];
+      return [userId, value.outcome, value.verifiedBy];
+    }),
+    [
+      ['u1', 'succeeded', 'read-back'],
+      ['u2', 'succeeded', 'read-back'],
+    ],
+  );
+  assert.equal(
+    (await frameStep(scenario, executionId, 'finalize')).status,
+    'completed',
+  );
+});
+
 test('S4-W3: a connection that changes between two read-back passes keeps what the first pass settled', async () => {
   const scenario = await frameScenario({
     writer: writerOf({
