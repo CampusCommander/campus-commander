@@ -115,15 +115,18 @@ export async function qualifyUserAccountsOnMock({
       `The job ended before second 40: ${JSON.stringify(job)}`,
     );
 
-  const { rows: found } = await migrator.query(
-    `SELECT user_id FROM cc.users
-      WHERE customer_id=$1 AND removed_at IS NULL AND NOT suspended
-        AND NOT is_admin AND NOT is_delegated_admin AND user_id<>ALL($2)
-      ORDER BY user_id LIMIT 14`,
-    [customer, groupRoleUserIds],
-  );
-  assert.equal(found.length, 14, 'The mock stack holds 14 plain users.');
-  const plain = found.map((row) => row.user_id);
+  const plainUsers = async (count) => {
+    const { rows } = await migrator.query(
+      `SELECT user_id FROM cc.users
+        WHERE customer_id=$1 AND removed_at IS NULL AND NOT suspended
+          AND NOT is_admin AND NOT is_delegated_admin AND user_id<>ALL($2)
+        ORDER BY user_id LIMIT $3`,
+      [customer, groupRoleUserIds, count],
+    );
+    assert.equal(rows.length, count, `The stack holds ${count} plain users.`);
+    return rows.map((row) => row.user_id);
+  };
+  const plain = await plainUsers(14);
   const [suspended, hung] = plain;
   const several = plain.slice(2, 5);
   const { rows: connection } = await migrator.query(
@@ -311,6 +314,64 @@ export async function qualifyUserAccountsOnMock({
     results.push(
       `a Suspend behind eight single changes reaches the mock ${milliseconds} ms after its confirm: pass`,
     );
+
+    // 8. A job of four batches loses its last batch in each attempt. The errors branch reads each
+    // sent user back, and no user gets a second write.
+    await saveSettings({ ...stored.effective, jobBatchSize: 1 });
+    const stopped = userAccountFailureText('interrupted');
+    for (const [place, fault, writes] of [
+      ['before its request', `NEW.status='running' AND NEW.attempt<3`, 3],
+      ['after its request', `NEW.status='succeeded'`, 4],
+    ]) {
+      const key = { gridId: 'users', tabId: randomUUID() };
+      const ids = await plainUsers(4);
+      await api('POST', '/api/users/selection/ops', {
+        ...key,
+        ops: [{ op: 'select', ids }],
+      });
+      await migrator.query(
+        `CREATE FUNCTION cc.mock_lost_batch() RETURNS trigger LANGUAGE plpgsql
+           AS $$ BEGIN RAISE EXCEPTION 'The batch is lost.'; END $$;
+         CREATE TRIGGER mock_lost_batch BEFORE UPDATE ON cc.job_execution_batches FOR EACH ROW
+           WHEN (NEW.step_name='updateApiData' AND NEW.batch=3 AND ${fault})
+           EXECUTE FUNCTION cc.mock_lost_batch()`,
+      );
+      try {
+        // This fault delays nothing. Its count shows how many requests arrived.
+        await addFault({
+          ...{ kind: 'hang', method: 'directory.users.patch' },
+          ...{ ms: 1, count: 10 },
+        });
+        const { job, rows } = await run('suspend', key, 'SUSPEND');
+        const [{ remaining }] = await control(`${domain}/faults`);
+        const label = `${place}: ${JSON.stringify([job, rows])}`;
+        const lost = writes === 4 ? ['succeeded', null] : ['failed', stopped];
+        assert.deepEqual(
+          rows.map(({ outcome, failureText }) => [outcome, failureText]),
+          [...Array(3).fill(['succeeded', null]), lost],
+          label,
+        );
+        assert.deepEqual(
+          [job.status, 10 - remaining],
+          ['failed', writes],
+          label,
+        );
+        for (const { userId, outcome } of rows) {
+          const changed = outcome === 'succeeded';
+          assert.equal((await googleUser(userId)).suspended, changed, label);
+          assert.equal((await cachedUser(userId)).suspended, changed, label);
+        }
+        assertReadBack(job);
+        const seconds =
+          (Date.parse(job.finishedAt) - Date.parse(job.startedAt)) / 1000;
+        results.push(
+          `a job that loses one of four batches ${place} shows each sent user Succeeded after ${writes} writes and ${seconds} s: pass`,
+        );
+      } finally {
+        await migrator.query('DROP FUNCTION cc.mock_lost_batch() CASCADE');
+        await clearFaults();
+      }
+    }
   } finally {
     // A null value takes the number of the installer again.
     await saveSettings(

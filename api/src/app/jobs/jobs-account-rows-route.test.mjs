@@ -722,6 +722,7 @@ test('a password reset answers its one row from the database and opens no file',
     userName: 'Example User',
     primaryEmail: 'u1@example.org',
   };
+  const unconfirmed = 'Google did not confirm the new password.';
   const rowOf = async (stored, search = '') => {
     await seed({ config: null });
     headerRows[0].type = 'userPasswordReset';
@@ -739,6 +740,7 @@ test('a password reset answers its one row from the database and opens no file',
       'failed',
       'Campus Commander stopped before it sent the new password.',
     ],
+    ['failed', 'request-failed', 'failed', 'Google refused the change.'],
     [
       'failed',
       'account-protected',
@@ -751,6 +753,9 @@ test('a password reset answers its one row from the database and opens no file',
       'unknown',
       'Campus Commander stopped before it recorded the result.',
     ],
+    ['unknown', 'request-failed', 'unknown', unconfirmed],
+    ['unknown', 'permission-denied', 'unknown', unconfirmed],
+    ['unknown', 'quota', 'unknown', unconfirmed],
   ]) {
     const stored = { ...user, outcome, reason };
     const row = {

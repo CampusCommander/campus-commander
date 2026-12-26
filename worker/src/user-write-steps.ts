@@ -493,11 +493,11 @@ class UserWriteSendStep<
     const recorded = new Set<string>();
     // The last HTTP status of each user that waits for a repeat. Status 0 means no answer.
     const lastStatus = new Map<string, number>();
+    const writeSignal = this.deadline(
+      context.signal,
+      this.dependencies.writeTimeoutMilliseconds ?? DEFAULT_WRITE_TIMEOUT_MS,
+    );
     try {
-      const writeSignal = this.deadline(
-        context.signal,
-        this.dependencies.writeTimeoutMilliseconds ?? DEFAULT_WRITE_TIMEOUT_MS,
-      );
       const beforeSend = async (
         requestIds?: readonly string[],
       ): Promise<boolean> => {
@@ -607,6 +607,13 @@ class UserWriteSendStep<
       }
       return arraysOf(group, values);
     }
+    // After a stop, the batch service answers `aborted` for a request that never left. The frame
+    // gives its claim back, and the repeat sends only the users without a send record.
+    if (
+      writeSignal.aborted &&
+      toSend.some(({ userId }) => !values.has(userId) && !sent.has(userId))
+    )
+      throw new Error('The job step value write stopped before a request.');
 
     const stamp = this.now();
     const parts = new Map<string, UserWritePartAnswer<Answer>>();
@@ -956,6 +963,7 @@ export function userWriteFailure(
 const refusalCodes: ReadonlySet<string> = new Set([
   'request-failed',
   'permission-denied',
+  'policy-restricted',
   'quota',
 ]);
 

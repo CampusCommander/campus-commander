@@ -318,7 +318,7 @@ function jobDatabase({ jobId, customerId, batchSize, type, state }) {
         return {
           rows: JSON.parse(values[2]).map(({ id }) => ({
             itemId: id,
-            currentPath: `/Schools/${id}`,
+            currentPath: state.paths.get(id) ?? `/Schools/${id}`,
             outside: state.outside.has(id),
           })),
         };
@@ -432,11 +432,11 @@ export function holdReads(runs) {
 
 /**
  * Start one job of `family` on `directory` in the folder `location` and split it. `state` holds the
- * answers that a test changes during the run: the users outside the scope, the protection rows, the
- * connection, the cache call, and `duringWait`, which runs at the start of each wait of the job
- * flow. The run uses the clock of its directory. `recorded` names the recorded OU of a user. A run
- * against PostgreSQL passes its `job` of `cc.create_job` and its `database`. `split: false` leaves
- * the job as a failed `split` does.
+ * answers that a test changes during the run: the users outside the scope, the current OU of each
+ * user that moved, the protection rows, the connection, the cache call, and `duringWait`, which runs
+ * at the start of each wait of the job flow. The run uses the clock of its directory. `recorded`
+ * names the recorded OU of a user. A run against PostgreSQL passes its `job` of `cc.create_job` and
+ * its `database`. `split: false` leaves the job as a failed `split` does.
  */
 export async function startAccountRun(
   location,
@@ -462,6 +462,7 @@ export async function startAccountRun(
   const { type, jobTypes, optionsOf } = families[family];
   const state = {
     outside: new Set(),
+    paths: new Map(),
     protection: (ids) => ids.map((userId) => protectionRow(userId)),
     cacheAnswer: (ids) => ({ applied: ids.length, changed: ids }),
     connection: () => ({
@@ -563,9 +564,9 @@ export async function startAccountRun(
     /** Run one batch step. `signal` stops it, as a stop of the worker does. */
     step: (step, { batch = 0, attempt = 0, signal } = {}) =>
       call(step, { executionId, batch, attempt }, signal),
-    /** Run one poll round of the read-back. */
-    round: (round, { attempt = 0, signal } = {}) =>
-      call('verifyApiData', { executionId, round, attempt }, signal),
+    /** Run one poll round of the read-back. `failed: true` marks a round of the errors branch. */
+    round: (round, { attempt = 0, signal, ...mark } = {}) =>
+      call('verifyApiData', { executionId, round, attempt, ...mark }, signal),
     /** Run the poll rounds of the job flow until `done`. Each answered wait moves the clock. */
     async readBack({ signal } = {}) {
       for (;;) {
@@ -577,6 +578,30 @@ export async function startAccountRun(
         state.duringWait?.();
         clock.time = end;
       }
+    },
+    /**
+     * Run the errors branch as the job flow does: poll rounds from 0, and then `finalize`. A failed
+     * call gets two repeats, and the third fault ends the loop. Answers the summary, with the
+     * number of failed calls in `faults`.
+     */
+    async endFailed() {
+      let faults = 0;
+      for (let round = 0, attempt = 0; attempt < 3; ) {
+        const answer = await run
+          .round(round, { attempt, failed: true })
+          .catch(() => undefined);
+        if (answer === undefined) {
+          faults += 1;
+          attempt += 1;
+          continue;
+        }
+        if (answer.done) break;
+        sleeps.push(answer.waitSeconds * 1000);
+        clock.time += answer.waitSeconds * 1000;
+        round += 1;
+        attempt = 0;
+      }
+      return { ...(await run.finalize({ failed: true })), faults };
     },
     /**
      * Start `call`, and wait until its due read stands at the gate of the read-back calls. The

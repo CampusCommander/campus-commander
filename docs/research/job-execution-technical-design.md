@@ -525,7 +525,7 @@ Every job type follows this shape [Pattern rule]. A type omits a step that it do
 | 3     | `aggregateDataset`                  | One request, after every batch             | Compute a whole-dataset result, for example removed entities.             | E                                                         |
 | 3a    | `updateEntityCache` after aggregate | One request                                | Apply the aggregate to the EntityCache.                                   | E                                                         |
 | 4     | `finalize`                          | One request                                | Write results.json, record the execution status and counts.               | Flow step 3, B, R13                                       |
-| err   | `finalize` with failure             | Kestra `errors` branch                     | Same endpoint. It records `failed` with the failure code.                 | R9                                                        |
+| err   | Polls, then `finalize` with failure | Kestra `errors` branch                     | Polls read back a user write. `finalize` records `failed` and its code.   | R9                                                        |
 
 A type uses step 2b or steps 3 and 3a, never both [E].
 Section 7 states the mode of each type.

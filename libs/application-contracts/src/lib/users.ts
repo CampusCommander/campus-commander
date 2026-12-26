@@ -1561,6 +1561,18 @@ export type UserPasswordReset = z.infer<typeof userPasswordResetSchema>;
  * that wrote a user, and a reset has neither. */
 const USER_PASSWORD_RESET_QUOTA_TEXT =
   'Google refused the new password because of too many requests.';
+/** The text of an Unknown reset for every code outside the keep list. Google can hold the new
+ * password after an Unknown reset, so the row names no refusal. */
+const USER_PASSWORD_RESET_UNKNOWN_TEXT =
+  'Google did not confirm the new password.';
+/** The codes of an Unknown reset that keep the present text: a lost process, a missing answer, a
+ * server fault, or an unreadable answer. Each other code takes the Unknown text. */
+const USER_PASSWORD_RESET_UNKNOWN_KEPT_CODES: ReadonlySet<string> = new Set([
+  'interrupted',
+  'network-failure',
+  'provider-unavailable',
+  'invalid-response',
+]);
 const USER_PASSWORD_RESET_FAILURE_TEXT: Readonly<
   Partial<Record<UserPasswordResetOutcome, Readonly<Record<string, string>>>>
 > = {
@@ -1571,17 +1583,21 @@ const USER_PASSWORD_RESET_FAILURE_TEXT: Readonly<
   },
   unknown: {
     interrupted: 'Campus Commander stopped before it recorded the result.',
-    quota: USER_PASSWORD_RESET_QUOTA_TEXT,
   },
 };
 
 /** The text of one reset, or null for a reset without a reason. Each other code takes the text of
- * the account actions. */
+ * the account actions, except an Unknown reset, which names no refusal. */
 export function userPasswordResetFailureText(
   outcome: UserPasswordResetOutcome,
   reason: string | null,
 ): string | null {
   if (reason === null) return null;
+  if (
+    outcome === 'unknown' &&
+    !USER_PASSWORD_RESET_UNKNOWN_KEPT_CODES.has(reason)
+  )
+    return USER_PASSWORD_RESET_UNKNOWN_TEXT;
   return (
     USER_PASSWORD_RESET_FAILURE_TEXT[outcome]?.[reason] ??
     userAccountFailureText(reason)

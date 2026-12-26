@@ -1811,6 +1811,112 @@ test('finalize-memory: keepItem changes no failure entry', async () => {
   }
 });
 
+test('import-failure-memory: repeated finalize, lost write, and lost summary keep the failure bytes', async () => {
+  const items = [1, 2, 3, 4].map((number) => echoItem(number));
+  const keepFailure = (item) => {
+    const [[id, value]] = Object.entries(item);
+    return { [id]: { error: value.error, row: value.row } };
+  };
+  for (const lost of ['nothing', 'the summary', 'the file'])
+    for (const failed of [false, true]) {
+      const definition = createEchoJobType({
+        sent: [],
+        applied: [],
+        roundCalls: 0,
+      });
+      const external = definition.handlers.updateApiData;
+      definition.handlers.updateApiData = {
+        ...external,
+        async sendRound(group) {
+          const success = [];
+          const failure = [];
+          for (const item of group) {
+            const id = Object.keys(item)[0];
+            if (id === 'echo-0004')
+              failure.push({
+                [id]: { error: 'quota', row: 4, big: 'x'.repeat(4_000) },
+              });
+            else success.push({ [id]: { value: item[id].value } });
+          }
+          return { success, failure };
+        },
+      };
+      let events = 0;
+      const run = await scenario({
+        items,
+        definition,
+        add: { keepFailure, finished: async () => void (events += 1) },
+      });
+      const executionId = await runEchoSteps(run);
+      const path = resultsPath(run.jobId, executionId);
+      const bytes = () => readFile(join(location, 'jobs', path), 'utf8');
+      const { query } = run.database;
+      const { writeJson } = run.store;
+      const unavailable = { statusCode: 503, code: 'job-step-unavailable' };
+      let written;
+      if (lost === 'the summary') {
+        run.database.query = async function (text, values) {
+          if (text.includes('cc.finalize_job_execution('))
+            throw new Error('database-unavailable');
+          return await query.call(this, text, values);
+        };
+        assert.deepEqual(
+          await refusal(finalizeRun(run, executionId)),
+          unavailable,
+        );
+        run.database.query = query;
+        written = await bytes();
+      }
+      if (lost === 'the file') {
+        run.store.writeJson = async () => {
+          throw Object.assign(new Error('write'), { code: 'ENOSPC' });
+        };
+        assert.deepEqual(
+          await refusal(finalizeRun(run, executionId)),
+          unavailable,
+        );
+        let arrived = 0;
+        let open;
+        const both = new Promise((resolve) => (open = resolve));
+        run.store.writeJson = async (folder, value, max) => {
+          if ((arrived += 1) === 2) open();
+          await both;
+          return await writeJson(folder, value, max);
+        };
+      }
+      const answers = await Promise.all(
+        Array.from({ length: lost === 'the file' ? 2 : 1 }, () =>
+          finalizeRun(run, executionId, failed),
+        ),
+      );
+      run.store.writeJson = writeJson;
+      written ??= await bytes();
+      for (const repeated of [false, true, false])
+        answers.push(await finalizeRun(run, executionId, repeated));
+      const status =
+        failed && lost !== 'the summary' ? 'failed' : 'completed-with-errors';
+      for (const answer of answers)
+        assert.deepEqual(
+          answer,
+          { status, successCount: 3, failureCount: 1 },
+          `${lost} ${failed}`,
+        );
+      assert.equal(await bytes(), written, `${lost} ${failed}`);
+      const results = JSON.parse(written);
+      assert.deepEqual(
+        results.failure,
+        [
+          {
+            'echo-0004': { error: 'quota', row: 4 },
+          },
+        ],
+        `${lost} ${failed}`,
+      );
+      assert.equal(written.includes('x'.repeat(16)), false);
+      assert.equal(events, 1, `${lost} ${failed}`);
+    }
+});
+
 test('finalize-memory: resultItem maps each kept item at the write', async () => {
   const wrap = (key) => (item) => {
     const [[id, value]] = Object.entries(item);
@@ -11234,7 +11340,7 @@ async function stoppedWrite(
   const run = await userWrite(family, userIds, { roundSize }, start);
   run.refuseWrites(
     (path, value) =>
-      path.endsWith('/batchResults0.round2.json') ||
+      path.endsWith('/updateApiData/batchResults0.round2.json') ||
       value.answer?.deviceId === 'silent',
   );
   for (let repeat = 0; repeat < 3; repeat += 1)
@@ -11840,6 +11946,11 @@ for (const family of ['account', 'value']) {
         ['denied'],
       ],
       [
+        'a journal answer that reads interrupted behind a send',
+        answerValue({ error: 'interrupted' }),
+        ['denied'],
+      ],
+      [
         'a journal answer in the round of other users',
         answerRecord(({ answer }) => ({
           round: 0,
@@ -12352,6 +12463,570 @@ test('S4-W5: a cancel during the wait keeps the read-back of each sent user', as
     });
     assert.equal(run.directory.patches().length, 3);
   }
+});
+
+/*
+ * A lost batch or a stopped job never hides an outcome that Google can prove. The errors branch of
+ * the job flow polls before its `finalize`. Each batch holds one user unless the test names another
+ * size.
+ */
+
+/** Refuse each call of a job function that `refuses(name, values)` names. */
+function refuseCalls({ database }, refuses) {
+  const { query } = database;
+  database.query = async (text, values = []) => {
+    if (refuses(/cc\.([a-z_]+)\(/.exec(text)?.[1], values))
+      throw new Error('The database is not available.');
+    return await query(text, values);
+  };
+}
+/** True for a call of `name` for one batch of one step. */
+const callOf = (name, step, batch) => (called, values) =>
+  called === name && values[2] === step && values[3] === batch;
+/** Refuse the result files, or each record behind the send, of one send batch. */
+const refuseRecords = (run, batch, refuses) =>
+  run.refuseWrites(
+    (path, value) =>
+      path.includes(`/updateApiData/batchResults${batch}.`) && refuses(value),
+  );
+/** The places where a batch fails in each of its three attempts. */
+const losses = {
+  'before its send': (run, batch) => {
+    const claims = callOf('claim_job_execution_batch', 'updateApiData', batch);
+    refuseCalls(run, (name, values) => claims(name, values) && values[4] < 3);
+  },
+  'after its send without an answer': (run, batch) =>
+    refuseRecords(run, batch, ({ sent }) => sent === undefined),
+  'after its answer': (run, batch) =>
+    refuseRecords(run, batch, ({ success }) => success !== undefined),
+  'at the row of its final file': (run, batch) =>
+    refuseCalls(
+      run,
+      callOf('finish_job_execution_batch', 'updateApiData', batch),
+    ),
+};
+/** The seconds after the send at which a read shows each change. */
+const lostShowsAt = { u0: 1, u1: 47, u2: 61, u3: 1 };
+
+/**
+ * Send four batches as Kestra does. Two of them run together, and Kestra starts no later batch after
+ * a lost one. The errors branch starts 15 seconds after the last send.
+ */
+async function lostWrite(family, lost, lose) {
+  const userIds = Object.keys(lostShowsAt);
+  const run = await startAccountRun(location, {
+    family,
+    action: 'suspend',
+    userIds,
+    directory: accountDirectory({ fakeGoogle, testClock }, userIds, {
+      shows: (userId, second) =>
+        second < lostShowsAt[userId] ? 'old' : undefined,
+    }),
+    job: { jobId: randomUUID(), customerId: 'C0123456', batchSize: 1 },
+  });
+  for (const batch of lost) lose(run, batch);
+  for (let batch = 0; batch < 4 && batch <= lost[0] + 1; batch += 1)
+    if (lost.includes(batch))
+      for (const attempt of [0, 1, 2])
+        await assert.rejects(
+          run.step('updateApiData', { batch, attempt }),
+          roundLost,
+        );
+    else await run.step('updateApiData', { batch });
+  run.directory.clock.time += 15_000;
+  return run;
+}
+const writeUsers = (run) => run.directory.patches().map((part) => part.key);
+/** What one ended run shows: its summary, its outcomes, its requests, and its reads. */
+const endOf = async (run) => ({
+  summary: await run.endFailed(),
+  outcomes: await outcomesOf(run),
+  writes: writeUsers(run),
+  passes: run.directory.passes(),
+});
+
+test('user-write-outcomes: the sent users of a lost batch get their reads', async () => {
+  for (const family of writeFamilies)
+    for (const [place, lose] of Object.entries(losses))
+      for (const lost of [[0], [1], [2], [3], [0, 1], [1, 2], [2, 3]]) {
+        const name = `${family}: batch ${lost} ${place}`;
+        const run = await lostWrite(family, lost, lose);
+        const written = cacheWrites(run);
+        const unsent = (batch) =>
+          batch > lost[0] + 1 ||
+          (place === 'before its send' && lost.includes(batch));
+        const left = [0, 1, 2, 3].filter((batch) => !unsent(batch));
+        const { summary, outcomes, writes, passes } = await endOf(run);
+        assert.deepEqual(
+          outcomes,
+          Object.fromEntries(
+            [0, 1, 2, 3].map((batch) => [
+              `u${batch}`,
+              unsent(batch) ? 'interrupted' : 'succeeded',
+            ]),
+          ),
+          name,
+        );
+        assert.deepEqual(
+          summary,
+          {
+            status: 'failed',
+            successCount: left.length,
+            failureCount: 4 - left.length,
+            faults: 0,
+          },
+          name,
+        );
+        const users = left.map((batch) => `u${batch}`);
+        assert.deepEqual(writes.toSorted(), users, `${name}: one write each`);
+        assert.deepEqual(written.toSorted(), users, `${name}: the cache`);
+        // A batch without an answer time counts from the round that takes its records.
+        const late = place === 'after its send without an answer';
+        for (const [second, ids] of Object.entries(passes))
+          for (const id of ids)
+            assert.ok(
+              second >= (late && lost.includes(Number(id[1])) ? 55 : 40),
+              `${name}: ${id} got a read at second ${second}`,
+            );
+      }
+});
+
+test('user-write-outcomes: a user that never left stays interrupted after the read-back', async () => {
+  for (const family of writeFamilies)
+    for (const [cancelRequested, waiting] of [
+      [false, 'interrupted'],
+      [true, 'cancelled'],
+    ]) {
+      // The batch stops in its second round of three. Its records name each user but `waiting`.
+      const run = await stoppedWrite(family);
+      const sent = writeUsers(run);
+      run.database.execution.cancelRequested = cancelRequested;
+      assert.deepEqual(await run.endFailed(), {
+        status: 'failed',
+        successCount: 5,
+        failureCount: 4,
+        faults: 0,
+      });
+      assert.deepEqual(
+        await outcomesOf(run),
+        {
+          ...Object.fromEntries(
+            Object.entries(stoppedOutcomes).map(([userId, outcome]) => [
+              userId,
+              outcome === 'unknown' ? 'succeeded' : outcome,
+            ]),
+          ),
+          waiting,
+        },
+        family,
+      );
+      assert.deepEqual(run.sleeps, [40_000], 'a cancel ends no wait early');
+      assert.deepEqual(writeUsers(run), sent, 'no second request');
+      assert.equal(readUsers(run).includes('waiting'), false);
+    }
+});
+
+test('user-write-outcomes: a user that never left adds no path to its job', async () => {
+  /** The paths that each finish call of one step and batch adds, from one call on. */
+  const addedPaths = (run, from = 0) => {
+    const added = {};
+    for (const values of finishValuesOf(run).slice(from))
+      added[values[2]] = { ...added[values[2]], [values[3]]: values[9] };
+    return added;
+  };
+  for (const family of writeFamilies) {
+    // The batch of `u1` is lost before its request, and the batch of `u3` never starts.
+    const run = await lostWrite(family, [1], losses['before its send']);
+    assert.deepEqual(writeUsers(run), ['u0', 'u2'], family);
+    // Three users move now. Only the request of `u0` left before its move.
+    for (const userId of ['u0', 'u1', 'u3'])
+      run.state.paths.set(userId, `/Schools/New/${userId}`);
+    const sends = finishValuesOf(run).length;
+    await run.endFailed();
+    const paths = { 0: ['/Schools/New/u0'], 1: [], 2: ['/Schools/u2'], 3: [] };
+    assert.deepEqual(
+      addedPaths(run, sends),
+      { verifyApiData: paths, updateEntityCache: paths },
+      family,
+    );
+
+    // One batch stops in its second round of three. `waiting` never left, and `outside` is skipped.
+    const mixed = await stoppedWrite(family);
+    await mixed.endFailed();
+    const left = stoppedUsers
+      .filter((userId) => writeUsers(mixed).includes(userId))
+      .map((userId) => `/Schools/${userId}`);
+    assert.equal(left.length, stoppedUsers.length - 2);
+    assert.deepEqual(
+      addedPaths(mixed),
+      { verifyApiData: { 0: left }, updateEntityCache: { 0: left } },
+      family,
+    );
+  }
+});
+
+test('user-write-outcomes: a batch call that still runs sends nothing after the first poll of the errors branch', async () => {
+  for (const family of writeFamilies) {
+    const run = await userWrite(family, ['first', 'second'], { roundSize: 1 });
+    const arrived = Promise.withResolvers();
+    const released = Promise.withResolvers();
+    // The errors branch waits for no sibling batch. This call stops before its second round.
+    const { query } = run.database;
+    let screens = 0;
+    run.database.query = async (text, values) => {
+      if (text.includes('screen_job_batch_scope') && (screens += 1) === 2) {
+        arrived.resolve();
+        await released.promise;
+      }
+      return await query(text, values);
+    };
+    const call = run.step('updateApiData').catch(({ message }) => message);
+    await arrived.promise;
+    const first = await run.round(0, { failed: true });
+    released.resolve();
+    assert.equal(await call, 'step-busy');
+    assert.deepEqual(writeUsers(run), ['first']);
+    assert.deepEqual(first, { done: false, waitSeconds: 40 });
+    await run.endFailed();
+    assert.deepEqual(await outcomesOf(run), {
+      first: 'succeeded',
+      second: 'interrupted',
+    });
+  }
+});
+
+test('user-write-outcomes: a stopped poll of the errors branch goes on from its round files', async () => {
+  const stops = {
+    // Kestra calls a round again whose answer it lost.
+    'in a wait': (run) => {
+      const { round } = run;
+      run.round = async (number, options) => {
+        await round(number, options);
+        return await round(number, options);
+      };
+    },
+    'in a read': (run) => {
+      const { round, directory } = run;
+      const worker = new AbortController();
+      for (const name of ['accountReads', 'valueReads']) {
+        const read = directory.writer[name].bind(directory.writer);
+        directory.writer[name] = async (...values) => {
+          worker.abort();
+          return await read(...values);
+        };
+      }
+      run.round = async (number, options) =>
+        await round(number, {
+          ...options,
+          signal: worker.signal.aborted ? undefined : worker.signal,
+        });
+    },
+    // The round file lands before the row takes its counts.
+    'after a round file': (run) => {
+      let faults = 1;
+      const rows = callOf(
+        'record_job_execution_poll_round',
+        'verifyApiData',
+        2,
+      );
+      refuseCalls(
+        run,
+        (name, values) => rows(name, values) && (faults -= 1) >= 0,
+      );
+    },
+  };
+  for (const family of writeFamilies)
+    for (const [place, lose] of Object.entries(losses)) {
+      const plain = await endOf(await lostWrite(family, [2], lose));
+      for (const [name, stop] of Object.entries(stops)) {
+        const run = await lostWrite(family, [2], lose);
+        stop(run);
+        const { summary, ...end } = await endOf(run);
+        const { summary: expected, ...rest } = plain;
+        assert.deepEqual(end, rest, `${family}: ${place}, ${name}`);
+        assert.deepEqual({ ...summary, faults: 0 }, expected);
+        assert.ok(summary.faults <= 1, name);
+      }
+    }
+});
+
+test('user-write-outcomes: a batch that fails in each round hides no match of another batch', async () => {
+  /** The fault of the second batch in each round, and what results.json holds for its user. */
+  const faults = {
+    'a damaged send file': [
+      (run) =>
+        replaceFile(
+          batchResultsPath(run.jobId, run.executionId, 'updateApiData', 1),
+          '{',
+        ),
+      'unknown',
+    ],
+    'a refused claim': [
+      (run) =>
+        refuseCalls(
+          run,
+          callOf('claim_job_execution_batch', 'verifyApiData', 1),
+        ),
+      'unknown',
+    ],
+    // The round file lands before the refused row, and it holds the match.
+    'a refused row': [
+      (run) =>
+        refuseCalls(
+          run,
+          callOf('record_job_execution_poll_round', 'verifyApiData', 1),
+        ),
+      'succeeded',
+    ],
+    'a cache fault': [() => undefined, 'succeeded'],
+  };
+  for (const family of writeFamilies)
+    for (const [name, [damage, bad]] of Object.entries(faults)) {
+      const run = await sentWrite(family, {
+        quick: 1,
+        bad: 1,
+        slow: 61,
+        never: 91,
+      });
+      const written = cacheWrites(run, (ids) => ids.includes('bad'));
+      await damage(run);
+      const { summary, outcomes, writes } = await endOf(run);
+      assert.deepEqual(
+        outcomes,
+        { quick: 'succeeded', bad, slow: 'succeeded', never: 'unknown' },
+        `${family}: ${name}`,
+      );
+      // The other batches go on to second 90. Then three calls fail, and the loop ends.
+      assert.deepEqual(run.sleeps, [40_000, 20_000, 30_000], name);
+      assert.equal(summary.faults, 3, name);
+      assert.equal(summary.status, 'needs-review', name);
+      assert.deepEqual(written, ['quick', 'slow'], name);
+      assert.deepEqual(writes, ['quick', 'bad', 'slow', 'never'], name);
+    }
+});
+
+test('user-write-outcomes: a failed batch never answers done', async () => {
+  for (const family of writeFamilies) {
+    const run = await sentWrite(family, { quick: 1, bad: 1 });
+    let refused = true;
+    const claims = callOf('claim_job_execution_batch', 'verifyApiData', 1);
+    refuseCalls(run, (name, values) => refused && claims(name, values));
+    const poll = (round, attempt) =>
+      run.round(round, { attempt, failed: true });
+    assert.deepEqual(await poll(0, 0), { done: false, waitSeconds: 40 });
+    run.directory.clock.time += 40_000;
+    // `quick` ends here, so no other batch waits.
+    for (const attempt of [0, 1])
+      await assert.rejects(poll(1, attempt), roundLost);
+    refused = false;
+    assert.deepEqual(await poll(1, 2), { done: true, waitSeconds: 0 });
+    assert.deepEqual(readUsers(run), ['quick', 'bad']);
+
+    // The poll step ended, and the cache write of each batch failed. The first one fails again.
+    const ended = await sentWrite(family, { quick: 1, bad: 1 });
+    const faults = { quick: 3, bad: 1 };
+    const written = cacheWrites(ended, ([id]) => (faults[id] -= 1) >= 0);
+    await ended.round(0, { failed: true });
+    ended.directory.clock.time += 40_000;
+    await assert.rejects(ended.round(1, { failed: true }), roundLost);
+    ended.database.execution.steps.find(
+      ({ name }) => name === 'verifyApiData',
+    ).status = 'succeeded';
+    for (const attempt of [1, 2]) {
+      await assert.rejects(
+        ended.round(1, { attempt, failed: true }),
+        roundLost,
+      );
+      assert.deepEqual(written, ['bad'], 'the other batch gets its write');
+    }
+    assert.deepEqual(await ended.round(2, { failed: true }), {
+      done: true,
+      waitSeconds: 0,
+    });
+    assert.deepEqual(written, ['bad', 'quick']);
+  }
+});
+
+test('user-write-outcomes: a stop of the worker ends a poll of the errors branch at once', async () => {
+  for (const family of writeFamilies) {
+    const run = await sentWrite(family, { u1: 1, u2: 1 });
+    await run.round(0, { failed: true });
+    run.directory.clock.time += 40_000;
+    const worker = new AbortController();
+    const { writer } = run.directory;
+    for (const name of ['accountReads', 'valueReads'])
+      writer[name] = async () => {
+        worker.abort();
+        return { values: new Map() };
+      };
+    const claims = () =>
+      run.database.valuesOf('claim_job_execution_batch').length;
+    const before = claims();
+    await assert.rejects(
+      run.round(1, { failed: true, signal: worker.signal }),
+      roundLost,
+    );
+    assert.equal(claims() - before, 1, 'the second batch gets no call');
+  }
+});
+
+test('user-write-outcomes: the errors branch takes over the poll of a killed worker', async () => {
+  for (const family of writeFamilies)
+    for (const [last, waitSeconds] of [
+      [0, 40],
+      [1, 20],
+      [3, 30],
+      [16, 30],
+    ])
+      for (const attempts of [[0], [0, 1, 2]]) {
+        const name = `${family}: round ${last}, attempts ${attempts}`;
+        const run = await sentWrite(
+          family,
+          { quick: 1, slow: 90 },
+          { batchSize: 2 },
+        );
+        for (let round = 0; round < last; round += 1) {
+          await run.round(round);
+          run.directory.clock.time += [40_000, 20_000][round] ?? 0;
+        }
+        // A killed worker leaves no round file, and nobody gives its claim back.
+        let killed = true;
+        refuseCalls(
+          run,
+          (called) => killed && called === 'release_job_execution_batch',
+        );
+        run.refuseWrites((path) => killed && path === pollPath(run, last + 1));
+        for (const attempt of attempts)
+          await assert.rejects(run.round(last, { attempt }), roundLost);
+        killed = false;
+        const reads = () =>
+          readUsers(run).filter((userId) => userId === 'quick').length;
+        const before = reads();
+        for (let round = 0; round < last; round += 1)
+          assert.deepEqual(
+            await run.round(round, { failed: true }),
+            { done: false, waitSeconds: 1 },
+            `${name}: an older round writes nothing`,
+          );
+        assert.deepEqual(
+          await run.round(last, { failed: true }),
+          { done: false, waitSeconds },
+          name,
+        );
+        await run.endFailed();
+        assert.deepEqual(
+          await outcomesOf(run),
+          { quick: 'succeeded', slow: 'succeeded' },
+          name,
+        );
+        // Rounds 0 and 1 stop before a round file holds the match.
+        assert.equal(reads() - before, last > 1 ? 0 : 1, name);
+        assert.deepEqual(writeUsers(run), ['quick', 'slow'], name);
+      }
+});
+
+/** A reader that accepts each command and polls each one as executed. `act` runs before a poll. */
+function commandReader(act) {
+  const answer = async (pages, { onResponse }) => {
+    for (const [id, page] of pages)
+      await onResponse({
+        id,
+        outcome: { kind: 'success', page, pageIndex: 0, hasNextPage: false },
+      });
+    return {
+      succeeded: new Map(pages.map(([id, page]) => [id, [page]])),
+      failed: new Map(),
+    };
+  };
+  const stamp = pollStamp.toISOString();
+  const observed = { state: 'EXECUTED_BY_CLIENT', result: 'SUCCESS' };
+  const times = { issuedAt: stamp, expiresAt: null, executedAt: stamp };
+  return {
+    issueDeviceCommands: (_credential, _customer, commands, _signal, options) =>
+      answer(
+        commands.map(({ deviceId }) => [deviceId, { commandId: deviceId }]),
+        options,
+      ),
+    deviceCommands: (_credential, _customer, polls, _signal, options) => {
+      const ids = polls.map(({ deviceId }) => deviceId);
+      act(ids);
+      return answer(
+        ids.map((id) => [
+          id,
+          { commandId: id, ...observed, ...times, errorMessage: null },
+        ]),
+        options,
+      );
+    },
+  };
+}
+const commandItems = [{ 'dev-1': {} }, { 'dev-2': {} }, { 'dev-3': {} }];
+
+test('user-write-outcomes: a device command job polls nothing on the errors branch', async () => {
+  const polled = [];
+  const run = await commandFrameScenario(
+    commandReader((ids) => polled.push(...ids)),
+    { items: commandItems, batchSize: 1 },
+  );
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  for (const batch of [0, 1])
+    await batchCall(run, executionId, 'issueCommands', batch, 0);
+  run.clock.now = new Date('2026-12-12T10:00:16.000Z');
+  const folder = join(location, 'jobs', run.jobId);
+  const filesOf = async () =>
+    (await readdir(folder, { recursive: true })).toSorted();
+  const files = await filesOf();
+  const calls = run.database.calls.length;
+  // The third batch has no issue file, so a poll would fail or take its records.
+  assert.deepEqual(
+    await run.frame.run(
+      {
+        ...{ step: 'pollCommands', ...run.base, executionId },
+        ...{ round: 0, attempt: 0, failed: true },
+      },
+      signal(),
+    ),
+    { done: true, waitSeconds: 0 },
+  );
+  assert.deepEqual(polled, []);
+  assert.deepEqual(await filesOf(), files);
+  assert.deepEqual(
+    run.database.calls.slice(calls).map(({ name }) => name),
+    ['jobs', 'read_job_execution'],
+    'two reads and no write',
+  );
+  // `finalize` still settles the commands as before.
+  assert.equal((await finalizeRun(run, executionId, true)).status, 'failed');
+  assert.deepEqual(
+    (await resultsOf(run, executionId)).failure.map((entry) =>
+      Object.entries(entry).map(([id, { error }]) => [id, error]),
+    ),
+    commandItems.map((item) => [[Object.keys(item)[0], 'interrupted']]),
+  );
+});
+
+test('user-write-outcomes: a long poll of a device command job reaches each batch', async () => {
+  const polled = [];
+  // Each poll takes six minutes, so the three polls take longer than the limit of a user write.
+  const reader = commandReader((ids) => {
+    polled.push(...ids);
+    run.clock.now = new Date(run.clock.now.getTime() + 360_000);
+  });
+  const run = await commandFrameScenario(reader, {
+    items: commandItems,
+    batchSize: 1,
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  for (const batch of [0, 1, 2])
+    await batchCall(run, executionId, 'issueCommands', batch, 0);
+  run.clock.now = new Date('2026-12-12T10:00:16.000Z');
+  assert.deepEqual(await pollRun(run, executionId, 0, 0), {
+    done: true,
+    waitSeconds: 0,
+  });
+  assert.deepEqual(polled, ['dev-1', 'dev-2', 'dev-3']);
 });
 
 test('S4-W3: a device update without its final file keeps `interrupted`, and the job ends Failed', async () => {

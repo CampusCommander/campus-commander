@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
+import { createServer } from 'node:http';
 import test from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
+import { gzipSync } from 'node:zlib';
 import { JWT, OAuth2Client } from 'google-auth-library';
 import { GOOGLE_CAPABILITIES } from '@campus/application-contracts';
 import { GoogleBatchService } from './batch.ts';
@@ -11,6 +14,7 @@ import {
   GoogleUserWriter,
   USER_VALUES_PART_ID,
   userAccountWriteBodySchema,
+  userImportWriteBodySchema,
   userObservation,
   userValueWriteBodySchema,
 } from './users.ts';
@@ -1243,6 +1247,15 @@ const signOuts = (userIds, ...gate) =>
     ...gate,
   );
 
+/** Send one import body for each user and answer the batch result. */
+const writeImports = (writes, ...gate) =>
+  new GoogleUserWriter({ batch: fastBatch() }).writeImports(
+    credential,
+    writes,
+    signal(),
+    ...gate,
+  );
+
 /** Each write that Google must never get twice, with its answer and its parsed success. */
 const unrepeatedWrites = {
   'an account write': {
@@ -1260,6 +1273,11 @@ const unrepeatedWrites = {
     send: () => signOuts(['u1']),
     done: { status: 204 },
     success: true,
+  },
+  'S5-G1: an import write': {
+    send: () => writeImports([{ userId: 'u1', body: { suspended: true } }]),
+    done: { status: 200, body: resource('u1', { suspended: true }) },
+    success: 'u1',
   },
 };
 
@@ -1405,6 +1423,208 @@ test('a sign-out goes behind one gate call and refuses a repeated user before a 
   assert.equal(scopes.length, tokens, 'a refused user list takes no token');
 });
 
+test('S5-G1: each mix of an import leaves as one part with its method and body', async (t) => {
+  const { google, scopes } = stubBatch(t, (part) => ({
+    status: 200,
+    body: resource(part.key),
+  }));
+  const status = { suspended: false };
+  const unit = { orgUnitPath: '/Schools/B' };
+  /** The attributes of one category. The clear stands first, last, and alone. */
+  const attributes = {
+    attribute: { Student_ID: '00123' },
+    list: {
+      Programs: [
+        { value: 'Band', type: 'custom', customType: 'club' },
+        { value: 'Robotics' },
+      ],
+    },
+    clear: { Locker: null },
+  };
+  const writes = [];
+  const methods = [];
+  for (const names of [
+    [],
+    ['attribute'],
+    ['list'],
+    ['clear'],
+    ['attribute', 'list'],
+    ['attribute', 'clear'],
+    ['clear', 'list'],
+    ['attribute', 'clear', 'list'],
+  ])
+    for (const account of [{}, status, unit, { ...status, ...unit }]) {
+      const Student = Object.assign(
+        {},
+        ...names.map((name) => attributes[name]),
+      );
+      const body = {
+        ...account,
+        ...(names.length > 0 ? { customSchemas: { Student } } : {}),
+      };
+      if (Object.keys(body).length === 0) continue;
+      writes.push({ userId: `u/${writes.length + 1}`, body });
+      methods.push(names.includes('clear') ? 'PUT' : 'PATCH');
+    }
+  // Both names are legal in Google. The one clear stands in the last attribute of all.
+  const reserved =
+    '{"__proto__":{"constructor":"a"},"constructor":{"__proto__":null}}';
+  writes.push({
+    userId: 'reserved',
+    body: { customSchemas: JSON.parse(reserved) },
+  });
+  methods.push('PUT');
+  const { succeeded, failed } = await writeImports(writes);
+  assert.deepEqual(scopes, [userWriteScope]);
+  assert.equal(google.sent.length, 1);
+  assert.equal(google.sent[0].length, 32, 'each of the 31 mixes, and one more');
+  for (const [index, part] of google.sent[0].entries()) {
+    const { userId, body } = writes[index];
+    assert.deepEqual(
+      [part.method, part.path, part.query, part.body],
+      [
+        methods[index],
+        `/admin/directory/v1/users/${encodeURIComponent(userId)}`,
+        {},
+        body,
+      ],
+      JSON.stringify(body),
+    );
+    // No answer proves a change, so the write answers the user ID alone.
+    assert.deepEqual(succeeded.get(userId), [userId]);
+  }
+  assert.ok(google.requests[0].body.includes(reserved));
+  assert.equal(failed.size, 0);
+});
+
+test('S5-G1: an import write refuses each other body before a request', async (t) => {
+  const { google, scopes } = stubBatch(t, () => ({
+    status: 200,
+    body: resource('u1'),
+  }));
+  const customSchemas = { Student: { Student_ID: '00123' } };
+  const admitted = [
+    {},
+    { suspended: true },
+    { orgUnitPath: '/Schools/B' },
+    { customSchemas },
+  ];
+  const refused = [
+    // Each other property of a user, alone and beside each admitted key.
+    ...[
+      { password: 'example-only' },
+      { primaryEmail: 'other@example.org' },
+      { aliases: ['other@example.org'] },
+      { archived: true },
+      { changePasswordAtNextLogin: true },
+      JSON.parse('{"__proto__":{"suspended":true}}'),
+    ].flatMap((other) => admitted.map((body) => ({ ...body, ...other }))),
+    Object.create({ password: 'example-only' }),
+    // The four forms of a body that writes nothing, and an empty part beside a value.
+    {},
+    { suspended: undefined, orgUnitPath: undefined, customSchemas: undefined },
+    { customSchemas: {} },
+    { customSchemas: { Student: {} } },
+    { suspended: true, customSchemas: {} },
+    { customSchemas: { ...customSchemas, Staff: {} } },
+    // Another type of an admitted key.
+    null,
+    { suspended: 'true' },
+    { suspended: null },
+    { orgUnitPath: '' },
+    { orgUnitPath: 'Schools/B' },
+    { orgUnitPath: null },
+    { customSchemas: null },
+    { customSchemas: { Student: null } },
+    { customSchemas: { Student: 'text' } },
+    { customSchemas: { Student: { Student_ID: undefined } } },
+  ];
+  for (const [index, body] of refused.entries()) {
+    const name = `${index} ${JSON.stringify(body)}`;
+    assert.equal(
+      userImportWriteBodySchema.safeParse(body).success,
+      false,
+      name,
+    );
+    await assert.rejects(
+      writeImports([{ userId: 'u1', body }]),
+      { name: 'ZodError' },
+      name,
+    );
+  }
+  for (const write of [
+    { userId: '', body: { suspended: true } },
+    { userId: 'u1', body: { suspended: true }, primaryEmail: 'u1@example.org' },
+  ])
+    await assert.rejects(writeImports([write]), { name: 'ZodError' });
+  await assert.rejects(
+    writeImports([
+      { userId: 'u1', body: { suspended: true } },
+      { userId: 'u1', body: { orgUnitPath: '/Schools/B' } },
+    ]),
+    { name: 'GoogleConnectionError', code: 'invalid-response' },
+  );
+  assert.equal(google.sent.length, 0, 'a refused write sends no batch');
+  assert.deepEqual(scopes, [], 'a refused write takes no token');
+});
+
+test('S5-G1: an answer with a page token asks for no second write', async (t) => {
+  const { google } = stubBatch(t, (part, round) => ({
+    status: 200,
+    body: resource(part.key, round === 0 ? { nextPageToken: 'again' } : {}),
+  }));
+  const { succeeded, failed } = await writeImports([
+    { userId: 'u1', body: { suspended: true } },
+  ]);
+  assert.equal(google.sent.length, 1);
+  assert.equal(succeeded.size, 0);
+  assert.equal(failed.get('u1').kind, 'invalid-response');
+});
+
+test('S5-G1: an import write goes behind one gate call and gives one event for each user', async (t) => {
+  // The answer of the third user holds no user ID.
+  const { google, scopes } = stubBatch(t, (part) => ({
+    status: 200,
+    body: part.key === 'u3' ? { suspended: true } : resource(part.key),
+  }));
+  const writes = ['u1', 'u2', 'u3'].map((userId) => ({
+    userId,
+    body: { suspended: true },
+  }));
+  const gates = [];
+  const events = [];
+  const { succeeded, failed } = await writeImports(
+    writes,
+    async (ids) => {
+      gates.push([[...ids], google.sent.length]);
+      return true;
+    },
+    (event) => {
+      events.push([event.id, event.outcome.kind]);
+    },
+  );
+  assert.deepEqual(
+    gates,
+    [[['u1', 'u2', 'u3'], 0]],
+    'the gate precedes the request',
+  );
+  assert.deepEqual(google.keys(), [['u1', 'u2', 'u3']]);
+  assert.deepEqual(events.sort(), [
+    ['u1', 'success'],
+    ['u2', 'success'],
+    ['u3', 'failed'],
+  ]);
+  assert.deepEqual([...succeeded.keys()].sort(), ['u1', 'u2']);
+  const { kind, status } = failed.get('u3');
+  assert.deepEqual([kind, status], ['invalid-response', 200]);
+  await assert.rejects(
+    writeImports(writes, async () => false),
+    { name: 'ValueSendRefused' },
+  );
+  assert.equal(google.sent.length, 1, 'a refused gate sends no part');
+  assert.equal(scopes.length, 2);
+});
+
 test('a value write keeps its repeats after a 503', async (t) => {
   const { google } = stubBatch(t, (part, round) =>
     round < 2
@@ -1435,6 +1655,7 @@ test('S4-W5: a quota answer that stays ends each user write after 40 seconds', a
     writeValues: [valueWrite('u1', { StudentInfo: { Homeroom: 'B12' } })],
     writeAccounts: [{ userId: 'u1', body: { suspended: true } }],
     signOutUsers: ['u1'],
+    writeImports: [{ userId: 'u1', body: { suspended: true } }],
   };
   for (const [name, users] of Object.entries(writes)) {
     const { now, sleep, random, ...clock } = testClock(() => 0);
@@ -1552,6 +1773,420 @@ test('an account read refuses another mask and a repeated user before a request'
     failed: new Map(),
   });
   assert.equal(google.sent.length, 0);
+});
+
+/** The state of one user, as Google answers it to the mask of an import read. */
+const importState = (extra = {}) => ({
+  suspended: false,
+  orgUnitPath: '/Students',
+  ...extra,
+});
+const importUsers = (count) =>
+  Array.from({ length: count }, (_, index) => `u${index + 1}`);
+/** Read the state of each user. A long list needs more time than `signal` gives. */
+const importReads = (
+  userIds,
+  abort = AbortSignal.timeout(60_000),
+  batch = fastBatch(),
+) => new GoogleUserWriter({ batch }).importReads(credential, userIds, abort);
+/** Compare a long list. A full difference of it takes minutes to print. */
+const same = (actual, expected, message) =>
+  assert.ok(isDeepStrictEqual(actual, expected), message);
+/** The kind and the status of each failed user, in order. */
+const failures = ({ failed }) =>
+  [...failed].map(([userId, { kind, status }]) => [userId, kind, status]);
+
+/**
+ * Answer as `stubBatch` does, from a local server. So the client itself ends an answer above its
+ * limit. The server declares the length of its answer, or it sends chunks or gzip.
+ */
+async function stubConnection(t, answer, form = 'declared') {
+  const stubbed = stubBatch(t, answer);
+  OAuth2Client.prototype.request.mock.restore();
+  const server = createServer(async (request, response) => {
+    const { headers, data } = await stubbed.google.client.request({
+      headers: request.headers,
+      body: Buffer.concat(await request.toArray()).toString(),
+    });
+    response.setHeader('content-type', headers.get('content-type'));
+    if (form === 'declared')
+      response.setHeader('content-length', Buffer.byteLength(data));
+    // Headers without a length, sent before the body, make a chunked answer.
+    if (form === 'gzip') response.setHeader('content-encoding', 'gzip');
+    response.flushHeaders();
+    response.end(form === 'gzip' ? gzipSync(data) : data);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const transport = Object.getPrototypeOf(new OAuth2Client().transporter);
+  const { request } = transport;
+  t.mock.method(transport, 'request', function (options) {
+    return request.call(this, { ...options, url });
+  });
+  return stubbed;
+}
+
+/** Read as the worker does. The test clock ends the read after 25 seconds. */
+function workerReads(userIds, clock = testClock()) {
+  const deadline = new AbortController();
+  const batch = new GoogleBatchService({
+    now: clock.now,
+    random: clock.random,
+    sleep: async (milliseconds, abort) => {
+      await clock.sleep(milliseconds, abort);
+      if (clock.time >= 25_000) deadline.abort();
+    },
+  });
+  return importReads(userIds, deadline.signal, batch);
+}
+
+test('S5-G1: an import read answers the state of each user', async (t) => {
+  const Student = { Student_ID: '00123', Programs: [{ value: 'Band' }] };
+  const answers = {
+    whole: importState({
+      suspended: true,
+      suspensionReason: 'ADMIN',
+      customSchemas: { Student },
+    }),
+    plain: importState(),
+    'no-status': { orgUnitPath: '/Students' },
+    'no-unit': { suspended: false },
+    'text-status': importState({ suspended: 'false' }),
+    'other-category': importState({ customSchemas: { Student: 'text' } }),
+  };
+  const refusals = { gone: [404, 'notFound'], denied: [403, 'forbidden'] };
+  const { google, scopes } = stubBatch(t, ({ key, query }) => {
+    if (key === 'unreadable') return { status: 200, raw: '{"suspended":' };
+    if (key in refusals) {
+      const [status, reason] = refusals[key];
+      return {
+        status,
+        body: { error: { code: status, errors: [{ reason }] } },
+      };
+    }
+    // Google answers the attributes to the full projection alone.
+    const body = { ...answers[key] };
+    if (query.projection !== 'full') delete body.customSchemas;
+    return { status: 200, body };
+  });
+  const users = [
+    ...Object.keys(answers),
+    ...Object.keys(refusals),
+    'unreadable',
+  ];
+  const read = await importReads(users);
+  assert.deepEqual(scopes, [userScope]);
+  assert.deepEqual(
+    google.sent.map((parts) =>
+      parts.map(({ method, path, query, body }) => ({
+        method,
+        path,
+        query,
+        body,
+      })),
+    ),
+    [
+      users.map((userId) => ({
+        method: 'GET',
+        path: `/admin/directory/v1/users/${userId}`,
+        query: {
+          projection: 'full',
+          fields: 'suspended,suspensionReason,orgUnitPath,customSchemas',
+        },
+        body: undefined,
+      })),
+    ],
+  );
+  assert.deepEqual(Object.fromEntries(read.values), {
+    whole: {
+      suspended: true,
+      suspensionReason: 'ADMIN',
+      orgUnitPath: '/Students',
+      customSchemas: { Student },
+    },
+    // Google omits the reason of an active user, and the attributes of a user without a value.
+    plain: {
+      suspended: false,
+      suspensionReason: null,
+      orgUnitPath: '/Students',
+      customSchemas: {},
+    },
+  });
+  assert.deepEqual(read.missing, ['gone']);
+  assert.deepEqual(failures(read), [
+    ['no-status', 'invalid-response', 200],
+    ['no-unit', 'invalid-response', 200],
+    ['text-status', 'invalid-response', 200],
+    ['other-category', 'invalid-response', 200],
+    ['denied', 'auth', 403],
+    ['unreadable', 'invalid-response', 200],
+  ]);
+});
+
+test('S5-G1: an import read asks for 50 users at a time', async (t) => {
+  // One answer holds 50 such users. All 120 in one answer pass the limit of the client.
+  const text = 'x'.repeat(500);
+  const list = { Notes: Array.from({ length: 150 }, () => ({ value: text })) };
+  const attributes = Object.fromEntries(
+    Array.from({ length: 100 }, (_, index) => [`Field_${index}`, text]),
+  );
+  const users = importUsers(120);
+  const customSchemas = (userId) => ({
+    Student: users.indexOf(userId) < 50 ? list : attributes,
+  });
+  const { google, scopes } = await stubConnection(t, ({ key }) => ({
+    status: 200,
+    body: importState({ customSchemas: customSchemas(key) }),
+  }));
+  const read = await importReads(users);
+  assert.deepEqual(
+    google.sent.map((parts) => parts.length),
+    [50, 50, 20],
+  );
+  assert.deepEqual(scopes, [userScope, userScope, userScope]);
+  same(
+    [...read.values],
+    users.map((userId) => [
+      userId,
+      {
+        suspended: false,
+        suspensionReason: null,
+        orgUnitPath: '/Students',
+        customSchemas: customSchemas(userId),
+      },
+    ]),
+    'each user holds its own state, in the order of the list',
+  );
+  assert.deepEqual(read.missing, []);
+  assert.deepEqual(failures(read), []);
+  // The first user again, in the second 50, and one user more than one call admits.
+  for (const refused of [[...users.slice(0, 60), 'u1'], importUsers(1001)])
+    await assert.rejects(importReads(refused), {
+      name: 'GoogleConnectionError',
+      code: 'invalid-response',
+    });
+  assert.deepEqual(await importReads([]), {
+    values: new Map(),
+    missing: [],
+    failed: new Map(),
+  });
+  assert.equal(google.sent.length, 3, 'a refused list sends no batch');
+  assert.equal(scopes.length, 3, 'a refused list takes no token');
+});
+
+test('S5-G1: an import read asks for each user once before it repeats one', async (t) => {
+  // u1 never answers, u4, u60, and u120 answer late, and Google refuses u5.
+  const users = importUsers(120);
+  const late = ['u4', 'u60', 'u120'];
+  const { google } = stubBatch(t, ({ key }, round) => {
+    if (key === 'u1') return null;
+    if (key === 'u5' || (late.includes(key) && round < 3)) {
+      const status = key === 'u5' ? 403 : key === 'u60' ? 429 : 503;
+      return { status, body: { error: { code: status, errors: [] } } };
+    }
+    return { status: 200, body: importState() };
+  });
+  const read = await importReads(users);
+  same(
+    google.keys().slice(0, 7),
+    [
+      users.slice(0, 50),
+      users.slice(50, 100),
+      users.slice(100),
+      ['u1', 'u4'],
+      ['u1'],
+      ['u60'],
+      ['u120'],
+    ],
+    'each request has its first turn before a repeat, and a repeat mixes no two requests',
+  );
+  assert.deepEqual(failures(read), [
+    ['u5', 'auth', 403],
+    ['u1', 'transient', 0],
+  ]);
+  same(
+    [...read.values.keys()].sort(),
+    users.filter((userId) => !['u1', 'u5'].includes(userId)).sort(),
+    'each other user is read',
+  );
+});
+
+test('S5-G1: one user with a lasting fault leaves 249 of 250 users read', async (t) => {
+  const users = importUsers(250);
+  const fault = (code) => ({ status: code, body: { error: { code } } });
+  const lasting = { 'a 429': fault(429), 'a 503': fault(503), nothing: null };
+  for (const [name, reply] of Object.entries(lasting)) {
+    const { google } = stubBatch(t, ({ key }) =>
+      key === 'u1' ? reply : { status: 200, body: importState() },
+    );
+    const read = await workerReads(users);
+    same([...read.values.keys()], users.slice(1), `${name} hides no user`);
+    assert.deepEqual(failures(read), [['u1', 'aborted', 0]], name);
+    assert.deepEqual(
+      google.keys().slice(5),
+      Array(6).fill(['u1']),
+      `${name}: after the five first requests, only this user repeats`,
+    );
+    t.mock.restoreAll();
+  }
+});
+
+test('S5-G1: an answer above the limit fails its own 50 users', async (t) => {
+  const users = importUsers(120);
+  const large = { Student: { Notes: 'x'.repeat(4 * 1024 * 1024) } };
+  const { google } = await stubConnection(t, ({ key }) => ({
+    status: 200,
+    body: importState(key === 'u60' ? { customSchemas: large } : {}),
+  }));
+  const read = await importReads(users);
+  assert.deepEqual(
+    google.sent.map((parts) => parts.length),
+    [50, 50, 20],
+  );
+  same(
+    [...read.values.keys()],
+    [...users.slice(0, 50), ...users.slice(100)],
+    'the first and the third request keep their answers',
+  );
+  same(
+    [...read.failed],
+    users.slice(50, 100).map((userId) => [
+      userId,
+      {
+        kind: 'invalid-response',
+        status: 200,
+        reason: null,
+        attempts: { quota: 0, transient: 0 },
+        body: null,
+      },
+    ]),
+    'each user of the second request fails',
+  );
+  assert.deepEqual(read.missing, []);
+  t.mock.restoreAll();
+  // Each other fault of a request ends the read.
+  const refused = stubBatch(t, () => ({ status: 200, body: importState() }), {
+    outer: (round) => (round === 1 ? { status: 400 } : undefined),
+  });
+  await assert.rejects(importReads(users), {
+    name: 'GoogleConnectionError',
+    code: 'request-failed',
+  });
+  assert.equal(refused.google.sent.length, 2);
+});
+
+test('S5-G1: a chunked or a gzip answer above the limit leaves the 200 other users read', async (t) => {
+  // The client counts the bytes of these answers, and the batch service sees a lost request.
+  const users = importUsers(250);
+  const large = { Student: { Notes: 'x'.repeat(4 * 1024 * 1024) } };
+  for (const form of ['chunked', 'gzip']) {
+    const { google } = await stubConnection(
+      t,
+      ({ key }) => ({
+        status: 200,
+        body: importState(key === 'u60' ? { customSchemas: large } : {}),
+      }),
+      form,
+    );
+    const read = await workerReads(users);
+    same(
+      [...read.values.keys()],
+      [...users.slice(0, 50), ...users.slice(100)],
+      `${form}: each user of the other requests is read`,
+    );
+    same(
+      failures(read),
+      users.slice(50, 100).map((userId) => [userId, 'aborted', 0]),
+      `${form}: each user of the large answer fails`,
+    );
+    assert.equal(google.sent.length, 11, `${form}: 5 requests and 6 repeats`);
+    t.mock.restoreAll();
+  }
+});
+
+test('S5-G1: a quota stall lets no user hide the users of another request', async (t) => {
+  // After the stall, u1 keeps its fault, and the answer of u60 is above the limit of the client.
+  const users = importUsers(250);
+  const large = { Student: { Notes: 'x'.repeat(4 * 1024 * 1024) } };
+  const fault = (code, headers) => ({
+    status: code,
+    headers,
+    body: { error: { code } },
+  });
+  const cases = {
+    'a stall of 15 seconds': [15_000, fault(503)],
+    'a long Retry-After': [1, fault(429, { 'Retry-After': '30' })],
+  };
+  for (const [name, [stall, lasting]] of Object.entries(cases)) {
+    const clock = testClock();
+    await stubConnection(
+      t,
+      ({ key }) => {
+        if (key === 'u1') return lasting;
+        if (clock.time < stall) return fault(429);
+        return {
+          status: 200,
+          body: importState(key === 'u60' ? { customSchemas: large } : {}),
+        };
+      },
+      'chunked',
+    );
+    const read = await workerReads(users, clock);
+    same(
+      [...read.values.keys()].sort(),
+      [...users.slice(1, 50), ...users.slice(100)].sort(),
+      `${name}: each user beside u1 and each user of the other requests is read`,
+    );
+    same(
+      [...read.failed.keys()].sort(),
+      ['u1', ...users.slice(50, 100)].sort(),
+      `${name}: each other user fails`,
+    );
+    t.mock.restoreAll();
+  }
+});
+
+test('S5-G1: an abort between two calls keeps the finished answers', async (t) => {
+  const users = importUsers(120);
+  const answer = () => ({ status: 200, body: importState() });
+  /** The first call keeps its answers, and no later user gets a request. */
+  const stopped = (read) => {
+    same([...read.values.keys()], users.slice(0, 50), 'the first 50 users');
+    same(
+      failures(read),
+      users.slice(50).map((userId) => [userId, 'aborted', 0]),
+      'each later user',
+    );
+    assert.deepEqual(read.missing, []);
+  };
+  const between = new AbortController();
+  const batch = fastBatch();
+  const execute = batch.execute.bind(batch);
+  t.mock.method(batch, 'execute', async (call) => {
+    const result = await execute(call);
+    between.abort();
+    return result;
+  });
+  const { google, scopes } = stubBatch(t, answer);
+  stopped(await importReads(users, between.signal, batch));
+  assert.equal(google.sent.length, 1, 'no request leaves after the abort');
+  assert.equal(scopes.length, 1, 'no token is taken after the abort');
+  t.mock.restoreAll();
+  // The abort ends the open request of the second call.
+  const inside = new AbortController();
+  const open = stubBatch(t, answer, {
+    outer: (round) => {
+      if (round === 0) return undefined;
+      inside.abort();
+      return inside.signal.reason;
+    },
+  });
+  stopped(await importReads(users, inside.signal));
+  assert.equal(open.google.sent.length, 2);
 });
 
 /** One page of the role list, as Google answers it. A page without a role omits `items`. */

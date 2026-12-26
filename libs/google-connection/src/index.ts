@@ -55,6 +55,7 @@ export {
   categoryWriteBodySchema,
   lastLoginTime,
   userAccountWriteBodySchema,
+  userImportWriteBodySchema,
   userObservation,
   userValueWriteBodySchema,
 } from './lib/users';
@@ -69,6 +70,9 @@ export type {
   UserAccountRead,
   UserAccountWrite,
   UserAccountWriteBody,
+  UserImportRead,
+  UserImportWrite,
+  UserImportWriteBody,
   UserReads,
   UserValueWrite,
   ValueSendGate,
