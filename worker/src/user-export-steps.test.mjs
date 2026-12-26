@@ -9,7 +9,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { inspect } from 'node:util';
+import { inspect, isDeepStrictEqual } from 'node:util';
 import {
   createCsvReader,
   csvRecordText,
@@ -35,7 +35,10 @@ import {
   resultsPath,
 } from '@campus/job-files';
 import { JobStepFrame } from './job-steps.ts';
-import { userExportJobTypes } from './user-export-steps.ts';
+import {
+  USER_EXPORT_BATCH_MAX_BYTES,
+  userExportJobTypes,
+} from './user-export-steps.ts';
 import {
   joinsNextRow,
   libreOfficeRecord,
@@ -1786,4 +1789,183 @@ test('no log line, no error, no answer, and no results.json holds a value of a u
       for (const value of plantedTexts) assert.doesNotMatch(text, value, name);
     assert.equal(texts[4].includes('job-step step=buildExport'), true, name);
   }
+});
+
+/**
+ * Users of one report batch whose `JSON.stringify(cells)` bytes add to exactly `target`. Each
+ * user holds one attribute cell: all but the last of 'é' letters (two UTF-8 bytes, one UTF-16
+ * unit), the last of 'a' letters, so the batch takes either parity. Every row stays below the
+ * line limits of 32,758 units and 65,534 bytes.
+ */
+function batchOfBytes(target, first = 1) {
+  for (let count = 700; count <= 1200; count += 1) {
+    const rest = target - 4 * count;
+    const last = rest % 2 === 0 ? 2 : 1;
+    const units = (rest - last) / 2;
+    if (units < 1 || units > (count - 1) * 32_758) continue;
+    const each = Math.floor(units / (count - 1));
+    const extra = units - each * (count - 1);
+    if (each < 1 || each + 1 > 32_758) continue;
+    return Array.from({ length: count }, (_, index) =>
+      userRow(first + index, {
+        custom_schemas: {
+          Big: {
+            Text:
+              index === count - 1
+                ? 'a'.repeat(last)
+                : 'é'.repeat(each + (index < extra ? 1 : 0)),
+          },
+        },
+      }),
+    );
+  }
+  throw new Error(`No batch of users holds exactly ${target} bytes.`);
+}
+
+const bigReport = () => ({
+  purpose: 'report',
+  columns: ['attr:Big.Text'],
+  categories: [category('Big', field('Text'))],
+});
+
+test('S5-B5 batch limit a batch one byte below the limit passes and one byte above it stops', async () => {
+  assert.equal(USER_EXPORT_BATCH_MAX_BYTES, 67_108_864);
+  const options = bigReport();
+  // One byte below: every user is kept, and the bytes of the cells add to exactly the limit less 1.
+  const below = batchOfBytes(USER_EXPORT_BATCH_MAX_BYTES - 1);
+  const run = await startExport({ users: below, options, batchSize: 2000 });
+  assert.ok(
+    isDeepStrictEqual(await run.build(), {
+      outcome: 'succeeded',
+      successCount: below.length,
+      failureCount: 0,
+    }),
+    'The batch below the limit keeps every user.',
+  );
+  const kept = await run.stepFile('buildExport');
+  const bytes = kept.success.reduce(
+    (total, item) =>
+      total +
+      Buffer.byteLength(JSON.stringify(Object.values(item)[0].cells)),
+    0,
+  );
+  assert.equal(bytes, USER_EXPORT_BATCH_MAX_BYTES - 1);
+  const text = await run.complete();
+  // The report cells hold 32,758 units, above the import reader, so the file is counted, not read.
+  assert.equal(text.trimEnd().split('\n').length, below.length + 1);
+  const { outputs } = await run.results();
+  assert.equal(outputs.rows, below.length);
+  assert.equal(outputs.sizeBytes, csvTextBytes(text));
+  assert.ok(
+    outputs.sizeBytes > 67_000_000,
+    'The file holds every cell of the batch.',
+  );
+  // One byte above: the step stops, drops every cell, and marks every asked user.
+  const above = batchOfBytes(USER_EXPORT_BATCH_MAX_BYTES + 1);
+  const over = await startExport({ users: above, options, batchSize: 2000 });
+  const answer = await over.build();
+  const failed = {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: above.length,
+  };
+  assert.ok(
+    isDeepStrictEqual(answer, failed),
+    'The batch above the limit keeps no user.',
+  );
+  assert.equal(answer.successCount, 0);
+  assert.equal(answer.failureCount, above.length);
+  const stopped = await over.stepFile('buildExport');
+  assert.equal(stopped.success.length, 0);
+  const marked = above.map((user) => ({
+    [user.user_id]: { error: 'export-too-large' },
+  }));
+  assert.ok(
+    isDeepStrictEqual(stopped.failure, marked),
+    'Every asked user carries export-too-large.',
+  );
+  assert.equal(JSON.stringify(stopped).includes('é'), false);
+  await over.aggregate();
+  assert.ok(
+    isDeepStrictEqual(await over.stepFile('aggregateDataset'), {
+      success: [],
+      failure: [{ aggregateDataset: { error: 'export-too-large' } }],
+    }),
+    'The join step answers export-too-large.',
+  );
+  await over.finalize();
+  const results = await over.results();
+  assert.equal(results.status, 'failed');
+  assert.equal(results.failureCode, 'export-too-large');
+  assert.equal('outputs' in results, false);
+  assert.equal(await over.store.exists(over.path), false);
+});
+
+test('S5-B5 batch limit the join step refuses a good batch beside a large one and leaves no file', async () => {
+  const options = bigReport();
+  const size = batchOfBytes(USER_EXPORT_BATCH_MAX_BYTES + 1, 1).length;
+  const good = Array.from({ length: size }, (_, index) =>
+    userRow(1 + index, {
+      custom_schemas: { Big: { Text: `small-${index}` } },
+    }),
+  );
+  const large = batchOfBytes(USER_EXPORT_BATCH_MAX_BYTES + 1, size + 1);
+  const run = await startExport({
+    users: [...good, ...large],
+    options,
+    batchSize: size,
+  });
+  assert.ok(
+    isDeepStrictEqual(await run.build(0), {
+      outcome: 'succeeded',
+      successCount: size,
+      failureCount: 0,
+    }),
+    'The good batch keeps every user.',
+  );
+  const stopped = await run.build(1);
+  assert.equal(stopped.successCount, 0);
+  assert.equal(stopped.failureCount, large.length);
+  // The join step writes no file and ends the whole export, so the good batch reaches no file.
+  assert.ok(
+    isDeepStrictEqual(await run.aggregate(), {
+      outcome: 'succeeded',
+      successCount: 0,
+      failureCount: 1,
+    }),
+    'The join step takes its failure answer.',
+  );
+  assert.ok(
+    isDeepStrictEqual(await run.stepFile('aggregateDataset'), {
+      success: [],
+      failure: [{ aggregateDataset: { error: 'export-too-large' } }],
+    }),
+    'The join step answers export-too-large.',
+  );
+  const repeat = await run.aggregate();
+  assert.ok(
+    isDeepStrictEqual(repeat, {
+      outcome: 'succeeded',
+      successCount: 0,
+      failureCount: 1,
+    }),
+    'A repeated join keeps the same answer.',
+  );
+  await run.finalize();
+  const results = await run.results();
+  assert.equal(results.status, 'failed');
+  assert.equal(results.failureCode, 'export-too-large');
+  assert.equal('outputs' in results, false);
+  assert.equal(await run.store.exists(run.path), false);
+  assert.equal(JSON.stringify(results).includes('é'), false);
+  await run.finalize();
+  const repeatResults = await run.results();
+  assert.ok(
+    isDeepStrictEqual(
+      [repeatResults.status, repeatResults.failureCode],
+      ['failed', 'export-too-large'],
+    ),
+    'A repeated finalize keeps the same ending.',
+  );
+  assert.equal(await run.store.exists(run.path), false);
 });
