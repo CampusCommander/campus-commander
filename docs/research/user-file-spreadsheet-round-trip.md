@@ -1,6 +1,6 @@
 # What Excel and LibreOffice do to the user file
 
-Status: measured record, 2026-12-24. Card S5-P1. Card S5-B1 added each section from "A planted line" to "An export after a plain save". Card S5-W1 added "A long line" and the rule of a report. The file guard card added "A formula behind a split" on 2026-12-25.
+Status: measured record, 2026-12-24. Card S5-P1. Card S5-B1 added each section from "A planted line" to "An export after a plain save". Card S5-W1 added "A long line" and the rule of a report. The file guard card added "A formula behind a split" on 2026-12-25. The line cut card added "A long line at a semicolon" on the same day.
 Source: [Users S5 design](../superpowers/specs/2026-12-24-user-export-import-design.md), section 2 and row S5-P1 of section 16.
 
 This record answers the four open facts of that section. It changes no product code. Card S5-B1 fixes the cell forms from it.
@@ -264,7 +264,7 @@ LibreOffice ran no formula at a plain open of the 395 list files and random file
 
 **The limits.**
 
-- **A plain open in such a region is not tested.** The test did not change the Windows settings. The text import of Excel split the files at `;` alone, also with a decimal comma.
+- **A plain open in such a region is not tested.** The test did not change the Windows settings. The text import of Excel split the files at `;` alone, also with a decimal comma. A plain open of a copy with `sep=;` as its first line splits at `;` too, and it cuts a long line. See "A long line at a semicolon".
 - **Tab as the only separator.** Excel ran the formula of `x⇥=HYPERLINK(A2&A3)⇥y` in all four files. The quotes around a cell then stand in the middle of a longer cell, and they protect nothing.
 - **Another quote sign in the text import.** With the apostrophe or with no sign, the quotes of the file protect no cell. Excel ran `Art,=HYPERLINK(A2&A3),x` of all four files.
 - **Another separator in the text import**, for example a colon or a space. The rule does not cover it.
@@ -434,7 +434,7 @@ The review exported three users. One of them had five attributes with 16,000 let
 | Mia Chen | `+44 020 7946 0321` | `+44 20 7946 0321`                |
 
 - **What the damage does.** The header line stays whole, so the import reads each changed number as a new value of another user. Excel kept each value.
-- **One rule covers each row.** No line of a row has more than 65,534 UTF-8 bytes, with its quotes, separators, and guards. While a line is longer, the longest attribute cell of the row leaves as `[read only]`. The checksum covers the cells as the file holds them.
+- **One rule covers each row.** No line of a row has more than 65,534 UTF-8 bytes, with its quotes, separators, and guards. While a line is longer, the longest attribute cell of the row leaves as `[read only]`. The checksum covers the cells as the file holds them. The same rule has a second limit, in UTF-16 units. See "A long line at a semicolon".
 - **A line is a line of text.** A list ends a line after each value, so a row with long lists can hold more bytes. The review exported 14 users with 40 long cells each, with lists and quotes. With this rule, each cell and each checksum survived two saves in LibreOffice. A lone carriage return ends a line too. In the security review of card S5-W1, a row of 76,103 bytes with a carriage return in the name kept the comma, and no cell of another user changed.
 - **The limit: the header line.** The rule covers no header, because the import needs each key. The header line passes 65,534 bytes when each of 100 attributes has a header of 654 bytes or more. The user contract allows such labels and names.
 - **A save in Excel makes a line longer when the file lacks its quotes.** Excel writes quotes around each cell with a tab, and the export wrote none there. An edit file of three users had a line of 65,476 bytes, and 65,572 bytes after such a save. LibreOffice then took the space, `32`, and its save changed 151 cells. The header match accepts the header of such a file, but the CSV reader of the app refuses the file with `malformed-quote`. After a third save, in Excel, the reader and the header match accepted the file. A report with a line of 65,534 bytes split in the same way, and Excel then ran a formula. LibreOffice alone changed neither file.
@@ -443,6 +443,31 @@ The review exported three users. One of them had five attributes with 16,000 let
 - **A report follows the same rule.** The security review of card S5-W1 found this case, and card S5-W1 repeated it. One user had a list of 50 values, with at most 500 characters in each value. His line had 69,154 bytes, and LibreOffice took the space as the only separator. After one save Excel ran a formula in the title of that user, and its cell showed the addresses of two other users. With the rule, LibreOffice took the comma, `44`. Excel ran no formula, also after two saves.
   - **The cost.** A report shows `[read only]` for a list whose line is too long, for example 50 values of 500 `学`.
   - **The limit: the header line of a report.** The rule covers no header line. A report of 103 columns had a header line of 77,905 bytes, from labels of 200 characters. LibreOffice took the space, `32`. After that save Excel ran a formula, and its cell was blank.
+
+## A long line at a semicolon
+
+The security review of the file guard card found this case. The line cut card measured it with the same version of Excel and the same regional setting.
+
+In a Windows region with `;` as its list separator, Excel reads a line of the file as one cell, up to the first `;`. Excel keeps 32,759 UTF-16 units of a cell. It drops the next unit, and it puts the rest into a new row. The guard tab of a value stands in front of the cut, so a formula behind the cut runs.
+
+The real export steps wrote each file from five made-up users, and a script moved a planted value to the cut. Excel opened a copy with `sep=;` as its first line. That line splits a file at `;` without a change of the Windows settings.
+
+| File      | What fills the line                                         | Longest line | Without the rule, Excel ran                                                                                                           | With the rule |
+| --------- | ----------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
+| Report    | Two lists                                                   | 32,802 units | `=A4&A7`, with the lines of two other users, and `=HYPERLINK("https://example.org/?"&A4)`, with the line of another user in that link | No formula    |
+| Edit file | 70 texts                                                    | 32,827 units | `=A4&A7`, with the lines of two other users                                                                                           | No formula    |
+| Report    | A name with two line ends in the first column, and 70 texts | 28,961 units | `=A4&A7`, with the lines of two other users                                                                                           | No formula    |
+| Report    | A list with line ends in the first column, and 70 texts     | 12,870 units | `=A4&A7`, with the lines of two other users                                                                                           | No formula    |
+| Report    | A name, a unit path, a department, and a title              | 32,817 units | `=A4&A7`, with the lines of two other users                                                                                           | No formula    |
+
+- **One rule covers each row of both files.** No line of a row has more than 32,758 units, with its quotes, separators, and guards. The limit of 65,534 bytes stays. While a line is longer, the longest attribute cell of the row leaves as `[read only]`. A line that fits keeps each byte: 2,000 random users with ordinary values gave the same two files with the rule and without it.
+- **The first cell counts whole.** Excel reads over a line end in the quotes of the first cell. So its cell can pass the limit when each line of the file is shorter.
+- **A report also gives its other cells.** The ten fixed columns of a report have up to 33,122 units, because an emoji and a doubled quote count twice. No import reads a report, so its longest fixed cell leaves after the attribute cells. The fixed cells of the edit file have at most 16,703 units, so none of them leaves.
+- **The cost.** A user with more than 32,758 units in one line loses the longest values in the file. The file shows `[read only]` for them, and the import never writes that text. An edit file reaches the limit with 66 texts of 500 characters. In a report, one list of 50 values with 500 characters fits, and two such lists do not.
+- **What a unit is.** An emoji has two units. Excel cut a file with a byte order mark behind 32,759 units, for letters of one to four bytes, and it kept each cell of 32,758 units. With `sep=;` as its first line, Excel reads the file as Windows-1252. Each byte then counts as one unit, so the files of the table hold ASCII only.
+- **The limit: the header line.** The rule covers no header line. Google allows 100 attributes in an account. The header line of the edit file then has up to 80,779 units, and the header line of a report has up to 80,712. In a report, Excel ran a label at the cut, and its cell showed the lines of two other users. In the edit file it ran none, because the key stands behind each label. Only a person who edits the attribute categories in Google can plant a label.
+- **The limit: a value that ends with `;`.** The file holds `Room;` as `"Room;"`. At `;`, the closing quote opens a new quoted cell. Excel reads the next rows into that cell, up to the next quote, and it cuts the cell too. A planted formula ran in the edit file and the report of both kinds. No line of these four files had more than 524 units, and the rows between held ordinary short values.
+- **The limit: a device file.** The rule covers no device file. The device contract allows 4,096 characters for the asset tag, the location, the user, and the notes. A line then has up to 42,418 units, and Excel ran a formula in the edit file and in the report. Google [allows](https://developers.google.com/workspace/admin/directory/reference/rest/v1/chromeosdevices) 100 characters for the user, 200 for the location, and 500 for the notes. It names no limit for the asset tag. With an asset tag of 4,096 characters, such a line has at most 19,442 units.
 
 ## An export after a plain save
 
@@ -458,7 +483,7 @@ No cell asked for a change, no checksum differed, and no file held a new row. Th
 
 ## Not proven
 
-- A plain open in a Windows region with a semicolon as list separator. "A formula behind a split" tested that split with the text import, also with a decimal comma.
+- A plain open in a Windows region with a semicolon as list separator. "A formula behind a split" tested that split with the text import, also with a decimal comma. "A long line at a semicolon" tested it with `sep=;` as the first line of a copy.
 - Another regional setting, for example month names of another language. Only the text import ran with a decimal comma.
 - A Mac, Google Sheets, Excel for the web, and each other version of both programs.
 - A person who types in the window. The test set the edited cell through the automation interface.
