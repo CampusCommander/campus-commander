@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { format } from 'node:util';
 import {
   createCsvReader,
   createCsvWriter,
@@ -1437,6 +1438,14 @@ test('S5-W2a source batch1.json holds the warnings and the refused rows, and a r
 
 /* ---- S5-W2a batches: the plan of selectStale ---- */
 
+/** The step names and counts that the `start_job_execution_step` calls since `from` sent. */
+function stepStarts(run, from) {
+  return run.state.calls
+    .slice(from)
+    .filter(({ name }) => name === 'start_job_execution_step')
+    .map(({ values }) => [values[2], values[3]]);
+}
+
 /** A Sync all rows file of the given users with a Room attribute, without a Checksum column. */
 function allRowsFile(users, fileCategories = [roomCategory()]) {
   const columns = userEditColumns(fileCategories).filter(
@@ -1501,15 +1510,25 @@ test('S5-W2a batches a repeat of split keeps each present file and gives the sam
     batchSize: 2,
   });
   assert.equal((await run.readSource()).outcome, 'succeeded');
+  const expectedStarts = [
+    ['selectStale', [2, 2, 1]],
+    ['fetchFromApi', [2, 2, 1]],
+    ['updateEntityCache', [2, 2, 1]],
+    ['validateRows', [2, 2, 1]],
+  ];
+  const firstStart = run.state.calls.length;
   const first = await run.split();
   assert.deepEqual(first.batches, [0, 1, 2]);
+  assert.deepEqual(stepStarts(run, firstStart), expectedStarts);
   const firstFiles = [
     await run.batchFile(0),
     await run.batchFile(1),
     await run.batchFile(2),
   ];
+  const repeatStart = run.state.calls.length;
   const repeat = await run.split();
   assert.deepEqual(repeat.batches, first.batches);
+  assert.deepEqual(stepStarts(run, repeatStart), expectedStarts);
   for (let number = 0; number < 3; number += 1)
     assert.deepEqual(await run.batchFile(number), firstFiles[number]);
   // A split that stopped after batch 1 writes batch 2 on the next call.
@@ -1523,8 +1542,10 @@ test('S5-W2a batches a repeat of split keeps each present file and gives the sam
       force: true,
     },
   );
+  const resumeStart = run.state.calls.length;
   const resumed = await run.split();
   assert.deepEqual(resumed.batches, first.batches);
+  assert.deepEqual(stepStarts(run, resumeStart), expectedStarts);
   const items = await planItems(run, resumed.batches);
   assert.deepEqual(
     items.map((item) => Object.keys(item)[0]),
@@ -1609,14 +1630,17 @@ test('S5-W2a batches the byte limit ends a batch and a larger single row is a ba
   }
 });
 
-/** A Sync all rows file of large cells: one attribute per column, each cell of 16,000 characters. */
+/**
+ * A Sync all rows file of large cells: one attribute per column, each cell of 6,000 three-byte
+ * characters. Its JSON character count understates its UTF-8 byte count.
+ */
 function bigRowsFile(numbers, fileCategories) {
   const columns = userEditColumns(fileCategories).filter(
     ({ key }) => key !== 'checksum',
   );
   const header = columns.map(({ header: cell }) => cell);
   const indexOf = (key) => columns.findIndex((column) => column.key === key);
-  const cell = 'x'.repeat(16_000);
+  const cell = '界'.repeat(6_000);
   const writer = createCsvWriter();
   let text = writer.start();
   text += writer.row(header);
@@ -2000,13 +2024,7 @@ test('S5-W2a no log line, error, or step answer holds a cell, a name, or an emai
   const lines = [];
   for (const method of ['log', 'info', 'warn', 'error', 'debug'])
     context.mock.method(console, method, (...args) => {
-      lines.push(
-        args
-          .map((value) =>
-            typeof value === 'string' ? value : JSON.stringify(value),
-          )
-          .join(' '),
-      );
+      lines.push(format(...args));
     });
   const marks = [];
   const wordOf = (number) => (name) => {
@@ -2207,9 +2225,15 @@ test('S5-W2a no log line, error, or step answer holds a cell, a name, or an emai
   );
   const tokens = [...new Set(marks)];
   assert.equal(tokens.length >= 40, true);
+  assert.equal(
+    lines.length >= 12,
+    true,
+    'The test captured the log activity of the six step calls.',
+  );
+  const exposed = [...shown, ...lines];
   for (const token of tokens)
     assert.equal(
-      shown.some((text) => text.includes(token)),
+      exposed.some((text) => text.includes(token)),
       false,
       `A log line, an error, or a step answer holds "${token}".`,
     );
