@@ -10,6 +10,7 @@ import {
 import {
   canNameAnotherUser,
   USER_EDIT_READ_ONLY_TOKEN,
+  userEditColumns,
   userEditGuardCell,
   userEditLabelIsSafe,
   type UserEditColumn,
@@ -305,19 +306,38 @@ export function userReportCellBreaks(text: string, columns: number): boolean {
  *   key, for example `[Family.Contact]`, as in the edit file.
  * - Each space of a label leaves as a no-break space, because each name can hold one space. A person
  *   reads the label of the grid. A lookup that types a plain space does not find the header.
+ * - The longest labels leave as their keys while the line is too long (`headersWithinLimit`).
  */
 export function userReportHeaders({
   columns,
   categories,
 }: Pick<UserExportJobOptions, 'columns' | 'categories'>): string[] {
   const labels = reportLabels(categories);
-  return columns.map((column) => {
-    const label = labels.get(column) ?? column;
-    return userEditLabelIsSafe(label) &&
-      !userReportCellBreaks(label, columns.length)
-      ? label.replaceAll(' ', '\u00a0')
-      : `[${column.slice('attr:'.length)}]`;
-  });
+  return headersWithinLimit(
+    columns.map((column) => {
+      const label = labels.get(column) ?? column;
+      const key = `[${column.slice('attr:'.length)}]`;
+      const isSafe =
+        userEditLabelIsSafe(label) &&
+        !userReportCellBreaks(label, columns.length);
+      return [
+        isSafe ? label.replaceAll(' ', '\u00a0') : key,
+        column.startsWith('attr:') ? key : null,
+      ];
+    }),
+  );
+}
+
+/** The headers of the edit file, in column order and under both limits of a line. */
+export function userEditHeaders(
+  categories: readonly UserAttributeCategory[],
+): string[] {
+  return headersWithinLimit(
+    userEditColumns(categories).map(({ header, key, attribute }) => [
+      header,
+      attribute && `[${key}]`,
+    ]),
+  );
 }
 
 /**
@@ -356,6 +376,37 @@ function longestLine(cells: readonly (readonly number[])[]): number {
     }
   }
   return Math.max(longest, open);
+}
+
+/**
+ * The header line of an export under both limits. No header takes a guard, so Excel can run a label
+ * behind its cut. While the line is longer, the longest label leaves as its key, as an unsafe label does,
+ * and the import still reads each key. Each column gives its header, and its key or null for a fixed one.
+ *
+ * The keys of 100 attributes alone can pass the limit of units. Excel ran nothing behind the cut of such a
+ * line (the record, "A long line at a semicolon").
+ */
+function headersWithinLimit(
+  columns: readonly (readonly [header: string, key: string | null])[],
+): string[] {
+  const headers = columns.map(([header]) => header);
+  for (const [sizesOf, most] of LINE_LIMITS) {
+    // No header holds a line end, so it has one size.
+    const sizeOf = (header: string) => sizesOf(csvCellText(header), 0)[0];
+    const labels = columns
+      .flatMap(([header, key], index) => {
+        if (key === null || headers[index] === key) return [];
+        // The edit file writes the key behind the label.
+        const rest = header.endsWith(key) ? sizeOf(key) : 0;
+        return [{ index, key, size: sizeOf(header) - rest }];
+      })
+      .sort((left, right) => right.size - left.size);
+    for (const { index, key } of labels) {
+      if (longestLine(headers.map((header) => [sizeOf(header)])) <= most) break;
+      headers[index] = key;
+    }
+  }
+  return headers;
 }
 
 /**

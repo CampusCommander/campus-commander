@@ -5,6 +5,7 @@ import {
   userEditColumns,
   userEditCurrentStatusCell,
   userEditGuardCell,
+  userEditHeaders,
   userEditRowChecksum,
   userEditRowWithinLimit,
   userEditUserIdCell,
@@ -198,13 +199,13 @@ function optionsOf(
 /**
  * The header row. No header takes a guard, in both purposes. With a tab in the header line, LibreOffice
  * can split each row at its guards (`docs/research/user-file-spreadsheet-round-trip.md`, "A sign in
- * every line"). `userEditColumns` and `userReportHeaders` write the key of an attribute instead of a
- * label that is unsafe without a guard.
+ * every line"). `userEditHeaders` and `userReportHeaders` write the key of an attribute instead of a
+ * label that is unsafe without a guard, or too long for the line.
  */
 function headersOf(options: Readonly<Record<string, unknown>>): string[] {
   const job = optionsOf(options);
   return job.purpose === 'edit'
-    ? userEditColumns(job.categories).map(({ header }) => header)
+    ? userEditHeaders(job.categories)
     : userReportHeaders(job);
 }
 

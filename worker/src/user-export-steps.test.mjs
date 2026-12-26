@@ -762,6 +762,35 @@ test('a report without a long attribute gives its longest other cell, and the ed
   assert.deepEqual(file.attributes, short);
 });
 
+test('the header line of both files stays within the limit, and the import still reads each key', async () => {
+  // Each label has 200 signs, and each quote counts twice in the file.
+  const long = category(
+    'S',
+    ...Array.from({ length: 100 }, (_, index) =>
+      field(`F${index}`, 'STRING', {
+        displayName: `${100 + index}${'"'.repeat(197)}`,
+      }),
+    ),
+  );
+  const users = [userRow(1, { custom_schemas: { S: { F0: 'Blue' } } })];
+  for (const options of [
+    edit(long),
+    {
+      purpose: 'report',
+      columns: long.fields.map(({ fieldName }) => `attr:S.${fieldName}`),
+      categories: [long],
+    },
+  ]) {
+    const text = await (await startExport({ users, options })).complete();
+    const units = text.indexOf('\r\n') - '\ufeff'.length;
+    assert.ok(units <= 32_758, `The header line has ${units} units.`);
+    const [headers] = recordsOf(text);
+    const keys = headers.filter((header) => header.startsWith('[S.')).length;
+    assert.ok(keys > 0 && keys < 100, `${keys} labels leave.`);
+    if (options.purpose === 'edit') await assertUnchanged(text, [long], users);
+  }
+});
+
 /** A seeded source of numbers from 0 to 1, so a failed run repeats. */
 function randomFrom(seed) {
   let state = seed;
