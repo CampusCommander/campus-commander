@@ -105,6 +105,13 @@ export class UserAttributeConfirmationStore {
    * needs a replay on open, because no request of the current page is in flight.
    */
   private readonly restoredScopes = new Set<string>();
+  /**
+   * The attempts that still owe an answer, by owner, scope, and preview. A reopened
+   * dialog can replay the same confirmation while the first request is in flight. A
+   * definite refusal answers its own request only, so it releases the record when no
+   * other live attempt of that owner remains.
+   */
+  private readonly liveAttempts = new Map<string, number>();
   /** The person whose entries this store holds. */
   private principal: string | null = this.principalNow();
 
@@ -173,6 +180,7 @@ export class UserAttributeConfirmationStore {
     // A sign-in that the effect has not seen yet clears the earlier person's memory first.
     this.restore();
     const submittedBy = this.principal;
+    this.startAttempt(submittedBy, userId, preview.previewId);
     this.write(submittedBy, {
       userId,
       submittedBy,
@@ -228,15 +236,19 @@ export class UserAttributeConfirmationStore {
     });
   }
 
-  /** A definite refusal releases the identity, and its sentence waits for the next form. */
+  /**
+   * A definite refusal releases the identity, and its sentence waits for the next form.
+   * Returns whether this answer released the record: a refusal of one request releases
+   * nothing while another attempt for the same preview is still waiting for its answer.
+   */
   refuse(
     submittedBy: AttributeConfirmationOwner,
     userId: string,
     preview: UserAttributePreview,
     attributeNames: readonly string[],
     message: string,
-  ): void {
-    this.write(submittedBy, {
+  ): boolean {
+    return this.write(submittedBy, {
       userId,
       submittedBy,
       preview,
@@ -332,37 +344,108 @@ export class UserAttributeConfirmationStore {
     return list.map((edit) => ({ ...edit, values: [...edit.values] }));
   }
 
+  /** Register one live confirmation request before it is sent. */
+  private startAttempt(
+    submittedBy: AttributeConfirmationOwner,
+    userId: string,
+    previewId: string,
+  ): void {
+    const key = this.attemptKey(submittedBy, userId, previewId);
+    this.liveAttempts.set(key, (this.liveAttempts.get(key) ?? 0) + 1);
+  }
+
+  /** End one live confirmation request and report how many of its attempts remain. */
+  private finishAttempt(
+    submittedBy: AttributeConfirmationOwner,
+    userId: string,
+    previewId: string,
+  ): number {
+    const key = this.attemptKey(submittedBy, userId, previewId);
+    const remaining = Math.max(0, (this.liveAttempts.get(key) ?? 0) - 1);
+    if (remaining > 0) this.liveAttempts.set(key, remaining);
+    else this.liveAttempts.delete(key);
+    return remaining;
+  }
+
+  /** One counter for the live attempts of one person, scope, and preview. */
+  private attemptKey(
+    submittedBy: AttributeConfirmationOwner,
+    userId: string,
+    previewId: string,
+  ): string {
+    return `${submittedBy ?? ''}\u0000${userId}\u0000${previewId}`;
+  }
+
   /**
    * Record one update under the person who submitted it. A sign-in that the effect has not
    * seen yet clears the earlier person's memory first, so an answer of another person never
    * enters this tab under the current person or replaces that person's confirmation.
+   * Returns whether a definite refusal released the confirmation record.
    */
   private write(
     submittedBy: AttributeConfirmationOwner,
     entry: PendingAttributeConfirmation,
-  ): void {
+  ): boolean {
     this.restore();
+    const previewId = entry.preview.previewId;
+    const remaining =
+      entry.phase === 'confirming'
+        ? 0
+        : this.finishAttempt(submittedBy, entry.userId, previewId);
     if (submittedBy !== this.principal) {
-      // A definite answer still releases the record that the same person stored.
-      if (entry.phase === 'refused')
+      // A definite answer still releases the record that the same person stored, and only
+      // the confirmation that gave that answer. A live attempt of that person, or a record
+      // that already holds an accepted or unknown answer, keeps the record: a refusal
+      // answers its own request and never another attempt.
+      if (entry.phase === 'refused' && remaining === 0)
         this.removeStored(
           submittedBy,
-          (candidate) => candidate.userId === entry.userId,
+          (candidate) =>
+            candidate.userId === entry.userId &&
+            candidate.preview.previewId === previewId &&
+            candidate.phase === 'confirming',
         );
-      return;
+      return false;
     }
     const entries = new Map(this.entries());
+    const existing = entries.get(entry.userId);
+    if (entry.phase === 'refused') {
+      // A refusal releases the identity only when its answer settles the last live attempt
+      // of a record that still waits for its answer. It never replaces an accepted receipt
+      // or a potentially accepted answer, and another live attempt may still answer.
+      if (
+        existing?.preview.previewId !== previewId ||
+        existing.phase !== 'confirming' ||
+        remaining > 0
+      )
+        return false;
+      entries.set(entry.userId, entry);
+      this.entries.set(entries);
+      this.restoredScopes.delete(entry.userId);
+      this.removeStored(
+        submittedBy,
+        (candidate) =>
+          candidate.userId === entry.userId &&
+          candidate.preview.previewId === previewId,
+      );
+      return true;
+    }
+    // An answer belongs to the confirmation that owns the record of its scope. A late answer
+    // of an obsolete confirmation never replaces or revives another preview now using that
+    // scope, a refused record, or a resolved one. A late failure never downgrades a receipt.
+    // A new send keeps its present rule: it starts the record of its own preview.
+    if (
+      entry.phase !== 'confirming' &&
+      (existing?.preview.previewId !== previewId ||
+        existing.phase === 'refused' ||
+        (entry.phase === 'uncertain' && existing.phase === 'accepted'))
+    )
+      return false;
     entries.set(entry.userId, entry);
     this.entries.set(entries);
     this.restoredScopes.delete(entry.userId);
-    // A definite refusal removes the record. The entry stays in memory until its next
-    // owner shows the sentence, as it did before the tab kept any record.
-    if (entry.phase === 'refused')
-      this.removeStored(
-        submittedBy,
-        (candidate) => candidate.userId === entry.userId,
-      );
-    else this.retain(submittedBy, entry);
+    this.retain(submittedBy, entry);
+    return false;
   }
 
   /** Keep one confirmation under its submitting person's prefix in this tab. */

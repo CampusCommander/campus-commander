@@ -13,6 +13,7 @@ import { filter, take } from 'rxjs';
 import { vi } from 'vitest';
 import type {
   UserAttributeCategory,
+  UserAttributeEdit,
   UserAttributeField,
   UserFleetStatus,
   UserPredicate,
@@ -2593,6 +2594,378 @@ describe('the in-grid attribute draft (design K26)', () => {
         ([path]) => path === '/api/users/attribute-previews',
       ),
     ).toHaveLength(0);
+  });
+});
+
+describe('the attribute changes of two persons in one tab', () => {
+  const lee = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const kim = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const previews = '/api/users/attribute-previews';
+  const two = { attributeChanges: 2, selected: 2, eligible: 2 };
+
+  beforeEach(() => sessionStorage.clear());
+  afterEach(() => vi.restoreAllMocks());
+
+  /** The page of Lee. `signIn` changes the person of the tab without a reload. */
+  function open(request: ReturnType<typeof vi.fn> = vi.fn()) {
+    const store = setup({
+      sync: ready(),
+      request,
+      principal: lee,
+      actions: ['users:read', 'users:write', 'users:bulk-actions'],
+      selectedCount: 25,
+    });
+    const { identity } = store.session()!;
+    const signIn = (id: string | null) =>
+      store.session.set(id ? { identity: { ...identity, id } } : null);
+    return {
+      store,
+      signIn,
+      draft: TestBed.inject(UserAttributeGridDraft),
+      gridScope: `grid:${store.selectionTab}`,
+    };
+  }
+
+  /** The confirmation that Lee left in this tab. Returns its storage key. */
+  function keep(
+    scope: string,
+    phase: 'accepted' | 'uncertain',
+    edits: UserAttributeEdit[],
+  ): string {
+    const key = `${USER_ATTRIBUTE_CONFIRMATION_PREFIX}${lee}.${scope}`;
+    const kept = {
+      userId: scope,
+      submittedBy: lee,
+      preview: previewAnswer(),
+      attributeNames: ['Grade level'],
+      edits,
+      message: '',
+      phase,
+      displayId: phase === 'accepted' ? 'UAT-014' : null,
+    };
+    sessionStorage.setItem(key, JSON.stringify(kept));
+    return key;
+  }
+
+  /** The dialog of Set attributes or of a review, or undefined. */
+  const dialog = (fixture: ReturnType<typeof render>) =>
+    fixture.debugElement.query(By.directive(BulkDialogStub))
+      ?.componentInstance as BulkDialogStub | undefined;
+
+  it.each([
+    ['preview', 2, () => Response.json(previewAnswer(two))],
+    ['refused preview', 2, () => Response.json({}, { status: 413 })],
+    [
+      'row',
+      2,
+      () =>
+        Response.json({
+          targets: [
+            {
+              userId: '1100000000000000001',
+              userName: 'Amara Okafor',
+              primaryEmail: 'amara.okafor@example.org',
+              attribute: 'attr:Student.grade_level',
+              currentValue: 8,
+              newValue: [11],
+              disposition: 'conflict',
+              observedAt: '2026-11-16T12:00:00.000Z',
+            },
+          ],
+          nextCursor: null,
+        }),
+    ],
+    ['confirm', 1, () => Response.json(receiptAnswer)],
+    ['refused confirm', 1, () => Response.json({}, { status: 422 })],
+    ['unclear confirm', 1, () => Response.json({}, { status: 503 })],
+  ] as const)(
+    'does nothing for another person after a late %s answer of a grid save',
+    async (route, changes, answer) => {
+      let release: (response: Response) => void = () => undefined;
+      const held = () =>
+        new Promise<Response>((resolve) => (release = resolve));
+      const request = routes({
+        [previews]: route.endsWith('preview')
+          ? held
+          : () => Response.json(previewAnswer(changes === 2 ? two : {})),
+        [`${previews}/${previewId}/targets`]: held,
+        [`${previews}/${previewId}/confirm`]: held,
+      });
+      const { store, signIn, draft } = open(request);
+      const follow = jobSettles();
+      const stage = () =>
+        changes === 2
+          ? stageTwo(draft)
+          : draft.stageText(userRow(), attributeColumn(), '11');
+      stage();
+      const fixture = render();
+      button(fixture, 'Save changes')!.click();
+      await settle(fixture);
+      const sent = request.mock.calls.length;
+
+      // Kim takes the tab over, and changes the same cells.
+      signIn(kim);
+      await settle(fixture);
+      stage();
+      fixture.detectChanges();
+      const entries = draft.entries();
+      const canSave = () => button(fixture, 'Save changes')?.disabled === false;
+      expect(canSave()).toBe(true);
+      const field = document.body.appendChild(document.createElement('input'));
+      field.focus();
+      release(answer());
+      await settle(fixture);
+      expect(request.mock.calls).toHaveLength(sent);
+      expect(dialog(fixture)).toBeUndefined();
+      expect(draft.entries()).toEqual(entries);
+      expect(draft.line()).toEqual({ text: '', tone: '' });
+      expect(store.refreshHeldRows).not.toHaveBeenCalled();
+      expect(follow).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(field);
+      expect(canSave()).toBe(true);
+      field.remove();
+    },
+  );
+
+  it('goes on with one save when its person returns before the answer', async () => {
+    let release: (response: Response) => void = () => undefined;
+    const request = routes({
+      [previews]: () => new Promise<Response>((resolve) => (release = resolve)),
+      [`${previews}/${previewId}/targets`]: () =>
+        Response.json({ targets: [], nextCursor: null }),
+    });
+    const { signIn, draft } = open(request);
+    stageTwo(draft);
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    signIn(kim);
+    await settle(fixture);
+    signIn(lee);
+    await settle(fixture);
+    expect(button(fixture, 'Preparing…')!.disabled).toBe(true);
+    release(Response.json(previewAnswer(two)));
+    await settle(fixture);
+    expect(dialog(fixture)?.prepared()?.previewId).toBe(previewId);
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('opens the review with its own preview and counts when two persons save in between', async () => {
+    const otherPreviewId = '44444444-4444-4444-8444-444444444444';
+    const gates = [deferred<Response>(), deferred<Response>()];
+    const targetReads: string[] = [];
+    let prepares = 0;
+    const request = vi.fn((path: string) => {
+      if (path === previews) {
+        prepares += 1;
+        return Promise.resolve(
+          Response.json(
+            previewAnswer({
+              ...two,
+              previewId: prepares === 1 ? previewId : otherPreviewId,
+            }),
+          ),
+        );
+      }
+      if (path.startsWith(`${previews}/${previewId}/targets`)) {
+        targetReads.push(previewId);
+        return gates[0]!.promise;
+      }
+      if (path.startsWith(`${previews}/${otherPreviewId}/targets`)) {
+        targetReads.push(otherPreviewId);
+        return gates[1]!.promise;
+      }
+      return Promise.resolve(
+        Response.json({ code: 'not-found' }, { status: 404 }),
+      );
+    });
+    const { signIn, draft } = open(request);
+    const follow = jobSettles();
+    stageTwo(draft);
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    expect(targetReads).toEqual([previewId]);
+
+    // Kim takes the tab over and starts a different save of three users.
+    signIn(kim);
+    await settle(fixture);
+    const column = attributeColumn();
+    draft.stageText(userRow(), column, '12');
+    draft.stageText(
+      userRow({
+        userId: '1100000000000000002',
+        fullName: 'Aaron Whitfield',
+        primaryEmail: 'aaron.whitfield@example.org',
+        customSchemas: { Student: { grade_level: 7 } },
+      }),
+      column,
+      '11',
+    );
+    draft.stageText(
+      userRow({
+        userId: '1100000000000000003',
+        fullName: 'Abigail Chen',
+        primaryEmail: 'abigail.chen@example.org',
+        customSchemas: { Student: { grade_level: 8 } },
+      }),
+      column,
+      '10',
+    );
+    fixture.detectChanges();
+    expect(button(fixture, 'Save changes')?.disabled).toBe(false);
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    expect(targetReads).toEqual([previewId, otherPreviewId]);
+
+    // Lee returns before either row answer. Lee's save opens Lee's review only.
+    signIn(lee);
+    await settle(fixture);
+    expect(text(fixture)).toContain('2 pending changes · 2 users');
+    expect(dialog(fixture)).toBeUndefined();
+    gates[0]!.resolve(Response.json({ targets: [], nextCursor: null }));
+    await settle(fixture);
+    expect(dialog(fixture)?.prepared()?.previewId).toBe(previewId);
+    expect(dialog(fixture)?.selected()).toBe(2);
+    expect(text(fixture)).toContain(previewId);
+    expect(text(fixture)).not.toContain(otherPreviewId);
+
+    // Kim's late row answer for the other preview changes nothing on screen.
+    gates[1]!.resolve(Response.json({ targets: [], nextCursor: null }));
+    await settle(fixture);
+    expect(dialog(fixture)?.prepared()?.previewId).toBe(previewId);
+    expect(dialog(fixture)?.selected()).toBe(2);
+    expect(text(fixture)).not.toContain(otherPreviewId);
+    expect(targetReads).toEqual([previewId, otherPreviewId]);
+    expect(follow).not.toHaveBeenCalled();
+  });
+
+  // The session changes some milliseconds before the screen follows it.
+  it('saves nothing for a click that meets the new person', async () => {
+    const request = vi.fn();
+    const { signIn, draft } = open(request);
+    stageTwo(draft);
+    const fixture = render();
+    const save = button(fixture, 'Save changes')!;
+    signIn(kim);
+    save.click();
+    await settle(fixture);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Set attributes', 'another person'],
+    ['Set attributes', 'a failed session read'],
+    ['a grid save', 'another person'],
+    ['a grid save', 'a failed session read'],
+  ])('follows the job of %s again after %s', async (source, absence) => {
+    const { store, signIn, draft, gridScope } = open();
+    draft.stageText(userRow(), attributeColumn(), '11');
+    const [key, rows] =
+      source === 'a grid save'
+        ? [keep(gridScope, 'accepted', draft.edits()), store.refreshHeldRows]
+        : [
+            keep(`bulk-selection:users:${store.selectionTab}`, 'accepted', []),
+            store.refreshHeldRowsOnScreen,
+          ];
+    let end: () => void = () => undefined;
+    const follow = vi
+      .spyOn(TestBed.inject(UserAttributeEditFlow), 'waitForJob')
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            end = () =>
+              resolve({ ok: true, value: { status: 'completed' } as never });
+          }),
+      );
+    const fixture = render();
+    await settle(fixture);
+    expect(follow).toHaveBeenCalledOnce();
+    const [job, , , cancelled] = follow.mock.calls[0];
+    expect(job).toBe('UAT-014');
+
+    // Only another person stops the job reads. The record of Lee stays in both cases.
+    const taken = absence === 'another person';
+    signIn(taken ? kim : null);
+    expect(cancelled!()).toBe(taken);
+    end();
+    await settle(fixture);
+    expect(rows).toHaveBeenCalledTimes(taken ? 0 : 1);
+    expect(sessionStorage.getItem(key)).not.toBeNull();
+
+    rows.mockClear();
+    signIn(lee);
+    await settle(fixture);
+    expect(follow).toHaveBeenCalledTimes(2);
+    end();
+    await settle(fixture);
+    expect(rows).toHaveBeenCalledOnce();
+    expect(sessionStorage.getItem(key)).toBeNull();
+  });
+
+  it('opens the unclear review of a grid save again when its person returns', async () => {
+    const { signIn, draft, gridScope } = open();
+    stageTwo(draft);
+    keep(gridScope, 'uncertain', draft.edits());
+    const fixture = render();
+    await settle(fixture);
+    signIn(kim);
+    dialog(fixture)!.closed.emit();
+    await settle(fixture);
+    expect(dialog(fixture)).toBeUndefined();
+
+    signIn(lee);
+    await settle(fixture);
+    expect(dialog(fixture)?.prepared()?.previewId).toBe(previewId);
+  });
+
+  it('closes the open Set attributes when the review of the next person starts', async () => {
+    const { signIn, draft, gridScope } = open();
+    stageTwo(draft);
+    keep(gridScope, 'uncertain', draft.edits());
+    signIn(kim);
+    const fixture = render();
+    button(fixture, 'Bulk Actions')!.click();
+    fixture.detectChanges();
+    [...document.querySelectorAll<HTMLElement>('[mat-menu-item]')]
+      .find((item) => item.textContent?.trim() === 'Set attributes')!
+      .click();
+    await settle(fixture);
+    const ofKim = dialog(fixture)!;
+    signIn(lee);
+    await settle(fixture);
+    ofKim.closed.emit();
+    await settle(fixture);
+    expect(dialog(fixture)).toBeUndefined();
+  });
+
+  it.each([
+    ['Save changes', 'when it can save', () => undefined],
+    [
+      'the page heading',
+      'when Save changes is gone',
+      ({ draft }: ReturnType<typeof open>) => draft.revertAll(),
+    ],
+    [
+      'the page heading',
+      'when Save changes is disabled',
+      ({ store }: ReturnType<typeof open>) => store.offline.set(true),
+    ],
+  ])('focuses %s after the review, %s', async (target, _, change) => {
+    const tab = open();
+    stageTwo(tab.draft);
+    keep(tab.gridScope, 'uncertain', tab.draft.edits());
+    const fixture = render();
+    await settle(fixture);
+    change(tab);
+    await settle(fixture);
+    dialog(fixture)!.closed.emit();
+    await settle(fixture);
+    expect(document.activeElement).toBe(
+      target === 'Save changes'
+        ? button(fixture, 'Save changes')
+        : fixture.nativeElement.querySelector('h1'),
+    );
   });
 });
 

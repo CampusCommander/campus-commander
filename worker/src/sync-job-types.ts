@@ -23,6 +23,7 @@ import {
   type DelegatedCredential,
   type DeviceState,
   type QuotaWaitOptions,
+  type UserReads,
 } from '@campus/google-connection';
 import {
   batchResultsPath,
@@ -118,6 +119,9 @@ export interface SyncJobDependencies {
   readonly backoff?: (attempt: number) => number;
   readonly sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
 }
+
+/** What a step needs when it reads Google through a reader of its own. */
+export type SyncStepDependencies = Omit<SyncJobDependencies, 'reader'>;
 
 /** The four sync types of the production frame: the sync by ID and the two full syncs. */
 export function createSyncJobTypes(
@@ -302,7 +306,7 @@ async function defaultSleep(milliseconds: number, signal: AbortSignal) {
 
 /** Postgres stamps freshness before the Google read, as the released runner did. */
 async function observationStamp(
-  dependencies: SyncJobDependencies,
+  dependencies: SyncStepDependencies,
 ): Promise<string> {
   if (dependencies.now) return dependencies.now().toISOString();
   const answer = (
@@ -318,7 +322,7 @@ async function observationStamp(
 }
 
 async function extendClaim(
-  dependencies: SyncJobDependencies,
+  dependencies: SyncStepDependencies,
   customerId: string,
   type: EntityType,
   ids: readonly string[],
@@ -333,7 +337,7 @@ async function extendClaim(
  * dispatches them again. A cache fault keeps the claim until it expires.
  */
 async function releaseClaims(
-  dependencies: SyncJobDependencies,
+  dependencies: SyncStepDependencies,
   customerId: string,
   type: EntityType,
   ids: readonly string[],
@@ -349,7 +353,7 @@ async function releaseClaims(
  * connection fails each item of the round with `connection-changed` (eng-lead ruling 7).
  */
 async function openCredential(
-  dependencies: SyncJobDependencies,
+  dependencies: SyncStepDependencies,
   context: JobStepContext,
 ): Promise<DelegatedCredential> {
   let answer: unknown;
@@ -393,7 +397,7 @@ async function openCredential(
  * code; every other fault is an infrastructure fault and reaches the frame (guard G3).
  */
 async function readRound<T>(
-  dependencies: SyncJobDependencies,
+  dependencies: SyncStepDependencies,
   context: JobStepContext,
   type: EntityType,
   ids: readonly string[],
@@ -539,8 +543,8 @@ export interface DeviceStatesReader {
   ): Promise<DeviceState[]>;
 }
 
-/** Map one failed part of a per-device read to the error code of its item failure. */
-function deviceStateFailureCode(failure: BatchFailure): string {
+/** Map one failed part of a read of states to the error code of its item failure. */
+function stateFailureCode(failure: BatchFailure): string {
   if (failure.kind === 'invalid-response') return 'invalid-response';
   if (failure.kind === 'aborted' || failure.status === 0)
     return 'network-failure';
@@ -570,71 +574,131 @@ function deviceStateFailureCode(failure: BatchFailure): string {
 }
 
 /**
- * The device read of the import validation job (review ruling R6): one `deviceStates` call keeps
- * each found observation, each missing device, and each per-device read failure separate. A whole
- * round failure still fails every item with the mapped code.
+ * What Google answered for one entity of a refresh: its state, null for an entity that Google does
+ * not hold, or the code of its fault.
  */
-export function deviceStatesFetch(
-  dependencies: SyncJobDependencies,
-  reader: DeviceStatesReader,
+type EntityAnswer =
+  | { readonly state: DeviceObservation | UserObservation | null }
+  | { readonly error: string };
+
+/**
+ * The read of an import validation job (review ruling R6). `read` keeps each found observation, each
+ * missing entity, and each read failure separate. A whole round failure still fails every item with
+ * the mapped code.
+ */
+function statesFetch(
+  dependencies: SyncStepDependencies,
+  type: EntityType,
+  read: (
+    credential: DelegatedCredential,
+    ids: readonly string[],
+    context: JobStepContext,
+  ) => Promise<readonly (readonly [id: string, answer: EntityAnswer])[]>,
 ): JobExternalStep {
   return {
     rounds: (items) => [items],
     async sendRound(group, context) {
       const ids = idsOf(group);
       const stamp = await observationStamp(dependencies);
-      const read = await readRound(
+      const answers = await readRound(
         dependencies,
         context,
-        'device',
+        type,
         ids,
-        async () => {
-          const credential = await openCredential(dependencies, context);
-          return await reader.deviceStates(
-            credential,
-            context.customerId,
-            ids,
-            context.signal,
-          );
-        },
+        async () =>
+          await read(await openCredential(dependencies, context), ids, context),
       );
-      if ('failure' in read) {
-        await releaseClaims(dependencies, context.customerId, 'device', ids);
-        return failureArrays(ids, read.failure);
+      if ('failure' in answers) {
+        await releaseClaims(dependencies, context.customerId, type, ids);
+        return failureArrays(ids, answers.failure);
       }
       const success: JobItem[] = [];
       const failure: JobItem[] = [];
-      const failedIds: string[] = [];
-      for (const state of read.value) {
-        if (state.status === 'found')
+      for (const [id, answer] of answers.value)
+        if ('error' in answer) failure.push({ [id]: { error: answer.error } });
+        else
           success.push({
-            [state.deviceId]: {
-              ...state.device,
-              observedAt: stamp,
-            },
+            [id]:
+              answer.state === null
+                ? { removed: true, observedAt: stamp }
+                : { ...answer.state, observedAt: stamp },
           });
-        else if (state.status === 'missing')
-          success.push({
-            [state.deviceId]: { removed: true, observedAt: stamp },
-          });
-        else {
-          failedIds.push(state.deviceId);
-          failure.push({
-            [state.deviceId]: {
-              error: deviceStateFailureCode(state.failure),
-            },
-          });
-        }
-      }
       await releaseClaims(
         dependencies,
         context.customerId,
-        'device',
-        failedIds,
+        type,
+        idsOf(failure),
       );
       return { success, failure };
     },
   };
+}
+
+/** The device read of the import validation job: one `deviceStates` call. */
+export function deviceStatesFetch(
+  dependencies: SyncStepDependencies,
+  reader: DeviceStatesReader,
+): JobExternalStep {
+  return statesFetch(
+    dependencies,
+    'device',
+    async (credential, ids, { customerId, signal }) =>
+      (await reader.deviceStates(credential, customerId, ids, signal)).map(
+        (state) => [
+          state.deviceId,
+          state.status === 'failed'
+            ? { error: stateFailureCode(state.failure) }
+            : { state: state.status === 'found' ? state.device : null },
+        ],
+      ),
+  );
+}
+
+/** The read of each user state in the refresh of a user import. */
+export interface UserStatesReader {
+  userStates(
+    credential: DelegatedCredential,
+    userIds: readonly string[],
+    signal: AbortSignal,
+  ): Promise<UserReads<UserObservation>>;
+}
+
+/**
+ * The longest user read of one batch. Users that never get an answer can hold their requests in
+ * turns for hours, and the job flow ends a step call after one hour. The whole batch then fails. At
+ * this limit the read ends, and only the users without an answer fail.
+ */
+const USER_STATES_LIMIT_MS = 30 * 60_000;
+
+/**
+ * The user read of the import validation job: one `userStates` call. Each asked user gets one entry,
+ * so a user that the read leaves out fails too.
+ */
+export function userStatesFetch(
+  dependencies: SyncStepDependencies,
+  reader: UserStatesReader,
+): JobExternalStep {
+  return statesFetch(
+    dependencies,
+    'user',
+    async (credential, ids, { signal }) => {
+      const { values, missing, failed } = await reader.userStates(
+        credential,
+        ids,
+        AbortSignal.any([signal, AbortSignal.timeout(USER_STATES_LIMIT_MS)]),
+      );
+      const removed = new Set(missing);
+      return ids.map((id) => {
+        const state = values.get(id) ?? (removed.has(id) ? null : undefined);
+        if (state !== undefined) return [id, { state }];
+        const fault = failed.get(id);
+        return [
+          id,
+          { error: fault ? stateFailureCode(fault) : 'invalid-response' },
+        ];
+      });
+    },
+  );
 }
 
 /** The user read: one Directory batch. */
@@ -822,7 +886,7 @@ function removedList(value: unknown): string[] {
 }
 
 async function store(
-  dependencies: SyncJobDependencies,
+  dependencies: SyncStepDependencies,
   sql: string,
   values: unknown[],
 ): Promise<unknown> {
@@ -831,7 +895,7 @@ async function store(
 
 /** Write the Redis records and evict the accepted removals (design 6.2 step 2b). */
 async function writeCache(
-  dependencies: SyncJobDependencies,
+  dependencies: SyncStepDependencies,
   type: EntityType,
   context: JobStepContext,
   after: Map<string, StoredRecord>,
@@ -855,7 +919,7 @@ async function writeCache(
  * pub/sub fault after an applied write changes no answer (review round 1, R6).
  */
 async function publishBatch(
-  dependencies: SyncJobDependencies,
+  dependencies: SyncStepDependencies,
   type: EntityType,
   context: JobStepContext,
   ids: readonly string[],
@@ -1007,8 +1071,8 @@ export function deviceCache(
 }
 
 /** The user cache write: the upsert, the removals, Redis, and the event. */
-function userCache(
-  dependencies: SyncJobDependencies,
+export function userCache(
+  dependencies: SyncStepDependencies,
   observation: 'read' | 'list' = 'read',
 ): JobCacheStep {
   return {
