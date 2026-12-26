@@ -1204,26 +1204,33 @@ export async function qualifyUserExportRoutes({
           `D ${kind} reads the same as an unknown ID`,
         );
       }
-      // A device EXP ID on the user route and a user EXP ID on the device route answer 404.
-      for (const [route, displayId] of [
-        ['user', deviceJob.displayId],
-        ['device', userJob.displayId],
-      ]) {
-        const answer =
-          route === 'user'
-            ? await userFile(A, displayId)
-            : await deviceFile(A, displayId);
-        assert.equal(answer.status, 404, `${route} cross ${answer.text}`);
-        assert.equal(
-          answer.text,
-          JSON.stringify(notFound),
-          `${route} cross body`,
-        );
-      }
     });
 
     await check(
-      'S5-B5 file rule a run of another person follows its run subject',
+      'S5-B5 one type for each route a device EXP ID and a user EXP ID cross as 404',
+      async () => {
+        assert.ok(userJob && deviceJob, 'The two exports exist.');
+        // A device EXP ID on the user route and a user EXP ID on the device route answer 404.
+        for (const [route, displayId] of [
+          ['user', deviceJob.displayId],
+          ['device', userJob.displayId],
+        ]) {
+          const answer =
+            route === 'user'
+              ? await userFile(A, displayId)
+              : await deviceFile(A, displayId);
+          assert.equal(answer.status, 404, `${route} cross ${answer.text}`);
+          assert.equal(
+            answer.text,
+            JSON.stringify(refusal('job-not-found')),
+            `${route} cross body`,
+          );
+        }
+      },
+    );
+
+    await check(
+      'S5-B5 run of another person follows its run subject',
       async () => {
         assert.ok(userJob, 'The user export job of the previous check exists.');
         // A second run of the job, with the access of another person.

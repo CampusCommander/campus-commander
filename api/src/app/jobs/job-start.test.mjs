@@ -4,6 +4,7 @@ import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { after, before, test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import esbuild from 'esbuild';
@@ -192,6 +193,20 @@ test('the production registry holds the sync, export, value, directory sync, and
       ['userFullSync', 'job_execution'],
     ],
   );
+});
+
+test('S5-B5 workflow the user export workflow is job_execution', async () => {
+  const { userExportWorkflows } = await import(
+    '../users/user-export-workflows.ts'
+  );
+  assert.ok(
+    isDeepStrictEqual(
+      [...userExportWorkflows],
+      [['userExport', 'job_execution']],
+    ),
+    'The user export workflow module holds one workflow.',
+  );
+  assert.equal(registry.JOB_WORKFLOWS.get('userExport'), 'job_execution');
 });
 
 test('A8: JobStart.create uses a chosen job ID and otherwise generates one', async () => {

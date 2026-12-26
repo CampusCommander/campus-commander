@@ -3,9 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 /**
- * One user export on the full mock stack: the public origin, the built API, the real Kestra flow,
+ * The user export on the full mock stack: the public origin, the built API, the real Kestra flow,
  * the real worker registration of `userExportJobTypes`, PostgreSQL, and the mock Google services.
- * Without the worker registration the flow answers an unknown job type and the job fails.
+ * The administrator exports three users in an edit file and in a report file. Without the worker
+ * registration the flow answers an unknown job type and both jobs fail.
  */
 export async function qualifyUserExportOnMock({
   migrator,
@@ -19,6 +20,8 @@ export async function qualifyUserExportOnMock({
   const {
     createCsvReader,
     jobListSchema,
+    matchUserEditHeaders,
+    userEditColumns,
     userExportFileName,
     userExportReceiptSchema,
   } = await import('../libs/application-contracts/src/index.ts');
@@ -34,7 +37,7 @@ export async function qualifyUserExportOnMock({
   };
   const plainUsers = async (count) => {
     const { rows } = await migrator.query(
-      `SELECT user_id, full_name FROM cc.users
+      `SELECT user_id, full_name, primary_email FROM cc.users
         WHERE customer_id=$1 AND removed_at IS NULL AND NOT suspended
           AND NOT is_admin AND NOT is_delegated_admin AND user_id<>ALL($2)
         ORDER BY full_name ASC NULLS LAST, user_id ASC LIMIT $3`,
@@ -47,7 +50,33 @@ export async function qualifyUserExportOnMock({
     );
     return rows;
   };
-  const selected = await plainUsers(2);
+  const ended = async (displayId) => {
+    const deadline = Date.now() + 240_000;
+    for (;;) {
+      await session();
+      const list = jobListSchema.parse(
+        JSON.parse(
+          (
+            await call(`/api/jobs?jobId=${displayId}&limit=1`, {
+              headers: headers(),
+            })
+          ).text,
+        ),
+      );
+      const job = list.jobs[0];
+      if (job?.finishedAt) return job;
+      assert.ok(
+        Date.now() < deadline,
+        `The user export job did not end: ${JSON.stringify(job ?? null)}`,
+      );
+      await delay(500);
+    }
+  };
+  const recordsOf = (text) => {
+    const reader = createCsvReader();
+    return [...reader.push(text), ...reader.end()].map(({ cells }) => cells);
+  };
+  const selected = await plainUsers(3);
   const key = { gridId: 'users', tabId: randomUUID() };
   await api('POST', '/api/users/selection/ops', {
     body: {
@@ -55,7 +84,9 @@ export async function qualifyUserExportOnMock({
       ops: [{ op: 'select', ids: selected.map((user) => user.user_id) }],
     },
   });
-  const created = userExportReceiptSchema.parse(
+
+  // 1. The edit file.
+  const edit = userExportReceiptSchema.parse(
     JSON.parse(
       (
         await api('POST', '/api/users/exports', {
@@ -70,59 +101,73 @@ export async function qualifyUserExportOnMock({
       ).text,
     ),
   );
-  assert.equal(created.rows, 2, JSON.stringify(created));
-  assert.equal(created.omittedCount, 0, JSON.stringify(created));
-
-  const deadline = Date.now() + 240_000;
-  let job;
-  for (;;) {
-    await session();
-    const list = jobListSchema.parse(
-      JSON.parse(
-        (
-          await call(`/api/jobs?jobId=${created.displayId}&limit=1`, {
-            headers: headers(),
-          })
-        ).text,
-      ),
-    );
-    job = list.jobs[0];
-    if (job?.finishedAt) break;
-    assert.ok(
-      Date.now() < deadline,
-      `The user export job did not end: ${JSON.stringify(job ?? null)}`,
-    );
-    await delay(500);
-  }
-  assert.equal(job.status, 'completed', JSON.stringify(job));
-
-  const download = await api(
+  assert.equal(edit.rows, 3, JSON.stringify(edit));
+  assert.equal(edit.omittedCount, 0, JSON.stringify(edit));
+  assert.equal((await ended(edit.displayId)).status, 'completed');
+  const editFile = await api(
     'GET',
-    `/api/users/exports/${created.displayId}/file`,
+    `/api/users/exports/${edit.displayId}/file`,
   );
   assert.equal(
-    download.headers['content-disposition'],
-    `attachment; filename="${userExportFileName('edit', created.displayId)}"`,
+    editFile.headers['content-disposition'],
+    `attachment; filename="${userExportFileName('edit', edit.displayId)}"`,
   );
-  assert.equal(download.headers['cache-control'], 'no-store');
-  const reader = createCsvReader();
-  const records = [...reader.push(download.text), ...reader.end()].map(
-    ({ cells }) => cells,
+  assert.equal(editFile.headers['cache-control'], 'no-store');
+  const [editHeader, ...editRows] = recordsOf(editFile.text);
+  const { categories } = JSON.parse(
+    (await api('GET', '/api/users/attribute-categories')).text,
   );
-  const [header, ...rows] = records;
-  assert.equal(header[0], 'User ID', JSON.stringify(header.slice(0, 6)));
-  assert.ok(
-    rows.length >= 2,
-    `The file holds the selected users: ${rows.length}`,
-  );
+  const match = matchUserEditHeaders(editHeader, userEditColumns(categories));
+  assert.equal(match.ok, true, JSON.stringify(match));
   assert.deepEqual(
-    rows.slice(0, 2).map((cells) => cells[0]),
+    editRows.map((cells) => cells[0]),
     selected.map((user) => `ID-${user.user_id}`),
-    'The file holds the two selected users in the grid sort.',
+    'The edit file holds the three selected users in the grid sort.',
   );
-  assert.equal(rows.length, 2, `The file holds two rows: ${rows.length}`);
+  assert.equal(editRows.length, 3, 'The edit file holds three rows.');
   results.push(
-    'the user export an admin runs on the mock stack completes and its file holds the selected users: pass',
+    'the user export an admin runs on the mock stack completes and its edit file matches the headers: pass',
+  );
+
+  // 2. The report file.
+  const report = userExportReceiptSchema.parse(
+    JSON.parse(
+      (
+        await api('POST', '/api/users/exports', {
+          body: {
+            ...key,
+            purpose: 'report',
+            sort: { field: 'fullName', direction: 'desc' },
+            columns: ['fullName', 'primaryEmail', 'orgUnitPath'],
+          },
+          status: 201,
+        })
+      ).text,
+    ),
+  );
+  assert.equal(report.rows, 3, JSON.stringify(report));
+  assert.equal((await ended(report.displayId)).status, 'completed');
+  const reportFile = await api(
+    'GET',
+    `/api/users/exports/${report.displayId}/file`,
+  );
+  assert.equal(
+    reportFile.headers['content-disposition'],
+    `attachment; filename="${userExportFileName('report', report.displayId)}"`,
+  );
+  const [reportHeader, ...reportRows] = recordsOf(reportFile.text);
+  assert.deepEqual(reportHeader, [
+    'Name',
+    'Primary email',
+    'Organization unit',
+  ]);
+  assert.deepEqual(
+    reportRows.map((cells) => cells[1]),
+    [...selected].reverse().map((user) => user.primary_email),
+    'The report holds the three selected users in the descending grid sort.',
+  );
+  results.push(
+    'the user export report an admin runs on the mock stack completes and holds the selected users: pass',
   );
   return results;
 }
