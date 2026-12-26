@@ -813,9 +813,9 @@ export class GoogleUserReader {
    * The status, the unit, and every attribute of each user of an import read-back (S5 design
    * section 7). The query names no category, because a mask with a removed category answers 400
    * (C10). One request holds 50 users, one request after the other. Each user has its first request
-   * before any repeat leaves, so a user with a lasting fault hides no other user. An answer above
-   * the response limit fails the users of its own request, and each other fault ends the read.
-   * After an abort the finished requests keep their answers, and no later request leaves.
+   * before any repeat leaves. An answer above the response limit fails the users of its own request
+   * (see `importRequest`), and each other thrown fault ends the read. After an abort the finished
+   * requests keep their answers, and no later request leaves.
    */
   async importReads(
     credential: DelegatedCredential,
@@ -854,7 +854,13 @@ export class GoogleUserReader {
     return { values, missing, failed };
   }
 
-  /** One request of an import read. An answer above the response limit fails each of its users. */
+  /**
+   * One request of an import read. An answer above the response limit fails each of its users, in
+   * one of two ways. When the answer declares a length above the limit, the call throws
+   * `invalid-response`, and no repeat leaves. In a chunked or a gzip answer, the client counts the
+   * bytes, and the batch service sees a request without an answer. Then each user fails as a server
+   * fault with status 0, and the caller repeats it.
+   */
   private async importRequest(
     credential: DelegatedCredential,
     userIds: readonly string[],
