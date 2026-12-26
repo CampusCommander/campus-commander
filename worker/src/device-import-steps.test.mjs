@@ -2247,7 +2247,7 @@ test('finalize-memory: a kept import item holds no cell text', async () => {
         ...Array(5).fill(field),
         { changeType: 'status', action: 'disable', reason: null },
       ],
-      warnings: [],
+      warnings: 0,
       read: false,
       observedAt: now.toISOString(),
     },
@@ -2342,6 +2342,7 @@ test('finalize-memory: 10,000 random kept items give the same outputs, index, st
     const kept = batches.map((batch) => ({
       ...batch,
       success: batch.success.map((item) => definition.keepItem(item)),
+      failure: batch.failure.map((item) => definition.keepFailure(item)),
     }));
     assert.ok(isDeepStrictEqual(answersOf(kept), expected), `job ${job}`);
     statuses.add(expected.status);
@@ -2349,6 +2350,102 @@ test('finalize-memory: 10,000 random kept items give the same outputs, index, st
   }
   assert.ok(items >= 10_000, `The run kept ${items} items.`);
   assert.equal(statuses.size, 2);
+});
+
+test('import-failure-memory: keepFailure keeps the refusal fields and drops the reasons', () => {
+  const definition = type({ database: database() });
+  const refusal = {
+    error: 'row-rejected',
+    row: 7,
+    reasons: [
+      {
+        column: 'Status',
+        submittedValue: 'x'.repeat(2_000),
+        reason: 'The Status cell is not valid.',
+      },
+    ],
+    read: true,
+    observedAt: now.toISOString(),
+  };
+  const kept = definition.keepFailure({ 'dev-a': refusal });
+  assert.deepEqual(kept, {
+    'dev-a': {
+      error: 'row-rejected',
+      row: 7,
+      read: true,
+      observedAt: now.toISOString(),
+    },
+  });
+  assert.equal('reasons' in Object.values(kept)[0], false);
+  assert.ok(!JSON.stringify(kept).includes('not valid'));
+  assert.ok(!JSON.stringify(kept).includes('x'.repeat(64)));
+});
+
+test('import-failure-memory: keepFailure keeps an entry without reasons whole', () => {
+  const definition = type({ database: database() });
+  const item = {
+    'dev-b': {
+      error: 'permission-denied',
+      code: 'permission-denied',
+      text: 'The file is not available.',
+      retry: true,
+    },
+  };
+  assert.deepEqual(definition.keepFailure(item), item);
+});
+
+test('import-failure-memory: keepItem keeps the number of warnings in the outputs', () => {
+  const definition = type({ database: database() });
+  const options = {
+    mode: 'sync-changes',
+    source: { type: 'csv', name: 'a.csv', sizeBytes: 100 },
+  };
+  const warnings = [
+    'duplicate asset tag warning '.repeat(160),
+    'second warning',
+    'third',
+  ];
+  const success = {
+    'dev-a': {
+      row: 2,
+      lines: [],
+      warnings,
+      serialNumber: 'S-1',
+      orgUnitPath: '/School A',
+      read: true,
+      observedAt: now.toISOString(),
+    },
+  };
+  const kept = definition.keepItem(success);
+  assert.equal(Object.values(kept)[0].warnings, 3);
+  assert.ok(!JSON.stringify(kept).includes('duplicate asset tag'));
+  const outputs = definition.outputs({
+    jobId,
+    executionId,
+    displayId: 'IMP-001',
+    options,
+    stepResults: new Map([
+      [
+        'readSource',
+        {
+          success: [
+            {
+              'upload.csv': {
+                rows: 1,
+                unchanged: 0,
+                rejected: 0,
+                warnings: 0,
+                records: 'x',
+              },
+            },
+          ],
+          failure: [],
+        },
+      ],
+      ['validateRows', { success: [kept], failure: [] }],
+    ]),
+  });
+  assert.equal(outputs.warnings, 3);
 });
 
 let failed = 0;
