@@ -47,7 +47,10 @@ import {
   BULK_ACTIONS_LABEL,
   BULK_SET_ATTRIBUTES_LABEL,
 } from './user-attribute-bulk-messages';
-import { UserAttributeBulkDialog } from './user-attribute-bulk-dialog';
+import {
+  UserAttributeBulkDialog,
+  bulkSelectionScope,
+} from './user-attribute-bulk-dialog';
 import { UserAccountBulkDialog } from './user-account-bulk-dialog';
 import { UserAccountConfirmationStore } from './user-account-confirmation.store';
 import {
@@ -260,12 +263,18 @@ export class UsersPage implements OnInit, OnDestroy {
   };
 
   /** Save changes: prepare the preview, then confirm it in one step or in the dialog. */
-  protected readonly saving = signal(false);
+  protected readonly saving = computed(() =>
+    this.savers().includes(this.accountConfirmations.person()),
+  );
+  /** The persons whose save waits for an answer. It blocks the save of nobody else. */
+  private readonly savers = signal<readonly (string | null)[]>([]);
   protected readonly reviewOpen = signal(false);
   protected readonly prepared = signal<UserAttributePreview | null>(null);
   private readonly grid = viewChild(UserGrid);
-  private readonly saveButton =
-    viewChild<ElementRef<HTMLButtonElement>>('saveChangesButton');
+  private readonly saveButton = viewChild<
+    unknown,
+    ElementRef<HTMLButtonElement>
+  >('saveChangesButton', { read: ElementRef });
   /**
    * One confirmation key for every save of this tab. The receipt then survives the
    * dialog, the page, and a new Save (design K25, R1-B).
@@ -298,6 +307,8 @@ export class UsersPage implements OnInit, OnDestroy {
   private acceptedJob: string | null = null;
   /** The confirmation phase that this page already applied. */
   private handledConfirmation = '';
+  /** The person whose draft and save this page shows. */
+  private shownTo = this.accountConfirmations.person();
   /** The bar line: a refusal, a rule, or the state of the owned job. */
   protected readonly draftLine = computed(() => {
     const line = this.draft.line();
@@ -317,15 +328,27 @@ export class UsersPage implements OnInit, OnDestroy {
     // page continues the same save instead of preparing another one (R1-B, R1-C).
     effect(() => {
       const entry = this.gridConfirmation();
-      if (!entry) return;
-      untracked(() => this.applyConfirmation(entry));
+      const person = this.accountConfirmations.person();
+      untracked(() => {
+        // A person who returns to this tab finds the own save again, as after a reload.
+        if (person && person !== this.shownTo) this.handledConfirmation = '';
+        this.shownTo = person ?? this.shownTo;
+        if (entry) this.applyConfirmation(entry);
+      });
     });
-    // An account job of this tab ends without its dialog after a Close or a reload. The page
+    // A job of Bulk Actions ends without its dialog after a Close or a reload. The page
     // follows that job, so the grid still shows the new values.
     effect(() => {
       const kept = this.accountConfirmations.pending();
       if (kept?.phase === 'accepted')
-        untracked(() => this.followAccountJob(kept.displayId));
+        untracked(() => this.followJob(kept.displayId));
+    });
+    effect(() => {
+      const kept = this.confirmations.pending(
+        bulkSelectionScope(this.bulkSelection()),
+      );
+      if (kept?.phase === 'accepted')
+        untracked(() => this.followJob(kept.displayId));
     });
     // An empty draft has no pending view to show, so the grid returns to the query.
     effect(() => {
@@ -544,8 +567,25 @@ export class UsersPage implements OnInit, OnDestroy {
     });
   }
 
+  /** The page ended, or another person took this tab over after this call. */
+  private leaving(): () => boolean {
+    const takenOver = this.accountConfirmations.takeover();
+    return () => this.destroyed || takenOver();
+  }
+
+  /** Wait for one answer of a save. The person can start no second save meanwhile. */
+  private async whileSaving<T>(request: Promise<T>): Promise<T> {
+    const person = this.accountConfirmations.person();
+    this.savers.update((savers) => [...savers, person]);
+    const answer = await request;
+    this.savers.update((savers) => savers.filter((saver) => saver !== person));
+    return answer;
+  }
+
   /** Save changes. One pending change confirms at once, as the details card does. */
   protected saveChanges(): void {
+    // The session changes before the screen does. That click belongs to the earlier person.
+    if (this.accountConfirmations.person() !== this.shownTo) return;
     if (!this.editable() || this.saving()) return;
     // The open editor's input is part of the draft, so Save changes keeps a typed value.
     this.grid()?.endEdit();
@@ -565,13 +605,12 @@ export class UsersPage implements OnInit, OnDestroy {
   private async runSave(): Promise<void> {
     const edits = this.draft.edits();
     if (!edits.length) return;
+    const left = this.leaving();
     // This save replaces any prepared preview that no confirmation owns (R3-B).
     this.releasePrepared();
-    this.saving.set(true);
     this.draft.clearRefusal();
-    const answer = await this.editFlow.prepare(edits, 'grid');
-    this.saving.set(false);
-    if (this.destroyed) return;
+    const answer = await this.whileSaving(this.editFlow.prepare(edits, 'grid'));
+    if (left()) return;
     if (!answer.ok) {
       this.draft.refuse(answer.message);
       return;
@@ -590,10 +629,10 @@ export class UsersPage implements OnInit, OnDestroy {
     }
     // A failed target read keeps the draft and names the answer (R1-J). The grid never
     // claims a conflict that it did not read. The busy flag blocks a second Save.
-    this.saving.set(true);
-    const targets = await this.editFlow.readTargets(preview.previewId, 'grid');
-    this.saving.set(false);
-    if (this.destroyed) return;
+    const targets = await this.whileSaving(
+      this.editFlow.readTargets(preview.previewId, 'grid'),
+    );
+    if (left()) return;
     if (!targets.ok) {
       // The dead preview is released, and the draft bar shows text 2 (S2-F2).
       if (targets.reason === 'scope-changed')
@@ -654,7 +693,7 @@ export class UsersPage implements OnInit, OnDestroy {
     names: readonly string[] = this.attributeNamesOf(edits),
   ): Promise<void> {
     if (this.saving()) return;
-    this.saving.set(true);
+    const left = this.leaving();
     this.draft.clearRefusal();
     // An earlier send may still own an unknown acceptance. A later definite refusal must
     // not release that identity, or the person could prepare a second job (R2-D).
@@ -666,12 +705,9 @@ export class UsersPage implements OnInit, OnDestroy {
       preview,
       names,
     );
-    const answer = await this.editFlow.confirm(
-      preview.previewId,
-      preview.manifestDigest,
-      'grid',
+    const answer = await this.whileSaving(
+      this.editFlow.confirm(preview.previewId, preview.manifestDigest, 'grid'),
     );
-    this.saving.set(false);
     if (!answer.ok) {
       // Record the answer in the retained owner before any component-local guard. A page
       // that navigated away cannot strand the save at `confirming` (R2-A).
@@ -690,7 +726,7 @@ export class UsersPage implements OnInit, OnDestroy {
           names,
           message,
         );
-        if (this.destroyed) return;
+        if (left()) return;
         this.draft.refuse(message);
         return;
       }
@@ -701,7 +737,7 @@ export class UsersPage implements OnInit, OnDestroy {
         names,
         answer.message,
       );
-      if (this.destroyed) return;
+      if (left()) return;
       this.confirmations.resolve(preview.previewId);
       // A first confirm that answers scope-changed releases its dead preview and shows
       // text 2 in the draft bar (S2-F2).
@@ -716,12 +752,17 @@ export class UsersPage implements OnInit, OnDestroy {
       names,
       answer.value.displayId,
     );
-    if (this.destroyed) return;
+    if (left()) return;
     this.acceptSubmitted(answer.value.displayId, edits);
   }
 
   /** Bring the page in line with a confirmation that outlived its editor (R1-B). */
   private applyConfirmation(entry: PendingAttributeConfirmation): void {
+    // The draft left its entries at acceptance. A reopened page applies that same
+    // acceptance from the frozen list, then observes the owned job (R2-A, R2-B). A person
+    // who returns needs that observation again, also for a phase that this page applied.
+    if (entry.phase === 'accepted' && entry.displayId)
+      this.acceptSubmitted(entry.displayId, entry.edits);
     const key = `${entry.preview.previewId}:${entry.phase}:${entry.displayId ?? ''}`;
     if (key === this.handledConfirmation) return;
     this.handledConfirmation = key;
@@ -731,19 +772,10 @@ export class UsersPage implements OnInit, OnDestroy {
       return;
     }
     if (entry.phase === 'confirming') return;
-    if (entry.phase === 'accepted') {
-      // The draft left its entries at acceptance. A reopened page applies that same
-      // acceptance from the frozen list, then observes the owned job (R2-A, R2-B).
-      if (entry.displayId) this.acceptSubmitted(entry.displayId, entry.edits);
-      if (entry.edits.length > 1) {
-        this.prepared.set(entry.preview);
-        this.reviewOpen.set(true);
-      }
-      return;
-    }
     // An uncertain answer may have created the job. Keep the preview and its digest;
     // the person's next Save replays it, and the bar names the answer (R1-B).
-    this.prepared.set(entry.preview);
+    if (entry.phase === 'uncertain' || entry.edits.length > 1)
+      this.prepared.set(entry.preview);
     if (entry.edits.length > 1) this.reviewOpen.set(true);
   }
 
@@ -807,21 +839,12 @@ export class UsersPage implements OnInit, OnDestroy {
     }
     // A save from the toolbar's Set attributes setup. The grid shows the written rows
     // after the dialog closes, through one read of the held rows (R1-C).
-    void this.observeReceipt(displayId, [], 'selection');
+    this.followJob(displayId);
   }
 
-  /**
-   * An account job reads the rows on screen again when it ends. The selection stays. The page
-   * follows the job for the person who confirmed it, and for no other person of this tab.
-   */
-  protected followAccountJob(displayId: string): void {
-    const owner = this.accountConfirmations.person();
-    void this.observeReceipt(
-      displayId,
-      [],
-      'selection',
-      () => this.accountConfirmations.person() !== owner,
-    );
+  /** A job of Bulk Actions reads the rows on screen again when it ends. The selection stays. */
+  protected followJob(displayId: string | null): void {
+    void this.observeReceipt(displayId, [], 'selection');
   }
 
   private acceptSubmitted(
@@ -843,26 +866,26 @@ export class UsersPage implements OnInit, OnDestroy {
    * Follow one accepted receipt to its terminal answer. A completed job keeps the
    * submitted value until an authoritative row lands, and a failed or unknown job returns
    * the cell to its row at once. The final read covers a feed publication that the grid
-   * missed, and it never reloads the grid (R1-C). The page stops early when `left` answers true.
+   * missed, and it never reloads the grid (R1-C). The page follows the job for the person who
+   * confirmed it, and for no other person of this tab.
    */
   private async observeReceipt(
     displayId: string | null,
     edits: readonly UserAttributeEdit[],
     source: 'draft' | 'selection',
-    left: () => boolean = () => false,
   ): Promise<void> {
     if (!displayId || this.observing.has(displayId)) return;
-    const ended = () => this.destroyed || left();
+    const left = this.leaving();
     this.observing.add(displayId);
     const answer = await this.editFlow.waitForJob(
       displayId,
       USER_JOB_FOLLOW_READS,
       1000,
-      ended,
+      left,
       'grid',
     );
     this.observing.delete(displayId);
-    if (ended()) return;
+    if (left()) return;
     // A job that still runs keeps its receipt. The next Save or the next page resumes it.
     if (!answer.ok) return;
     this.confirmations.resolveReceipt(displayId);
@@ -912,14 +935,33 @@ export class UsersPage implements OnInit, OnDestroy {
   /** The dialog closed. Focus returns to Save changes (UI-09). */
   protected closeReview(): void {
     this.reviewOpen.set(false);
+    // The review and Set attributes are one dialog, so its end closes both.
+    this.bulkOpen.set(false);
     // A preview stays while its confirmation needs recovery. Only a refused or settled
     // answer releases the caller's prepared preview (R1-B). A preview that never reached a
     // confirmation is abandoned here, so its frozen list is released (R3-B).
     const pending = this.gridConfirmation();
     if (!pending || pending.phase === 'refused') this.releasePrepared();
-    afterNextRender(() => this.saveButton()?.nativeElement?.focus(), {
-      injector: this.injector,
-    });
+    this.returnFocus(this.saveButton);
+  }
+
+  /**
+   * Focus returns to the control that opened a dialog. After a save, or after a change of the
+   * person or of the access, that control can be gone or disabled. The page heading then takes
+   * the focus (UI-09).
+   */
+  private returnFocus(
+    opener: () => ElementRef<HTMLButtonElement> | undefined,
+  ): void {
+    afterNextRender(
+      () => {
+        const button = opener()?.nativeElement;
+        const target =
+          button && !button.disabled ? button : this.heading().nativeElement;
+        target.focus();
+      },
+      { injector: this.injector },
+    );
   }
 
   /** Show pending changes draws the draft's users instead of the current query. */
@@ -958,22 +1000,11 @@ export class UsersPage implements OnInit, OnDestroy {
     this.accountAction.set(action);
   }
 
-  /**
-   * The dialog closed. Focus returns to the Bulk Actions control. After a change of the person or
-   * of the access that control can be gone, and then the page heading takes the focus (UI-09).
-   */
+  /** The dialog closed. Focus returns to the Bulk Actions control. */
   protected closeBulk(): void {
     this.bulkOpen.set(false);
     this.accountAction.set(null);
-    afterNextRender(
-      () => {
-        const button = this.bulkButton()?.nativeElement;
-        const target =
-          button && !button.disabled ? button : this.heading().nativeElement;
-        target.focus();
-      },
-      { injector: this.injector },
-    );
+    this.returnFocus(this.bulkButton);
   }
 
   /** GRID-03: the details control records the row, then opens that user (A section 4). */
