@@ -25,7 +25,10 @@ import {
   ACCOUNT_CONFIRMATION_PREFIX,
   UserAccountConfirmationStore,
 } from './user-account-confirmation.store';
-import type { AccountBulkAction } from './user-account-messages';
+import {
+  ACCOUNT_ACTIONS,
+  type AccountBulkAction,
+} from './user-account-messages';
 import { UserAttributeEditFlow } from './user-attribute-edit-flow';
 import {
   ATTRIBUTE_OFFLINE_TEXT,
@@ -418,6 +421,17 @@ class View {
 
 const unclear =
   'Campus Commander did not confirm the job. The job may have started. Retry the confirmation to keep the same preview.';
+
+/** The record that an earlier confirm of one person left in this tab. */
+const keepFor = (owner: string, api: Api, displayId: string | null) =>
+  sessionStorage.setItem(
+    `${ACCOUNT_CONFIRMATION_PREFIX}${owner}`,
+    JSON.stringify({
+      preview: api.currentPreview(),
+      typedPhrase: 'SUSPEND',
+      displayId,
+    }),
+  );
 
 /** Send the confirm of Suspend, and lose its answer. */
 async function sendUnclear(api: Api, view: View) {
@@ -1006,6 +1020,30 @@ describe('a confirm without a clear answer', () => {
     expect(api.of('prepare')).toHaveLength(2);
   });
 
+  it('opens first while its answer is on the way, and prepares no new preview', async () => {
+    const { api, open } = setup();
+    let answer: () => void = () => undefined;
+    api.held.confirm = new Promise((resolve) => (answer = resolve));
+    const first = open('reactivate');
+    await first.review();
+    first.click('Reactivate 20 users');
+    await first.until(() => expect(api.of('confirm')).toHaveLength(1));
+    first.click('Close');
+
+    const view = open('suspend');
+    await view.until(() =>
+      expect(document.activeElement?.textContent?.trim()).toBe(
+        'Creating the job…',
+      ),
+    );
+    expect(view.text('h2')).toBe('Reactivate users');
+    answer();
+    await view.results();
+    expect(view.accepted.mock.calls).toEqual([['UAC-001']]);
+    expect(api.of('prepare')).toHaveLength(1);
+    expect(api.of('confirm')).toHaveLength(1);
+  });
+
   it.each([
     [403, 'forbidden'],
     [404, 'preview-not-found'],
@@ -1091,6 +1129,57 @@ describe('a confirm without a clear answer', () => {
     const next = open('suspend');
     await next.review();
     expect(next.text('h2')).toBe('Suspend users');
+  });
+});
+
+describe('a running job of an earlier action', () => {
+  it.each([
+    'suspend',
+    'reactivate',
+    'sign-out',
+    'require-password-change',
+  ] as const)(
+    'starts a new preview while an earlier job runs (%s)',
+    async (action) => {
+      const { api, open } = setup();
+      keepFor(person.id, api, 'UAC-009');
+      const view = open(action);
+      await view.review();
+      const { title, confirm, submit } = ACCOUNT_ACTIONS[action];
+      expect(view.text('h2')).toBe(title);
+      expect(api.of('prepare')).toMatchObject([{ body: { action } }]);
+
+      // The new action gets its own confirm and its own job.
+      if (confirm) {
+        view.click('Continue to confirmation');
+        await view.heading(submit(20));
+        view.type(confirm.phrase);
+      }
+      view.click(submit(20));
+      await view.results();
+      expect(api.of('confirm')).toHaveLength(1);
+      expect(api.of('confirm')[0].path).toContain(
+        api.currentPreview().previewId,
+      );
+      expect(new Set(api.of('job').map(({ path }) => path))).toEqual(
+        new Set(['/api/jobs/UAC-001']),
+      );
+      expect(view.accepted.mock.calls).toEqual([['UAC-001']]);
+    },
+  );
+
+  it('shows a refused row page while an earlier job runs', async () => {
+    const { api, open } = setup();
+    keepFor(person.id, api, 'UAC-009');
+    const view = open('suspend');
+    await view.review();
+    api.once.targets = [refusal(410, 'preview-expired')];
+    view.click('Next review page');
+    await view.until(() =>
+      expect(view.text('.action-note')).toBe(
+        'The preview expired. Prepare a new preview.',
+      ),
+    );
   });
 });
 
@@ -1290,14 +1379,7 @@ describe('a change of the person without a reload', () => {
 
   /** The record that a confirm of Kim left in this tab. */
   const keepForKim = (api: Api, displayId: string | null) =>
-    sessionStorage.setItem(
-      `${ACCOUNT_CONFIRMATION_PREFIX}${kim.id}`,
-      JSON.stringify({
-        preview: api.currentPreview(),
-        typedPhrase: 'SUSPEND',
-        displayId,
-      }),
-    );
+    keepFor(kim.id, api, displayId);
 
   it.each(['prepare', 'targets', 'confirm', 'job', 'rows'] as const)(
     'closes the dialog, and ignores its late %s answer',
@@ -1369,10 +1451,17 @@ describe('a change of the person without a reload', () => {
       expect(store.pending()).toBeNull();
 
       session.set({ identity: person });
+      await vi.waitFor(() =>
+        expect(store.pending()).toMatchObject({
+          phase: 'accepted',
+          displayId: 'UAC-001',
+        }),
+      );
+      // The page follows that job. It blocks no new action.
       const next = open('suspend');
-      await next.results();
-      expect(next.text('h2')).toBe('Reactivate users');
-      expect(api.of('prepare')).toHaveLength(1);
+      await next.review();
+      expect(next.text('h2')).toBe('Suspend users');
+      expect(api.of('prepare')).toHaveLength(2);
       expect(api.of('confirm')).toHaveLength(1);
     },
   );
@@ -1413,8 +1502,10 @@ describe('a change of the person without a reload', () => {
     expect(api.of('job')).toEqual([]);
 
     const own = open('sign-out');
-    await own.results();
-    expect(own.accepted.mock.calls).toEqual([['UAC-009']]);
+    await own.review();
+    expect(own.text('h2')).toBe('Sign out users');
+    expect(own.accepted).not.toHaveBeenCalled();
+    expect(api.of('job')).toEqual([]);
   });
 
   it('stays open when the same person gets a new access', async () => {
