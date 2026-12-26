@@ -22,8 +22,10 @@ import {
   JOB_ACTION_LABELS,
   deviceImportRefusalText,
   isAuthorized,
+  userExportJobOptionsSchema,
 } from '@campus/application-contracts';
 import {
+  actionOf,
   decodeCursor,
   encodeCursor,
   executionJobSummary,
@@ -2623,6 +2625,7 @@ test('a detail reads results.json only for a terminal export that sets exportOut
     execution_success_count: 12,
     execution_failure_count: 0,
     execution_finished_at: new Date('2026-10-06T12:05:00.000Z'),
+    file_visible: true,
   });
   const db = database([
     ['FROM cc.job_execution_steps s', []],
@@ -2646,6 +2649,7 @@ test('a detail reads results.json only for a terminal export that sets exportOut
     columns: 5,
     expiresAt: null,
     sheetUrl: null,
+    canDownload: true,
   });
   // The latest activity counts read the execution, and hold no sample.
   assert.equal(detail.latestActivity.failed.count, 0);
@@ -3576,6 +3580,251 @@ test('a running account job and a running value job show the counts of an ended 
   }
 });
 
+test('S5-B3 kinds', async () => {
+  for (const [kind, stored, action] of [
+    ['user-export', 'export-users', 'export-users'],
+    ['user-import', 'sync-changes', 'validate-user-import'],
+    ['user-import-apply', 'import-changes', 'apply-user-import'],
+  ]) {
+    assert.equal(actionOf({ kind, action: stored }), action);
+    const db = database([
+      ['AS matching', [{ matching: 0, observed_at: new Date() }]],
+      ['ORDER BY j.created_at DESC', []],
+    ]);
+    await new Jobs(db).list(
+      session(),
+      'C0123456',
+      { action: [action] },
+      undefined,
+      100,
+    );
+    assert.equal(db.calls.length, 2);
+    // The kind has one action, so no stored action narrows it.
+    for (const [text, values] of db.calls) {
+      assert.deepEqual(values[3], [kind], action);
+      assert.equal(text.includes('j.action=ANY('), false, action);
+    }
+  }
+});
+
+test('S5-B3 stored user export', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-user-export-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const store = await createJobFileStore({ location });
+  const files = { location, store: async () => store };
+  const now = new Date();
+  // The list, the activity panel, and the page of one stored job row.
+  const answersOf = async (row) => {
+    const running = row.execution_finished_at === null;
+    const steps = ['FROM cc.job_execution_steps s', row.execution_steps];
+    const list = await new Jobs(
+      database([
+        ['AS matching', [{ matching: 1, observed_at: now }]],
+        ['ORDER BY j.created_at DESC', () => [{ ...row }]],
+        steps,
+      ]),
+      files,
+    ).list(session(), 'C0123456', {}, undefined, 50);
+    const section = (holds) => (values, text) =>
+      text.includes('count(*)::int AS count')
+        ? [{ count: holds ? 1 : 0, next_expiry_at: null }]
+        : holds
+          ? [{ ...row }]
+          : [];
+    const activity = await new JobDetailReads({
+      ...files,
+      database: database([
+        ['SELECT clock_timestamp() AS now', [{ now }]],
+        ['SELECT seen_at FROM cc.job_activity_seen', []],
+        ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
+        ["j.status IN ('running','awaiting-devices')", section(running)],
+        ["j.status IN ('accepted','queued','held')", section(false)],
+        ['COALESCE(j.execution_finished_at, j.finished_at)', section(!running)],
+        steps,
+      ]),
+    }).activity(session(), 'C0123456');
+    const detail = await new Jobs(
+      database([
+        steps,
+        [
+          'p.display_name AS requested_by_name',
+          (values, text) => [headerRow(text, row)],
+        ],
+      ]),
+      files,
+    ).detail(session(), 'C0123456', row.display_id);
+    const shown = running ? activity.running : activity.recent;
+    return { list: list.jobs[0], panel: shown.jobs[0], page: detail };
+  };
+  for (const [displayId, options, name] of [
+    [
+      'EXP-001',
+      { purpose: 'edit', columns: [], categories: [] },
+      'users-for-editing-EXP-001.csv',
+    ],
+    [
+      'EXP-002',
+      { purpose: 'report', columns: ['primaryEmail'], categories: [] },
+      'user-report-EXP-002.csv',
+    ],
+  ]) {
+    const jobId = `11111111-1111-4111-8111-111111111${displayId.slice(-3)}`;
+    // The options hold no format, as the export route writes them.
+    await store.writeJson(
+      jobConfigPath(jobId),
+      {
+        batchSize: 2,
+        options: userExportJobOptionsSchema.parse(options),
+        data: {
+          users: [{ 'user-1': {} }, { 'user-2': {} }, { 'user-3': {} }],
+          recorded: { 'user-1': { orgUnitPath: '/Schools/A' } },
+        },
+      },
+      1024 * 1024,
+    );
+    const build = {
+      execution_id: EXECUTION_ID,
+      step_name: 'buildExport',
+      position: 1,
+      status: 'running',
+      batch_count: 2,
+      started_at: now,
+      item_total: 3,
+      items_finished: 2,
+      success_sum: 1,
+      failure_sum: 1,
+      skipped_sum: 1,
+      cancelled_sum: 0,
+      unknown_sum: 0,
+      expired_sum: 0,
+    };
+    const join = {
+      ...build,
+      step_name: 'aggregateDataset',
+      position: 2,
+      batch_count: 1,
+      item_total: 1,
+      items_finished: 0,
+      success_sum: 0,
+      failure_sum: 0,
+      skipped_sum: 0,
+    };
+    const built = {
+      ...build,
+      status: 'succeeded',
+      items_finished: 3,
+      success_sum: 2,
+    };
+    const row = executionJobRow({
+      job_id: jobId,
+      display_id: displayId,
+      type: 'userExport',
+      kind: 'user-export',
+      action: 'export-users',
+      entity_type: 'user',
+      scope_kind: 'rows',
+      target_count: 3,
+      execution_current_step: 'buildExport',
+      execution_steps: [build],
+      file_visible: true,
+    });
+    const finished = {
+      ...row,
+      execution_status: 'completed-with-errors',
+      execution_current_step: null,
+      execution_finished_at: now,
+      execution_success_count: 2,
+      execution_failure_count: 1,
+      execution_skipped_count: 1,
+      execution_steps: [
+        built,
+        { ...join, status: 'succeeded', items_finished: 1 },
+      ],
+    };
+    await store.writeJson(
+      resultsPath(jobId, EXECUTION_ID),
+      {
+        outputs: {
+          exportPath: `${jobId}/${EXECUTION_ID}/export.csv`,
+          sizeBytes: 2048,
+          rows: 2,
+          columns: 7,
+          sheetUrl: null,
+        },
+      },
+      1024 * 1024,
+    );
+    const noItems = { failed: 0, unknown: 0, expired: 0, cancelled: 0 };
+    let page;
+    for (const [state, stored, phase, progress] of [
+      [
+        'the rows',
+        row,
+        { name: 'write-rows', done: 2, total: 3 },
+        { ...noItems, total: 3, succeeded: 1, skipped: 1, pending: 1 },
+      ],
+      [
+        'the join',
+        {
+          ...row,
+          execution_current_step: 'aggregateDataset',
+          execution_steps: [built, join],
+        },
+        { name: 'prepare-download', done: 0, total: null },
+        { ...noItems, total: 3, succeeded: 2, skipped: 1, pending: 0 },
+      ],
+      [
+        'the end',
+        finished,
+        { name: 'prepare-download', done: 1, total: null },
+        { ...noItems, total: 3, succeeded: 2, skipped: 1, pending: 0 },
+      ],
+    ]) {
+      const answers = await answersOf(stored);
+      for (const [place, answer] of Object.entries(answers)) {
+        const label = `${displayId}, ${state}, ${place}`;
+        assert.equal(answer.action, 'export-users', label);
+        assert.equal(answer.entityType, 'user', label);
+        assert.deepEqual(
+          answer.exportSummary,
+          { purpose: options.purpose },
+          label,
+        );
+        assert.deepEqual(answer.phase, phase, label);
+        assert.deepEqual(answer.progress, progress, label);
+      }
+      page = answers.page;
+    }
+    const file = {
+      name,
+      format: 'csv',
+      sizeBytes: 2048,
+      rows: 2,
+      columns: 7,
+      expiresAt: null,
+      sheetUrl: null,
+      canDownload: true,
+    };
+    assert.deepEqual(page.exportFile, file);
+    // A person without the file still sees its name and its facts.
+    const refused = await answersOf({ ...finished, file_visible: false });
+    assert.deepEqual(refused.page.exportFile, { ...file, canDownload: false });
+    await assert.rejects(
+      new Jobs(
+        targetsDatabase({ job_id: jobId, type: 'userExport' }),
+        files,
+      ).targets(session(), 'C0123456', displayId, undefined, 50),
+      (error) => {
+        assert.equal(error.getStatus(), 409);
+        assert.deepEqual(error.getResponse(), {
+          reason: 'job-targets-unavailable',
+        });
+        return true;
+      },
+    );
+  }
+});
+
 test('no source file under api/src names cc.devices or cc.users', async () => {
   const directory = fileURLToPath(new URL('.', import.meta.url));
   const offenders = [];
@@ -3615,7 +3864,7 @@ test('no source file under api/src repeats the job visibility SQL, writes its ow
       const text = await readFile(full, 'utf8');
       if (
         full !== visibilityFile &&
-        /cc\.(job_visible|job_viewer|job_in_view)\b/.test(text)
+        /cc\.(job_visible|job_viewer|job_in_view|job_file_visible)\b/.test(text)
       )
         named.push(full);
       if (

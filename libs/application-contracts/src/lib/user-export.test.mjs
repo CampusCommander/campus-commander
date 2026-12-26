@@ -19,6 +19,12 @@ import {
 } from './user-export.ts';
 import { csvRecordText, csvTextBytes } from './csv.ts';
 import { DEVICE_IMPORT_ROW_LIMIT } from './device-import.ts';
+import {
+  excelRecord,
+  libreOfficeRecord,
+  savedFile,
+  savedText,
+} from './spreadsheet.fixture.mjs';
 import { userEditColumns, userEditGuardCell } from './user-edit-template.ts';
 import { userRowSchema, userSortFieldSchema } from './users.ts';
 
@@ -362,9 +368,9 @@ const limitRow = (name, ...values) => [
   `1.${'x'.repeat(22)}`,
 ];
 /** The bytes of a row in the file, with its guards and without its record end. */
-const rowBytes = (cells) =>
+const rowBytes = (cells, record = csvRecordText) =>
   csvTextBytes(
-    csvRecordText(
+    record(
       cells.map((cell, index) =>
         userEditGuardCell(cell, limitColumns[index].kind),
       ),
@@ -374,16 +380,34 @@ const limited = (cells) => userEditRowWithinLimit(limitColumns, cells);
 
 test('a line of 65,534 bytes stays whole, and one byte more takes the longest attribute cell', () => {
   assert.equal(USER_EDIT_LINE_MAX_BYTES, 65_534);
-  // A guard, a separator in quotes, a doubled quote, and a letter of three bytes count.
-  const values = ['Room 12', 'Lee, "Ana"', '\u5b66'.repeat(9_000)];
+  // The model of each program gives the bytes of the files that it saved.
+  const saved = [
+    ...['every-form', 'more-texts', 'signs-below-header', 'line-feed-at-end'],
+  ];
+  for (const name of saved)
+    for (const [file, record] of [
+      ['excel-utf8', excelRecord],
+      ['libreoffice', libreOfficeRecord],
+    ])
+      assert.equal(
+        savedFile(`${name}/${file}.csv`).map(record).join(''),
+        savedText(`${name}/${file}.csv`).slice(1),
+        `${name} ${file}`,
+      );
+  // The quotes around a guard and around a `;` count, and a cell has one pair at most. A separator in
+  // quotes, a doubled quote, and a letter of three bytes count too.
+  const values = ['Room 12', 'Lee, "Ana" 2', `Mon; ${'\u5b66'.repeat(9_000)}`];
   const space = 65_534 - rowBytes(limitRow('', ...values));
   const whole = limitRow('n'.repeat(space), ...values);
   assert.equal(rowBytes(whole), 65_534);
   assert.deepEqual(limited(whole), whole);
+  // A save adds no byte. Excel drops the quotes around the `;`, and LibreOffice those of the guard too.
+  assert.equal(rowBytes(whole, excelRecord), 65_532);
+  assert.equal(rowBytes(whole, libreOfficeRecord), 65_530);
   const long = limitRow('n'.repeat(space + 1), ...values);
   assert.deepEqual(
     limited(long),
-    limitRow('n'.repeat(space + 1), 'Room 12', 'Lee, "Ana"', '[read only]'),
+    limitRow('n'.repeat(space + 1), 'Room 12', 'Lee, "Ana" 2', '[read only]'),
   );
 });
 

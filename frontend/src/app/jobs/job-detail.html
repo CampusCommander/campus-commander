@@ -143,7 +143,7 @@
         rel="noopener noreferrer"
         >{{ SHEET_OPEN_LABEL }}</a
       >
-      } } @else if (!file.expired) {
+      } } @else if (file.canDownload) { @if (!file.expired) {
       <a mat-stroked-button [href]="file.href" download
         >{{ file.downloadLabel }}</a
       >
@@ -151,7 +151,7 @@
       <button mat-stroked-button type="button" disabled>
         {{ file.downloadLabel }}
       </button>
-      }
+      } }
     </div>
   </section>
   } @if (!isExport() && !isImport()) {

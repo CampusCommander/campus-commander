@@ -188,9 +188,12 @@ test('the cell limit counts code points and refuses a longer cell', () => {
   assert.equal(faultOf([`a,${astral}😀\n`]), 'cell-too-long');
 });
 
-test('the writer quotes a cell that holds a comma, a quote, or a line end', () => {
+test('the writer quotes a cell that holds a comma, a semicolon, a tab, a quote, or a line end', () => {
   assert.equal(csvCellText('plain'), 'plain');
   assert.equal(csvCellText('a,b'), '"a,b"');
+  // Excel can split a file at these two signs too.
+  assert.equal(csvCellText('Mon; Tue'), '"Mon; Tue"');
+  assert.equal(csvCellText('\t=1+1'), '"\t=1+1"');
   assert.equal(csvCellText('say "hi"'), '"say ""hi"""');
   assert.equal(csvCellText('line one\nline two'), '"line one\nline two"');
   assert.equal(csvCellText('carriage\rreturn'), '"carriage\rreturn"');
@@ -222,7 +225,10 @@ test('the writer counts its UTF-8 bytes and its records', () => {
 });
 
 test('a written record round-trips every RFC 4180 hazard', () => {
-  const cells = ['a,b', 'say "hi"', 'line one\nline two', 'plain', ''];
+  const cells = [
+    ...['a,b', 'a;b', '\ta', 'say "hi"', 'line one\nline two'],
+    ...['plain', ''],
+  ];
   assert.deepEqual(readAll([csvRecordText(cells)]), [
     { line: 1, row: 1, cells },
   ]);

@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   DEVICE_EDIT_TEMPLATE_COLUMNS,
   createCsvWriter,
@@ -2209,6 +2210,145 @@ test('S2-B6: validateRows throws on a failed screen call and on each malformed a
       /The row scope answer (holds one row for each item|is invalid)\./,
     );
   }
+});
+
+test('finalize-memory: a kept import item holds no cell text', async () => {
+  const stored = {
+    assetTag: 'Old tag',
+    annotatedLocation: 'Old location',
+    annotatedUser: 'old@example.org',
+    notes: 'Old note',
+    orgUnitPath: '/Old unit',
+  };
+  const edited = {
+    annotatedAssetId: 'New tag',
+    annotatedLocation: 'New location',
+    annotatedUser: 'new@example.org',
+    notes: 'New note',
+    orgUnitPath: '/New unit',
+  };
+  const definition = type({
+    database: database({ devices: [{ deviceId: 'dev-a', ...stored }] }),
+  });
+  const cells = cellRow({ deviceId: 'dev-a', status: 'DISABLED', ...edited });
+  const { success } = await definition.handlers.validateRows.sendRound(
+    [{ 'dev-a': { row: 2, cells } }],
+    context({}, { step: 'validateRows', result: async () => null }),
+  );
+  const texts = Object.values({ ...stored, ...edited });
+  for (const text of texts)
+    assert.ok(JSON.stringify(success).includes(text), text);
+  const kept = definition.keepItem(success[0]);
+  const field = { changeType: 'field', action: undefined, reason: undefined };
+  assert.deepEqual(kept, {
+    'dev-a': {
+      row: 2,
+      lines: [
+        ...Array(5).fill(field),
+        { changeType: 'status', action: 'disable', reason: null },
+      ],
+      warnings: [],
+      read: false,
+      observedAt: now.toISOString(),
+    },
+  });
+  for (const text of texts)
+    assert.ok(!JSON.stringify(kept).includes(text), text);
+});
+
+test('finalize-memory: 10,000 random kept items give the same outputs, index, status, and result items', async () => {
+  // A seeded source of numbers, so a failed run repeats.
+  let state = 20_261_225;
+  const below = (limit) => {
+    state = (state * 48_271) % 2_147_483_647;
+    return state % limit;
+  };
+  const pick = (...list) => list[below(list.length)];
+  const options = {
+    mode: 'sync-changes',
+    source: { type: 'csv', name: 'a.csv', sizeBytes: 100 },
+  };
+  /** One result batch of the real handler, for random rows of random devices. */
+  const batchOf = async (prefix, size) => {
+    const ids = Array.from({ length: size }, (_, index) => prefix + index);
+    const devices = ids.map((deviceId) => ({
+      deviceId,
+      status: pick('ACTIVE', 'ACTIVE', 'DISABLED', 'DEPROVISIONED'),
+      annotatedLocation: pick(null, 'Same'),
+      notes: pick(null, 'Same'),
+      // An unreadable time gives no observation time.
+      lastEntitySync: pick(new Date(now - below(1e9)), 'none'),
+      removedAt: below(20) === 0 ? now : null,
+    }));
+    const definition = type({ database: database({ devices }) });
+    const answer = await definition.handlers.validateRows.sendRound(
+      ids.map((id) => ({
+        [id]: {
+          row: below(50_000),
+          duplicateTags: ['Twice'],
+          cells: cellRow({
+            deviceId: id,
+            status: pick(
+              ...['', '', '', 'ACTIVE', 'DISABLED', 'SHIPPED'],
+              ...[
+                'DEPROVISION:RETIRING_DEVICE',
+                'DEPROVISION:UPGRADE_TRANSFER',
+              ],
+            ),
+            annotatedAssetId: pick('', '', 'Once', 'Twice'),
+            annotatedLocation: pick('', '', 'Same', '[clear]'),
+            notes: pick('', '', 'Same', 'Other', '[clear]'),
+            orgUnitPath: pick('', '', '/School A', '/School B'),
+          }),
+        },
+      })),
+      context(options, {
+        step: 'validateRows',
+        result: async () => ({
+          success: ids.filter(() => below(3) === 0).map((id) => ({ [id]: {} })),
+          failure: ids
+            .filter(() => below(30) === 0)
+            .map((id) => ({ [id]: {} })),
+        }),
+      }),
+    );
+    return answer;
+  };
+  const definition = type({ database: database() });
+  /** Each answer that the last step of a job takes from its result batches. */
+  const answersOf = (resultBatches) => {
+    const arrays = {
+      success: resultBatches.flatMap(({ success }) => success),
+      failure: resultBatches.flatMap(({ failure }) => failure),
+    };
+    const outputs = definition.outputs({
+      options,
+      stepResults: new Map([['validateRows', arrays]]),
+    });
+    return {
+      outputs,
+      index: definition.stepIndex({ resultBatches }),
+      status: definition.status(arrays, outputs),
+      results: arrays.success.map((item) => definition.resultItem(item)),
+    };
+  };
+  const statuses = new Set();
+  let items = 0;
+  for (let job = 0; job < 900; job += 1) {
+    const batches = [];
+    for (let batch = below(3); batch >= 0; batch -= 1)
+      batches.push(await batchOf(`dev-${batch}-`, 1 + below(20)));
+    const expected = answersOf(batches);
+    const kept = batches.map((batch) => ({
+      ...batch,
+      success: batch.success.map((item) => definition.keepItem(item)),
+    }));
+    assert.ok(isDeepStrictEqual(answersOf(kept), expected), `job ${job}`);
+    statuses.add(expected.status);
+    items += expected.results.length;
+  }
+  assert.ok(items >= 10_000, `The run kept ${items} items.`);
+  assert.equal(statuses.size, 2);
 });
 
 let failed = 0;

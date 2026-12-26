@@ -26,6 +26,12 @@ import {
 } from '@campus/job-files';
 import { JOB_WORKFLOWS } from '../jobs/job-workflows.ts';
 import { OrchestrationStartError } from '../orchestration/orchestration-start-error.ts';
+import {
+  quotedFormulas,
+  readFile as readCsvFile,
+  runningCells,
+  splitFormulas,
+} from '../../../../libs/application-contracts/src/lib/spreadsheet.fixture.mjs';
 
 /**
  * The import routes and their job files (slice 9b, design sections 4, 6, 7, and 8). The suite runs
@@ -2015,47 +2021,38 @@ test('G14: the new rejected file streams the same bytes as the old download', as
   assert.match(bytes.toString('utf8'), /\t=1\+1/);
 });
 
-test('the rejected file holds no later line that can name another device', async () => {
+const importRowOf = (cells) =>
+  DEVICE_EDIT_TEMPLATE_HEADERS.map((_, index) => cells[index] ?? '');
+const importFileOf = (rows) => {
+  const writer = createCsvWriter();
+  return writer.start() + rows.map((row) => writer.row(row)).join('');
+};
+/** The rejected file of a completed job. Its upload holds these rows, and each one has a reason. */
+const rejectedFile = async (rows, reasons) => {
   const { jobId, executionId } = await seedCompleted();
-  const planted = '/Nope\ndevice-other,,,DISABLED,\nBack in cart 4';
-  const notes = 'Loaner\nBack in cart 4';
-  const reason = deviceImportUnitRejectionText(planted);
-  const rowOf = (cells) =>
-    DEVICE_EDIT_TEMPLATE_HEADERS.map((_, index) => cells[index] ?? '');
-  const fileOf = (rows) => {
-    const writer = createCsvWriter();
-    return writer.start() + rows.map((row) => writer.row(row)).join('');
-  };
   const replace = async (file, write) => {
     await rm(path.join(dir, 'jobs', file), { force: true });
     await write(file);
   };
-  // Each cell of the first row holds the planted line, and the reason repeats the unit.
   await replace(uploadPath(jobId), (file) =>
     activeStore.write(
       file,
-      Buffer.from(
-        fileOf([
-          DEVICE_EDIT_TEMPLATE_HEADERS,
-          Array(DEVICE_EDIT_TEMPLATE_HEADERS.length).fill(planted),
-          rowOf({ 0: 'dev3', 7: notes }),
-        ]),
-      ),
+      Buffer.from(importFileOf([DEVICE_EDIT_TEMPLATE_HEADERS, ...rows])),
       MAX,
     ),
   );
   await replace(batchPath(jobId, executionId, 'readSource', 0), (file) =>
     writeSourceRecords(
       file,
-      [2, 3].map((row) => ({
+      reasons.map((reason, index) => ({
         k: 'rejected',
-        row,
+        row: index + 2,
         deviceIdCell: 'dev3',
         reasons: [
           {
             column: 'Organization unit',
-            submittedValue: planted,
-            reason: row === 2 ? reason : 'The unit is unknown.',
+            submittedValue: rows[index][8],
+            reason,
           },
         ],
       })),
@@ -2066,16 +2063,43 @@ test('the rejected file holds no later line that can name another device', async
     { headers: { origin, 'x-csrf-token': session.csrfToken } },
   );
   assert.equal(response.status, 200);
+  return Buffer.from(await response.arrayBuffer()).toString('utf8');
+};
+
+test('the rejected file holds no later line that can name another device', async () => {
+  const planted = '/Nope\ndevice-other,,,DISABLED,\nBack in cart 4';
+  const kept = importRowOf({ 0: 'dev3', 7: 'Loaner\nBack in cart 4' });
+  const unknown = 'The unit is unknown.';
+  // Each cell of the first row holds the planted line, and the reason repeats the unit.
+  const file = await rejectedFile(
+    [Array(DEVICE_EDIT_TEMPLATE_HEADERS.length).fill(planted), kept],
+    [deviceImportUnitRejectionText(planted), unknown],
+  );
   const token = '[read only]';
   assert.equal(
-    Buffer.from(await response.arrayBuffer()).toString('utf8'),
-    fileOf([
+    file,
+    importFileOf([
       [...DEVICE_EDIT_TEMPLATE_HEADERS, 'Row', 'Reason'],
       [...DEVICE_EDIT_TEMPLATE_HEADERS.map(() => token), '2', token],
-      [...rowOf({ 0: 'dev3', 7: notes }), '3', 'The unit is unknown.'],
+      [...kept, '3', unknown],
     ]),
   );
 });
+
+for (const [name, first, next, cell = '[read only]'] of [
+  ['on a later line', 'x\n=HYPERLINK(A2&A3)\ny', 'none'],
+  ...splitFormulas,
+  ...quotedFormulas.map((row) => [...row, deviceEditEscapeCell(row[1])]),
+])
+  test(`Excel runs no formula ${name} in the file of the rejected rows`, async () => {
+    const file = await rejectedFile(
+      [importRowOf({ 0: 'dev3', 5: first, 6: next })],
+      ['The unit is unknown.'],
+    );
+    assert.deepEqual(runningCells(file.slice(1)), []);
+    const [, row] = readCsvFile(file);
+    assert.deepEqual(row.slice(5, 7), [cell, next]);
+  });
 
 test('a rejected file keeps a formula cell quoted and needs devices:read and visibility', async () => {
   await seedCompleted();
