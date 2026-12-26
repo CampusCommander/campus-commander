@@ -6,6 +6,7 @@ import {
   DEVICE_IMPORT_NOT_RUN_TEXTS,
   DEVICE_IMPORT_REJECTION_TEXTS,
   DEVICE_IMPORT_REPORT_PAGE_SIZE,
+  DEVICE_IMPORT_ROW_LIMIT,
   deviceImportCountsSchema,
   deviceImportNotRunReasonSchema,
   deviceImportNotRunSchema,
@@ -673,3 +674,31 @@ export const userImportJobItemSchema = jsonDictionarySchema(
   { message: 'An import job item names one user.' },
 );
 export type UserImportJobItem = z.infer<typeof userImportJobItemSchema>;
+
+/**
+ * One user of `importUsers.json` in the folder of the change job (S5-B6 decision of the eng-lead).
+ * The file holds one entry for each item of the job, in its item order, and no attribute value.
+ */
+export const userImportJobUserSchema = z.strictObject({
+  userId,
+  userName: userRowSchema.shape.fullName,
+  /** The number of changes of the user in the job item, at least one. */
+  changes: count.min(1).max(USER_IMPORT_CHANGE_LIMIT),
+});
+export type UserImportJobUser = z.infer<typeof userImportJobUserSchema>;
+
+/** `{jobId}/importUsers.json` of one change job. It is strict and names each user once. */
+export const userImportJobUsersSchema = z.strictObject({
+  version: z.literal(1),
+  /** The number of changes that did not run. */
+  notRun: count,
+  users: z
+    .array(userImportJobUserSchema)
+    .max(DEVICE_IMPORT_ROW_LIMIT)
+    .refine(
+      (users) =>
+        new Set(users.map((user) => user.userId)).size === users.length,
+      { message: 'The import users file names each user once.' },
+    ),
+});
+export type UserImportJobUsers = z.infer<typeof userImportJobUsersSchema>;

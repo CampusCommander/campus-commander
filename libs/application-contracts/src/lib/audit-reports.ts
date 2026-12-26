@@ -24,6 +24,7 @@ export const AUDIT_REPORT_TYPES = [
   'userAttributeUpdate',
   'userAccountAction',
   'userPasswordReset',
+  'userImportApply',
 ] as const;
 export const auditReportTypeSchema = z.enum(AUDIT_REPORT_TYPES);
 export type AuditReportType = z.infer<typeof auditReportTypeSchema>;
