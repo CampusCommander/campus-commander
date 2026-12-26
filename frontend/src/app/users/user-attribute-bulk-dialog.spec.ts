@@ -1876,6 +1876,18 @@ describe('the Set attributes dialog', () => {
       expect(bulk.prepare).toHaveBeenCalledOnce();
     });
 
+    it('reads no more results for a click that meets the new person', async () => {
+      await openReview('bulk');
+      submit().click();
+      await settle();
+      const next = button('Next results page')!;
+      session.set(kim);
+      next.click();
+      await flush();
+      expect(closed).toHaveBeenCalledOnce();
+      expect(bulk.readRowsPage).toHaveBeenCalledOnce();
+    });
+
     it.each(['bulk', 'grid'] as const)(
       'keeps an unclear confirm for the person who sent it (%s)',
       async (use) => {

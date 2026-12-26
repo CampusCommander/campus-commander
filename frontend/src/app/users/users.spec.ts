@@ -2676,6 +2676,7 @@ describe('the attribute changes of two persons in one tab', () => {
         }),
     ],
     ['confirm', 1, () => Response.json(receiptAnswer)],
+    ['refused confirm', 1, () => Response.json({}, { status: 422 })],
     ['unclear confirm', 1, () => Response.json({}, { status: 503 })],
   ] as const)(
     'does nothing for another person after a late %s answer of a grid save',
