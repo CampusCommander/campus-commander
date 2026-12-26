@@ -1112,7 +1112,7 @@ export async function qualifyUserExportRoutes({
           createdOn: new Date().toISOString(),
           batchSize: 100,
           correlationId: randomUUID(),
-          options: { purpose: 'edit' },
+          options: { purpose: 'edit', format: 'csv' },
           data: { devices: [devOne, devTwo], recorded: {} },
         },
         JOB_BATCH_INPUT_MAX_BYTES,
@@ -1122,6 +1122,25 @@ export async function qualifyUserExportRoutes({
         exportPath(jobId, execId),
         Buffer.from(deviceText, 'utf8'),
         1_048_576,
+      );
+      // A completed export whose job page reads its results file, as the real flow writes it.
+      await jobStore.writeJson(
+        resultsPath(jobId, execId),
+        {
+          status: 'completed',
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          success: [],
+          failure: [],
+          outputs: {
+            exportPath: exportPath(jobId, execId),
+            sizeBytes: Buffer.byteLength(deviceText, 'utf8'),
+            rows: 2,
+            columns: 2,
+            sheetUrl: null,
+          },
+        },
+        JOB_BATCH_INPUT_MAX_BYTES,
       );
       deviceJob = {
         jobId,
