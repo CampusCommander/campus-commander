@@ -343,15 +343,27 @@ export class UserAttributeConfirmationStore {
   ): void {
     this.restore();
     if (submittedBy !== this.principal) {
-      // A definite answer still releases the record that the same person stored.
+      // A definite answer still releases the record that the same person stored, and only
+      // the confirmation that gave that answer.
       if (entry.phase === 'refused')
         this.removeStored(
           submittedBy,
-          (candidate) => candidate.userId === entry.userId,
+          (candidate) =>
+            candidate.userId === entry.userId &&
+            candidate.preview.previewId === entry.preview.previewId,
         );
       return;
     }
     const entries = new Map(this.entries());
+    const existing = entries.get(entry.userId);
+    // An answer belongs to the confirmation that owns the record of its scope. A late answer
+    // of an obsolete confirmation never replaces or revives another preview now using that
+    // scope, and its cleanup removes only the record of its own preview.
+    if (
+      entry.phase !== 'confirming' &&
+      existing?.preview.previewId !== entry.preview.previewId
+    )
+      return;
     entries.set(entry.userId, entry);
     this.entries.set(entries);
     this.restoredScopes.delete(entry.userId);
@@ -360,7 +372,9 @@ export class UserAttributeConfirmationStore {
     if (entry.phase === 'refused')
       this.removeStored(
         submittedBy,
-        (candidate) => candidate.userId === entry.userId,
+        (candidate) =>
+          candidate.userId === entry.userId &&
+          candidate.preview.previewId === entry.preview.previewId,
       );
     else this.retain(submittedBy, entry);
   }

@@ -2021,4 +2021,181 @@ describe('the Set attributes dialog', () => {
     for (const messages of log) expect(messages.mock.calls).toEqual([]);
     vi.restoreAllMocks();
   });
+
+  it.each(['late', 'early'] as const)(
+    'fences an obsolete acceptance from a newer uncertain confirmation (%s)',
+    async (order) => {
+      const secondId = '2f1c6a0e-6d3b-4a1f-9f0e-3c4ce0b6a911';
+      const secondPreview = preview({
+        previewId: secondId,
+        manifestDigest: 'b'.repeat(64),
+        changes: [
+          {
+            schemaName: 'Student',
+            fieldName: 'programs',
+            mode: 'add',
+            values: ['Math'],
+          },
+        ],
+      });
+      const firstConfirm = deferred<unknown>();
+      const runningJob = deferred<unknown>();
+      const session = signal<typeof lee | null>(lee);
+      edit.confirm
+        .mockReturnValueOnce(firstConfirm.promise)
+        .mockResolvedValueOnce(receipt);
+      edit.waitForJob.mockReturnValue(runningJob.promise);
+      build(null, categories, '', session);
+      const closed = vi.fn();
+      fixture.componentInstance.closed.subscribe(closed);
+      await openProgramsReview();
+      submit().click();
+      await flush();
+      expect(edit.confirm).toHaveBeenCalledOnce();
+      const firstArgs = edit.confirm.mock.calls[0];
+      const store = TestBed.inject(UserAttributeConfirmationStore);
+      const accept = vi.spyOn(store, 'accept');
+      const key = `${USER_ATTRIBUTE_CONFIRMATION_PREFIX}${lee.identity.id}.${bulkScope}`;
+
+      // Another person takes the tab over before the first answer arrives.
+      session.set(kim);
+      TestBed.tick();
+      await flush();
+      expect(closed).toHaveBeenCalledOnce();
+      fixture.destroy();
+      if (order === 'early') {
+        firstConfirm.resolve(receipt);
+        await vi.waitFor(() => expect(accept).toHaveBeenCalledOnce());
+        // The answer of the earlier person leaves the confirming record under that person.
+        expect(store.pending(bulkScope)).toBeNull();
+        expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({
+          phase: 'confirming',
+          preview: { previewId },
+        });
+        accept.mockClear();
+      }
+      session.set(lee);
+      TestBed.tick();
+      await flush();
+
+      // The reopened dialog replays the kept preview, receives its job, and closes.
+      const replay = reopen();
+      await flush(replay);
+      await vi.waitFor(() =>
+        expect(store.pending(bulkScope)).toMatchObject({
+          phase: 'accepted',
+          displayId: 'UAT-014',
+        }),
+      );
+      expect(edit.confirm).toHaveBeenCalledTimes(2);
+      expect(edit.confirm.mock.calls[1]).toEqual(firstArgs);
+      (replay.componentInstance as unknown as DialogInternals).close();
+      await flush(replay);
+      replay.destroy();
+
+      // A second preview takes the scope and loses its answer.
+      bulk.prepare.mockResolvedValue({ ok: true, value: secondPreview });
+      edit.confirm.mockResolvedValueOnce({
+        ok: false,
+        message: 'The network failed before the server answered.',
+        uncertain: true,
+      });
+      const second = reopen();
+      await flush(second);
+      const secondHost = second.nativeElement as HTMLElement;
+      const secondInternals =
+        second.componentInstance as unknown as DialogInternals;
+      secondInternals.chooseField('programs');
+      second.detectChanges();
+      secondInternals.addChip({
+        value: 'Math',
+        chipInput: { clear: () => undefined },
+      } as unknown as MatChipInputEvent);
+      second.detectChanges();
+      buttonIn(secondHost, 'Review')!.click();
+      await settle(second);
+      buttonIn(secondHost, 'Set attributes on 18 users')!.click();
+      await settle(second);
+      expect(secondHost.textContent).toContain(
+        'Retry the confirmation to keep the same preview.',
+      );
+      expect(edit.confirm).toHaveBeenLastCalledWith(
+        secondId,
+        'b'.repeat(64),
+        'grid',
+      );
+      secondInternals.close();
+      await flush(second);
+      second.destroy();
+
+      // The obsolete first confirmation now answers accepted.
+      if (order === 'late') {
+        accept.mockClear();
+        firstConfirm.resolve(receipt);
+        await vi.waitFor(() => expect(accept).toHaveBeenCalledOnce());
+        expect(accept.mock.calls[0]?.[2]).toMatchObject({ previewId });
+      } else {
+        firstConfirm.resolve(receipt);
+      }
+      await flush();
+
+      // The newer uncertain confirmation keeps its preview, its digest, and its message.
+      expect(store.pending(bulkScope)).toMatchObject({
+        phase: 'uncertain',
+        preview: { previewId: secondId, manifestDigest: 'b'.repeat(64) },
+        message: 'The network failed before the server answered.',
+      });
+      expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({
+        phase: 'uncertain',
+        preview: { previewId: secondId, manifestDigest: 'b'.repeat(64) },
+      });
+
+      // A reopened dialog after the dismissal offers the retry of the newer preview.
+      const dismissed = reopen();
+      await flush(dismissed);
+      const dismissedHost = dismissed.nativeElement as HTMLElement;
+      expect(dismissedHost.textContent).toContain(
+        'Retry the confirmation to keep the same preview.',
+      );
+      edit.confirm.mockResolvedValueOnce({
+        ok: false,
+        message: 'The network failed before the server answered.',
+        uncertain: true,
+      });
+      buttonIn(dismissedHost, 'Set attributes on 18 users')!.click();
+      await settle(dismissed);
+      expect(edit.confirm).toHaveBeenLastCalledWith(
+        secondId,
+        'b'.repeat(64),
+        'grid',
+      );
+      expect(dismissedHost.textContent).toContain(
+        'Retry the confirmation to keep the same preview.',
+      );
+      (dismissed.componentInstance as unknown as DialogInternals).close();
+      await flush(dismissed);
+      dismissed.destroy();
+
+      // A reload reads the newer confirmation from the tab and offers the same retry.
+      TestBed.resetTestingModule();
+      build(null, categories, '', session);
+      await settle();
+      expect(text()).toContain(
+        'Retry the confirmation to keep the same preview.',
+      );
+      edit.confirm.mockResolvedValueOnce({
+        ok: false,
+        message: 'The network failed before the server answered.',
+        uncertain: true,
+      });
+      submit().click();
+      await settle();
+      expect(edit.confirm).toHaveBeenLastCalledWith(
+        secondId,
+        'b'.repeat(64),
+        'grid',
+      );
+      expect(bulk.prepare).toHaveBeenCalledTimes(2);
+    },
+  );
 });

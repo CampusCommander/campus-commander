@@ -2217,6 +2217,152 @@ test('keeps the receipt when Escape dismisses a held confirmation (R1-B)', async
   await expect(reopened).not.toContainText(bulkJob.displayId);
 });
 
+for (const order of ['late', 'early'] as const)
+  test(`protects a newer uncertain confirmation from an earlier acceptance (${order})`, async ({
+    page,
+  }) => {
+    const hold = heldAnswer();
+    const job = heldAnswer();
+    const options: SignInOptions = { holdConfirm: hold, holdJob: job };
+    await openUsers(page, options);
+    const confirms = requestsTo(page, confirmPath);
+    const jobReads = requestsTo(page, jobPath);
+    const dialog = await openSetAttributes(page);
+    const setup = dialog.getByRole('button', { name: 'Review', exact: true });
+    const confirm = dialog.getByRole('button', {
+      name: 'Set attributes on 4 users',
+    });
+    const reopen = async () => {
+      const bulk = page.getByRole('button', { name: 'Bulk Actions' });
+      if (await bulk.isDisabled()) await selectEveryUser(page);
+      await bulk.click();
+      await page.getByRole('menuitem', { name: 'Set attributes' }).click();
+      await expect(dialog).toBeVisible();
+      await settle(page);
+    };
+    const stored = () =>
+      page.evaluate(() =>
+        Object.keys(sessionStorage)
+          .filter(
+            (key) =>
+              key.startsWith('cc.user-attribute-confirmation.') &&
+              key.includes('bulk-selection:'),
+          )
+          .map((key) => {
+            const entry = JSON.parse(sessionStorage.getItem(key)!) as {
+              phase: string;
+              preview: { previewId: string };
+              displayId: string | null;
+            };
+            return [
+              entry.phase,
+              entry.preview.previewId.slice(-4),
+              entry.displayId,
+            ];
+          }),
+      );
+    const endFirst = async () => {
+      const late = page.waitForResponse(`**${confirmPath}`);
+      hold.release();
+      await (await late).finished();
+      await settle(page);
+    };
+    const hint = 'Retry the confirmation to keep the same preview.';
+    try {
+      await choosePrograms(page, dialog);
+      await setup.click();
+      await confirm.click();
+      await hold.started;
+
+      // Another person takes the tab over while the first confirmation waits.
+      await takeOver(page, options, kim);
+      await expect(dialog).toHaveCount(0);
+      options.holdConfirm = undefined;
+      if (order === 'early') await endFirst();
+
+      // The person returns and the kept confirmation runs again with the same preview.
+      await takeOver(page, options, operator);
+      await reopen();
+      await expect.poll(() => jobReads.length).toBeGreaterThan(0);
+      expect(confirms).toHaveLength(2);
+      expect(confirms[1]?.postData()).toEqual(confirms[0]?.postData());
+      await page.keyboard.press('Escape');
+      await expect(dialog).toHaveCount(0);
+      const reread = page.waitForResponse('**/api/users/attribute-categories', {
+        timeout: 3200,
+      });
+      await takeOver(page, options, operator);
+      await (await reread).finished();
+
+      // A second preview takes the scope and loses its answer.
+      const id2 = '2f1c6a0e-6d3b-4a1f-9f0e-3c4ce0b6a911';
+      const v2 = bulkPreview(false);
+      v2.previewId = id2;
+      v2.manifestDigest = 'b'.repeat(64);
+      v2.changes[0]!.values = ['Math'];
+      const rows = bulkTargets('eligible', null, false);
+      for (const row of rows.targets) row.newValue = ['Band', 'Math'];
+      const p2 = `/api/users/attribute-previews/${id2}`;
+      await page.route('**/api/users/attribute-previews', (route) =>
+        route.fulfill({ status: 201, json: v2 }),
+      );
+      await page.route(`**${p2}/targets*`, (route) =>
+        route.fulfill({ json: rows }),
+      );
+      await page.route(`**${p2}/confirm`, (route) =>
+        route.fulfill({ status: 503, json: {} }),
+      );
+      const newConfirms = requestsTo(page, `${p2}/confirm`);
+      await reopen();
+      await expect(setup).toBeVisible();
+      await pickAttribute(page, dialog, 'Programs');
+      const input = dialog.getByRole('textbox', {
+        name: 'Add a Programs value',
+      });
+      await input.fill('Math');
+      await input.press('Enter');
+      await setup.click();
+      await confirm.click();
+      await expect(dialog).toContainText(hint);
+      expect(newConfirms).toHaveLength(1);
+      await page.screenshot({
+        path: `${scratch}/bulk-newer-confirmation-${order}-uncertain.png`,
+      });
+      await page.keyboard.press('Escape');
+      await expect(dialog).toHaveCount(0);
+      const saved = await stored();
+      expect(saved).toEqual([['uncertain', 'a911', null]]);
+
+      // The earlier acceptance arrives late and leaves the newer confirmation stored.
+      if (order === 'late') await endFirst();
+      expect(await stored()).toEqual(saved);
+      await reopen();
+      await expect(setup).toHaveCount(0);
+      await expect(dialog).toContainText(hint);
+      await page.screenshot({
+        path: `${scratch}/bulk-newer-confirmation-${order}-reopened.png`,
+      });
+      await page.keyboard.press('Escape');
+      await expect(dialog).toHaveCount(0);
+
+      // A reload keeps the newer preview, its digest, and the retry.
+      await page.reload();
+      await expect(userCell(page, 'Aaliyah Brooks')).toBeVisible();
+      await reopen();
+      expect(await stored()).toEqual(saved);
+      await expect(dialog).toContainText(hint, { timeout: 1200 });
+      await page.screenshot({
+        path: `${scratch}/bulk-newer-confirmation-${order}-reload.png`,
+      });
+      await confirm.click();
+      await expect.poll(() => newConfirms.length).toBe(2);
+      expect(newConfirms[1]?.postData()).toEqual(newConfirms[0]?.postData());
+    } finally {
+      hold.release();
+      job.release();
+    }
+  });
+
 test('closes Set attributes for another person during the preview', async ({
   page,
 }) => {

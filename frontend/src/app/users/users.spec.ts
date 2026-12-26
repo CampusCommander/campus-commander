@@ -2750,6 +2750,96 @@ describe('the attribute changes of two persons in one tab', () => {
     expect(request).toHaveBeenCalledTimes(2);
   });
 
+  it('opens the review with its own preview and counts when two persons save in between', async () => {
+    const otherPreviewId = '44444444-4444-4444-8444-444444444444';
+    const gates = [deferred<Response>(), deferred<Response>()];
+    const targetReads: string[] = [];
+    let prepares = 0;
+    const request = vi.fn((path: string) => {
+      if (path === previews) {
+        prepares += 1;
+        return Promise.resolve(
+          Response.json(
+            previewAnswer({
+              ...two,
+              previewId: prepares === 1 ? previewId : otherPreviewId,
+            }),
+          ),
+        );
+      }
+      if (path.startsWith(`${previews}/${previewId}/targets`)) {
+        targetReads.push(previewId);
+        return gates[0]!.promise;
+      }
+      if (path.startsWith(`${previews}/${otherPreviewId}/targets`)) {
+        targetReads.push(otherPreviewId);
+        return gates[1]!.promise;
+      }
+      return Promise.resolve(
+        Response.json({ code: 'not-found' }, { status: 404 }),
+      );
+    });
+    const { signIn, draft } = open(request);
+    const follow = jobSettles();
+    stageTwo(draft);
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    expect(targetReads).toEqual([previewId]);
+
+    // Kim takes the tab over and starts a different save of three users.
+    signIn(kim);
+    await settle(fixture);
+    const column = attributeColumn();
+    draft.stageText(userRow(), column, '12');
+    draft.stageText(
+      userRow({
+        userId: '1100000000000000002',
+        fullName: 'Aaron Whitfield',
+        primaryEmail: 'aaron.whitfield@example.org',
+        customSchemas: { Student: { grade_level: 7 } },
+      }),
+      column,
+      '11',
+    );
+    draft.stageText(
+      userRow({
+        userId: '1100000000000000003',
+        fullName: 'Abigail Chen',
+        primaryEmail: 'abigail.chen@example.org',
+        customSchemas: { Student: { grade_level: 8 } },
+      }),
+      column,
+      '10',
+    );
+    fixture.detectChanges();
+    expect(button(fixture, 'Save changes')?.disabled).toBe(false);
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    expect(targetReads).toEqual([previewId, otherPreviewId]);
+
+    // Lee returns before either row answer. Lee's save opens Lee's review only.
+    signIn(lee);
+    await settle(fixture);
+    expect(text(fixture)).toContain('2 pending changes · 2 users');
+    expect(dialog(fixture)).toBeUndefined();
+    gates[0]!.resolve(Response.json({ targets: [], nextCursor: null }));
+    await settle(fixture);
+    expect(dialog(fixture)?.prepared()?.previewId).toBe(previewId);
+    expect(dialog(fixture)?.selected()).toBe(2);
+    expect(text(fixture)).toContain(previewId);
+    expect(text(fixture)).not.toContain(otherPreviewId);
+
+    // Kim's late row answer for the other preview changes nothing on screen.
+    gates[1]!.resolve(Response.json({ targets: [], nextCursor: null }));
+    await settle(fixture);
+    expect(dialog(fixture)?.prepared()?.previewId).toBe(previewId);
+    expect(dialog(fixture)?.selected()).toBe(2);
+    expect(text(fixture)).not.toContain(otherPreviewId);
+    expect(targetReads).toEqual([previewId, otherPreviewId]);
+    expect(follow).not.toHaveBeenCalled();
+  });
+
   // The session changes some milliseconds before the screen follows it.
   it('saves nothing for a click that meets the new person', async () => {
     const request = vi.fn();

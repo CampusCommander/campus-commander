@@ -618,7 +618,8 @@ export class UsersPage implements OnInit, OnDestroy {
     const preview = answer.value;
     // The frozen edit list travels with the preview, so recovery compares against this
     // list and the one-step decision counts what Save actually sent (R2-B, R2-E).
-    this.prepared.set(preview);
+    // The preview and the frozen edits stay with this save through the row wait: another
+    // person's save cannot replace them.
     // One pending change confirms at once when the preview reads one eligible row
     // (owner direction, 2026-10-23, design K26). A conflict, excluded, or unchanged
     // answer still reads its frozen row first (S2-F2).
@@ -660,6 +661,8 @@ export class UsersPage implements OnInit, OnDestroy {
     // grid's Save stays disabled afterwards (R1-C).
     if (preview.eligible > 0 || preview.conflicts > 0 || preview.excluded > 0) {
       this.confirmations.retainEdits(preview.previewId, eligibleEdits);
+      // The review opens with the preview and the frozen edits of this save only.
+      this.prepared.set(preview);
       this.reviewOpen.set(true);
     } else {
       // An unchanged-only preview opens no dialog, so its list has no owner (R3-B).
