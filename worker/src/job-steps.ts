@@ -4281,9 +4281,16 @@ export class JobStepFrame implements JobStepRunner {
     )
       return full;
     const inputPath = await this.batchInputPath(request, definition, handler);
-    if (inputPath === null || !(await this.options.store.exists(inputPath)))
+    if (inputPath === null) return full;
+    let present: boolean;
+    try {
+      present = await this.options.store.exists(inputPath);
+    } catch {
+      // The call reads its own input, or answers from its recorded claim. A failed check
+      // only skips the projection, so a faulty input still answers as without the projection.
       return full;
-    return batchJobConfig(full, definition, request.batch);
+    }
+    return present ? batchJobConfig(full, definition, request.batch) : full;
   }
 
   /** The input file of one batch call, or null when the frame knows it only at run time. */
@@ -4963,7 +4970,8 @@ function batchJobConfig(
     for (const id of Object.keys(item)) ids.add(id);
   }
   const recorded = config.data['recorded'];
-  const kept: Record<string, unknown> = {};
+  // A null-prototype dictionary keeps an own `__proto__` key, which assignment to `{}` loses.
+  const kept = Object.create(null) as Record<string, unknown>;
   if (isRecord(recorded))
     for (const id of ids)
       if (Object.hasOwn(recorded, id)) kept[id] = recorded[id];
