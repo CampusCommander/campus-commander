@@ -319,27 +319,42 @@ export async function qualifyCustomerSettings({
   const sessionKey = `cc:auth:session:${createHash('sha256').update(cookie.value).digest('hex')}`;
   assert.equal(await redis.del(sessionKey), 1);
   const recheck = page.getByRole('button', { name: 'Recheck access' });
+  const refresh = page.getByRole('button', {
+    name: 'Refresh saved settings',
+  });
+  const settingsHeading = page.getByRole('heading', {
+    name: 'Customer settings',
+    exact: true,
+  });
   const missing =
-    'After the session delete, neither the refresh click nor the page showed Recheck access.';
-  // Another request of the page can see the session end first. The settings page
-  // then already shows Recheck access and the refresh control is disabled.
-  if (!(await recheck.isVisible())) {
+    'After the session delete, the Customer settings view did not show Recheck access with its single visible disabled Refresh control.';
+  // Another request of the page can see the session end first. The Customer
+  // settings view stays in place then: its heading remains, its Refresh control
+  // is unique, visible and disabled, and the shell shows Recheck access. Another
+  // page, such as Job settings, also has a Refresh saved settings control.
+  const pageShowsSessionEnd = async () =>
+    (await recheck.isVisible()) &&
+    (await settingsHeading.isVisible()) &&
+    (await refresh.count()) === 1 &&
+    (await refresh.isVisible()) &&
+    (await refresh.isDisabled());
+  // Only the timeout of a click that waited for the disabled Refresh control
+  // accepts the page-first order. Any other click failure stays an error.
+  const isDisabledRefreshTimeout = (error) =>
+    error?.name === 'TimeoutError' &&
+    error.message.includes('element is not enabled');
+  if (await recheck.isVisible()) {
+    if (!(await pageShowsSessionEnd())) throw new Error(missing);
+  } else {
     try {
-      await page
-        .getByRole('button', { name: 'Refresh saved settings' })
-        .click();
+      await refresh.click();
     } catch (error) {
-      // The click cannot land when a request of the page ended the session while
-      // the click waited for the disabled refresh control.
-      const refresh = page.getByRole('button', {
-        name: 'Refresh saved settings',
-      });
-      if (
-        !(await recheck.isVisible()) ||
-        (await refresh.count()) !== 1 ||
-        !(await refresh.isDisabled())
-      )
+      // The click cannot land when a request of the page ended the session
+      // while the click waited for the disabled refresh control.
+      if (!isDisabledRefreshTimeout(error)) throw error;
+      if (!(await pageShowsSessionEnd())) {
         throw new Error(missing, { cause: error });
+      }
     }
   }
   await expect(recheck, missing).toBeVisible();
