@@ -37,7 +37,7 @@ const FUNCTIONS = {
  * rows, and it gives the connection state and each display number back.
  */
 export async function withImportFixture(
-  { migrator, connect, close, issuer },
+  { migrator, runtime, connect, close, issuer },
   title,
   run,
 ) {
@@ -314,6 +314,7 @@ export async function withImportFixture(
     await setActive(true);
     await run({
       migrator,
+      runtime,
       customer,
       admin,
       adminRow,
