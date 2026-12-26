@@ -9,6 +9,27 @@
   margin-block-end: var(--cc-space-lg);
 }
 
+/* S4-F2 state 06: the destination step of Move to OU. The field, the tree, and the chosen
+   line keep 16 px between them (R15). */
+.step.move-step {
+  gap: var(--cc-space-lg);
+}
+
+.units-loading,
+.selected-path {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.units-loading {
+  color: var(--cc-text-secondary);
+}
+
+.move-step .action-note button {
+  align-self: flex-start;
+}
+
 /* The heading of a step takes the focus, so the ring would only mark a heading. */
 .export-dialog:focus,
 .step h3:focus {
@@ -99,6 +120,20 @@
 
 .report-table.bulk.acct.rs:not(.no-values) col:nth-child(4) {
   width: 150px;
+}
+
+/* A move result carries two organization unit paths beside the outcome. */
+.report-table.bulk.acct.acct-move.rs:not(.no-values) col:nth-child(1) {
+  width: 190px;
+}
+
+.report-table.bulk.acct.acct-move.rs:not(.no-values) col:nth-child(2) {
+  width: 220px;
+}
+
+.report-table.bulk.acct.acct-move.rs:not(.no-values) col:nth-child(3),
+.report-table.bulk.acct.acct-move.rs:not(.no-values) col:nth-child(4) {
+  width: 190px;
 }
 
 .report-table.bulk.acct col:last-child {

@@ -33,6 +33,8 @@ import type {
   UserSelectionKey,
 } from '@campus/application-contracts';
 import { JOB_STATUS_LABELS, formatTimestamp } from '../jobs/job-fields';
+import { updateDeviceOrgUnitNote } from '../devices/device-update-messages';
+import { OuReferencePicker } from '../schools/ou-reference-picker';
 import {
   ALL_ROWS_LABEL,
   FAILED_ROWS_LABEL,
@@ -46,21 +48,26 @@ import {
   type AccountConfirmation,
 } from './user-account-confirmation.store';
 import { UserAccountFlow, type AccountPreview } from './user-account-flow';
+import { UserAccountOrgUnitTreeStore } from './user-account-org-unit-tree.store';
 import {
   ACCOUNT_ACTIONS,
   ACCOUNT_CONTINUE_LABEL,
+  ACCOUNT_FIND_UNIT_LABEL,
   ACCOUNT_HELP_LABEL,
   ACCOUNT_HELP_LINES,
   ACCOUNT_HELP_TITLE,
   ACCOUNT_NOTHING_PROPOSED_TEXT,
   ACCOUNT_TRY_AGAIN_LABEL,
   ACCOUNT_UNCLEAR_TEXT,
+  ACCOUNT_UNITS_LOADING_TEXT,
   accountOutcomeRow,
   accountRefusal,
   accountReviewRow,
-  accountSelectedText,
+  accountSelectedPathText,
+  accountSubtitleText,
   administratorsText,
   confirmAdministratorsText,
+  isDestinationRefusal,
   outsideText,
   resultTerms,
   reviewPagerText,
@@ -103,8 +110,9 @@ import {
   phraseMismatchText,
 } from './user-category-messages';
 
-/** The steps of the dialog. S4-F2 adds the destination step of Move to OU before them. */
+/** The steps of the dialog. Move to OU opens at its destination step before the others. */
 type AccountStep =
+  | 'destination'
   | 'preparing'
   | 'review'
   | 'confirm'
@@ -208,6 +216,7 @@ class AccountTable {
     MatInputModule,
     MatProgressBarModule,
     MatTabsModule,
+    OuReferencePicker,
     RouterLink,
   ],
   templateUrl: './user-account-bulk-dialog.html',
@@ -237,6 +246,7 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
 
   private readonly flow = inject(UserAccountFlow);
   private readonly confirmations = inject(UserAccountConfirmationStore);
+  private readonly tree = inject(UserAccountOrgUnitTreeStore);
   private readonly injector = inject(Injector);
 
   /** The preview, rows, and job of this dialog belong to the person who opened it. */
@@ -267,9 +277,53 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
   private readonly shownAction = linkedSignal(() => this.action());
   protected readonly text = computed(() => ACCOUNT_ACTIONS[this.shownAction()]);
 
-  protected readonly selectedText = computed(() =>
-    accountSelectedText(this.preview()?.selected ?? this.selected()),
+  /** The destination step of Move to OU: the query, the chosen unit, and its refusal. */
+  protected readonly query = signal('');
+  private readonly unitId = signal<string | null>(null);
+  private readonly moveDestination = signal<string | null>(null);
+  protected readonly destinationAlert = signal<string | null>(null);
+  protected readonly units = computed(() => this.tree.units());
+  /** Each unit without User Write stays visible and muted, and cannot be chosen. */
+  protected readonly cannotChoose = computed(
+    () =>
+      new Set(
+        (this.units() ?? [])
+          .filter((unit) => !unit.writable)
+          .map((unit) => unit.id),
+      ),
   );
+  protected readonly chosen = computed(() => {
+    const id = this.unitId();
+    return id
+      ? (this.units()?.find((unit) => unit.id === id && unit.writable) ?? null)
+      : null;
+  });
+  protected readonly canReview = computed(() => this.chosen() !== null);
+  /** The recovery note of the tree read: denied, unavailable, or a failed request. */
+  protected readonly treeNote = computed(() =>
+    updateDeviceOrgUnitNote(this.tree.tree(), this.tree.message()),
+  );
+  /** The path of the chosen unit, or null until the person chooses one. */
+  private readonly chosenPath = computed(() => this.chosen()?.path ?? null);
+
+  protected readonly subtitle = computed(() => {
+    const destination =
+      this.shownAction() === 'move-org-unit' && this.step() !== 'destination'
+        ? (this.preview()?.destination ?? this.chosenPath())
+        : null;
+    return accountSubtitleText(
+      this.preview()?.selected ?? this.selected(),
+      destination,
+    );
+  });
+  /** The line above the tabs of the review. A move names its destination. */
+  protected readonly changeLine = computed(() => {
+    const line = this.text().line;
+    if (!line) return null;
+    if (typeof line === 'string') return line;
+    const destination = this.preview()?.destination ?? this.chosenPath();
+    return destination ? line(destination) : null;
+  });
   /** The status beside the job link. A job that this dialog cannot read has none. */
   protected readonly jobStatus = computed(() => {
     const job = this.job();
@@ -462,10 +516,19 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
       const takenOver = this.takenOver();
       untracked(() => (takenOver ? this.end() : this.track(kept)));
     });
+    // The chosen unit stays chosen only while the new tree holds it with User Write.
+    effect(() => {
+      const units = this.units() ?? [];
+      const id = untracked(this.unitId);
+      if (id && !units.some((unit) => unit.id === id && unit.writable))
+        untracked(() => this.unitId.set(null));
+    });
   }
 
   ngOnInit(): void {
-    if (!this.kept()) void this.prepare();
+    if (this.kept()) return;
+    if (this.action() === 'move-org-unit') this.openDestination();
+    else void this.prepare();
   }
 
   ngOnDestroy(): void {
@@ -486,19 +549,59 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
     this.closed.emit();
   }
 
+  /** Open the destination step and read its tree again (S4-F2). */
+  private openDestination(): void {
+    this.show('destination');
+    void this.tree.load();
+  }
+
+  /** Choose a writable unit. An unavailable row never emits, and stays ignored here. */
+  protected chooseUnit(id: string): void {
+    const unit = this.units()?.find((entry) => entry.id === id);
+    if (!unit?.writable) return;
+    this.destinationAlert.set(null);
+    this.unitId.set(id);
+  }
+
+  /** Read a failed tree again. Its Retry button leaves, so the title takes the focus. */
+  protected reloadTree(): void {
+    void this.tree.load();
+    this.focusAfterRender(() => this.dialogTitle());
+  }
+
+  /** Send the move preview of the chosen destination. */
+  protected reviewMove(): void {
+    const destination = this.chosenPath();
+    if (this.done || !destination) return;
+    this.destinationAlert.set(null);
+    this.moveDestination.set(destination);
+    this.show('preparing');
+    void this.prepare();
+  }
+
   /** Prepare the preview, and open the review with its first rows. */
   private async prepare(): Promise<void> {
+    const move = this.shownAction() === 'move-org-unit';
+    const destination = move
+      ? (this.chosenPath() ?? this.moveDestination())
+      : null;
+    if (move && !destination) {
+      this.openDestination();
+      return;
+    }
     this.preview.set(null);
     const answer = await this.flow.prepare(
       this.selection(),
       this.shownAction(),
+      destination,
     );
     if (this.done) return;
     if (!answer.ok) {
-      this.refuse(answer.refusal);
+      this.refuse(answer.refusal, destination, answer.orgUnitPath);
       return;
     }
     this.preview.set(answer.value);
+    if (move) this.moveDestination.set(answer.value.destination);
     await this.review.open('all');
     // A refusal of the rows already opened the error step.
     if (!this.done && this.step() === 'preparing') this.show('review');
@@ -516,8 +619,13 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
     else this.submit();
   }
 
-  /** Back to the same preview, with an empty field. */
+  /** Back to the same preview, with an empty field. A move goes to its destination step. */
   protected back(): void {
+    if (this.shownAction() === 'move-org-unit' && this.step() === 'review') {
+      this.preview.set(null);
+      this.openDestination();
+      return;
+    }
     this.setPhrase('');
     this.show('review');
     // A dialog that opened with a kept confirmation has not read the rows of its preview.
@@ -564,7 +672,7 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
     else if (kept.phase === 'accepted') void this.follow(kept.displayId);
     else {
       this.confirmations.dismissRefusal();
-      this.refuse(kept.refusal);
+      this.refuse(kept.refusal, kept.preview.destination, kept.orgUnitPath);
     }
   }
 
@@ -590,7 +698,19 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
     if (!this.done) this.show('results');
   }
 
-  private refuse(refusal: AccountRefusal): void {
+  private refuse(
+    refusal: AccountRefusal,
+    destination: string | null = null,
+    orgUnitPath: string | null = null,
+  ): void {
+    if (isDestinationRefusal(refusal)) {
+      this.refuseDestination(
+        refusal,
+        destination ?? this.preview()?.destination ?? '',
+        orgUnitPath,
+      );
+      return;
+    }
     // The word belongs to the open preview, so its refusal stays in the confirm step.
     if (
       refusal === 'phrase-mismatch' &&
@@ -603,6 +723,28 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
     }
     const { text, again } = accountRefusal(refusal);
     this.fail({ text, action: again ? 'again' : null });
+  }
+
+  /**
+   * A destination refusal returns to the destination step, keeps the grid selection, clears
+   * the choice, shows its text above the field, and reads the tree again. The preview is dead.
+   */
+  private refuseDestination(
+    refusal: AccountRefusal,
+    destination: string,
+    orgUnitPath: string | null = null,
+  ): void {
+    this.preview.set(null);
+    this.unitId.set(null);
+    this.moveDestination.set(null);
+    this.query.set('');
+    // 400 names its orgUnitPath answer; 409 names the path of the request (S4-F2 section 6).
+    const path =
+      refusal === 'destination-outside-scope'
+        ? (orgUnitPath ?? destination)
+        : destination;
+    this.destinationAlert.set(accountRefusal(refusal, path).text);
+    this.openDestination();
   }
 
   private fail(problem: AccountProblem): void {
@@ -634,6 +776,9 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
   protected readonly confirmPhraseLabel = confirmPhraseLabel;
   protected readonly phraseMismatchText = phraseMismatchText;
   protected readonly ACCOUNT_CONTINUE_LABEL = ACCOUNT_CONTINUE_LABEL;
+  protected readonly ACCOUNT_FIND_UNIT_LABEL = ACCOUNT_FIND_UNIT_LABEL;
+  protected readonly ACCOUNT_UNITS_LOADING_TEXT = ACCOUNT_UNITS_LOADING_TEXT;
+  protected readonly accountSelectedPathText = accountSelectedPathText;
   protected readonly ACCOUNT_HELP_LABEL = ACCOUNT_HELP_LABEL;
   protected readonly ACCOUNT_HELP_LINES = ACCOUNT_HELP_LINES;
   protected readonly ACCOUNT_HELP_TITLE = ACCOUNT_HELP_TITLE;

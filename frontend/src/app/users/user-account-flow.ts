@@ -30,16 +30,21 @@ export type AccountPreview = UserAccountPreview & { action: AccountBulkAction };
 
 export type AccountAnswer<T> =
   | { ok: true; value: T }
-  | { ok: false; refusal: AccountRefusal };
+  | { ok: false; refusal: AccountRefusal; orgUnitPath?: string };
 
 /**
  * The answer of one confirm. A null refusal is no clear answer, so a job can exist. A final
  * refusal proves that this preview holds no job, also after an earlier confirm without a clear
- * answer.
+ * answer. `orgUnitPath` is the destination of a 400 destination-outside-scope answer.
  */
 export type AccountConfirmAnswer =
   | { ok: true; displayId: string }
-  | { ok: false; refusal: AccountRefusal | null; final: boolean };
+  | {
+      ok: false;
+      refusal: AccountRefusal | null;
+      final: boolean;
+      orgUnitPath?: string;
+    };
 
 /** The end of one followed job. */
 export type AccountJobEnd = JobDetail | 'running' | 'unreadable';
@@ -52,6 +57,9 @@ const REFUSALS = new Map<unknown, AccountRefusal>([
   ['scope-changed', 'scope-changed'],
   // The session guard answers this before the route runs, when the new access did not load.
   ['access-reloaded', 'scope-changed'],
+  // The destination refusals of Move to OU. The API answers them before the general 409 and 422 rules.
+  ['destination-outside-scope', 'destination-outside-scope'],
+  ['destination-not-found', 'destination-not-found'],
   ['preview-changed', 'preview-changed'],
   ['connection-required', 'not-connected'],
   ['connection-changed', 'not-connected'],
@@ -63,6 +71,7 @@ const REFUSALS = new Map<unknown, AccountRefusal>([
 const NO_JOB_REASONS: ReadonlySet<unknown> = new Set([
   'preview-changed',
   'connection-changed',
+  'destination-not-found',
 ]);
 
 interface RawAnswer {
@@ -74,9 +83,20 @@ interface RawAnswer {
 const reasonOf = ({ body }: RawAnswer): unknown =>
   (body as { reason?: unknown } | null)?.reason;
 
+/** The destination of a 400 destination-outside-scope answer, when the body names one. */
+const orgUnitPathOf = ({ body }: RawAnswer): string | undefined => {
+  const value = (body as { orgUnitPath?: unknown } | null)?.orgUnitPath;
+  return typeof value === 'string' && value.trim() ? value : undefined;
+};
+
 /** The refusal that one answer names, or null for an answer that names none. */
 function refusalOf(answer: RawAnswer): AccountRefusal | null {
   const { status } = answer;
+  // The destination refusals come before the general status rules.
+  if (status === 400)
+    return reasonOf(answer) === 'destination-outside-scope'
+      ? 'destination-outside-scope'
+      : null;
   if (status === 401 || status === 403) return 'forbidden';
   if (status === 404) return 'unavailable';
   if (status === 410) return 'preview-expired';
@@ -102,16 +122,17 @@ export class UserAccountFlow {
   private readonly auth = inject(AuthStore);
   private readonly jobs = inject(UserAttributeEditFlow);
 
-  /** `POST /api/users/account-previews`. S4-F2 adds the destination of Move to OU. */
+  /** `POST /api/users/account-previews`. A move carries the path of its chosen destination. */
   async prepare(
     { gridId, tabId }: UserSelectionKey,
     action: AccountBulkAction,
+    destination: string | null = null,
   ): Promise<AccountAnswer<AccountPreview>> {
     const answer = await this.call('/api/users/account-previews', {
       gridId,
       tabId,
       action,
-      destination: null,
+      destination: action === 'move-org-unit' ? destination : null,
     });
     const preview = ok(answer)
       ? userAccountPreviewSchema.safeParse(answer.body)
@@ -123,7 +144,16 @@ export class UserAccountFlow {
       preview.data.action === action
     )
       return { ok: true, value: preview.data };
-    return { ok: false, refusal: refusalOf(answer) ?? 'unavailable' };
+    const refusal = refusalOf(answer) ?? 'unavailable';
+    const orgUnitPath =
+      refusal === 'destination-outside-scope'
+        ? orgUnitPathOf(answer)
+        : undefined;
+    return {
+      ok: false,
+      refusal,
+      ...(orgUnitPath ? { orgUnitPath } : {}),
+    };
   }
 
   /** One page of the frozen rows of a preview. */
@@ -160,11 +190,22 @@ export class UserAccountFlow {
         : { ok: false, refusal: null, final: false };
     }
     // The API looks for the job of this preview before it answers one of these.
+    const refusal = refusalOf(answer);
     const final =
+      refusal === 'destination-outside-scope' ||
       answer.status === 410 ||
       answer.status === 422 ||
       (answer.status === 409 && NO_JOB_REASONS.has(reasonOf(answer)));
-    return { ok: false, refusal: refusalOf(answer), final };
+    const orgUnitPath =
+      refusal === 'destination-outside-scope'
+        ? orgUnitPathOf(answer)
+        : undefined;
+    return {
+      ok: false,
+      refusal,
+      final,
+      ...(orgUnitPath ? { orgUnitPath } : {}),
+    };
   }
 
   /** One page of the job rows, or null when the read failed. */

@@ -1,8 +1,10 @@
-<p class="help">
+<p class="help" [class.visually-hidden]="screenReaderOnlyHelp()">
   Use arrow keys to navigate. Press Enter or Space to select an organizational
   unit.
 </p>
+@if (rows().length) {
 <div
+  class="tree"
   role="tree"
   aria-label="Organizational units"
   [attr.aria-disabled]="disabled()"
@@ -43,11 +45,12 @@
     }
     <span class="label">{{ label(row.unit) }}</span>
   </div>
-  } @empty {
-  <p>
-    @if (searching()) { No organization units match. } @else { No organizational
-    unit references are available. Refresh Google units before selecting a
-    scope. }
-  </p>
   }
 </div>
+} @else {
+<div class="tree-empty" role="status">
+  @if (searching()) { No organization units match. } @else { No organizational
+  unit references are available. Refresh Google units before selecting a scope.
+  }
+</div>
+}
