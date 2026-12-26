@@ -1811,6 +1811,112 @@ test('finalize-memory: keepItem changes no failure entry', async () => {
   }
 });
 
+test('import-failure-memory: repeated finalize, lost write, and lost summary keep the failure bytes', async () => {
+  const items = [1, 2, 3, 4].map((number) => echoItem(number));
+  const keepFailure = (item) => {
+    const [[id, value]] = Object.entries(item);
+    return { [id]: { error: value.error, row: value.row } };
+  };
+  for (const lost of ['nothing', 'the summary', 'the file'])
+    for (const failed of [false, true]) {
+      const definition = createEchoJobType({
+        sent: [],
+        applied: [],
+        roundCalls: 0,
+      });
+      const external = definition.handlers.updateApiData;
+      definition.handlers.updateApiData = {
+        ...external,
+        async sendRound(group) {
+          const success = [];
+          const failure = [];
+          for (const item of group) {
+            const id = Object.keys(item)[0];
+            if (id === 'echo-0004')
+              failure.push({
+                [id]: { error: 'quota', row: 4, big: 'x'.repeat(4_000) },
+              });
+            else success.push({ [id]: { value: item[id].value } });
+          }
+          return { success, failure };
+        },
+      };
+      let events = 0;
+      const run = await scenario({
+        items,
+        definition,
+        add: { keepFailure, finished: async () => void (events += 1) },
+      });
+      const executionId = await runEchoSteps(run);
+      const path = resultsPath(run.jobId, executionId);
+      const bytes = () => readFile(join(location, 'jobs', path), 'utf8');
+      const { query } = run.database;
+      const { writeJson } = run.store;
+      const unavailable = { statusCode: 503, code: 'job-step-unavailable' };
+      let written;
+      if (lost === 'the summary') {
+        run.database.query = async function (text, values) {
+          if (text.includes('cc.finalize_job_execution('))
+            throw new Error('database-unavailable');
+          return await query.call(this, text, values);
+        };
+        assert.deepEqual(
+          await refusal(finalizeRun(run, executionId)),
+          unavailable,
+        );
+        run.database.query = query;
+        written = await bytes();
+      }
+      if (lost === 'the file') {
+        run.store.writeJson = async () => {
+          throw Object.assign(new Error('write'), { code: 'ENOSPC' });
+        };
+        assert.deepEqual(
+          await refusal(finalizeRun(run, executionId)),
+          unavailable,
+        );
+        let arrived = 0;
+        let open;
+        const both = new Promise((resolve) => (open = resolve));
+        run.store.writeJson = async (folder, value, max) => {
+          if ((arrived += 1) === 2) open();
+          await both;
+          return await writeJson(folder, value, max);
+        };
+      }
+      const answers = await Promise.all(
+        Array.from({ length: lost === 'the file' ? 2 : 1 }, () =>
+          finalizeRun(run, executionId, failed),
+        ),
+      );
+      run.store.writeJson = writeJson;
+      written ??= await bytes();
+      for (const repeated of [false, true, false])
+        answers.push(await finalizeRun(run, executionId, repeated));
+      const status =
+        failed && lost !== 'the summary' ? 'failed' : 'completed-with-errors';
+      for (const answer of answers)
+        assert.deepEqual(
+          answer,
+          { status, successCount: 3, failureCount: 1 },
+          `${lost} ${failed}`,
+        );
+      assert.equal(await bytes(), written, `${lost} ${failed}`);
+      const results = JSON.parse(written);
+      assert.deepEqual(
+        results.failure,
+        [
+          {
+            'echo-0004': { error: 'quota', row: 4 },
+          },
+        ],
+        `${lost} ${failed}`,
+      );
+      assert.equal(written.includes('x'.repeat(16)), false);
+      assert.equal(events, 1, `${lost} ${failed}`);
+    }
+});
+
 test('finalize-memory: resultItem maps each kept item at the write', async () => {
   const wrap = (key) => (item) => {
     const [[id, value]] = Object.entries(item);
