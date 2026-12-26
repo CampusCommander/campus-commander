@@ -242,3 +242,20 @@ it('reveals the focused identity after reparenting beneath a collapsed ancestor'
   expect(host.querySelectorAll('[tabindex="0"]')).toHaveLength(1);
   expect(selected).toEqual([]);
 });
+
+it('keeps its help line for screen readers alone when the host asks (S4-F2 state 06)', async () => {
+  const { fixture, host } = await setup();
+  const help = () => host.querySelector<HTMLElement>('.help')!;
+  // The default draws the line for the device picker and the school editor.
+  expect(help().classList.contains('visually-hidden')).toBe(false);
+  expect(help().textContent).toContain('Use arrow keys to navigate.');
+  fixture.componentRef.setInput('screenReaderOnlyHelp', true);
+  fixture.detectChanges();
+  expect(help().classList.contains('visually-hidden')).toBe(true);
+  expect(help().textContent).toContain(
+    'Press Enter or Space to select an organizational unit.',
+  );
+  fixture.componentRef.setInput('screenReaderOnlyHelp', false);
+  fixture.detectChanges();
+  expect(help().classList.contains('visually-hidden')).toBe(false);
+});

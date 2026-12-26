@@ -19,9 +19,14 @@ import {
   accountOutcomeRow,
   accountRefusal,
   accountReviewRow,
+  accountSelectedPathText,
   accountSelectedText,
+  accountSubtitleText,
   administratorsText,
   confirmAdministratorsText,
+  destinationNotFoundText,
+  destinationOutsideText,
+  isDestinationRefusal,
   outsideText,
   resultTerms,
   reviewPagerText,
@@ -68,19 +73,21 @@ const totals = (
 });
 
 describe('the menu of the account actions', () => {
-  it('holds the four entries in the approved order', () => {
+  it('holds the five entries in the approved order', () => {
     expect(ACCOUNT_MENU.map((action) => ACCOUNT_ACTIONS[action].label)).toEqual(
-      ['Suspend', 'Reactivate', 'Sign out', 'Require password change'],
+      [
+        'Suspend',
+        'Reactivate',
+        'Move to OU',
+        'Sign out',
+        'Require password change',
+      ],
     );
   });
 
-  it('covers each stored preview action except the move of S4-F2', () => {
+  it('covers each stored preview action', () => {
     expect(new Set(ACCOUNT_MENU)).toEqual(
-      new Set(
-        USER_ACCOUNT_PREVIEW_ACTIONS.filter(
-          (action) => action !== 'move-org-unit',
-        ),
-      ),
+      new Set(USER_ACCOUNT_PREVIEW_ACTIONS),
     );
   });
 });
@@ -91,6 +98,7 @@ describe('the texts of one action', () => {
       [
         'Suspend users',
         'Reactivate users',
+        'Move to OU',
         'Sign out users',
         'Require password change',
       ],
@@ -100,6 +108,7 @@ describe('the texts of one action', () => {
   it.each([
     ['suspend', 'Suspend 1 user', 'Suspend 20 users'],
     ['reactivate', 'Reactivate 1 user', 'Reactivate 3 users'],
+    ['move-org-unit', 'Move 1 user', 'Move 3 users'],
     ['sign-out', 'Sign out 1 user', 'Sign out 22 users'],
     [
       'require-password-change',
@@ -124,20 +133,25 @@ describe('the texts of one action', () => {
     expect(heads).toEqual([
       ['Current status', 'New status'],
       ['Current status', 'New status'],
+      ['Current organization unit', 'New organization unit'],
       null,
       ['Password now', 'At next sign-in'],
     ]);
   });
 
-  it('shows a line above the tabs for Reactivate and Require password change alone', () => {
+  it('shows a line above the tabs for Reactivate, Move to OU, and Require password change alone', () => {
     expect(
-      ACCOUNT_MENU.map((action) => [
-        ACCOUNT_ACTIONS[action].line,
-        ACCOUNT_ACTIONS[action].aside,
-      ]),
+      ACCOUNT_MENU.map((action) => {
+        const line = ACCOUNT_ACTIONS[action].line;
+        return [
+          typeof line === 'function' ? line('/Students/High School') : line,
+          ACCOUNT_ACTIONS[action].aside,
+        ];
+      }),
     ).toEqual([
       [null, null],
       ['These users can sign in to Google again.', null],
+      ['These users get the Google settings of /Students/High School.', null],
       [null, null],
       [
         'The present password works until the next sign-in. Then Google asks for a new password.',
@@ -164,6 +178,7 @@ describe('the texts of one action', () => {
       destructive: false,
     });
     expect(ACCOUNT_ACTIONS.reactivate.confirm).toBeNull();
+    expect(ACCOUNT_ACTIONS['move-org-unit'].confirm).toBeNull();
     expect(ACCOUNT_ACTIONS['require-password-change'].confirm).toBeNull();
     // The API compares the same two words.
     expect(
@@ -227,6 +242,16 @@ describe('the lines of the dialog', () => {
   it('asks for the same preview after an unclear confirm', () => {
     expect(ACCOUNT_UNCLEAR_TEXT).toBe(
       'Campus Commander did not confirm the job. The job may have started. Retry the confirmation to keep the same preview.',
+    );
+  });
+
+  it('names the chosen destination and the review subtitle', () => {
+    expect(accountSelectedPathText('/Students/High School')).toBe(
+      'Selected: /Students/High School',
+    );
+    expect(accountSubtitleText(6)).toBe('6 selected users');
+    expect(accountSubtitleText(6, '/Students/High School')).toBe(
+      '6 selected users · /Students/High School',
     );
   });
 });
@@ -332,11 +357,44 @@ describe('one row of the review', () => {
     ['connection-account', 'Excluded · Used for the Google connection'],
     ['already-suspended', 'Excluded · Already suspended'],
     ['already-active', 'Excluded · Already active'],
+    ['already-in-org-unit', 'Excluded · Already in this organization unit'],
   ] as const)('names the reason %s', (reason, text) => {
     // An excluded administrator shows the reason in place of the role.
     expect(
       accountReviewRow('suspend', target({ reason, googleRole: 'super' })),
     ).toMatchObject({ excluded: text, role: null, next: null });
+  });
+
+  it('shows the current and the new organization unit of a move', () => {
+    expect(
+      accountReviewRow(
+        'move-org-unit',
+        target({
+          orgUnitPath: '/Students/Middle School',
+          currentValue: '/Students/Middle School',
+          newValue: '/Students/High School',
+        }),
+      ),
+    ).toMatchObject({
+      current: '/Students/Middle School',
+      next: '/Students/High School',
+      excluded: null,
+    });
+    expect(
+      accountReviewRow(
+        'move-org-unit',
+        target({
+          orgUnitPath: '/Students/High School',
+          currentValue: '/Students/High School',
+          newValue: null,
+          reason: 'already-in-org-unit',
+        }),
+      ),
+    ).toMatchObject({
+      current: '/Students/High School',
+      next: null,
+      excluded: 'Excluded · Already in this organization unit',
+    });
   });
 });
 
@@ -461,5 +519,26 @@ describe('a refusal', () => {
     expect(accountRefusal(refusal)).toEqual({ text, again });
     // These dialogs change an account. They save nothing and name no attribute.
     expect(text).not.toMatch(/save|attribute/i);
+  });
+
+  it('names the path of a destination refusal, and marks both as final', () => {
+    const path = '/Students/High School';
+    expect(destinationOutsideText(path)).toBe(
+      'You cannot move users to /Students/High School. Choose an organization unit in your access.',
+    );
+    expect(destinationNotFoundText(path)).toBe(
+      '/Students/High School is no longer in Google. Choose another organization unit.',
+    );
+    expect(accountRefusal('destination-outside-scope', path)).toEqual({
+      text: destinationOutsideText(path),
+      again: false,
+    });
+    expect(accountRefusal('destination-not-found', path)).toEqual({
+      text: destinationNotFoundText(path),
+      again: false,
+    });
+    expect(isDestinationRefusal('destination-outside-scope')).toBe(true);
+    expect(isDestinationRefusal('destination-not-found')).toBe(true);
+    expect(isDestinationRefusal('scope-changed')).toBe(false);
   });
 });

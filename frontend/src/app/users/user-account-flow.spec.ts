@@ -110,6 +110,33 @@ describe('the preview request', () => {
     expect(userAccountPreviewRequestSchema.safeParse(body).success).toBe(true);
   });
 
+  it('sends the chosen destination of a move, and none for another action', async () => {
+    const move: AccountPreview = {
+      ...preview,
+      action: 'move-org-unit',
+      destination: '/Students/High School',
+    };
+    const { flow, request } = setup(() => answer(201, move));
+    expect(
+      await flow.prepare(selection, 'move-org-unit', '/Students/High School'),
+    ).toEqual({ ok: true, value: move });
+    const body = request.mock.calls[0][1];
+    expect(body).toEqual({
+      ...selection,
+      action: 'move-org-unit',
+      destination: '/Students/High School',
+    });
+    expect(userAccountPreviewRequestSchema.safeParse(body).success).toBe(true);
+    // Another action never carries a destination.
+    request.mockResolvedValueOnce(answer(201, preview));
+    await flow.prepare(selection, 'suspend', '/Students/High School');
+    expect(request.mock.calls[1][1]).toEqual({
+      ...selection,
+      action: 'suspend',
+      destination: null,
+    });
+  });
+
   it.each([
     ['another action', { ...preview, action: 'sign-out' }],
     ['one user', { ...preview, source: 'one-user' }],
@@ -134,6 +161,7 @@ describe('the preview request', () => {
     [410, { reason: 'preview-expired' }, 'preview-expired'],
     [409, { reason: 'connection-required' }, 'not-connected'],
     [409, { reason: 'connection-changed' }, 'not-connected'],
+    [409, { reason: 'destination-not-found' }, 'destination-not-found'],
     [409, { reason: 'something-else' }, 'unavailable'],
     [422, { reason: 'something-else' }, 'unavailable'],
     [409, null, 'unavailable'],
@@ -145,6 +173,22 @@ describe('the preview request', () => {
     expect(await flow.prepare(selection, 'suspend')).toEqual({
       ok: false,
       refusal,
+    });
+  });
+
+  it('reads a 400 destination-outside-scope answer with its orgUnitPath', async () => {
+    const { flow } = setup(() =>
+      answer(400, {
+        reason: 'destination-outside-scope',
+        orgUnitPath: '/Staff',
+      }),
+    );
+    expect(
+      await flow.prepare(selection, 'move-org-unit', '/Students/High School'),
+    ).toEqual({
+      ok: false,
+      refusal: 'destination-outside-scope',
+      orgUnitPath: '/Staff',
     });
   });
 
@@ -245,6 +289,8 @@ describe('the confirm', () => {
     [410, 'preview-expired', 'preview-expired'],
     [409, 'preview-changed', 'preview-changed'],
     [409, 'connection-changed', 'not-connected'],
+    [400, 'destination-outside-scope', 'destination-outside-scope'],
+    [409, 'destination-not-found', 'destination-not-found'],
     [422, 'phrase-mismatch', 'phrase-mismatch'],
     [422, 'nothing-to-update', 'nothing-to-update'],
   ])('%i %s is final', async (status, reason, refusal) => {
@@ -254,6 +300,39 @@ describe('the confirm', () => {
       refusal,
       final: true,
     });
+  });
+
+  it('reads a 400 destination-outside-scope confirm with its orgUnitPath', async () => {
+    const { flow } = setup(() =>
+      answer(400, {
+        reason: 'destination-outside-scope',
+        orgUnitPath: '/Staff',
+      }),
+    );
+    expect(await flow.confirm(preview, null)).toEqual({
+      ok: false,
+      refusal: 'destination-outside-scope',
+      final: true,
+      orgUnitPath: '/Staff',
+    });
+  });
+
+  it('sends the digest and no word for Move to OU', async () => {
+    const move: AccountPreview = {
+      ...preview,
+      action: 'move-org-unit',
+      destination: '/Students/High School',
+    };
+    const { flow, request } = setup(() => answer(201, receipt));
+    expect(await flow.confirm(move, null)).toEqual({
+      ok: true,
+      displayId: 'UAC-001',
+    });
+    const body = request.mock.calls[0][1];
+    expect(body).toEqual({ digest, typedPhrase: null });
+    expect(userAccountPreviewConfirmRequestSchema.safeParse(body).success).toBe(
+      true,
+    );
   });
 });
 
@@ -300,5 +379,5 @@ it('knows the previews of a bulk action', () => {
     isAccountPreview({ ...preview, ...extra });
   expect(of({})).toBe(true);
   expect(of({ source: 'one-user' })).toBe(false);
-  expect(of({ action: 'move-org-unit', destination: '/Staff' })).toBe(false);
+  expect(of({ action: 'move-org-unit', destination: '/Staff' })).toBe(true);
 });

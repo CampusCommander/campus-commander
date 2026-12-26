@@ -17,13 +17,13 @@
         <h2 id="account-title" #dialogTitle tabindex="-1" cdkFocusInitial>
           {{ text().title }}
         </h2>
-        <p id="account-sub" class="export-sub">
+        <p id="account-sub" class="export-sub" role="group" tabindex="0">
           @if (displayId(); as id) { {{ BULK_JOB_PREFIX }}<a
             [routerLink]="['/jobs', id]"
             >{{ id }}</a
           >
           @if (jobStatus(); as status) { · {{ status }} } } @else { {{
-          selectedText() }} }
+          subtitle() }} }
         </p>
       </div>
       <div class="export-tools">
@@ -66,7 +66,53 @@
             }
           </ul>
         </aside>
-        } @if (step() === 'preparing' || step() === 'progress') {
+        } @if (step() === 'destination') {
+        <div class="step move-step">
+          @if (destinationAlert(); as alert) {
+          <div class="action-note error" role="alert">
+            <p>{{ alert }}</p>
+          </div>
+          }
+          <mat-form-field
+            appearance="outline"
+            subscriptSizing="dynamic"
+            class="bulk-field"
+          >
+            <mat-label>{{ ACCOUNT_FIND_UNIT_LABEL }}</mat-label>
+            <input
+              matInput
+              type="search"
+              autocomplete="off"
+              [value]="query()"
+              (input)="query.set($any($event.target).value)"
+            />
+          </mat-form-field>
+          @if (treeNote(); as note) {
+          <div class="action-note error" role="alert">
+            <p>{{ note.text }}</p>
+            <button mat-stroked-button type="button" (click)="reloadTree()">
+              {{ ATTRIBUTE_RETRY_ROWS_LABEL }}
+            </button>
+          </div>
+          } @else if (units(); as treeUnits) {
+          <app-ou-reference-picker
+            [units]="treeUnits"
+            [selectedId]="chosen()?.id ?? null"
+            [query]="query()"
+            [cannotChoose]="cannotChoose()"
+            [revealSelected]="true"
+            [screenReaderOnlyHelp]="true"
+            (selected)="chooseUnit($event)"
+          />
+          @if (chosen(); as unit) {
+          <p class="selected-path">{{ accountSelectedPathText(unit.path) }}</p>
+          } } @else {
+          <p class="units-loading" role="status">
+            {{ ACCOUNT_UNITS_LOADING_TEXT }}
+          </p>
+          }
+        </div>
+        } @else if (step() === 'preparing' || step() === 'progress') {
         <div class="step">
           <h3 #stepHeading class="wait" tabindex="-1" aria-live="polite">
             {{ waitText() }}
@@ -149,8 +195,8 @@
             </dl>
             } @if (step() === 'results') { @if (finishedLine()) {
             <p class="rs-ended">{{ finishedLine() }}</p>
-            } } @else { @if (text().line; as line) {
-            <p class="change-line">
+            } } @else { @if (changeLine(); as line) {
+            <p class="change-line" role="group" tabindex="0">
               {{ line }} @if (text().aside; as aside) {
               <span class="aside">{{ aside }}</span>
               }
@@ -221,6 +267,7 @@
                 <table
                   class="report-table bulk acct"
                   [class.rs]="step() === 'results'"
+                  [class.acct-move]="shownAction() === 'move-org-unit'"
                   [class.no-values]="!columns()"
                 >
                   <caption class="visually-hidden">
@@ -393,10 +440,27 @@
         ACCOUNT_NOTHING_PROPOSED_TEXT }}} @else if (step() === 'results') {{{
         executedLine() }}}</span
       >
-      @switch (step()) { @case ('review') {
+      @switch (step()) { @case ('destination') {
       <button mat-button type="button" (click)="close($event)">
         {{ BULK_CANCEL_LABEL }}
       </button>
+      <button
+        mat-flat-button
+        type="button"
+        [disabled]="!canReview()"
+        (click)="reviewMove()"
+      >
+        {{ BULK_REVIEW_LABEL }}
+      </button>
+      } @case ('review') { @if (shownAction() === 'move-org-unit') {
+      <button mat-stroked-button type="button" (click)="back()">
+        {{ BULK_BACK_LABEL }}
+      </button>
+      } @else {
+      <button mat-button type="button" (click)="close($event)">
+        {{ BULK_CANCEL_LABEL }}
+      </button>
+      }
       <button
         mat-flat-button
         type="button"
