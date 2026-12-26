@@ -1,4 +1,10 @@
-<div class="picker-scrim" aria-hidden="true" (click)="close($event)"></div>
+<!-- A press on the scrim keeps the focus in the dialog, so Escape still closes it. -->
+<div
+  class="picker-scrim"
+  aria-hidden="true"
+  (mousedown)="$event.preventDefault()"
+  (click)="close($event)"
+></div>
 <div class="picker-wrap">
   <section
     class="export-dialog"
