@@ -275,9 +275,9 @@ export const userExportJobOptionsSchema = z
 export type UserExportJobOptions = z.infer<typeof userExportJobOptionsSchema>;
 
 /**
- * The most UTF-16 units that Excel keeps of a cell. It ends the row behind them, and the rest can run as
- * a formula (the record, "A long cell"). In a Windows region with `;` as its list separator, a whole
- * line is one cell (the record, "A long line at a semicolon").
+ * The most UTF-16 units of a cell that Excel reads whole. It ends the row inside a longer cell, and the
+ * rest can run as a formula (the record, "A long cell"). In a Windows region with `;` as its list
+ * separator, a whole line is one cell (the record, "A long line at a semicolon").
  */
 const EXCEL_CELL_MAX_UNITS = 32_758;
 

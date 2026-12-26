@@ -616,8 +616,8 @@ test('the edit file holds each cell form, with its guard and without a value', a
 const lineNames = ['A', 'B', 'C', 'D', 'E'];
 const lineCategories = [category('S', ...lineNames.map((name) => field(name)))];
 /**
- * The second line of one export with one user. `values` are the five texts, and `line` has the size of
- * the line in units and in bytes. An edit file is read back too, and it asks for no change.
+ * The line of the user in one export with one user: its size in units and in bytes, its cells, and its
+ * attribute cells. `values` are the five texts. An edit file is read back too, and it asks for no change.
  */
 async function exportedLine(purpose, values, overrides = {}) {
   const users = [
