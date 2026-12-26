@@ -1358,3 +1358,43 @@ test('S5-W3: a provider echo of a submitted value stays out of every result', as
           assert.equal(Object.hasOwn(recorded, 'googleReason'), false, label);
         }
 });
+
+test('import-apply-memory: a user who moved after the start keeps its recorded path for the scope check', async () => {
+  const run = await startImport({
+    items: [importRow('u1', [change.unit('/Schools/A', '/Schools/B')])],
+    recorded: { u1: '/Schools/North' },
+  });
+  run.state.paths.set('u1', '/Schools/Moved');
+  assert.deepEqual(await run.complete(), {
+    status: 'completed',
+    successCount: 1,
+    failureCount: 0,
+  });
+  const screens = run.database
+    .valuesOf('screen_job_batch_scope')
+    .map((values) => JSON.parse(values[2]));
+  assert.deepEqual(screens[0], [
+    {
+      id: 'u1',
+      entity: 'user',
+      actions: ['users:write', 'users:bulk-actions'],
+      path: '/Schools/North',
+      destination: '/Schools/B',
+    },
+  ]);
+  assert.equal(run.directory.writes().length, 1);
+});
+
+test('import-apply-memory: a poll call without an input file reads its items from the job file', async () => {
+  const run = await startImport({
+    items: [importRow('u1', [change.status()])],
+  });
+  assert.deepEqual(await run.step('updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  const round = await run.round(0);
+  assert.equal(round.done, false);
+  assert.equal(round.waitSeconds, 40);
+});
