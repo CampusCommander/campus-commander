@@ -2646,6 +2646,14 @@ test('S5-W2b smoke the production type validates an unchanged export file', asyn
     users: [user],
   });
   const { outputs, index, validate } = await finishValidation(run);
+  assert.equal(run.definition.type, 'userImportValidate');
+  assert.equal(run.definition.resultStep, 'validateRows');
+  assert.equal(typeof run.definition.keepItem, 'function');
+  assert.equal(typeof run.definition.keepFailure, 'function');
+  assert.equal(typeof run.definition.resultItem, 'function');
+  assert.equal(typeof run.definition.stepIndex, 'function');
+  assert.equal(typeof run.definition.status, 'function');
+  assert.equal(typeof run.definition.outputs, 'function');
   assert.equal(validate.success.length, 1);
   const value = Object.values(validate.success[0])[0];
   assert.deepEqual(value.changes, []);
@@ -3198,6 +3206,56 @@ test('S5-W2b order one row lists every refused cell in order and the file identi
   assert.equal(outputs.counts.rejected, 1);
 });
 
+test('S5-W2b order a destination refusal stands before the attribute refusals', async () => {
+  const user = freshUser(1, {
+    orgUnitPath: '/Students',
+    customSchemas: { Student_Data: { Grade: 9 } },
+  });
+  const run = await startImport({
+    production: true,
+    file: await buildUserFile(
+      [
+        {
+          user,
+          edits: {
+            orgUnitPath: '/Nowhere',
+            attributes: {
+              'Student_Data.Grade': 'not a number',
+              'Student_Data.Room': 'Room 77',
+            },
+          },
+          candidate: true,
+        },
+      ],
+      [studentData],
+    ),
+    fileCategories: [studentData],
+    mode: 'sync-changes',
+    users: [user],
+    state: {
+      units: ['/Students'],
+      outsideDestinations: new Set(['/Nowhere']),
+    },
+  });
+  const { validate } = await finishValidation(run);
+  assert.equal(validate.failure.length, 1);
+  const refused = Object.values(validate.failure[0])[0];
+  const gradeHeader = userEditColumns([studentData]).find(
+    ({ key }) => key === 'Student_Data.Grade',
+  ).header;
+  assert.deepEqual(
+    refused.reasons.map(({ code, column, submittedValue }) => [
+      code,
+      column,
+      submittedValue,
+    ]),
+    [
+      ['org-unit-outside', 'Organization unit', '/Nowhere'],
+      ['value-invalid', gradeHeader, 'not a number'],
+    ],
+  );
+});
+
 test('S5-W2b protection the connection account refuses a status and a unit change and accepts an attribute change', async () => {
   const stored = freshUser(1, { orgUnitPath: '/Students', customSchemas: {} });
   const descriptors = [
@@ -3263,6 +3321,7 @@ test('S5-W2b protection an administrator gets a role and a warning for Suspend a
   const suspend = freshUser(1);
   const move = freshUser(2, { orgUnitPath: '/Students' });
   const attributeOnly = freshUser(3);
+  const reactivation = freshUser(4, { suspended: true });
   const run = await startImport({
     production: true,
     file: await buildUserFile(
@@ -3282,23 +3341,29 @@ test('S5-W2b protection an administrator gets a role and a warning for Suspend a
           edits: { attributes: { 'Student_Data.Room': 'Room 12' } },
           candidate: true,
         },
+        {
+          user: reactivation,
+          edits: { newStatus: 'ACTIVE' },
+          candidate: true,
+        },
       ],
       [studentData],
     ),
     fileCategories: [studentData],
     mode: 'sync-changes',
-    users: [suspend, move, attributeOnly],
+    users: [suspend, move, attributeOnly, reactivation],
     state: {
       units: ['/Students', '/Staff'],
       googleRoles: new Map([
         [suspend.userId, 'super'],
         [move.userId, 'delegated'],
         [attributeOnly.userId, 'super'],
+        [reactivation.userId, 'super'],
       ]),
     },
   });
   const { validate, outputs } = await finishValidation(run);
-  assert.equal(validate.success.length, 3);
+  assert.equal(validate.success.length, 4);
   const byRow = new Map(
     validate.success.map((item) => {
       const value = Object.values(item)[0];
@@ -3315,17 +3380,52 @@ test('S5-W2b protection an administrator gets a role and a warning for Suspend a
   assert.equal(byRow.get(3).googleRole, 'delegated');
   assert.deepEqual(byRow.get(4).warnings, []);
   assert.equal(byRow.get(4).googleRole, null);
+  // A reactivation changes the status, but it suspends and moves no user.
+  assert.deepEqual(byRow.get(5).warnings, []);
+  assert.equal(byRow.get(5).googleRole, null);
   assert.equal(outputs.summary.googleAdministrators, 2);
   assert.equal(outputs.summary.suspendedAdministrators, 1);
+  assert.equal(outputs.summary.reactivations, 1);
+  assert.equal(outputs.summary.suspensions, 1);
   assert.equal(outputs.warnings, 2);
+  assert.equal(outputs.warnings, outputs.summary.googleAdministrators);
   // The role query names only the users with a status or unit change.
   const protectionCall = run.state.calls.find(
     ({ name }) => name === 'user_protection',
   );
   assert.deepEqual(
     JSON.parse(protectionCall.values[2]).map(({ userId }) => userId),
-    [suspend.userId, move.userId],
+    [suspend.userId, move.userId, reactivation.userId],
   );
+});
+
+test('S5-W2b protection a missing protection row reads user-unknown', async () => {
+  const user = freshUser(4);
+  const run = await startImport({
+    production: true,
+    file: await buildUserFile(
+      [{ user, edits: { newStatus: 'SUSPENDED' }, candidate: true }],
+      [studentData],
+    ),
+    fileCategories: [studentData],
+    mode: 'sync-changes',
+    users: [user],
+    state: { protectionMissing: new Set([user.userId]) },
+  });
+  const { validate, outputs } = await finishValidation(run);
+  assert.equal(validate.success.length, 0);
+  assert.equal(validate.failure.length, 1);
+  const refused = Object.values(validate.failure[0])[0];
+  assert.deepEqual(refused.reasons, [
+    {
+      code: 'user-unknown',
+      column: 'User ID',
+      submittedValue: userEditUserIdCell(user.userId),
+      text: USER_IMPORT_REJECTION_TEXTS['user-unknown'],
+    },
+  ]);
+  assert.equal(outputs.counts.rejected, 1);
+  assert.equal(outputs.counts.proposed, 0);
 });
 
 test('S5-W2b attributes a blank Checksum refuses a split list row', async () => {
@@ -3360,22 +3460,35 @@ test('S5-W2b attributes a blank Checksum refuses a split list row', async () => 
 
 test('S5-W2b end keeps only the allowed fields, cuts a suspended name at 256, and strips results.json', async () => {
   const longName = `Name Marker ${'x'.repeat(300)}`;
-  const long = freshUser(1, {
-    fullName: longName,
-    primaryEmail: 'long.marker@example.org',
-  });
+  const long = {
+    ...freshUser(1, {
+      fullName: longName,
+      primaryEmail: 'long.marker@example.org',
+    }),
+    lastEntitySync: '2020-01-01T00:00:00.000Z',
+  };
   const emptyName = freshUser(2, {
     fullName: '',
     primaryEmail: 'empty.marker@example.org',
   });
-  const refused = freshUser(3);
+  const refused = {
+    ...freshUser(3),
+    lastEntitySync: '2026-12-25T13:00:00.000Z',
+  };
+  const reader = googleDouble(async (ids) =>
+    read(Object.fromEntries(ids.map((id) => [id, long]))),
+  );
   const run = await startImport({
     production: true,
     file: await buildUserFile(
       [
         {
           user: long,
-          edits: { newStatus: 'SUSPENDED' },
+          edits: {
+            newStatus: 'SUSPENDED',
+            orgUnitPath: '/Staff',
+            attributes: { 'Student_Data.Room': 'Room 77' },
+          },
           candidate: true,
         },
         {
@@ -3394,8 +3507,30 @@ test('S5-W2b end keeps only the allowed fields, cuts a suspended name at 256, an
     fileCategories: [studentData],
     mode: 'sync-changes',
     users: [long, emptyName, refused],
+    reader,
+    state: {
+      units: ['/Students', '/Staff'],
+      googleRoles: new Map([[long.userId, 'super']]),
+    },
   });
   const { results, outputs } = await finishValidation(run);
+  assert.equal(outputs.counts.rows, 3);
+  assert.equal(outputs.counts.proposed, 2);
+  assert.equal(outputs.counts.rejected, 1);
+  assert.deepEqual(outputs.summary, {
+    changes: 4,
+    attributeChanges: 1,
+    attributeUsers: 1,
+    moves: 1,
+    reactivations: 0,
+    suspensions: 2,
+    googleAdministrators: 1,
+    suspendedAdministrators: 1,
+    suspendedNames: [[...longName].slice(0, 256).join(''), 'empty.marker@example.org'],
+  });
+  assert.equal(outputs.warnings, 1);
+  assert.equal(outputs.refresh.staleUsersRead, 1);
+  assert.equal(outputs.refresh.oldestObservedAt, observedAt);
   assert.equal(outputs.summary.suspendedNames.length, 2);
   assert.equal([...outputs.summary.suspendedNames[0]].length, 256);
   assert.equal(outputs.summary.suspendedNames[1], 'empty.marker@example.org');
@@ -3404,7 +3539,7 @@ test('S5-W2b end keeps only the allowed fields, cuts a suspended name at 256, an
     { row: 3, proposes: true },
   ]);
   assert.deepEqual(results.failure, [
-    { [refused.userId]: { error: 'row-rejected', row: 4, read: false, observedAt: observedAt } },
+    { [refused.userId]: { error: 'row-rejected', row: 4, read: false, observedAt: '2026-12-25T13:00:00.000Z' } },
   ]);
   const kept = JSON.stringify({
     success: results.success,
@@ -3416,10 +3551,13 @@ test('S5-W2b end keeps only the allowed fields, cuts a suspended name at 256, an
     'empty.marker@example.org',
     'Organization unit',
     'NOPE',
+    'Room 77',
+    '/Staff',
   ])
     assert.equal(kept.includes(marker), false, marker);
   // The summary keeps the names of suspended users only, cut at 256 characters.
   assert.equal(JSON.stringify(results.outputs).includes('long.marker@example.org'), false);
+  assert.equal(JSON.stringify(outputs.summary).includes('Room 77'), false);
 });
 
 test('S5-W2b outputs counts are null when a candidate row has no answer, and the refusal keeps the fixed text', async () => {
@@ -3435,9 +3573,6 @@ test('S5-W2b outputs counts are null when a candidate row has no answer, and the
     success: [
       {
         'upload.csv': {
-          outcome: 'succeeded',
-          successCount: 1,
-          failureCount: 0,
           rows: 2,
           unchanged: 0,
           candidates: 2,
@@ -3482,6 +3617,7 @@ test('S5-W2b outputs counts are null when a candidate row has no answer, and the
   });
   assert.equal(stopped.counts, null);
   assert.equal(stopped.refusal, null);
+  assert.deepEqual(userImportOutputsSchema.parse(stopped), stopped);
   const refused = definition.outputs({
     jobId: 'job-1',
     executionId: 'exec-1',
@@ -3495,8 +3631,8 @@ test('S5-W2b outputs counts are null when a candidate row has no answer, and the
           failure: [
             {
               'upload.csv': {
-                code: 'header-required',
-                text: 'The file has no User ID column.',
+                code: 'header-refused',
+                text: 'The file is missing the User ID column.',
               },
             },
           ],
@@ -3506,9 +3642,10 @@ test('S5-W2b outputs counts are null when a candidate row has no answer, and the
   });
   assert.equal(refused.counts, null);
   assert.deepEqual(refused.refusal, {
-    code: 'header-required',
-    text: 'The file has no User ID column.',
+    code: 'header-refused',
+    text: 'The file is missing the User ID column.',
   });
+  assert.deepEqual(userImportOutputsSchema.parse(refused), refused);
 });
 
 test('S5-W2b faults a failed query keeps its database code and every fault hides planted values', async () => {
@@ -3696,7 +3833,12 @@ test('S5-W2b contracts outputs parse strictly, counts match rows, and administra
     users: [admin, plain],
     state: { googleRoles: new Map([[admin.userId, 'super']]) },
   });
-  const { outputs, results, index } = await finishValidation(run);
+  const { validate, outputs, results, index } = await finishValidation(run);
+  for (const item of validate.success)
+    userImportValidatedRowSchema.parse(Object.values(item)[0]);
+  for (const item of validate.failure)
+    userImportRefusedRowSchema.parse(Object.values(item)[0]);
+  assert.deepEqual(userImportStepIndexSchema.parse(index), index);
   assert.equal(
     outputs.counts.rows,
     outputs.counts.unchanged +
@@ -3706,6 +3848,7 @@ test('S5-W2b contracts outputs parse strictly, counts match rows, and administra
   );
   assert.equal(outputs.summary.googleAdministrators, 1);
   assert.equal(outputs.warnings, 2);
+  assert.equal(outputs.summary.googleAdministrators, outputs.warnings - 1);
   const parsed = userImportOutputsSchema.parse(results.outputs);
   assert.deepEqual(parsed, outputs);
   assert.equal(index.batches.length, 1);
