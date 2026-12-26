@@ -85,7 +85,7 @@ The rule also reads each look-alike character that LibreOffice writes as ASCII i
 
 - **Behind a semicolon.** The part behind a `;` starts a formula. Excel splits a CSV file there in a Windows region with that list separator.
 - **Into the next cell.** The last part of the value stands behind a `;`, or it is the last line of two or more. It starts with `+` or `-`, and it ends with an operator, for example `Math; -`. A split at `;` does not end a cell at the comma, so the next cell of the row can complete a formula.
-- **An open quote.** The value has two or more lines, and the last one is empty or ends with a comma, a semicolon, or a tab. In the text import, the next cells of the row then stand outside their quotes.
+- **An open quote.** The value ends with a semicolon, or it has two or more lines and the last one is empty or ends with a comma or a tab. After a split, the next cells of the row stand outside their quotes. At a semicolon, Excel also reads the next rows into one cell, and it cuts that cell.
 - **On a later line.** A cell of a later line starts a formula. The line up to its first `;` counts too, with its commas, because `+5,5&A2` is one formula there. A list line with words stays, for example `- charger missing`.
 
 A formula starts with `=`, `+`, `-`, or `@`. A phone number and a number with a sign are no formula alone. This rule covers a report too. The file also has quotes around each cell with a `;` or a tab, so a guard tab holds when Tab is a separator beside the comma. "A formula behind a split" in the measured record holds the tests and the limits.
@@ -112,7 +112,8 @@ These points hold for both rules:
 | A formula sign behind a comma or a tab on a later line                                           | `x y, @front desk`                                        | `[read only]`                                                                       |
 | A formula sign behind a semicolon, on any line                                                   | `Room 4; @front desk`, `Bus 7; -late`                     | `[read only]`                                                                       |
 | A last line, or a part behind the last semicolon, that starts and ends with a plus or minus sign | `Blood type; +`, `Math; -`, a last line `- charger -`     | `[read only]`                                                                       |
-| Two or more lines, and the last one is empty or ends with a comma, a semicolon, or a tab         | A note with an empty last line                            | `[read only]`                                                                       |
+| A semicolon at the end                                                                           | `Room 4;`, `ana.lee@example.org;`                         | `[read only]`                                                                       |
+| Two or more lines, and the last one is empty or ends with a comma or a tab                       | A note with an empty last line                            | `[read only]`                                                                       |
 
 Each other later line stays in the file, for example `Screen replaced`, `Back in cart 4, shelf 2`, `- charger missing`, and `Status: broken`. The grid shows each value. In the rejected rows file, an edited value of this kind leaves as `[read only]` too. The person then writes it again.
 
