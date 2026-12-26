@@ -22,6 +22,7 @@ import {
   batchOf,
   bothForms,
   googleError,
+  httpError,
   mockGoogle,
   reply,
   runApp,
@@ -677,6 +678,151 @@ test('each stop comes before the first sign-out', async (t) => {
     assert.deepEqual(directory.writes, [], reason);
     assert.deepEqual(warnings, [], reason);
   }
+});
+
+/** The alias of the subject as the test user. Google returns the ID of the subject. */
+const ALIAS = 'subject-alias@example.org';
+const asAlias = (t, answers) =>
+  run(t, {
+    otherUsers: [ALIAS, SUBJECT_ID],
+    account: { id: SUBJECT_ID, primaryEmail: ALIAS, aliases: [] },
+    run: { testUser: ALIAS },
+    ...(answers ? { answers } : {}),
+  });
+/** True for the role read of the delegated subject. */
+const aboutSubject = (options) => {
+  const request = sentRequest(options);
+  return (
+    request.method === 'GET' &&
+    request.url === roles &&
+    request.params?.userKey === SUBJECT
+  );
+};
+/** Answer the role read of the delegated subject with one status and body. */
+const subjectRoles = (status, data) => (options, next) =>
+  aboutSubject(options) ? { status, data } : next();
+/** Fail the role read of the delegated subject with one status and body. */
+const failedSubjectRoles = (status, data) => (options, next) => {
+  if (!aboutSubject(options)) return next();
+  const error = httpError(status, 'notFound');
+  error.response.data = data;
+  throw error;
+};
+/** The evidence of a run that stopped before any write, including the restore. */
+function stoppedClean(result, label) {
+  assert.equal(result.evidence.status, 'stopped', label);
+  assert.equal(result.evidence.restored, null, label);
+  assert.deepEqual(result.directory.writes, [], label);
+  assert.ok(
+    result.directory.calls.every(({ method }) => method === 'GET'),
+    label,
+  );
+}
+/** A role page of the subject that carries a user assignment. */
+const rolePage = (items, kind = 'admin#directory#roleAssignments') => ({
+  kind,
+  etag: 'real-role-etag',
+  items,
+});
+
+test('live-guard-rest: an alias of the subject as the test user sends no write', async (t) => {
+  const result = await asAlias(t);
+  assert.equal(result.evidence.outcome, 'user-is-delegated-subject');
+  stoppedClean(result, 'alias');
+});
+
+test('live-guard-rest: a failed or invalid subject role read sends no write', async (t) => {
+  const items = [{ assignedTo: 'other-user-id', assigneeType: 'user' }];
+  for (const [label, answers] of [
+    ['404', failedSubjectRoles(404, rolePage(items))],
+    ['200 wrong kind', subjectRoles(200, rolePage(items, 'other#kind'))],
+  ]) {
+    const result = await asAlias(t, answers);
+    assert.equal(result.evidence.outcome, 'subject-id-unknown', label);
+    stoppedClean(result, label);
+  }
+});
+
+test(
+  'live-guard-rest: a subject ID only on a rejected role attempt sends no write',
+  { timeout: 15_000 },
+  async (t) => {
+    const failedAttempt = () => {
+      const error = httpError(503, 'rateLimitExceeded');
+      error.response.data = {
+        ...error.response.data,
+        items: [{ assignedTo: 'other-user-id', assigneeType: 'user' }],
+      };
+      return error;
+    };
+    for (const [label, items] of [
+      ['empty retry', []],
+      ['group-only retry', [{ assignedTo: 'group-1', assigneeType: 'group' }]],
+    ]) {
+      let subjectAttempts = 0;
+      const subjectRequests = [];
+      const result = await asAlias(t, (options, next) => {
+        if (!aboutSubject(options)) return next();
+        subjectRequests.push(sentRequest(options));
+        if ((subjectAttempts += 1) === 1) throw failedAttempt();
+        return { status: 200, data: rolePage(items) };
+      });
+      assert.equal(result.evidence.outcome, 'subject-id-unknown', label);
+      const step = result.evidence.steps.find(
+        ({ step }) => step === 'role-read-subject',
+      );
+      assert.equal(step.requests, 2, label);
+      assert.equal(step.httpStatus, 200, label);
+      assert.equal(subjectRequests.length, 2, label);
+      assert.ok(
+        subjectRequests.every(({ method }) => method === 'GET'),
+        label,
+      );
+      stoppedClean(result, label);
+    }
+  },
+);
+
+test('live-guard-rest: sign out stops when the ID of the subject is unknown', async (t) => {
+  for (const items of [
+    [{ roleId: 'real-role-id' }],
+    [{ roleId: 'real-role-id', assignedTo: SUBJECT_ID }],
+    [{ roleId: 'real-role-id', assignedTo: 'group-1', assigneeType: 'group' }],
+    [{ roleId: 'real-role-id', assignedTo: '', assigneeType: 'user' }],
+    [{ roleId: 'real-role-id', assignedTo: '   ', assigneeType: 'user' }],
+    [
+      {
+        roleId: 'real-role-id',
+        assignedTo: ` ${SUBJECT_ID} `,
+        assigneeType: 'user',
+      },
+    ],
+  ]) {
+    const result = await run(t, {
+      answers: subjectRoles(200, rolePage(items)),
+    });
+    assert.equal(result.evidence.outcome, 'subject-id-unknown');
+    stoppedClean(result, JSON.stringify(items));
+  }
+});
+
+test('live-guard-rest: two subject role user IDs stop before any write', async (t) => {
+  const items = [
+    { assignedTo: 'other-user-id', assigneeType: 'user' },
+    { assignedTo: SUBJECT_ID, assigneeType: 'user' },
+  ];
+  const result = await asAlias(t, subjectRoles(200, rolePage(items)));
+  assert.equal(result.evidence.outcome, 'subject-id-unknown');
+  stoppedClean(result, 'two IDs');
+});
+
+test('live-guard-rest: a subject ID in another letter case stops before any write', async (t) => {
+  const items = [
+    { assignedTo: SUBJECT_ID.toUpperCase(), assigneeType: 'user' },
+  ];
+  const result = await asAlias(t, subjectRoles(200, rolePage(items)));
+  assert.equal(result.evidence.outcome, 'user-is-delegated-subject');
+  stoppedClean(result, 'letter case');
 });
 
 test('a fault at each write ends or records its step, and the user is restored', async (t) => {
