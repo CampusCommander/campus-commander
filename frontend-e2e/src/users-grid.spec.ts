@@ -2363,6 +2363,326 @@ for (const order of ['late', 'early'] as const)
     }
   });
 
+/** The stored Set attributes confirmations of the bulk selection scope. */
+function storedBulkConfirmations(page: Page) {
+  return page.evaluate(() =>
+    Object.keys(sessionStorage)
+      .filter(
+        (key) =>
+          key.startsWith('cc.user-attribute-confirmation.') &&
+          key.includes('bulk-selection:'),
+      )
+      .map((key) => {
+        const entry = JSON.parse(sessionStorage.getItem(key)!) as {
+          phase: string;
+          preview: { previewId: string };
+          displayId: string | null;
+        };
+        return [
+          entry.phase,
+          entry.preview.previewId.slice(-4),
+          entry.displayId,
+        ];
+      }),
+  );
+}
+
+/** Open Set attributes again from the Bulk Actions menu. */
+async function reopenBulkSelection(page: Page, dialog: Locator) {
+  const bulk = page.getByRole('button', { name: 'Bulk Actions' });
+  if (await bulk.isDisabled()) await selectEveryUser(page);
+  await bulk.click();
+  await page.getByRole('menuitem', { name: 'Set attributes' }).click();
+  await expect(dialog).toBeVisible();
+  await settle(page);
+}
+
+/** The job reads of this document after a reload. */
+function jobReadsAfterReload(page: Page): Promise<number> {
+  return page.evaluate(
+    (path) =>
+      performance
+        .getEntriesByType('resource')
+        .filter((entry) => new URL(entry.name).pathname === path).length,
+    jobPath,
+  );
+}
+
+for (const [replayStatus, outcome] of [
+  [201, 'accepted'],
+  [503, 'uncertain'],
+] as const)
+  test(`keeps the replay ${outcome} when the original confirm refuses first`, async ({
+    page,
+  }) => {
+    const holds = [heldAnswer(), heldAnswer()];
+    const options: SignInOptions = {};
+    await openUsers(page, options);
+    const confirms = requestsTo(page, confirmPath);
+    const dialog = await openSetAttributes(page);
+    const setup = dialog.getByRole('button', { name: 'Review', exact: true });
+    const confirm = dialog.getByRole('button', {
+      name: 'Set attributes on 4 users',
+    });
+    const hint = 'Retry the confirmation to keep the same preview.';
+    const statuses = [403, replayStatus];
+    let sent = 0;
+    const release = async (index: number) => {
+      const response = page.waitForResponse(`**${confirmPath}`);
+      holds[index]?.release();
+      const answer = await response;
+      expect(answer.status()).toBe(statuses[index]);
+      await answer.finished();
+      await settle(page);
+      await page.waitForTimeout(210);
+    };
+    await page.route(`**${confirmPath}`, async (route) => {
+      const index = sent++;
+      const hold = holds[index];
+      if (!hold) return route.fulfill({ status: 503, json: {} });
+      hold.begin();
+      await hold.gate;
+      const status = statuses[index]!;
+      return route.fulfill({
+        status,
+        json:
+          status < 300
+            ? { ...bulkReceipt, userCount: 4, changeCount: 4 }
+            : status === 403
+              ? { reason: 'forbidden' }
+              : {},
+      });
+    });
+    await page.route(`**${jobPath}`, (route) =>
+      route.fulfill({
+        json: {
+          ...bulkJob,
+          status: 'running',
+          finishedAt: null,
+          progress: {
+            ...bulkJob.progress,
+            total: 4,
+            succeeded: 0,
+            failed: 0,
+            pending: 4,
+          },
+        },
+      }),
+    );
+    try {
+      await choosePrograms(page, dialog);
+      await setup.click();
+      await confirm.click();
+      await holds[0]!.started;
+
+      // Another person takes the tab over, then the person returns and reopens the replay.
+      await takeOver(page, options, kim);
+      await expect(dialog).toHaveCount(0);
+      await takeOver(page, options, operator);
+      await reopenBulkSelection(page, dialog);
+      await holds[1]!.started;
+      expect(confirms).toHaveLength(2);
+      expect(confirms[1]?.postData()).toEqual(confirms[0]?.postData());
+      expect(await storedBulkConfirmations(page)).toEqual([
+        ['confirming', 'a910', null],
+      ]);
+
+      // The original 403 answers first: it releases neither the live replay nor the record.
+      await release(0);
+      expect(await storedBulkConfirmations(page)).toEqual([
+        ['confirming', 'a910', null],
+      ]);
+      await expect(dialog).toContainText('Creating the job…');
+      await page.screenshot({
+        path: `${scratch}/bulk-same-preview-refusal-first-${outcome}-live.png`,
+      });
+
+      // Escape dismisses the dialog before the replay answers.
+      await page.keyboard.press('Escape');
+      await expect(dialog).toHaveCount(0);
+      await release(1);
+      const kept =
+        outcome === 'accepted'
+          ? [['accepted', 'a910', 'UAT-014']]
+          : [['uncertain', 'a910', null]];
+      expect(await storedBulkConfirmations(page)).toEqual(kept);
+
+      await page.reload();
+      await expect(userCell(page, 'Aaliyah Brooks')).toBeVisible();
+      await settle(page);
+      await reopenBulkSelection(page, dialog);
+      expect(await storedBulkConfirmations(page)).toEqual(kept);
+      if (outcome === 'accepted') {
+        await expect(setup).toBeVisible();
+        await expect.poll(() => jobReadsAfterReload(page)).toBeGreaterThan(0);
+      } else {
+        await expect(dialog).toContainText(hint);
+        await expect(setup).toHaveCount(0);
+        await page.waitForTimeout(350);
+        expect(await jobReadsAfterReload(page)).toBe(0);
+      }
+      await page.screenshot({
+        path: `${scratch}/bulk-same-preview-refusal-first-${outcome}-reload.png`,
+      });
+      expect(sent).toBe(2);
+    } finally {
+      for (const hold of holds) hold.release();
+    }
+  });
+
+for (const [name, originalStatus, replayStatus, firstIndex, owner] of [
+  ['replay-accepted-then-original-fails-open', 503, 200, 1, 'open'],
+  ['replay-accepted-then-original-fails-escape', 503, 200, 1, 'escape'],
+  ['original-accepted-then-replay-fails-open', 201, 503, 0, 'open'],
+  ['original-accepted-then-replay-fails-escape', 201, 503, 0, 'escape'],
+  ['original-unknown-then-replay-accepts', 503, 201, 0, 'escape'],
+  ['replay-unknown-then-original-accepts', 201, 503, 1, 'escape'],
+  ['original-refused-late-away-accepted', 403, 201, 1, 'away'],
+  ['original-refused-late-away-uncertain', 403, 503, 1, 'away'],
+  ['original-refused-late-escape-uncertain', 403, 503, 1, 'escape'],
+  ['two-unknown-answers-escape', 503, 503, 0, 'escape'],
+] as const)
+  test(`keeps the Set attributes confirmation through ${name}`, async ({
+    page,
+  }) => {
+    const holds = [heldAnswer(), heldAnswer()];
+    const options: SignInOptions = {};
+    await openUsers(page, options);
+    const confirms = requestsTo(page, confirmPath);
+    const dialog = await openSetAttributes(page);
+    const setup = dialog.getByRole('button', { name: 'Review', exact: true });
+    const confirm = dialog.getByRole('button', {
+      name: 'Set attributes on 4 users',
+    });
+    const hint = 'Retry the confirmation to keep the same preview.';
+    const statuses = [originalStatus, replayStatus];
+    const hasAccepted = originalStatus < 300 || replayStatus < 300;
+    const kept = hasAccepted
+      ? [['accepted', 'a910', 'UAT-014']]
+      : [['uncertain', 'a910', null]];
+    let sent = 0;
+    const release = async (index: number) => {
+      const response = page.waitForResponse(`**${confirmPath}`);
+      holds[index]?.release();
+      const answer = await response;
+      expect(answer.status()).toBe(statuses[index]);
+      await answer.finished();
+      await settle(page);
+      await page.waitForTimeout(210);
+    };
+    await page.route(`**${confirmPath}`, async (route) => {
+      const index = sent++;
+      const hold = holds[index];
+      if (!hold) return route.fulfill({ status: 503, json: {} });
+      hold.begin();
+      await hold.gate;
+      const status = statuses[index]!;
+      return route.fulfill({
+        status,
+        json:
+          status < 300
+            ? { ...bulkReceipt, userCount: 4, changeCount: 4 }
+            : status === 403
+              ? { reason: 'forbidden' }
+              : {},
+      });
+    });
+    await page.route(`**${jobPath}`, (route) =>
+      route.fulfill({
+        json: {
+          ...bulkJob,
+          status: 'running',
+          finishedAt: null,
+          progress: {
+            ...bulkJob.progress,
+            total: 4,
+            succeeded: 0,
+            failed: 0,
+            pending: 4,
+          },
+        },
+      }),
+    );
+    try {
+      await choosePrograms(page, dialog);
+      await setup.click();
+      await confirm.click();
+      await holds[0]!.started;
+
+      // Another person takes the tab over, then the person returns and reopens the replay.
+      await takeOver(page, options, kim);
+      await expect(dialog).toHaveCount(0);
+      await takeOver(page, options, operator);
+      await reopenBulkSelection(page, dialog);
+      await holds[1]!.started;
+      expect(confirms).toHaveLength(2);
+      expect(confirms[1]?.postData()).toEqual(confirms[0]?.postData());
+
+      await release(firstIndex);
+      if (owner === 'escape') {
+        await page.keyboard.press('Escape');
+        await expect(dialog).toHaveCount(0);
+      }
+      if (owner === 'away') {
+        await takeOver(page, options, kim);
+        await expect(dialog).toHaveCount(0);
+      }
+      await release(1 - firstIndex);
+      expect(await storedBulkConfirmations(page)).toEqual(kept);
+
+      if (owner === 'open') {
+        // The mounted dialog keeps progress after the other attempt fails.
+        await expect(dialog).toContainText('UAT-014');
+        await expect(dialog).not.toContainText(hint);
+        await page.screenshot({
+          path: `${scratch}/bulk-same-preview-${name}-open-live.png`,
+        });
+        await page.keyboard.press('Escape');
+        await expect(dialog).toHaveCount(0);
+      }
+      if (owner === 'away') {
+        await takeOver(page, options, operator);
+        await expect(dialog).toHaveCount(0);
+      }
+      await reopenBulkSelection(page, dialog);
+      expect(await storedBulkConfirmations(page)).toEqual(kept);
+      if (hasAccepted) {
+        await expect(setup).toBeVisible();
+        await expect(dialog).not.toContainText(hint);
+      } else {
+        await expect(dialog).toContainText(hint);
+        await expect(setup).toHaveCount(0);
+      }
+      await page.screenshot({
+        path: `${scratch}/bulk-same-preview-${name}-reopen.png`,
+      });
+      await page.keyboard.press('Escape');
+      await expect(dialog).toHaveCount(0);
+
+      // A reload resumes the job reads of an accepted receipt, or keeps the retry identity.
+      await page.reload();
+      await expect(userCell(page, 'Aaliyah Brooks')).toBeVisible();
+      await settle(page);
+      expect(await storedBulkConfirmations(page)).toEqual(kept);
+      await reopenBulkSelection(page, dialog);
+      if (hasAccepted) {
+        await expect(setup).toBeVisible();
+        await expect.poll(() => jobReadsAfterReload(page)).toBeGreaterThan(0);
+      } else {
+        await expect(dialog).toContainText(hint);
+        await expect(setup).toHaveCount(0);
+        await page.waitForTimeout(350);
+        expect(await jobReadsAfterReload(page)).toBe(0);
+      }
+      await page.screenshot({
+        path: `${scratch}/bulk-same-preview-${name}-reload.png`,
+      });
+      expect(sent).toBe(2);
+    } finally {
+      for (const hold of holds) hold.release();
+    }
+  });
+
 test('closes Set attributes for another person during the preview', async ({
   page,
 }) => {

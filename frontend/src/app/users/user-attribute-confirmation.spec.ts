@@ -597,4 +597,295 @@ describe('the attribute confirmation store', () => {
     expect(store.pending(scope)).toBeNull();
     expect(sessionStorage.getItem(keyOf(scope))).toBeNull();
   });
+
+  it.each(['accepted', 'uncertain'] as const)(
+    'keeps a live replay when an earlier refusal answers first (%s)',
+    (outcome) => {
+      const scope = 'bulk-selection:users:tab';
+      const first = preview();
+      const store = pageStore();
+      const original = store.begin(scope, first, ['Programs']);
+      // Another person takes the tab over and returns. The reopened dialog replays the
+      // kept preview while the first request of this page still waits for its answer.
+      switchTo(otherPrincipal);
+      store.restore();
+      switchTo(principal);
+      store.restore();
+      expect(store.pending(scope)).toMatchObject({
+        phase: 'confirming',
+        preview: { previewId },
+      });
+      const replay = store.begin(scope, first, ['Programs']);
+
+      // A refusal answers its own request only: it releases neither the replay nor the record.
+      expect(
+        store.refuse(
+          original,
+          scope,
+          first,
+          ['Programs'],
+          'The preview expired.',
+        ),
+      ).toBe(false);
+      expect(store.pending(scope)).toMatchObject({
+        phase: 'confirming',
+        preview: { previewId },
+      });
+      expect(JSON.parse(sessionStorage.getItem(keyOf(scope))!)).toMatchObject({
+        phase: 'confirming',
+        preview: { previewId },
+      });
+
+      // The live replay still answers for the one preview, in either outcome.
+      if (outcome === 'accepted')
+        store.accept(replay, scope, first, ['Programs'], 'UAT-014');
+      else
+        store.uncertain(
+          replay,
+          scope,
+          first,
+          ['Programs'],
+          'Cannot reach Campus Commander.',
+        );
+      expect(store.pending(scope)).toMatchObject({ phase: outcome });
+      expect(JSON.parse(sessionStorage.getItem(keyOf(scope))!)).toMatchObject({
+        phase: outcome,
+      });
+      expect(pageStore().pending(scope)).toMatchObject({ phase: outcome });
+    },
+  );
+
+  it.each(['replay first', 'failure first'] as const)(
+    'never downgrades an accepted receipt with a late failure of the same preview (%s)',
+    (order) => {
+      const scope = 'bulk-selection:users:tab';
+      const first = preview();
+      const store = pageStore();
+      const original = store.begin(scope, first, ['Programs']);
+      const replay = store.begin(scope, first, ['Programs']);
+      if (order === 'replay first') {
+        store.accept(replay, scope, first, ['Programs'], 'UAT-014');
+        store.uncertain(
+          original,
+          scope,
+          first,
+          ['Programs'],
+          'The network failed before the server answered.',
+        );
+      } else {
+        store.uncertain(
+          original,
+          scope,
+          first,
+          ['Programs'],
+          'The network failed before the server answered.',
+        );
+        expect(store.pending(scope)?.phase).toBe('uncertain');
+        store.accept(replay, scope, first, ['Programs'], 'UAT-014');
+      }
+      expect(store.pending(scope)).toMatchObject({
+        phase: 'accepted',
+        displayId: 'UAT-014',
+        message: '',
+      });
+      expect(JSON.parse(sessionStorage.getItem(keyOf(scope))!)).toMatchObject({
+        phase: 'accepted',
+        displayId: 'UAT-014',
+      });
+      // A second success keeps the one job of the accepted receipt.
+      store.accept(original, scope, first, ['Programs'], 'UAT-014');
+      expect(store.pending(scope)).toMatchObject({
+        phase: 'accepted',
+        displayId: 'UAT-014',
+      });
+    },
+  );
+
+  it('keeps an uncertain preview when both attempts answer unknown', () => {
+    const scope = 'bulk-selection:users:tab';
+    const first = preview();
+    const store = pageStore();
+    const original = store.begin(scope, first, ['Programs']);
+    const replay = store.begin(scope, first, ['Programs']);
+    const unknown = 'Cannot reach Campus Commander.';
+    store.uncertain(original, scope, first, ['Programs'], unknown);
+    store.uncertain(replay, scope, first, ['Programs'], unknown);
+    expect(store.pending(scope)).toMatchObject({
+      phase: 'uncertain',
+      preview: { previewId },
+      message: unknown,
+    });
+    expect(JSON.parse(sessionStorage.getItem(keyOf(scope))!).phase).toBe(
+      'uncertain',
+    );
+  });
+
+  it.each(['accepted', 'uncertain'] as const)(
+    'keeps the owner record when an earlier refusal arrives while another person holds the tab (%s)',
+    (outcome) => {
+      const scope = 'bulk-selection:users:tab';
+      const first = preview();
+      const store = pageStore();
+      const original = store.begin(scope, first, ['Programs']);
+      const replay = store.begin(scope, first, ['Programs']);
+      if (outcome === 'accepted')
+        store.accept(replay, scope, first, ['Programs'], 'UAT-014');
+      else
+        store.uncertain(
+          replay,
+          scope,
+          first,
+          ['Programs'],
+          'Cannot reach Campus Commander.',
+        );
+
+      // Another person signs in before the original refusal arrives.
+      switchTo(otherPrincipal);
+      store.restore();
+      expect(store.pending(scope)).toBeNull();
+      expect(
+        store.refuse(
+          original,
+          scope,
+          first,
+          ['Programs'],
+          'The preview expired.',
+        ),
+      ).toBe(false);
+      expect(store.pending(scope)).toBeNull();
+      expect(JSON.parse(sessionStorage.getItem(keyOf(scope))!)).toMatchObject({
+        phase: outcome,
+      });
+      switchTo(principal);
+      store.restore();
+      expect(store.pending(scope)).toMatchObject({ phase: outcome });
+    },
+  );
+
+  it('keeps the owner live replay when an earlier refusal answers while another person holds the tab', () => {
+    const scope = 'bulk-selection:users:tab';
+    const first = preview();
+    const store = pageStore();
+    const original = store.begin(scope, first, ['Programs']);
+    const replay = store.begin(scope, first, ['Programs']);
+
+    // Another person signs in before either answer. The replay is still live for its owner.
+    switchTo(otherPrincipal);
+    store.restore();
+    expect(
+      store.refuse(
+        original,
+        scope,
+        first,
+        ['Programs'],
+        'The preview expired.',
+      ),
+    ).toBe(false);
+    expect(store.pending(scope)).toBeNull();
+    expect(JSON.parse(sessionStorage.getItem(keyOf(scope))!)).toMatchObject({
+      phase: 'confirming',
+      preview: { previewId },
+    });
+
+    // The owner returns before the replay answers, and the replay keeps its own record.
+    switchTo(principal);
+    store.restore();
+    expect(store.pending(scope)).toMatchObject({
+      phase: 'confirming',
+      preview: { previewId },
+    });
+    store.accept(replay, scope, first, ['Programs'], 'UAT-014');
+    expect(store.pending(scope)).toMatchObject({
+      phase: 'accepted',
+      displayId: 'UAT-014',
+      preview: { previewId },
+    });
+    expect(JSON.parse(sessionStorage.getItem(keyOf(scope))!)).toMatchObject({
+      phase: 'accepted',
+      displayId: 'UAT-014',
+    });
+  });
+
+  it('keeps an unresolved answer when an earlier refusal answers last', () => {
+    const scope = 'bulk-selection:users:tab';
+    const first = preview();
+    const store = pageStore();
+    const original = store.begin(scope, first, ['Programs']);
+    const replay = store.begin(scope, first, ['Programs']);
+    store.uncertain(
+      replay,
+      scope,
+      first,
+      ['Programs'],
+      'The network failed before the server answered.',
+    );
+    expect(
+      store.refuse(
+        original,
+        scope,
+        first,
+        ['Programs'],
+        'The preview expired.',
+      ),
+    ).toBe(false);
+    expect(store.pending(scope)).toMatchObject({
+      phase: 'uncertain',
+      preview: { previewId },
+      message: 'The network failed before the server answered.',
+    });
+    expect(JSON.parse(sessionStorage.getItem(keyOf(scope))!).phase).toBe(
+      'uncertain',
+    );
+  });
+
+  it('releases the record only when the last live attempt refuses', () => {
+    const scope = 'bulk-selection:users:tab';
+    const first = preview();
+    const store = pageStore();
+    const original = store.begin(scope, first, ['Programs']);
+    const replay = store.begin(scope, first, ['Programs']);
+    expect(
+      store.refuse(
+        original,
+        scope,
+        first,
+        ['Programs'],
+        'The preview expired.',
+      ),
+    ).toBe(false);
+    expect(store.pending(scope)?.phase).toBe('confirming');
+    expect(JSON.parse(sessionStorage.getItem(keyOf(scope))!).phase).toBe(
+      'confirming',
+    );
+    expect(
+      store.refuse(replay, scope, first, ['Programs'], 'The preview expired.'),
+    ).toBe(true);
+    expect(store.pending(scope)).toMatchObject({
+      phase: 'refused',
+      message: 'The preview expired.',
+    });
+    expect(sessionStorage.getItem(keyOf(scope))).toBeNull();
+    expect(pageStore().pending(scope)).toBeNull();
+  });
+
+  it('drops a late answer of a resolved preview even while another attempt is live', () => {
+    const scope = 'bulk-selection:users:tab';
+    const first = preview();
+    const store = pageStore();
+    const original = store.begin(scope, first, ['Programs']);
+    const replay = store.begin(scope, first, ['Programs']);
+    store.accept(replay, scope, first, ['Programs'], 'UAT-014');
+    store.resolveReceipt('UAT-014');
+    expect(store.pending(scope)).toBeNull();
+    expect(sessionStorage.getItem(keyOf(scope))).toBeNull();
+    store.uncertain(
+      original,
+      scope,
+      first,
+      ['Programs'],
+      'The network failed before the server answered.',
+    );
+    expect(store.pending(scope)).toBeNull();
+    expect(sessionStorage.getItem(keyOf(scope))).toBeNull();
+  });
 });

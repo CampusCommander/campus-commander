@@ -2198,4 +2198,296 @@ describe('the Set attributes dialog', () => {
       expect(bulk.prepare).toHaveBeenCalledTimes(2);
     },
   );
+
+  describe('two attempts of one preview after a person handover', () => {
+    const hint = 'Retry the confirmation to keep the same preview.';
+    const refusal = {
+      ok: false,
+      message: 'Campus Commander refused the change.',
+      uncertain: false,
+    };
+    const unknown = {
+      ok: false,
+      message: 'The network failed before the server answered.',
+      uncertain: true,
+    };
+
+    /** Send one confirmation as Lee, hand the tab to Kim and back, and reopen the dialog. */
+    async function twoAttempts() {
+      edit.confirm.mockReset();
+      const original = deferred<unknown>();
+      const replay = deferred<unknown>();
+      const runningJob = deferred<unknown>();
+      edit.waitForJob.mockReturnValue(runningJob.promise);
+      edit.confirm
+        .mockReturnValueOnce(original.promise)
+        .mockReturnValueOnce(replay.promise);
+      const session = signal<typeof lee | null>(lee);
+      build(null, categories, '', session);
+      const closed = vi.fn();
+      fixture.componentInstance.closed.subscribe(closed);
+      await openProgramsReview();
+      submit().click();
+      await flush();
+      expect(edit.confirm).toHaveBeenCalledTimes(1);
+      const store = TestBed.inject(UserAttributeConfirmationStore);
+      const key = `${USER_ATTRIBUTE_CONFIRMATION_PREFIX}${lee.identity.id}.${bulkScope}`;
+
+      // Another person takes the tab over before the first answer arrives.
+      session.set(kim);
+      TestBed.tick();
+      await flush();
+      expect(closed).toHaveBeenCalledOnce();
+      fixture.destroy();
+
+      // The person returns and the reopened dialog replays the kept preview.
+      session.set(lee);
+      TestBed.tick();
+      await flush();
+      const reopened = reopen();
+      await flush(reopened);
+      expect(edit.confirm).toHaveBeenCalledTimes(2);
+      expect(edit.confirm.mock.calls[1]).toEqual(edit.confirm.mock.calls[0]);
+      const host = reopened.nativeElement as HTMLElement;
+      const internals =
+        reopened.componentInstance as unknown as DialogInternals;
+      return {
+        original,
+        replay,
+        session,
+        store,
+        key,
+        reopened,
+        host,
+        internals,
+      };
+    }
+
+    /** Drain microtasks of an answer that arrived after the dialog closed. */
+    async function drain(): Promise<void> {
+      for (let index = 0; index < 8; index += 1) await Promise.resolve();
+      TestBed.tick();
+    }
+
+    it.each([
+      ['accepted', 'original first'],
+      ['accepted', 'replay first'],
+      ['uncertain', 'original first'],
+      ['uncertain', 'replay first'],
+    ] as const)(
+      'keeps the replay %s when the original refusal arrives %s and the dialog closed',
+      async (outcome, order) => {
+        const { original, replay, session, store, key, reopened, internals } =
+          await twoAttempts();
+        const answer =
+          outcome === 'accepted'
+            ? receipt
+            : {
+                ok: false,
+                message: 'The network failed before the server answered.',
+                uncertain: true,
+              };
+        if (order === 'original first') {
+          original.resolve(refusal);
+          await flush(reopened);
+          // A refusal of one request releases neither the replay nor the record.
+          expect(store.pending(bulkScope)).toMatchObject({
+            phase: 'confirming',
+            preview: { previewId },
+          });
+          expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({
+            phase: 'confirming',
+          });
+          internals.close();
+          await flush(reopened);
+          reopened.destroy();
+          replay.resolve(answer);
+          await drain();
+        } else {
+          replay.resolve(answer);
+          await flush(reopened);
+          expect(store.pending(bulkScope)).toMatchObject({
+            phase: outcome,
+            preview: { previewId },
+          });
+          internals.close();
+          await flush(reopened);
+          reopened.destroy();
+          original.resolve(refusal);
+          await drain();
+        }
+        expect(store.pending(bulkScope)).toMatchObject({
+          phase: outcome,
+          preview: { previewId },
+        });
+        expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({
+          phase: outcome,
+        });
+
+        // Reload: an accepted job starts at Setup beside nothing; an unknown answer keeps Retry.
+        TestBed.resetTestingModule();
+        build(null, categories, '', session);
+        await settle();
+        if (outcome === 'accepted') {
+          expect(button('Review')).toBeDefined();
+          expect(text()).not.toContain('UAT-014');
+          expect(text()).not.toContain(hint);
+        } else {
+          expect(text()).toContain(hint);
+          expect(button('Review')).toBeUndefined();
+        }
+      },
+    );
+
+    it.each([
+      [
+        'replay accepts first, then the original fails',
+        'replay',
+        receipt,
+        unknown,
+      ],
+      [
+        'original accepts first, then the replay fails',
+        'original',
+        receipt,
+        unknown,
+      ],
+      [
+        'original fails first, then the replay accepts',
+        'original',
+        unknown,
+        receipt,
+      ],
+      [
+        'replay fails first, then the original accepts',
+        'replay',
+        unknown,
+        receipt,
+      ],
+    ] as const)(
+      'keeps progress when %s (open and after dismissal)',
+      async (_, firstAttempt, firstAnswer, secondAnswer) => {
+        for (const owner of ['open', 'escape'] as const) {
+          TestBed.resetTestingModule();
+          const {
+            original,
+            replay,
+            session,
+            store,
+            key,
+            reopened,
+            host,
+            internals,
+          } = await twoAttempts();
+          const first = firstAttempt === 'original' ? original : replay;
+          const second = firstAttempt === 'original' ? replay : original;
+          first.resolve(firstAnswer);
+          await flush(reopened);
+          if (firstAnswer === unknown) {
+            expect(internals.step()).toBe('review');
+            expect(host.textContent).toContain(hint);
+          }
+          if (owner === 'escape') {
+            internals.close();
+            await flush(reopened);
+            reopened.destroy();
+            second.resolve(secondAnswer);
+            await drain();
+          } else {
+            second.resolve(secondAnswer);
+            await flush(reopened);
+            // The accepted receipt keeps the mounted dialog on progress.
+            expect(internals.step()).toBe('progress');
+            expect(host.textContent).toContain('UAT-014');
+            expect(host.textContent).not.toContain(hint);
+            internals.close();
+            await flush(reopened);
+            reopened.destroy();
+            await drain();
+          }
+          expect(store.pending(bulkScope)).toMatchObject({
+            phase: 'accepted',
+            displayId: 'UAT-014',
+            preview: { previewId },
+          });
+          expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({
+            phase: 'accepted',
+            displayId: 'UAT-014',
+          });
+
+          // Reload keeps the accepted receipt; a new dialog starts at Setup beside it.
+          TestBed.resetTestingModule();
+          build(null, categories, '', session);
+          await settle();
+          expect(button('Review')).toBeDefined();
+          expect(text()).not.toContain('UAT-014');
+          expect(text()).not.toContain(hint);
+          expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({
+            phase: 'accepted',
+            displayId: 'UAT-014',
+          });
+          fixture.destroy();
+        }
+      },
+    );
+
+    it.each(['accepted', 'uncertain'] as const)(
+      'keeps the replay %s when the original refusal arrives while another person holds the tab',
+      async (outcome) => {
+        const { original, replay, session, store, key, reopened } =
+          await twoAttempts();
+        replay.resolve(
+          outcome === 'accepted'
+            ? receipt
+            : {
+                ok: false,
+                message: 'The network failed before the server answered.',
+                uncertain: true,
+              },
+        );
+        await flush(reopened);
+        expect(store.pending(bulkScope)).toMatchObject({ phase: outcome });
+
+        // Another person takes the tab over, and the original refusal answers while absent.
+        session.set(kim);
+        TestBed.tick();
+        await flush();
+        await flush(reopened);
+        reopened.destroy();
+        original.resolve(refusal);
+        await drain();
+        expect(store.pending(bulkScope)).toBeNull();
+        expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({
+          phase: outcome,
+        });
+
+        // The person returns: the stored answer is intact, also after a reload.
+        session.set(lee);
+        TestBed.tick();
+        await flush();
+        const returned = reopen();
+        await flush(returned);
+        const returnedHost = returned.nativeElement as HTMLElement;
+        if (outcome === 'accepted') {
+          expect(buttonIn(returnedHost, 'Review')).toBeDefined();
+          expect(returnedHost.textContent).not.toContain(hint);
+        } else {
+          expect(returnedHost.textContent).toContain(hint);
+        }
+        (returned.componentInstance as unknown as DialogInternals).close();
+        await flush(returned);
+        returned.destroy();
+
+        TestBed.resetTestingModule();
+        build(null, categories, '', session);
+        await settle();
+        if (outcome === 'accepted') {
+          expect(button('Review')).toBeDefined();
+          expect(text()).not.toContain('UAT-014');
+        } else {
+          expect(text()).toContain(hint);
+        }
+      },
+    );
+  });
 });

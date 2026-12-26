@@ -733,7 +733,7 @@ export class UsersPage implements OnInit, OnDestroy {
         this.draft.refuse(message);
         return;
       }
-      this.confirmations.refuse(
+      const released = this.confirmations.refuse(
         submittedBy,
         this.gridScope,
         preview,
@@ -741,7 +741,7 @@ export class UsersPage implements OnInit, OnDestroy {
         answer.message,
       );
       if (left()) return;
-      this.confirmations.resolve(preview.previewId);
+      if (released) this.confirmations.resolve(preview.previewId);
       // A first confirm that answers scope-changed releases its dead preview and shows
       // text 2 in the draft bar (S2-F2).
       if (answer.reason === 'scope-changed') this.releasePrepared(preview);

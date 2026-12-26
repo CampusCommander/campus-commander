@@ -1161,8 +1161,9 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
       // A definite refusal releases the identity. A live dialog consumes the sentence
       // itself; a dismissed one leaves the entry for the next owner (R2-A). Resolving
       // here would coalesce with the refusal write, so a reopened observer would see
-      // only null and keep its busy review forever.
-      this.confirmations.refuse(
+      // only null and keep its busy review forever. A refusal of this request releases
+      // nothing while another attempt for the same preview still waits for its answer.
+      const released = this.confirmations.refuse(
         submittedBy,
         this.scopeKey,
         preview,
@@ -1173,10 +1174,14 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
       // A grid save must not land on Setup, because Setup prepares from the grid
       // selection and not from the draft (S2-F2).
       if (answer.reason === 'scope-changed' && this.prepared()) {
-        this.releasePreparedPreview(preview, answer.message);
+        if (released) this.releasePreparedPreview(preview, answer.message);
+        else {
+          this.error.set(answer.message);
+          this.focusStep();
+        }
         return;
       }
-      this.confirmations.resolve(preview.previewId);
+      if (released) this.confirmations.resolve(preview.previewId);
       this.confirming.set(false);
       this.preview.set(null);
       this.step.set('setup');
