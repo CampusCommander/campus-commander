@@ -826,6 +826,7 @@ test('live-guard-rest: the fleet guard refuses each option and query outside the
       'a query as a list of pairs',
       { url: listUrl, method: 'GET', params: [['other', '1']] },
     ],
+    ['a Boolean query', { url: listUrl, method: 'GET', params: true }],
   ]) {
     await assert.rejects(
       client.request(options),

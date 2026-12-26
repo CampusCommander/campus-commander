@@ -743,6 +743,49 @@ test('live-guard-rest: a failed or invalid subject role read sends no write', as
   }
 });
 
+test(
+  'live-guard-rest: a subject ID only on a rejected role attempt sends no write',
+  { timeout: 15_000 },
+  async (t) => {
+    const failedAttempt = () => {
+      const error = httpError(503, 'rateLimitExceeded');
+      error.response.data = {
+        ...error.response.data,
+        items: [{ assignedTo: 'other-user-id', assigneeType: 'user' }],
+      };
+      return error;
+    };
+    for (const [label, items] of [
+      ['empty retry', []],
+      [
+        'group-only retry',
+        [{ assignedTo: 'group-1', assigneeType: 'group' }],
+      ],
+    ]) {
+      let subjectAttempts = 0;
+      const subjectRequests = [];
+      const result = await asAlias(t, (options, next) => {
+        if (!aboutSubject(options)) return next();
+        subjectRequests.push(sentRequest(options));
+        if ((subjectAttempts += 1) === 1) throw failedAttempt();
+        return { status: 200, data: rolePage(items) };
+      });
+      assert.equal(result.evidence.outcome, 'subject-id-unknown', label);
+      const step = result.evidence.steps.find(
+        ({ step }) => step === 'role-read-subject',
+      );
+      assert.equal(step.requests, 2, label);
+      assert.equal(step.httpStatus, 200, label);
+      assert.equal(subjectRequests.length, 2, label);
+      assert.ok(
+        subjectRequests.every(({ method }) => method === 'GET'),
+        label,
+      );
+      stoppedClean(result, label);
+    }
+  },
+);
+
 test('live-guard-rest: sign out stops when the ID of the subject is unknown', async (t) => {
   for (const items of [
     [{ roleId: 'real-role-id' }],
