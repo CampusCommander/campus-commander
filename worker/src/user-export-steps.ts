@@ -162,7 +162,7 @@ async function readUsers(
       USER_EXPORT_ACTIONS,
     ])
     .catch((error: unknown) => {
-      throw readFault(error);
+      throw readFault(error, 'The user export read failed.');
     });
   return new Map(
     rows.map((row) => {
@@ -175,11 +175,12 @@ async function readUsers(
 }
 
 /**
- * The error of a failed read. A PostgreSQL error can quote a value of a user, so its text and its
- * details stay out. The frame reads the code: it decides whether the flow repeats the batch.
+ * The error of a failed query, with a fixed text. A PostgreSQL error can quote a value of a user, so
+ * its text and its details stay out. The frame reads the code: it decides whether the flow repeats the
+ * batch.
  */
-function readFault(error: unknown): Error {
-  const fault = new Error('The user export read failed.');
+export function readFault(error: unknown, text: string): Error {
+  const fault = new Error(text);
   return error instanceof Error && 'code' in error
     ? Object.assign(fault, { code: error.code })
     : fault;

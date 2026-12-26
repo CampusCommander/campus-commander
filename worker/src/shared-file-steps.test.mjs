@@ -17,9 +17,11 @@ import {
 } from './device-import-steps.ts';
 
 /**
- * The file join and the source step under the rules of another type (Users S5-W0). No production
- * file holds this rule set: a prefixed row ID, five columns in a file order of their own, an
- * identity of two cells, and no cell check. The device tests prove the device rules.
+ * The file join and the source step under the rules of another type (Users S5-W0).
+ * No production file holds this rule set: a prefixed row ID at rule index 2, five columns in a file
+ * order of their own, a kept cell at index 0, an identity of two cells, and no cell check. The
+ * device tests prove the device rules. S5-W2a moved the ID and the kept cell away from the places
+ * of the device template, gave one ID two spellings, and guarded one refused cell.
  */
 
 let location;
@@ -30,10 +32,22 @@ after(async () => {
   if (location) await rm(location, { recursive: true, force: true });
 });
 
-const columns = ['Key', 'Name', 'Email', 'Room', 'Sum'];
-const fileColumns = ['Sum', 'Room', 'Key', 'Email', 'Name'];
+/** Rule order. `Key` is at index 2, and `Name` (the kept cell) at index 0. */
+const columns = ['Name', 'Email', 'Key', 'Room', 'Sum'];
+/** File order. `Key` stands at index 1, so a rule cannot read a place of the file. */
+const fileColumns = ['Sum', 'Key', 'Email', 'Room', 'Name'];
+const KEY_COLUMN = 2;
+const KEPT_COLUMN = 0;
+const SUM_COLUMN = 4;
 const sumOf = (cells) =>
   `s-${createHash('sha256').update(cells.slice(0, 4).join('|')).digest('hex').slice(0, 8)}`;
+/** `KEY-3.1`, `KEY-03.1`, and `KEY-003.1` are one ID: `3.1`. */
+const canonicalId = (cell) => {
+  const match = /^KEY-([0-9]+)\.([0-9]+)$/.exec(cell);
+  if (match === null) return null;
+  const part = (digits) => digits.replace(/^0+(?=[0-9])/, '');
+  return `${part(match[1])}.${part(match[2])}`;
+};
 const reasonOf = (code, submittedValue) => ({
   code,
   column: 'Key',
@@ -48,25 +62,27 @@ const keyRules = {
     return {
       ok: true,
       warnings: ['A warning of the header.'],
+      // A rule of this test reads the cells as the file holds them, guard tab included.
       cellsOf: (record) => indexes.map((index) => record.cells[index]),
     };
   },
-  rowId([cell]) {
+  rowId(cells) {
+    const cell = cells[KEY_COLUMN];
     if (cell === '')
       return { cell, id: null, reason: reasonOf('key-missing', null) };
-    const id = /^KEY-([0-9]+)$/.exec(cell)?.[1];
-    return id === undefined
+    const id = canonicalId(cell);
+    return id === null
       ? { cell, id: null, reason: reasonOf('key-malformed', cell) }
       : { cell, id };
   },
   repeatedId: (cell) => reasonOf('key-repeated', cell),
   checksum: {
-    cell: (cells) => cells[4],
+    cell: (cells) => cells[SUM_COLUMN],
     isWellFormed: (cell) => /^s-[0-9a-f]{8}$/.test(cell),
     hash: async (cells) => sumOf(cells),
   },
-  keptColumns: new Set([3]),
-  identity: ([, name, email]) => ({ name, email }),
+  keptColumns: new Set([KEPT_COLUMN]),
+  identity: ([name, email]) => ({ name, email }),
 };
 
 const csv = (headers, rows) => {
@@ -74,10 +90,12 @@ const csv = (headers, rows) => {
   const records = [headers, ...rows].map((cells) => writer.row(cells));
   return Buffer.from(writer.start() + records.join(''), 'utf8');
 };
+const emailOf = (name) =>
+  `${name.toLowerCase().replaceAll(' ', '.')}@example.org`;
 const person = (Key, Name, Room, values = {}) => ({
   Key,
   Name,
-  Email: `${Name.toLowerCase()}@example.org`,
+  Email: emailOf(Name),
   Room,
   ...values,
 });
@@ -92,7 +110,7 @@ const fileOf = (...rows) =>
   );
 const identityOf = (name) => ({
   name,
-  email: `${name.toLowerCase()}@example.org`,
+  email: emailOf(name),
 });
 
 /** Doubles that answer each call and count it. */
@@ -120,7 +138,7 @@ function countedDoubles() {
     orgUnits: { readOrgUnitTree: counted('units', async () => units) },
     drive: counted('drive', async () => ({
       async *stream() {
-        yield fileOf(person('KEY-1', 'Ada', 'Room 1'));
+        yield fileOf(person('KEY-1.0', 'Ada Lovelace', 'Room 1'));
       },
     })),
   };
@@ -175,9 +193,9 @@ test('a type without a cell check causes no query, no credential read, and no Go
   const none = { database: 0, cipher: 0, units: 0, drive: 0 };
   const job = await sourceJob(
     fileOf(
-      signed(person('KEY-1', 'Ada', 'Room 1')),
-      person('KEY-2', 'Ben', '/School A'),
-      person('', 'Cara', 'Room 3'),
+      signed(person('KEY-1.0', 'Ada Lovelace', 'Room 1')),
+      person('KEY-2.0', 'Ben Carter', '/School A'),
+      person('', 'Cara Diaz', 'Room 3'),
     ),
   );
   const { entry } = await job.call();
@@ -212,11 +230,11 @@ test('a type without a cell check causes no query, no credential read, and no Go
 test('each rejected row holds the reason of its rule with the code, and its identity', async () => {
   const job = await sourceJob(
     fileOf(
-      person('', 'Ada', 'Room 1'),
-      person('17', 'Ben', 'Room 2'),
-      person('KEY-3', 'Cara', 'Room 3'),
-      person('KEY-4', 'Dan', 'Room 4'),
-      signed(person('KEY-3', 'Eve', 'Room 5')),
+      person('', 'Ada Lovelace', 'Room 1'),
+      person('17', 'Ben Carter', 'Room 2'),
+      person('KEY-3.1', 'Cara Diaz', 'Room 3'),
+      person('KEY-4.0', 'Dan Kwan', 'Room 4'),
+      signed(person('KEY-03.1', 'Eve Hart', 'Room 5')),
     ),
   );
   const { entry, records } = await job.call();
@@ -234,27 +252,37 @@ test('each rejected row holds the reason of its rule with the code, and its iden
       deviceId: null,
       warning: 'A warning of the header.',
     },
-    rejected(2, '', 'Ada', reasonOf('key-missing', null)),
-    rejected(3, '17', 'Ben', reasonOf('key-malformed', '17')),
-    rejected(4, 'KEY-3', 'Cara', reasonOf('key-repeated', 'KEY-3')),
+    rejected(2, '', 'Ada Lovelace', reasonOf('key-missing', null)),
+    rejected(3, '17', 'Ben Carter', reasonOf('key-malformed', '17')),
+    rejected(
+      4,
+      'KEY-3.1',
+      'Cara Diaz',
+      reasonOf('key-repeated', 'KEY-3.1'),
+    ),
     {
       k: 'candidate',
-      deviceId: '4',
+      deviceId: '4.0',
       row: 5,
-      cells: ['', '', '', 'Room 4', ''],
+      cells: ['Dan Kwan', '', '', '', ''],
     },
-    rejected(6, 'KEY-3', 'Eve', reasonOf('key-repeated', 'KEY-3')),
+    rejected(
+      6,
+      'KEY-03.1',
+      'Eve Hart',
+      reasonOf('key-repeated', 'KEY-03.1'),
+    ),
   ]);
   assert.equal(entry.rejected, 4);
   assert.equal(entry.rejectedReasons, 4);
 });
 
 test('the hash of the rule decides which row is unchanged, in Sync changes only', async () => {
-  const same = signed(person('KEY-1', 'Ada', 'Room 1'));
+  const same = signed(person('KEY-1.0', 'Ada Lovelace', 'Room 1'));
   const rows = [
     same,
-    { ...same, Key: 'KEY-2' },
-    person('KEY-3', 'Cara', 'Room 3', { Sum: '1.not-of-this-type' }),
+    { ...same, Key: 'KEY-2.0' },
+    person('KEY-3.1', 'Cara Diaz', 'Room 3', { Sum: '1.not-of-this-type' }),
   ];
   const changes = await (await sourceJob(fileOf(...rows))).call();
   assert.equal(changes.entry.unchanged, 1);
@@ -262,9 +290,9 @@ test('the hash of the rule decides which row is unchanged, in Sync changes only'
     changes.records.map(({ k, deviceId, row }) => [k, deviceId, row]),
     [
       ['warning', null, null],
-      ['candidate', '2', 3],
-      ['warning', '3', 4],
-      ['candidate', '3', 4],
+      ['candidate', '2.0', 3],
+      ['warning', '3.1', 4],
+      ['candidate', '3.1', 4],
     ],
   );
   const job = await sourceJob(fileOf(...rows), { mode: 'sync-all-rows' });
@@ -275,7 +303,7 @@ test('the hash of the rule decides which row is unchanged, in Sync changes only'
 });
 
 test('a header refusal carries the reason of the rule', async () => {
-  const job = await sourceJob(csv(['Key', 'Name'], [['KEY-1', 'Ada']]));
+  const job = await sourceJob(csv(['Key', 'Name'], [['KEY-1.0', 'Ada Lovelace']]));
   const { answer } = await job.call();
   assert.deepEqual(answer, {
     success: [],
@@ -294,14 +322,15 @@ test('a header refusal carries the reason of the rule', async () => {
 test('a cell check adds its reasons after the ID and before the repeated ID', async () => {
   const job = await sourceJob(
     fileOf(
-      person('17', 'Ada', 'Room 1'),
-      person('KEY-2', 'Ben', 'Room 2'),
-      person('KEY-2', 'Cara', ''),
+      person('17', 'Ada Lovelace', 'Room 1'),
+      person('KEY-2.0', 'Ben Carter', 'Room 2'),
+      person('KEY-2.0', 'Cara Diaz', ''),
     ),
   );
   const { records } = await job.call({
     ...keyRules,
     checkCells: async (cells) =>
+      // Rule index 3 holds the Room cell.
       cells[3] === '' ? [] : [reasonOf('room', cells[3])],
   });
   assert.deepEqual(
@@ -313,9 +342,9 @@ test('a cell check adds its reasons after the ID and before the repeated ID', as
 test('a retry recovers the records file, and each call takes its rules once before a read', async () => {
   const job = await sourceJob(
     fileOf(
-      signed(person('KEY-1', 'Ada', 'Room 1')),
-      person('KEY-2', 'Ben', 'Room 2'),
-      person('17', 'Cara', 'Room 3'),
+      signed(person('KEY-1.0', 'Ada Lovelace', 'Room 1')),
+      person('KEY-2.0', 'Ben Carter', 'Room 2'),
+      person('17', 'Cara Diaz', 'Room 3'),
     ),
   );
   const first = await job.call();
@@ -324,7 +353,11 @@ test('a retry recovers the records file, and each call takes its rules once befo
   // The second call refuses each ID, so only the stored records can give the first answer.
   const second = await job.call({
     ...keyRules,
-    rowId: ([cell]) => ({ cell, id: null, reason: reasonOf('other', cell) }),
+    rowId: (cells) => ({
+      cell: cells[KEY_COLUMN],
+      id: null,
+      reason: reasonOf('other', cells[KEY_COLUMN]),
+    }),
   });
   assert.deepEqual(second, first);
   assert.deepEqual(job.events, ['rules sync-changes', 'read', 'read', 'read']);
@@ -338,6 +371,52 @@ test('a retry recovers the records file, and each call takes its rules once befo
     records: first.entry.records,
   });
   assert.deepEqual(Object.values(job.doubles.calls), [0, 0, 0, 0]);
+});
+
+test('S5-W2a the test type puts the ID at index 2, keeps cell 0, joins two spellings of one ID, and keeps the guard tab of a refused cell', async () => {
+  assert.equal(columns[2], 'Key');
+  assert.equal(fileColumns.indexOf('Key') !== 2, true);
+  assert.equal(canonicalId('KEY-3.1'), canonicalId('KEY-03.1'));
+  assert.deepEqual(keyRules.keptColumns, new Set([0]));
+  const job = await sourceJob(
+    fileOf(
+      person('KEY-1.0', 'Cara Diaz', 'Room 3'),
+      person('KEY-3.1', 'Eve Hart', 'Room 5'),
+      signed(person('KEY-03.1', 'Fay Moon', 'Room 6')),
+      person('\tKEY-7.0', 'Gus Reed', 'Room 7'),
+    ),
+  );
+  const { records } = await job.call();
+  assert.deepEqual(records.slice(1), [
+    {
+      k: 'candidate',
+      deviceId: '1.0',
+      row: 2,
+      cells: ['Cara Diaz', '', '', '', ''],
+    },
+    {
+      k: 'rejected',
+      row: 3,
+      deviceIdCell: 'KEY-3.1',
+      reasons: [reasonOf('key-repeated', 'KEY-3.1')],
+      identity: identityOf('Eve Hart'),
+    },
+    {
+      k: 'rejected',
+      row: 4,
+      deviceIdCell: 'KEY-03.1',
+      reasons: [reasonOf('key-repeated', 'KEY-03.1')],
+      identity: identityOf('Fay Moon'),
+    },
+    {
+      k: 'rejected',
+      row: 5,
+      deviceIdCell: '\tKEY-7.0',
+      reasons: [reasonOf('key-malformed', '\tKEY-7.0')],
+      identity: identityOf('Gus Reed'),
+    },
+  ]);
+  assert.equal(records[4].deviceIdCell.startsWith('\t'), true);
 });
 
 test('the join writes the headers of the type and stops at the given limit', async () => {
@@ -374,7 +453,7 @@ test('the join writes the headers of the type and stops at the given limit', asy
     },
     text,
   });
-  // One byte below the whole file, and one byte below the byte order mark with the header.
+  // One byte below the whole file, and one below the byte order mark with the header.
   for (const limit of [sizeBytes - 1, 12])
     assert.deepEqual(await fileAt(limit), {
       answer: {
