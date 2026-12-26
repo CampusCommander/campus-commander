@@ -43,7 +43,7 @@ const MARKERS = [
 /** The marker of a file source, of the two Redis sources, and of the two databases. */
 const MARKER_FILE = 'cc-password-search';
 const MARKER_KEY = 'cc:password-search';
-const MARKER_SCHEMA = 'password_search';
+const MARKER_TABLE = 'public.password_search';
 /** The Docker log driver divides a longer line at this byte. */
 const LOG_LINE_BYTES = 16_384;
 /** The last line of each dump that pg_dump wrote to its end. */
@@ -509,9 +509,8 @@ export async function qualifyPasswordSearchOnMock({
       await step(source, () =>
         runSql(
           database,
-          `CREATE SCHEMA ${MARKER_SCHEMA};
-           CREATE TABLE ${MARKER_SCHEMA}.marker (a text, b jsonb, c bytea);
-           INSERT INTO ${MARKER_SCHEMA}.marker VALUES
+          `CREATE TABLE ${MARKER_TABLE} (a text, b jsonb, c bytea);
+           INSERT INTO ${MARKER_TABLE} VALUES
              (${text}, to_jsonb(${text}::text), convert_to(${text}, 'UTF8'));`,
         ),
       );
@@ -686,7 +685,7 @@ export async function qualifyPasswordSearchOnMock({
   const clean = async () => {
     for (const [source, database] of databases)
       await step(source, () =>
-        runSql(database, `DROP SCHEMA IF EXISTS ${MARKER_SCHEMA} CASCADE;`),
+        runSql(database, `DROP TABLE IF EXISTS ${MARKER_TABLE};`),
       );
     await step(3, () => redis.del(MARKER_KEY));
     for (const [source, folder] of folders)
