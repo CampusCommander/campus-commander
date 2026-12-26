@@ -822,24 +822,64 @@ export class GoogleUserReader {
   /**
    * The status, the unit, and every attribute of each user of an import read-back (S5 design
    * section 7). The query names no category, because a mask with a removed category answers 400
-   * (C10). One request holds 50 users, one request after the other. Each user has its first request
-   * before any repeat leaves. A repeat holds only users of one first request, and the requests take
-   * turns (see `IMPORT_READ_WAITS`). So a lasting fault or a large answer hides no user of another
-   * request. The last request with an open user keeps every repeat of the batch service.
-   *
-   * An answer above the response limit fails the users of its own request (see `importRequest`), and
-   * each other thrown fault ends the read. After an abort the finished requests keep their answers,
-   * and no later request leaves.
+   * (C10).
    */
   async importReads(
     credential: DelegatedCredential,
     userIds: readonly string[],
     signal: AbortSignal,
   ): Promise<UserReads<UserImportRead>> {
+    return await this.readsInTurns(
+      credential,
+      userIds,
+      {
+        projection: 'full',
+        fields: 'suspended,suspensionReason,orgUnitPath,customSchemas',
+      },
+      importReadAnswer,
+      signal,
+    );
+  }
+
+  /**
+   * Every field that the cache holds of each user, for the refresh of a user import (S5 design
+   * section 6). `users` ends at the first user that Google refuses. Here that user fails alone.
+   */
+  async userStates(
+    credential: DelegatedCredential,
+    userIds: readonly string[],
+    signal: AbortSignal,
+  ): Promise<UserReads<UserObservation>> {
+    return await this.readsInTurns(
+      credential,
+      userIds,
+      { projection: 'full', fields: userFields },
+      (body) => userObservation(userResource.parse(body)),
+      signal,
+    );
+  }
+
+  /**
+   * One request holds 50 users, one request after the other. Each user has its first request
+   * before any repeat leaves. A repeat holds only users of one first request, and the requests take
+   * turns (see `IMPORT_READ_WAITS`). So a lasting fault or a large answer hides no user of another
+   * request. The last request with an open user keeps every repeat of the batch service.
+   *
+   * An answer above the response limit fails the users of its own request (see `turnRequest`), and
+   * each other thrown fault ends the read. After an abort the finished requests keep their answers,
+   * and no later request leaves.
+   */
+  private async readsInTurns<T>(
+    credential: DelegatedCredential,
+    userIds: readonly string[],
+    query: NonNullable<BatchRequest['query']>,
+    parse: (body: unknown) => T,
+    signal: AbortSignal,
+  ): Promise<UserReads<T>> {
     // `maskedReads` sees 50 users at a time, so it cannot check the whole list.
     if (userIds.length > batchLimit || new Set(userIds).size !== userIds.length)
       throw new GoogleConnectionError('invalid-response');
-    const values = new Map<string, UserImportRead>();
+    const values = new Map<string, T>();
     const missing: string[] = [];
     const failed = new Map<string, BatchFailure>();
     /** The users without an answer yet, by request. */
@@ -849,9 +889,11 @@ export class GoogleUserReader {
     const ask = async (options?: Partial<BatchOptions>) => {
       const next: string[][] = [];
       for (const users of open) {
-        const read = await this.importRequest(
+        const read = await this.turnRequest(
           credential,
           users,
+          query,
+          parse,
           signal,
           options,
         );
@@ -881,27 +923,26 @@ export class GoogleUserReader {
   }
 
   /**
-   * One request of an import read. An answer above the response limit fails each of its users, in
+   * One request of `readsInTurns`. An answer above the response limit fails each of its users, in
    * one of two ways. When the answer declares a length above the limit, the call throws
    * `invalid-response`, and no repeat leaves. In a chunked or a gzip answer, the client counts the
    * bytes, and the batch service sees a request without an answer. Then each user fails as a server
    * fault with status 0, and the caller repeats it.
    */
-  private async importRequest(
+  private async turnRequest<T>(
     credential: DelegatedCredential,
     userIds: readonly string[],
+    query: NonNullable<BatchRequest['query']>,
+    parse: (body: unknown) => T,
     signal: AbortSignal,
     options?: Partial<BatchOptions>,
-  ): Promise<UserReads<UserImportRead>> {
+  ): Promise<UserReads<T>> {
     try {
       return await this.maskedReads(
         credential,
         userIds,
-        () => ({
-          projection: 'full',
-          fields: 'suspended,suspensionReason,orgUnitPath,customSchemas',
-        }),
-        importReadAnswer,
+        () => query,
+        parse,
         signal,
         options,
       );

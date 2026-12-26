@@ -19,6 +19,7 @@ import { qualifyDeviceStatusJobs } from './device-status-jobs.integration.mjs';
 import { qualifyEntityEntries } from './entity-entries.integration.mjs';
 import { qualifyJobsApi } from './jobs-api.integration.mjs';
 import { qualifyJobService } from './job-service.integration.mjs';
+import { qualifyJobEndCheck } from './job-end-check.integration.mjs';
 import { qualifyFileJobCleanup } from './file-job-cleanup.integration.mjs';
 import { qualifyBatchPipelineCleanup } from './batch-pipeline-cleanup.integration.mjs';
 import { qualifyExportJobs } from './export-jobs.integration.mjs';
@@ -52,6 +53,7 @@ import { qualifyAssetScopeKinds } from './asset-scope-kinds.integration.mjs';
 import { qualifyUserAccountJobs } from './user-account-jobs.integration.mjs';
 import { qualifyUserPasswordReset } from './user-password-reset.integration.mjs';
 import { qualifyUserPasswordResetRoutes } from './user-password-reset-routes.integration.mjs';
+import { qualifyUserExportRoutes } from './user-export-routes.integration.mjs';
 import { qualifyOwnJobRoutes } from './own-job-routes.integration.mjs';
 import { qualifyUserProtection } from './user-protection.integration.mjs';
 import { qualifyJobVisibility } from './job-visibility.integration.mjs';
@@ -765,6 +767,16 @@ try {
       issuer,
     })),
   );
+  // Users S5-B5: the two user export routes, from the edge to the functions of 083, 084, 091, and 093.
+  results.push(
+    ...(await qualifyUserExportRoutes({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
+    })),
+  );
   // The requester cancels an own job, and uses Reconcile on it without a job permission (G17).
   results.push(
     ...(await qualifyOwnJobRoutes({
@@ -837,6 +849,14 @@ try {
     })),
   );
   results.push(
+    ...(await qualifyJobEndCheck({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+    })),
+  );
+  results.push(
     ...(await qualifyExportJobs({
       runtime,
       migrator: migrators[0],
@@ -847,6 +867,7 @@ try {
   // Users S5-B2: User Export, the user file job types, the user export, and the one file rule.
   results.push(
     ...(await qualifyUserExportJobs({
+      runtime,
       migrator: migrators[0],
       connect,
       close,
