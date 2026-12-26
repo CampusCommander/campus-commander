@@ -847,6 +847,7 @@ try {
   // Users S5-B2: User Export, the user file job types, the user export, and the one file rule.
   results.push(
     ...(await qualifyUserExportJobs({
+      runtime,
       migrator: migrators[0],
       connect,
       close,
