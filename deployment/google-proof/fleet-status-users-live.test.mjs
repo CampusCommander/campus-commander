@@ -46,6 +46,7 @@ const { userDrillThroughSchema, userFleetStatusLink } = await import(
 const { userDescriptor, userFleetStatusSql } = await import(
   '../../api/src/app/users/user-query.ts'
 );
+const { batchOf } = await import('./user-account-fixture.mjs');
 const { FULL_ACCESS } = await import(
   '../../api/src/app/entity-kit/entity-scope.ts'
 );
@@ -808,6 +809,23 @@ test('live-guard-rest: the fleet guard refuses each option and query outside the
     ['one user', { url: `${listUrl}/user-1001`, method: 'GET' }],
     ['an unknown query name', { ...valid, params: { ...params, extra: '1' } }],
     ['an unknown URL query name', { url: `${listUrl}?extra=1`, method: 'GET' }],
+    [
+      'a batch with one list GET part',
+      batchOf([{ method: 'GET', path: '/admin/directory/v1/users' }]),
+    ],
+    [
+      'a lowercase method with data',
+      { url: listUrl, method: 'get', data: { value: 1 } },
+    ],
+    [
+      'a lowercase method with false data',
+      { url: listUrl, method: 'get', data: false },
+    ],
+    ['a string query', { url: listUrl, method: 'GET', params: 'other=1' }],
+    [
+      'a query as a list of pairs',
+      { url: listUrl, method: 'GET', params: [['other', '1']] },
+    ],
   ]) {
     await assert.rejects(
       client.request(options),
@@ -816,6 +834,7 @@ test('live-guard-rest: the fleet guard refuses each option and query outside the
     );
     assert.deepEqual(received, [], label);
   }
+  assert.deepEqual(observer.records, [], 'no call is admitted');
   // Each query name that `userPages` sends passes the guard.
   const allowed = {
     url: listUrl,
