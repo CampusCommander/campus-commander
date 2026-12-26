@@ -1016,7 +1016,7 @@ export async function qualifyUserExportRoutes({
 
     let deviceJob;
     let userJob;
-    let unknownDisplay = 'EXP-999999999';
+    const unknownDisplay = 'EXP-999999999';
     await check('S5-B5 file rule who gets the file', async () => {
       // One completed user export of A with two target OrgUnits.
       const tab = randomUUID();
