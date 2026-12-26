@@ -106,8 +106,13 @@ import { labelled, readGateSettings } from './google-read-gate-fixture.mjs';
 
 // The read gate stands between the app and Google. Each other mode has null here.
 const readGate = readGateSettings();
+// The card that labels each container and network of the run. Its teardown also removes the volumes.
+// The mock lane takes the card from CC_CARD when the run names one.
+const card =
+  readGate?.card ??
+  (process.env.CC_MOCK_INTEGRATION === '1' ? process.env.CC_CARD : undefined);
 const docker = (...args) =>
-  execFileSync('docker', labelled(readGate?.card, args), {
+  execFileSync('docker', labelled(card, args), {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
@@ -223,12 +228,24 @@ const applicationImages = {
 // The host port choice and the API start recovery live in host-ports.mjs, so
 // a unit test can drive the daemon's port conflict.
 
+/**
+ * Send one request. `raw` is a body that is no JSON value. `onRequest` gets the client request, so a
+ * caller can close its socket before the answer.
+ */
 function request(
   url,
-  { ca, cookie, method = 'GET', body, headers = {}, timeout = 10_000 } = {},
+  {
+    ca,
+    cookie,
+    method = 'GET',
+    body,
+    raw: payload = body === undefined ? undefined : JSON.stringify(body),
+    headers = {},
+    timeout = 10_000,
+    onRequest,
+  } = {},
 ) {
   return new Promise((resolve, reject) => {
-    const payload = body === undefined ? undefined : JSON.stringify(body);
     const target = new URL(url);
     const req = https.request(
       target,
@@ -266,6 +283,7 @@ function request(
     );
     req.on('error', reject);
     req.on('timeout', () => req.destroy(new Error('Request timed out.')));
+    onRequest?.(req);
     req.end(payload);
   });
 }
@@ -352,7 +370,7 @@ test(
           Promise.allSettled([
             rm(directory, { recursive: true, force: true }),
             ...names.map((name) =>
-              dockerAsync('rm', '-f', ...(readGate ? ['-v'] : []), name),
+              dockerAsync('rm', '-f', ...(card ? ['-v'] : []), name),
             ),
           ]),
         teardownBounds.filesMs + teardownBounds.containerMs,
@@ -769,7 +787,7 @@ test(
       redis = createClient({ url: `redis://127.0.0.1:${redisPort}`, password });
       redis.on('error', () => undefined);
       await redis.connect();
-      const configureRedisAccess = (...rules) => {
+      const setRedisUser = (user, ...rules) => {
         assert.equal(
           docker(
             'exec',
@@ -781,11 +799,41 @@ test(
             'qualification-operator',
             'ACL',
             'SETUSER',
-            'default',
+            user,
             ...rules,
           ),
           'OK',
         );
+      };
+      const configureRedisAccess = (...rules) =>
+        setRedisUser('default', ...rules);
+      /**
+       * Run `read` with the Redis user `password-search`. This user reads each key and each command,
+       * and it writes nothing. `read` gets a function that makes one client of this user. The user
+       * has no right after `read` ends.
+       */
+      const readRedis = async (read) => {
+        const user = 'password-search';
+        const readerPassword = randomUUID();
+        setRedisUser(
+          ...[user, 'reset', 'on', '%R~*'],
+          `#${createHash('sha256').update(readerPassword).digest('hex')}`,
+          ...['+scan', '+type', '+monitor', '+get', '+lrange', '+smembers'],
+          ...['+zrange', '+hgetall', '+xrange'],
+        );
+        try {
+          return await read(() =>
+            redis.duplicate({
+              // Without this line the client keeps the credentials of the application user.
+              credentialsProvider: undefined,
+              ...{ username: user, password: readerPassword },
+              // A second connection does not show what the first one missed.
+              socket: { reconnectStrategy: false },
+            }),
+          );
+        } finally {
+          setRedisUser(user, 'reset');
+        }
       };
       const nodeImage = (
         await readFile('deployment/images/api.Dockerfile', 'utf8')
@@ -922,7 +970,7 @@ test(
         ).match(/^FROM (node:\S+)/m)[1];
         const child = spawn(
           'docker',
-          labelled(readGate?.card, [
+          labelled(card, [
             'run',
             '--rm',
             '--name',
@@ -1332,6 +1380,19 @@ test(
               encoding: 'utf8',
             }).trim(),
             groupRoleUserIds: MOCK_GROUP_ROLE_USER_IDS,
+            runDirectory: directory,
+            // The API container gets a new name at each start.
+            containers: () => ({
+              database: names[0],
+              redis: names[1],
+              api: api.spawnargs[api.spawnargs.indexOf('--name') + 1],
+              worker: kestraFixture.workerName,
+              kestra: kestraFixture.kestraName,
+              frontend: frontendName,
+            }),
+            // The lines of each API process of this run, also of one that ended.
+            apiLog: () => output,
+            readRedis,
           }))
             process.stdout.write(`${check}\n`);
           // The page budget of design section 5.11. The parent run seeds bare records.
