@@ -49,6 +49,12 @@ import { entityIdOf } from './user-write-steps';
 /** The type key of the user export job. */
 export const USER_EXPORT_TYPE = 'userExport';
 
+/**
+ * The most UTF-8 bytes of `JSON.stringify(cells)` that one batch file may hold (user export design
+ * section 12, card S5-B5). The join step answers `export-too-large` when a batch exceeds it.
+ */
+export const USER_EXPORT_BATCH_MAX_BYTES = 67_108_864;
+
 /** The actions that the requester needs at the organization unit of each user. */
 const USER_EXPORT_ACTIONS = [
   'users:read',
@@ -60,6 +66,8 @@ const USER_EXPORT_ACTIONS = [
 export interface UserExportJobDependencies {
   readonly database: ExportJobDatabase;
   readonly maxBytes?: number;
+  /** The batch file limit. A test lowers it. */
+  readonly batchMaxBytes?: number;
 }
 
 /**
@@ -105,6 +113,7 @@ const exportFileSchema = z.object({
 export function userExportJobTypes({
   database,
   maxBytes = DEVICE_EXPORT_MAX_BYTES,
+  batchMaxBytes = USER_EXPORT_BATCH_MAX_BYTES,
 }: UserExportJobDependencies): JobTypeDefinition[] {
   return [
     {
@@ -115,7 +124,7 @@ export function userExportJobTypes({
       resultStep: 'buildExport',
       after: ['aggregateDataset'],
       handlers: {
-        buildExport: buildStep(database),
+        buildExport: buildStep(database, batchMaxBytes),
         aggregateDataset: new ExportFileJoinStep(headersOf, maxBytes),
       },
       outputs: exportOutputs,
@@ -126,23 +135,40 @@ export function userExportJobTypes({
 }
 
 /** `buildExport`: read one batch of users and render their cells. */
-function buildStep(database: ExportJobDatabase): JobExternalStep {
+function buildStep(
+  database: ExportJobDatabase,
+  batchMaxBytes: number,
+): JobExternalStep {
   return {
     rounds: (items) => (items.length === 0 ? [] : [items]),
     async sendRound(group, context) {
       const cellsOf = cellsFor(optionsOf(context.options));
       const users = await readUsers(database, context, group.map(entityIdOf));
       const arrays: JobStepArrays = { success: [], failure: [] };
+      let batchBytes = 0;
       for (const item of group) {
         const userId = entityIdOf(item);
         const user = users.get(userId);
         // The frame writes the same entry for a user that its own screen puts outside. So the entry
         // does not tell a hidden user from an unknown or a removed one.
-        if (user === undefined)
+        if (user === undefined) {
           arrays.failure.push({
             [userId]: { error: 'skipped', reason: 'permission-changed' },
           });
-        else arrays.success.push({ [userId]: { cells: await cellsOf(user) } });
+          continue;
+        }
+        const cells = await cellsOf(user);
+        batchBytes += Buffer.byteLength(JSON.stringify(cells), 'utf8');
+        // Above the limit the step stops, drops every cell, and marks each asked user, so the
+        // join step ends the whole export with `export-too-large` and writes no file.
+        if (batchBytes > batchMaxBytes)
+          return {
+            success: [],
+            failure: group.map((asked) => ({
+              [entityIdOf(asked)]: { error: 'export-too-large' },
+            })),
+          };
+        arrays.success.push({ [userId]: { cells } });
       }
       return arrays;
     },
