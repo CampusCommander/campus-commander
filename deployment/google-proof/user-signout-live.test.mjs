@@ -16,6 +16,7 @@ import {
   OTHER_UNIT,
   REFUSED_ACCOUNTS,
   SUBJECT,
+  SUBJECT_ALIAS,
   SUBJECT_ID,
   TEST_USER,
   assertRestored,
@@ -676,6 +677,47 @@ test('each stop comes before the first sign-out', async (t) => {
     assert.equal(evidence.status, 'stopped', reason);
     assert.deepEqual(directory.writes, [], reason);
     assert.deepEqual(warnings, [], reason);
+  }
+});
+
+test('live-guard-rest: an alias of the subject as the test user sends no write', async (t) => {
+  const result = await run(t, {
+    otherUsers: [SUBJECT_ALIAS, SUBJECT_ID],
+    account: { id: SUBJECT_ID, primaryEmail: SUBJECT_ALIAS, aliases: [] },
+    run: { testUser: SUBJECT_ALIAS },
+  });
+  assert.equal(result.evidence.outcome, 'user-is-delegated-subject');
+  assert.equal(result.evidence.status, 'stopped');
+  assert.deepEqual(result.directory.writes, []);
+  assert.ok(result.directory.calls.every(({ method }) => method === 'GET'));
+});
+
+test('live-guard-rest: sign out stops when the ID of the subject is unknown', async (t) => {
+  for (const items of [
+    [{ roleId: 'real-role-id' }],
+    [{ roleId: 'real-role-id', assignedTo: SUBJECT_ID }],
+    [{ roleId: 'real-role-id', assignedTo: 'group-1', assigneeType: 'group' }],
+  ]) {
+    const result = await run(t, {
+      answers: (options, next) => {
+        const request = sentRequest(options);
+        return request.method === 'GET' &&
+          request.url === roles &&
+          request.params?.userKey === SUBJECT
+          ? {
+              status: 200,
+              data: {
+                kind: 'admin#directory#roleAssignments',
+                etag: 'real-role-etag',
+                items,
+              },
+            }
+          : next();
+      },
+    });
+    assert.equal(result.evidence.outcome, 'subject-id-unknown');
+    assert.equal(result.evidence.status, 'stopped');
+    assert.deepEqual(result.directory.writes, []);
   }
 });
 
