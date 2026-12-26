@@ -759,6 +759,48 @@ export async function qualifyUserPasswordResetRoutes({
     );
 
     await check(
+      'RR an Unknown reset names no refusal on its job page',
+      async () => {
+        const starter = await person({ scoped: [RESET] });
+        const viewer = await person({ scoped: ['jobs:read'] });
+        const target = await addUser();
+        google.patch = () => ({
+          status: 403,
+          body: { error: { errors: [{ reason: 'backendError' }] } },
+        });
+        const body = bodyOf(target);
+        const storedRow = [200, stored('unknown', 'permission-denied')];
+        assert.deepEqual((await post(starter, body)).answer, storedRow);
+        assert.deepEqual(
+          (await read(starter, body.requestId)).answer,
+          storedRow,
+        );
+        const [{ display_id: id }] = await jobsOf(starter);
+        const [status, page] = (
+          await call(viewer, 'GET', `jobs/${id}/account-rows`)
+        ).answer;
+        assert.deepEqual(
+          [status, page.rows],
+          [
+            200,
+            [
+              {
+                operation: 1,
+                userId: target,
+                userName: 'RR Name',
+                primaryEmail: `${target}@example.org`,
+                currentValue: null,
+                newValue: null,
+                outcome: 'unknown',
+                failureText: 'Google did not confirm the new password.',
+              },
+            ],
+          ],
+        );
+      },
+    );
+
+    await check(
       'RR the timer settles a lost reset, and a late answer of Google changes nothing',
       async () => {
         const target = await addUser();
