@@ -24,6 +24,7 @@ import { importApplyJobType } from '../../worker/src/device-import-apply-steps.t
 import { userAccountJobTypes } from '../../worker/src/user-account-job-types.ts';
 import { userAttributeJobTypes } from '../../worker/src/user-attribute-job-types.ts';
 import { userExportJobTypes } from '../../worker/src/user-export-steps.ts';
+import { userImportApplyJobTypes } from '../../worker/src/user-import-apply-job-types.ts';
 import { clearAccessRows } from './access-cleanup.mjs';
 import { clearJobs } from './job-cleanup.mjs';
 
@@ -2107,6 +2108,9 @@ export async function qualifyAccessRoutes({
         const userExportDefinition = userExportJobTypes({}).find(
           (definition) => definition.type === 'userExport',
         );
+        const userImportApplyDefinition = userImportApplyJobTypes({}).find(
+          (definition) => definition.type === 'userImportApply',
+        );
         const worker = {
           deviceUpdate: update.itemActions,
           deviceStatus: status.itemActions,
@@ -2116,6 +2120,7 @@ export async function qualifyAccessRoutes({
           userAttributeUpdate: userDefinition.itemActions,
           userAccountAction: accountDefinition.itemActions,
           userExport: userExportDefinition.itemActions,
+          userImportApply: userImportApplyDefinition.itemActions,
         };
         assert.deepEqual(
           Object.keys(RUNNING_JOB_ITEM_ACTIONS).sort(),
@@ -2201,6 +2206,28 @@ export async function qualifyAccessRoutes({
           [deviceId]: {
             notes: { before: null, requested: 'x' },
             status: { action: 'disable' },
+          },
+        });
+        compare('userImportApply', {
+          's5b6-map-user': {
+            row: 2,
+            primaryEmail: 's5b6-map-user@example.org',
+            changes: [
+              { type: 'status', currentValue: 'active', newValue: 'suspended' },
+            ],
+          },
+        });
+        compare('userImportApply', {
+          's5b6-map-user': {
+            row: 2,
+            primaryEmail: 's5b6-map-user@example.org',
+            changes: [
+              {
+                type: 'org-unit',
+                currentValue: '/S1B5/A',
+                newValue: '/S1B5/C',
+              },
+            ],
           },
         });
       },
