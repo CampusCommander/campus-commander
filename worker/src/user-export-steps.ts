@@ -262,6 +262,7 @@ async function editCells(
         ? fixed[key as UserEditFixedColumnKey]
         : userEditAttributeCell(user.customSchemas, attribute),
     ),
+    'edit',
   );
   // The import reads the cells of the file without their guard, so the checksum covers these cells.
   const checksum = await userEditRowChecksum({

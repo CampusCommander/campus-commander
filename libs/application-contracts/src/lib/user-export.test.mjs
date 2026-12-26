@@ -376,7 +376,7 @@ const rowBytes = (cells, record = csvRecordText) =>
       ),
     ),
   ) - 2;
-const limited = (cells) => userEditRowWithinLimit(limitColumns, cells);
+const limited = (cells) => userEditRowWithinLimit(limitColumns, cells, 'edit');
 
 test('a line of 65,534 bytes stays whole, and one byte more takes the longest attribute cell', () => {
   assert.equal(USER_EDIT_LINE_MAX_BYTES, 65_534);

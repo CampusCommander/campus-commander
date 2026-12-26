@@ -371,7 +371,7 @@ function longestLine(cells: readonly (readonly number[])[]): number {
 export function userEditRowWithinLimit(
   columns: readonly Pick<UserEditColumn, 'kind' | 'attribute'>[],
   cells: readonly string[],
-  purpose: JobExportPurpose = 'edit',
+  purpose: JobExportPurpose,
 ): string[] {
   const row = [...cells];
   // Each cell is written once. A row of 100 long cells is slow when each step writes them again.
