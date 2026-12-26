@@ -193,7 +193,10 @@ async function* entriesOf(stream) {
     } else {
       const folder = text(257, 263) === 'ustar' ? text(345, 500) : '';
       const path = longPath || join(folder, text(0, 100));
-      yield { path, names, content: bytesOf(size) };
+      const content = bytesOf(size);
+      yield { path, names, content };
+      // The caller can leave the bytes of an entry unread.
+      while (!(await content.next()).done);
       [names, longPath] = ['', ''];
     }
     await take((512 - (size % 512)) % 512);
@@ -378,6 +381,8 @@ export async function qualifyPasswordSearchOnMock({
       runDocker(['cp', `${container}:/tmp`, '-'], async (stream, name) => {
         if (name === 'err') return await read(source, stream);
         for await (const { path, names, content } of entriesOf(stream)) {
+          // The container mounts the run directory below `/tmp`. The sources 5 and 6 search it.
+          if (`/${path}`.startsWith(`${runDirectory}/`)) continue;
           await read(source, names, path);
           await read(source, content, path);
         }
