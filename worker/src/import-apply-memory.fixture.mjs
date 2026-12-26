@@ -337,7 +337,7 @@ const [definition] = userImportApplyJobTypes({
     open: () => ({
       subject: 'connection@example.org',
       serviceAccount: {
-        client_email: 'fixture@project.iam.gserviceaccount.com',
+        client_email: 'fixture@example.org',
         private_key: 'synthetic-private-key',
         private_key_id: 'fixture',
       },

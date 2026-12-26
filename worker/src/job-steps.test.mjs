@@ -1202,6 +1202,70 @@ test('G2: a retried finished batch answers the recorded counts and sends nothing
   assert.equal(run.database.writes, writes);
 });
 
+test('G2: a completed batch replay keeps its recorded answer when the batch input fails', async () => {
+  // Review round 2 F2: the recorded claim answers before the old input file matters.
+  for (const fault of ['eio', 'directory', 'absent']) {
+    const run = await scenario({ batchSize: 2 });
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 0), {
+      outcome: 'succeeded',
+      successCount: 2,
+      failureCount: 0,
+    });
+    const sent = [...run.spy.sent];
+    const input = batchPath(run.jobId, executionId, 'updateApiData', 0);
+    if (fault === 'eio') {
+      const exists = run.store.exists.bind(run.store);
+      run.store.exists = async (path) => {
+        if (path === input)
+          throw Object.assign(new Error('synthetic read fault'), {
+            code: 'EIO',
+          });
+        return await exists(path);
+      };
+    } else {
+      await rm(join(location, 'jobs', input));
+      if (fault === 'directory') await mkdir(join(location, 'jobs', input));
+    }
+    assert.deepEqual(
+      await batchCall(run, executionId, 'updateApiData', 0, 0),
+      { outcome: 'done', successCount: 2, failureCount: 0 },
+      fault,
+    );
+    assert.deepEqual(run.spy.sent, sent, fault);
+  }
+});
+
+test('G2: an active batch call still validates its batch input', async () => {
+  // Review round 2 F2: a call that needs its input refuses a faulty input file.
+  for (const fault of ['eio', 'directory']) {
+    const run = await scenario({ batchSize: 2 });
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    const input = batchPath(run.jobId, executionId, 'updateApiData', 0);
+    if (fault === 'eio') {
+      const exists = run.store.exists.bind(run.store);
+      run.store.exists = async (path) => {
+        if (path === input)
+          throw Object.assign(new Error('synthetic read fault'), {
+            code: 'EIO',
+          });
+        return await exists(path);
+      };
+    } else {
+      await rm(join(location, 'jobs', input));
+      await mkdir(join(location, 'jobs', input));
+    }
+    assert.deepEqual(
+      await refusal(batchCall(run, executionId, 'updateApiData', 0, 0)),
+      { statusCode: 503, code: 'job-step-unavailable' },
+      fault,
+    );
+    assert.deepEqual(run.spy.sent, [], fault);
+  }
+});
+
 test('G3: a batch with a final file finishes from it under a higher attempt', async () => {
   const run = await scenario({ batchSize: 2 });
   const { executionId } = await beginRun(run);
@@ -11093,6 +11157,96 @@ test('OU scope: the finish call holds the current paths of the sent items only',
     finishScreen.map((item) => item.id),
     ['dev-1', 'dev-3'],
   );
+});
+
+test('OU scope: a moved device with an own __proto__ ID keeps its recorded path and sends once', async () => {
+  // Review round 2 F1: the projected recorded dictionary keeps an own `__proto__` key.
+  const ids = [
+    'dev-1',
+    'dev-2',
+    'dev-3',
+    '__proto__',
+    'constructor',
+    'dev-out',
+  ];
+  const items = ids.map((id) => ({
+    [id]: {
+      orgUnitPath: {
+        before: '/Units/One',
+        requested: id === 'dev-out' ? '/Units/Denied' : '/Units/Two',
+      },
+    },
+  }));
+  const recorded = Object.fromEntries(
+    ids.map((id) => [id, { orgUnitPath: '/Units/One', serialNumber: 'SN-1' }]),
+  );
+  const run = await scopedDeviceScenario({ items, batchSize: 3, recorded });
+  const granted = new Set(['/Units/One', '/Units/Two']);
+  const current = new Map(
+    ids.map((id) => [id, id === 'dev-out' ? '/Units/Denied' : '/Units/Two']),
+  );
+  run.database.onScreen((screenItems) =>
+    screenItems.map((item) => {
+      const currentPath = current.get(item.id) ?? '/Units/One';
+      return {
+        itemId: item.id,
+        currentPath,
+        outside: !(
+          typeof item.path === 'string' &&
+          granted.has(item.path) &&
+          (item.destination === undefined || granted.has(item.destination)) &&
+          granted.has(currentPath)
+        ),
+      };
+    }),
+  );
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 1, 0), {
+    outcome: 'succeeded',
+    successCount: 2,
+    failureCount: 1,
+  });
+  assert.deepEqual(run.reader.sent, [['__proto__', 'constructor']]);
+  const actions = ['devices:bulk-actions', 'devices:write'];
+  assert.deepEqual(run.database.screenCalls[0].items, [
+    {
+      id: '__proto__',
+      entity: 'device',
+      actions,
+      path: '/Units/One',
+      destination: '/Units/Two',
+    },
+    {
+      id: 'constructor',
+      entity: 'device',
+      actions,
+      path: '/Units/One',
+      destination: '/Units/Two',
+    },
+    {
+      id: 'dev-out',
+      entity: 'device',
+      actions,
+      path: '/Units/One',
+      destination: '/Units/Denied',
+    },
+  ]);
+  assert.deepEqual(
+    run.database.screenCalls.at(-1).items.map((item) => item.id),
+    ['__proto__', 'constructor'],
+  );
+  const file = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'updateApiData', 1),
+    1_000_000,
+  );
+  assert.deepEqual(file.success.map((entry) => Object.keys(entry)[0]).sort(), [
+    '__proto__',
+    'constructor',
+  ]);
+  assert.deepEqual(file.failure, [
+    { 'dev-out': { error: 'skipped', reason: 'permission-changed' } },
+  ]);
 });
 
 test('OU scope: a resume from a round file and a resume from a final file read the paths of the sent items', async () => {

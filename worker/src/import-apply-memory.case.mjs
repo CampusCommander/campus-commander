@@ -28,7 +28,6 @@ const fixture = fileURLToPath(
 );
 const writeChunkBytes = 1 * megabyte;
 const idOf = (number) => String(10n ** 20n + BigInt(number));
-const observedAt = '2026-01-01T00:00:00.000Z';
 
 /** Write one job file in chunks. */
 async function writeJobFile(location, relative, chunks) {
@@ -121,6 +120,8 @@ async function writeBatchFiles(location, job, executionId, users, changes) {
 
 /** Write the batch results that the finalize of another import reads. */
 async function writeFinalizeFiles(location, job, executionId, users) {
+  // The child's test clock starts at 0 (testClock in batch-fake.mjs), so this time is before it.
+  const observedAt = new Date(0).toISOString();
   const batches = Math.ceil(users / batchSize);
   for (let batch = 0; batch < batches; batch += 1) {
     await writeJobFile(
