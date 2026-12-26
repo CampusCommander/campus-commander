@@ -14,7 +14,7 @@ import {
 
 const scope =
   'https://www.googleapis.com/auth/admin.directory.orgunit.readonly';
-const observedAt = '2026-12-26T12:00:00.000Z';
+const observedAt = new Date(Date.now() - 60_000).toISOString();
 const deviceJobId = '33333333-3333-4333-8333-333333333333';
 const usersJobId = '44444444-4444-4444-8444-444444444444';
 const lee = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';

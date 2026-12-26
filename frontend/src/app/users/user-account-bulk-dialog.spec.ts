@@ -28,6 +28,8 @@ import {
   ACCOUNT_CONFIRMATION_PREFIX,
   UserAccountConfirmationStore,
 } from './user-account-confirmation.store';
+import { UserAccountDestinationStore } from './user-account-destination.store';
+import { UserAccountOrgUnitTreeStore } from './user-account-org-unit-tree.store';
 import {
   ACCOUNT_ACTIONS,
   type AccountBulkAction,
@@ -2340,5 +2342,288 @@ describe('the destination step of Move to OU (S4-F2)', () => {
     expect(view.closed).not.toHaveBeenCalled();
     cancel.dispatchEvent(new MouseEvent('click', { detail: 1 }));
     expect(view.closed).toHaveBeenCalledOnce();
+  });
+
+  it('sends the attempted path on Try again after the tree renamed the chosen unit', async () => {
+    const { api, open, usersRefreshes } = setup();
+    const renamed = orgUnits.map((unit) =>
+      unit.orgUnitId === 'ou-students-high'
+        ? { ...unit, name: 'Renamed', orgUnitPath: '/Students/Renamed' }
+        : unit,
+    );
+    api.once['org-units'] = [
+      () => Response.json(tree({ stale: true, refreshJobId: usersJobId })),
+    ];
+    const view = open('move-org-unit', 6);
+    await view.tree();
+    view.chooseUnit('ou-students-high');
+    api.targets = sixTargets();
+    api.preview = { outside: 0 };
+    api.once.prepare = [refusal(503, 'orchestration-unavailable')];
+    view.click('Review');
+    await view.until(() =>
+      expect(view.text('.action-note')).toBe(
+        'Campus Commander could not prepare the preview. Try again.',
+      ),
+    );
+    expect(view.texts('.export-actions button')).toEqual([
+      'Cancel',
+      'Try again',
+    ]);
+    // The stale refresh settles with the same writable id under a new path.
+    api.once['org-units'] = [() => Response.json(tree({ orgUnits: renamed }))];
+    usersRefreshes.follow.mock.calls[0]?.[1]?.();
+    await view.until(() => expect(api.of('org-units')).toHaveLength(2));
+    await view.until(() =>
+      expect(
+        TestBed.inject(UserAccountOrgUnitTreeStore)
+          .units()
+          ?.find((unit) => unit.id === 'ou-students-high')?.path,
+      ).toBe('/Students/Renamed'),
+    );
+    view.click('Try again');
+    await view.review();
+    expect(api.of('prepare')).toHaveLength(2);
+    expect(api.of('prepare')[1]!.body).toEqual({
+      ...selection,
+      action: 'move-org-unit',
+      destination: path,
+    });
+  });
+
+  it('sends the attempted path on Try again after a restored preview-expired confirmation', async () => {
+    const { api, open } = setup();
+    const view = open('move-org-unit', 6);
+    await view.tree();
+    api.targets = sixTargets();
+    api.preview = { outside: 0 };
+    view.chooseUnit('ou-students-high');
+    view.click('Review');
+    await view.review();
+    let answer: ((response: Response) => void) | null = null;
+    api.once.confirm = [
+      () => new Promise<Response>((resolve) => (answer = resolve)),
+    ];
+    view.click('Move 4 users');
+    await vi.waitFor(() => expect(answer).not.toBeNull());
+    view.click('Close');
+    expect(view.closed).toHaveBeenCalledOnce();
+    answer!(Response.json({ reason: 'preview-expired' }, { status: 410 }));
+    await vi.waitFor(() =>
+      expect(
+        TestBed.inject(UserAccountConfirmationStore).pending(),
+      ).toMatchObject({ phase: 'refused', refusal: 'preview-expired' }),
+    );
+    const next = open('move-org-unit', 6);
+    await next.until(() =>
+      expect(next.text('.action-note')).toBe(
+        'The preview expired. Prepare a new preview.',
+      ),
+    );
+    expect(next.texts('.export-actions button')).toEqual([
+      'Cancel',
+      'Try again',
+    ]);
+    expect(next.root.querySelector('[role="treeitem"]')).toBeNull();
+    expect(api.of('org-units')).toHaveLength(1);
+    next.click('Try again');
+    await next.review();
+    expect(api.of('prepare')).toHaveLength(2);
+    expect(api.of('prepare')[1]!.body).toEqual({
+      ...selection,
+      action: 'move-org-unit',
+      destination: path,
+    });
+  });
+
+  it('keeps the new path and its digest after Back, another unit, and Review', async () => {
+    const { api, view } = await openMove();
+    api.targets = sixTargets();
+    api.preview = { outside: 0 };
+    view.chooseUnit('ou-students-high');
+    view.click('Review');
+    await view.review();
+    view.click('Back');
+    await view.until(() => expect(api.of('org-units')).toHaveLength(2));
+    await view.tree();
+    view.chooseUnit('ou-staff-high');
+    expect(view.text('.selected-path')).toBe('Selected: /Staff/High School');
+    api.preview = { outside: 0, digest: 'b'.repeat(64) };
+    view.click('Review');
+    await view.review();
+    expect(api.of('prepare')).toHaveLength(2);
+    expect(api.of('prepare')[1]!.body).toEqual({
+      ...selection,
+      action: 'move-org-unit',
+      destination: '/Staff/High School',
+    });
+    view.click('Move 4 users');
+    await view.results();
+    expect(api.of('confirm')[0]!.body).toEqual({
+      digest: 'b'.repeat(64),
+      typedPhrase: null,
+    });
+  });
+
+  it.each([
+    [
+      'outside the access',
+      400,
+      { reason: 'destination-outside-scope', orgUnitPath: '/Staff' },
+      'You cannot move users to /Staff. Choose an organization unit in your access.',
+      'destination-outside-scope',
+    ],
+    [
+      'not found',
+      409,
+      { reason: 'destination-not-found' },
+      `${path} is no longer in Google. Choose another organization unit.`,
+      'destination-not-found',
+    ],
+  ] as const)(
+    'shows a preview refusal that is %s after Close at the destination step in the next dialog, once',
+    async (_name, status, body, text, reason) => {
+      const { api, open } = setup();
+      const view = open('move-org-unit', 6);
+      await view.tree();
+      view.chooseUnit('ou-students-high');
+      let answer: ((response: Response) => void) | null = null;
+      api.once.prepare = [
+        () => new Promise<Response>((resolve) => (answer = resolve)),
+      ];
+      view.click('Review');
+      await vi.waitFor(() => expect(answer).not.toBeNull());
+      view.click('Close');
+      expect(view.closed).toHaveBeenCalledOnce();
+      answer!(Response.json(body, { status }));
+      await vi.waitFor(() =>
+        expect(
+          TestBed.inject(UserAccountDestinationStore).pending(),
+        ).toMatchObject({ refusal: reason }),
+      );
+      const next = open('move-org-unit', 6);
+      await next.until(() =>
+        expect(next.text('.move-step .action-note p')).toBe(text),
+      );
+      // The dead preview is not revived, the choice is cleared, and no Retry appears.
+      expect(next.root.querySelector('.selected-path')).toBeNull();
+      expect(next.control('Review')!.disabled).toBe(true);
+      expect(next.texts('.export-actions button')).toEqual([
+        'Cancel',
+        'Review',
+      ]);
+      expect(next.text('.export-sub')).toBe('6 selected users');
+      expect(next.texts('.step h3')).toEqual([]);
+      expect(next.root.querySelector('.report-panel')).toBeNull();
+      expect(next.control('Retry')).toBeUndefined();
+      expect(api.of('prepare')).toHaveLength(1);
+      expect(api.of('org-units')).toHaveLength(2);
+      expect(sessionStorage.length).toBe(0);
+      expect(TestBed.inject(UserAccountConfirmationStore).pending()).toBeNull();
+      // Wait for the tree read of this dialog before the next open starts its own.
+      await next.until(() =>
+        expect(TestBed.inject(UserAccountOrgUnitTreeStore).loading()).toBe(
+          false,
+        ),
+      );
+      // The refusal shows once: the next open starts clean.
+      const again = open('move-org-unit', 6);
+      await again.until(() => expect(api.of('org-units')).toHaveLength(3));
+      await again.until(() =>
+        expect(TestBed.inject(UserAccountOrgUnitTreeStore).loading()).toBe(
+          false,
+        ),
+      );
+      await again.tree();
+      expect(again.text('.move-step .action-note p')).toBe('');
+      expect(again.root.querySelectorAll('[role="treeitem"]')).toHaveLength(5);
+      expect(api.of('prepare')).toHaveLength(1);
+    },
+  );
+
+  it('keeps a late preview refusal away from another person of the tab, and returns it to its owner', async () => {
+    const { api, open, session } = setup();
+    const view = open('move-org-unit', 6);
+    await view.tree();
+    view.chooseUnit('ou-students-high');
+    let answer: ((response: Response) => void) | null = null;
+    api.once.prepare = [
+      () => new Promise<Response>((resolve) => (answer = resolve)),
+    ];
+    view.click('Review');
+    await vi.waitFor(() => expect(answer).not.toBeNull());
+    view.click('Close');
+    // The answer arrives after another person took the tab over.
+    session.set({ identity: kimPerson });
+    answer!(
+      Response.json(
+        { reason: 'destination-outside-scope', orgUnitPath: '/Staff' },
+        { status: 400 },
+      ),
+    );
+    const kim = open('move-org-unit', 6);
+    await kim.tree();
+    expect(kim.text('.move-step .action-note p')).toBe('');
+    expect(kim.root.querySelector('.selected-path')).toBeNull();
+    session.set({ identity: person });
+    await vi.waitFor(() =>
+      expect(
+        TestBed.inject(UserAccountDestinationStore).pending(),
+      ).not.toBeNull(),
+    );
+    const own = open('move-org-unit', 6);
+    await own.until(() =>
+      expect(own.text('.move-step .action-note p')).toBe(
+        'You cannot move users to /Staff. Choose an organization unit in your access.',
+      ),
+    );
+    expect(api.of('prepare')).toHaveLength(1);
+  });
+
+  it('drops a late preview refusal after a newer preview of the same person started', async () => {
+    const { api, open } = setup();
+    const first = open('move-org-unit', 6);
+    await first.tree();
+    first.chooseUnit('ou-students-high');
+    let oldAnswer: ((response: Response) => void) | null = null;
+    api.once.prepare = [
+      () => new Promise<Response>((resolve) => (oldAnswer = resolve)),
+    ];
+    first.click('Review');
+    await vi.waitFor(() => expect(oldAnswer).not.toBeNull());
+    first.click('Close');
+    expect(first.closed).toHaveBeenCalledOnce();
+
+    const next = open('move-org-unit', 6);
+    await next.tree();
+    next.chooseUnit('ou-students-high');
+    let newAnswer: ((response: Response) => void) | null = null;
+    api.once.prepare = [
+      () => new Promise<Response>((resolve) => (newAnswer = resolve)),
+    ];
+    next.click('Review');
+    await vi.waitFor(() => expect(newAnswer).not.toBeNull());
+    // The older preview refuses while the newer preview is in flight.
+    oldAnswer!(
+      Response.json(
+        { reason: 'destination-outside-scope', orgUnitPath: '/Staff' },
+        { status: 400 },
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(next.text('.wait')).toBe('Preparing the preview…');
+    // The newer preview succeeds; Back to the destination shows no stale alert.
+    api.action = 'move-org-unit';
+    api.destination = path;
+    api.previews += 1;
+    newAnswer!(Response.json(api.currentPreview()));
+    await next.review();
+    next.click('Back');
+    await next.until(() => expect(api.of('org-units')).toHaveLength(3));
+    await next.until(() =>
+      expect(next.text('.move-step .action-note p')).toBe(''),
+    );
+    expect(next.text('.selected-path')).toBe(`Selected: ${path}`);
+    expect(TestBed.inject(UserAccountDestinationStore).pending()).toBeNull();
   });
 });

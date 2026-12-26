@@ -60,6 +60,8 @@ const lee = {
 const HS = '/Students/High School';
 const MS = '/Students/Middle School';
 const STAFF_HIGH = '/Staff/High School';
+const LONG_PATH =
+  '/Students/SoutheasternSchoolDistrictStudentAccounts2026SecondaryPrograms';
 const scope =
   'https://www.googleapis.com/auth/admin.directory.orgunit.readonly';
 const REFRESH_JOB_ID = '44444444-4444-4444-8444-444444444444';
@@ -272,6 +274,10 @@ class MoveCampus {
   treeAnswer: (() => DeviceOrgUnitTree) | null = null;
   treeHold: Promise<void> | null = null;
   treeReads = 0;
+  /** The answer of the next preview request in place of the normal answer. */
+  prepareAnswer:
+    | ((body: unknown) => Promise<[number, unknown]> | [number, unknown] | null)
+    | null = null;
   jobReads = 0;
   running = false;
   readonly outcomes: Record<string, [JobAccountOutcome, string]> = {
@@ -502,6 +508,10 @@ class MoveCampus {
     const body = route.request().postDataJSON() as unknown;
     const [name, work] = this.account(url, body);
     this.calls.push({ route: name, path: url.pathname + url.search, body });
+    if (name === 'prepare' && this.prepareAnswer) {
+      const answer = await this.prepareAnswer(body);
+      if (answer) return route.fulfill({ status: answer[0], json: answer[1] });
+    }
     const result = work();
     const [status, json] =
       name === 'confirm'
@@ -794,6 +804,14 @@ async function inspect(page: Page, name: string, region: Locator) {
         ),
         state,
       ).toBe(0);
+      // The dialog body scrolls vertically only: a long text must not widen it sideways.
+      expect(
+        await region.evaluate((root) => {
+          const body = root.querySelector<HTMLElement>('.export-body');
+          return body ? body.scrollWidth - body.clientWidth : 0;
+        }),
+        state,
+      ).toBe(0);
       const role = await region.getAttribute('role');
       const { violations } = await new AxeBuilder({ page })
         .include(`[role="${role}"]`)
@@ -828,6 +846,71 @@ async function inspect(page: Page, name: string, region: Locator) {
       join(shots, `${name}-collisions.json`),
       JSON.stringify(report, null, 2),
     );
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
+  await page.setViewportSize({ width: 1440, height: 900 });
+}
+
+/** The text of one line and the box around it: wrapped, and inside the dialog (S4-F2). */
+const wrappedReport = (dialog: Locator) =>
+  dialog.evaluate((root) => {
+    const edge = root.getBoundingClientRect();
+    const body = root.querySelector<HTMLElement>('.export-body')!;
+    const measure = (selector: string, host: string) => {
+      const node = root.querySelector<HTMLElement>(selector);
+      if (!node) return null;
+      const box = node.getBoundingClientRect();
+      const bound = (
+        node.closest<HTMLElement>(host) ?? node.parentElement!
+      ).getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const text = range.getBoundingClientRect();
+      return {
+        overflow: node.scrollWidth - node.clientWidth,
+        insideBox:
+          text.left >= bound.left - 0.5 &&
+          text.right <= bound.right + 0.5 &&
+          box.left >= bound.left - 0.5 &&
+          box.right <= bound.right + 0.5,
+        insideDialog:
+          text.left >= edge.left - 0.5 && text.right <= edge.right + 0.5,
+      };
+    };
+    return {
+      width: edge.width,
+      bodyOverflow: body.scrollWidth - body.clientWidth,
+      subtitle: measure('.export-sub', '.export-titles'),
+      selected: measure('.selected-path', '.step'),
+      change: measure('.change-line', '.report-counts'),
+      note: measure('.action-note p', '.action-note'),
+    };
+  });
+
+/** Check long text at 1440 and 320 pixels in both themes, and keep the step width. */
+async function expectWrapped(
+  page: Page,
+  dialog: Locator,
+  name: string,
+  widths: [number, number],
+) {
+  for (const colorScheme of ['light', 'dark'] as const)
+    for (const width of [1440, 320]) {
+      const height = width === 320 ? 800 : 900;
+      const state = `${name}-${colorScheme}-${width}`;
+      await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+      await page.setViewportSize({ width, height });
+      await settle(page);
+      const report = await wrappedReport(dialog);
+      expect(report.width, state).toBe(widths[width === 1440 ? 0 : 1]);
+      expect(report.bodyOverflow, state).toBe(0);
+      for (const key of ['subtitle', 'selected', 'change', 'note'] as const) {
+        const item = report[key];
+        if (!item) continue;
+        expect(item.overflow, `${state} ${key}`).toBe(0);
+        expect(item.insideBox, `${state} ${key}`).toBe(true);
+        expect(item.insideDialog, `${state} ${key}`).toBe(true);
+      }
+    }
   await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
   await page.setViewportSize({ width: 1440, height: 900 });
 }
@@ -1002,6 +1085,153 @@ test.describe('the browser states of Move to OU', () => {
     await inspect(page, 'move-review', dialog);
   });
 
+  test('long organization unit paths stay inside their boxes at 1440 and 320 pixels', async ({
+    page,
+  }) => {
+    const campus = new MoveCampus(MOVE_NAMES, 0);
+    campus.treeAnswer = () =>
+      freshTree({
+        orgUnits: orgUnits.map((unit) =>
+          unit.orgUnitId === 'ou-students-high'
+            ? { ...unit, name: 'Secondary Programs', orgUnitPath: LONG_PATH }
+            : unit,
+        ),
+      });
+    await openUsers(page, campus);
+    const menu = await openMenu(page);
+    await menuItem(menu, 'Move to OU').click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.locator('[role="treeitem"]')).toHaveCount(5);
+    await treeItem(dialog, 'ou-students-high').click();
+    await expect(dialog.locator('.selected-path')).toHaveText(
+      `Selected: ${LONG_PATH}`,
+    );
+    await expectWrapped(page, dialog, 'move-long-selected', [480, 304]);
+    await inspect(page, 'move-long-selected', dialog);
+
+    await reviewMove(dialog);
+    await expect(dialog.locator('.export-sub')).toHaveText(
+      `6 selected users · ${LONG_PATH}`,
+    );
+    await expect(dialog.locator('.change-line')).toHaveText(
+      `These users get the Google settings of ${LONG_PATH}.`,
+    );
+    await expectWrapped(page, dialog, 'move-long-review', [1120, 304]);
+    await inspect(page, 'move-long-review', dialog);
+
+    // The 409 note names the long request path and wraps inside its alert at both widths.
+    await button(dialog, 'Back').click();
+    await expect(dialog.locator('[role="treeitem"]')).toHaveCount(5);
+    await expect(dialog.locator('.selected-path')).toHaveText(
+      `Selected: ${LONG_PATH}`,
+    );
+    campus.prepareAnswer = () => [409, { reason: 'destination-not-found' }];
+    await button(dialog, 'Review').click();
+    await expect(dialog.locator('.move-step .action-note p')).toHaveText(
+      `${LONG_PATH} is no longer in Google. Choose another organization unit.`,
+    );
+    await expectWrapped(page, dialog, 'move-long-refusal', [480, 304]);
+    await inspect(page, 'move-long-refusal', dialog);
+  });
+
+  test('a preview refusal that arrives after Close shows at the next destination step once', async ({
+    page,
+  }) => {
+    const campus = new MoveCampus(MOVE_NAMES, 0);
+    await openUsers(page, campus);
+    const menu = await openMenu(page);
+    await menuItem(menu, 'Move to OU').click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.locator('[role="treeitem"]')).toHaveCount(5);
+    await chooseHighSchool(dialog);
+
+    /** Hold the next preview request until the test releases its answer. */
+    const holdPreview = (status: number, body: unknown) => {
+      let release: (() => void) | null = null;
+      campus.prepareAnswer = (raw) => {
+        userAccountPreviewRequestSchema.parse(raw);
+        return new Promise((resolve) => {
+          release = () => resolve([status, body]);
+        });
+      };
+      return () => {
+        if (!release) throw new Error('The preview request did not arrive.');
+        release();
+      };
+    };
+    const nextPreview = () =>
+      page.waitForResponse(
+        (response) =>
+          response.url().includes('/api/users/account-previews') &&
+          response.request().method() === 'POST',
+      );
+
+    // 400 destination-outside-scope after the header Close button.
+    let release = holdPreview(400, {
+      reason: 'destination-outside-scope',
+      orgUnitPath: '/Staff',
+    });
+    await button(dialog, 'Review').click();
+    await expect.poll(() => campus.of('prepare')).toHaveLength(1);
+    const answer400 = nextPreview();
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(dialog).toBeHidden();
+    release();
+    await answer400;
+    let menuNow = await openMenu(page);
+    await menuItem(menuNow, 'Move to OU').click();
+    await expect(dialog.locator('.move-step .action-note p')).toHaveText(
+      'You cannot move users to /Staff. Choose an organization unit in your access.',
+    );
+    await expect(dialog.locator('.selected-path')).toHaveCount(0);
+    await expect(button(dialog, 'Review')).toBeDisabled();
+    await expect(dialog.locator('.report-panel')).toHaveCount(0);
+    await expect(dialog.locator('.export-actions button')).toHaveText([
+      'Cancel',
+      'Review',
+    ]);
+    await expect(dialog.locator('[role="treeitem"]')).toHaveCount(5);
+    await expect(button(dialog, 'Retry')).toHaveCount(0);
+    expect(campus.treeReads).toBe(2);
+    expect(campus.of('prepare')).toHaveLength(1);
+    await button(dialog, 'Cancel').click();
+    await expect(dialog).toBeHidden();
+
+    // The refusal shows once, and the next 409 refusal wraps the same path.
+    menuNow = await openMenu(page);
+    await menuItem(menuNow, 'Move to OU').click();
+    await expect(dialog.locator('[role="treeitem"]')).toHaveCount(5);
+    await expect(dialog.locator('.action-note')).toHaveCount(0);
+    await chooseHighSchool(dialog);
+    release = holdPreview(409, { reason: 'destination-not-found' });
+    await button(dialog, 'Review').click();
+    await expect.poll(() => campus.of('prepare')).toHaveLength(2);
+    const answer409 = nextPreview();
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(dialog).toBeHidden();
+    release();
+    await answer409;
+    menuNow = await openMenu(page);
+    await menuItem(menuNow, 'Move to OU').click();
+    await expect(dialog.locator('.move-step .action-note p')).toHaveText(
+      `${HS} is no longer in Google. Choose another organization unit.`,
+    );
+    await expect(dialog.locator('.selected-path')).toHaveCount(0);
+    await expect(button(dialog, 'Review')).toBeDisabled();
+    await expect(dialog.locator('[role="treeitem"]')).toHaveCount(5);
+    expect(campus.treeReads).toBe(4);
+    expect(campus.of('prepare')).toHaveLength(2);
+    await button(dialog, 'Cancel').click();
+    await expect(dialog).toBeHidden();
+
+    menuNow = await openMenu(page);
+    await menuItem(menuNow, 'Move to OU').click();
+    await expect(dialog.locator('[role="treeitem"]')).toHaveCount(5);
+    await expect(dialog.locator('.action-note')).toHaveCount(0);
+    expect(campus.treeReads).toBe(5);
+    await button(dialog, 'Cancel').click();
+  });
+
   test('results: one Failed user among the four changes', async ({ page }) => {
     const { dialog } = await openReview(page);
     await confirmMove(dialog);
@@ -1099,6 +1329,8 @@ test.describe('the browser states of Move to OU', () => {
     await expect(button(deniedDialog, 'Retry')).toBeVisible();
     await expect(button(deniedDialog, 'Review')).toBeDisabled();
     await inspect(page, 'move-denied', deniedDialog);
+    // The scope URL wraps inside its alert and the dialog body at both widths (S4-F2).
+    await expectWrapped(page, deniedDialog, 'move-denied', [480, 304]);
     denied.treeAnswer = () => freshTree();
     await button(deniedDialog, 'Retry').click();
     await expect(deniedDialog.locator('[role="treeitem"]')).toHaveCount(5);
