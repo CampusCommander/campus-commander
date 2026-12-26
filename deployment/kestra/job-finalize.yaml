@@ -1,0 +1,40 @@
+id: job_finalize
+namespace: campus.application
+# The end call for a job whose worker died (eng-lead ruling R41 (c)). The API end check starts
+# this flow only after Kestra reports that the job execution ended and no batch flow lives. Its
+# one request is the `finalizeFailed` request of `job_execution`, with no retry: a second attempt
+# would call the worker again for a job whose worker already died.
+concurrency:
+  limit: 1
+  behavior: QUEUE
+inputs:
+  - id: customerId
+    type: STRING
+  - id: jobId
+    type: STRING
+  - id: correlationId
+    type: STRING
+  - id: executionId
+    type: STRING
+tasks:
+  - id: finalizeFailed
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+    method: POST
+    contentType: application/json
+    headers:
+      Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+    body: |
+      {{ {
+        "step": "finalize",
+        "customerId": inputs.customerId,
+        "jobId": inputs.jobId,
+        "correlationId": inputs.correlationId,
+        "executionId": inputs.executionId,
+        "failed": true
+      } | json }}
+    timeout: PT1H
+    options:
+      timeout:
+        connectTimeout: PT3S
+        readIdleTimeout: PT1H

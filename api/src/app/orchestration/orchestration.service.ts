@@ -19,6 +19,34 @@ export { OrchestrationStartError };
 /** The flow-level pool of `deployment/kestra/job-execution-batch.yaml`. */
 const batchPool = /^(concurrency:\n {2}limit: )\d+$/m;
 
+/** The eight Kestra states that end an execution (`State.Type.isTerminated` of 1.3.37). */
+const ENDED_STATES = new Set([
+  'SUCCESS',
+  'WARNING',
+  'FAILED',
+  'KILLED',
+  'CANCELLED',
+  'RETRIED',
+  'SKIPPED',
+  'RESUBMITTED',
+]);
+
+/** The nine Kestra states of a flow that has not ended (`State.Type` of 1.3.37). */
+const LIVING_STATES = [
+  'CREATED',
+  'SUBMITTED',
+  'RUNNING',
+  'PAUSED',
+  'RESTARTED',
+  'KILLING',
+  'QUEUED',
+  'RETRYING',
+  'BREAKPOINT',
+];
+
+/** The read limit of one job execution: a job with 100 batches exceeds 64 KB. */
+const EXECUTION_READ_LIMIT = 8 * 1024 * 1024;
+
 /** The per-job batch limit of `deployment/kestra/job-execution.yaml` and `-poll.yaml`. */
 const jobBatchLimit = /^( {4}concurrencyLimit: )\d+$/m;
 const jobBatchBlock =
@@ -69,6 +97,7 @@ export class OrchestrationService {
     method?: string,
     body?: string,
     contentType?: string,
+    sizeLimit?: number,
   ) {
     const service = this.configuration.deployment?.services.kestra;
     if (!service) throw new Error('Orchestration is not configured.');
@@ -92,6 +121,7 @@ export class OrchestrationService {
       method,
       body,
       contentType,
+      sizeLimit,
     );
   }
 
@@ -315,6 +345,94 @@ export class OrchestrationService {
         cause: error,
       });
     }
+  }
+
+  /**
+   * Start the small end flow for a job whose Kestra execution ended while its worker died
+   * (eng-lead ruling R41 (c)). It deploys the flow and starts it with the four IDs of the
+   * database claim. It never uses a Kestra restart or replay: that would run a failed batch
+   * again and send to Google again.
+   */
+  async startJobFinalize(ids: {
+    customerId: string;
+    jobId: string;
+    correlationId: string;
+    executionId: string;
+  }): Promise<string> {
+    const values = z
+      .strictObject({
+        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+        jobId: z.uuid(),
+        correlationId: z.uuid(),
+        executionId: z.uuid(),
+      })
+      .parse(ids);
+    await this.deployFlow('job-finalize.yaml', 'job_finalize');
+    return await this.execute('job_finalize', {
+      customerId: values.customerId,
+      jobId: values.jobId,
+      correlationId: values.correlationId,
+      executionId: values.executionId,
+    });
+  }
+
+  /**
+   * Answer true only when the Kestra execution ended and no batch flow of it lives. The eight
+   * ended states of Kestra 1.3.37 are `State.Type.isTerminated`; every other word is living or
+   * unknown and answers false. A 404 replaces only the state rule: it counts as ended only for an
+   * old row and only when Kestra answers healthy after the 404, because a wrong address answers
+   * 404 for each job. Both an ended state and a qualified 404 need the same search for a living
+   * batch flow, with the original parent ID, the nine living states, and `size=1`; only a numeric
+   * `total` of 0 answers true. Every other fault throws or answers false, so it ends nothing.
+   */
+  async jobFlowEnded(
+    kestraExecutionId: string,
+    old: boolean,
+  ): Promise<boolean> {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(kestraExecutionId))
+      throw new Error('The Kestra execution ID is invalid.');
+    if (typeof old !== 'boolean')
+      throw new Error('The age of the row is required.');
+    let ended: boolean;
+    try {
+      const answer = await this.request(
+        `/api/v1/main/executions/${kestraExecutionId}`,
+        undefined,
+        undefined,
+        undefined,
+        EXECUTION_READ_LIMIT,
+      );
+      const state = z
+        .object({ state: z.object({ current: z.string() }) })
+        .parse(JSON.parse(answer)).state.current;
+      ended = ENDED_STATES.has(state);
+    } catch (error) {
+      if (!(error instanceof ServiceResponseError) || error.status !== 404)
+        throw error;
+      if (!old) return false;
+      try {
+        await this.healthy();
+      } catch {
+        return false;
+      }
+      ended = true;
+    }
+    if (!ended) return false;
+    // A batch flow outlives its failed parent. The search counts a living child of this
+    // execution, and it ignores an ended child and the children of another job. It runs after
+    // an ended state and after a qualified 404: a 404 replaces only the state rule.
+    const query = new URLSearchParams();
+    query.set('triggerExecutionId', kestraExecutionId);
+    for (const living of LIVING_STATES) query.append('state', living);
+    query.set('size', '1');
+    const page = z
+      .object({ total: z.number().int() })
+      .parse(
+        JSON.parse(
+          await this.request(`/api/v1/main/executions/search?${query}`),
+        ),
+      );
+    return page.total === 0;
   }
 
   async check(correlationId: string) {

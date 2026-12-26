@@ -60,7 +60,7 @@ flowchart LR
     I --> D
 ```
 
-The job service process keeps the event relay. It holds no orchestration ([design section 6.7](../research/job-execution-technical-design.md#67-the-api-job-service-tick-retires)).
+The job service process keeps the event relay, the lost password reset settlement, and the end check of R41 (c). The end check asks Kestra whether an open execution ended, then starts the `job_finalize` flow so the worker writes the outcome ([design section 6.7](../research/job-execution-technical-design.md#67-the-api-job-service-timer-and-the-end-check)). It never restarts or replays a flow and never starts work again.
 Kestra orchestrates every execution. Step endpoints in the worker service hold the business logic ([design section 6](../research/job-execution-technical-design.md#6-kestra-flow-pattern)).
 Keep bulk execution and worker endpoints outside the interactive API process.
 Workers remain independent of browser sessions and API request lifetimes.

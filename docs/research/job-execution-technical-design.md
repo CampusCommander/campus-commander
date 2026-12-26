@@ -587,23 +587,22 @@ Reasons:
 
 A disabled or deleted schedule disables or deletes its Kestra flow.
 
-### 6.7 The API job service tick retires
+### 6.7 The API job service timer and the end check
 
-The 5-second tick (`api/src/app/jobs/job-service.ts:19,215-238`, `api/src/app/jobs/job-service.process.ts:36-38`) leaves.
-Each of its duties moves as follows:
+The 5-second timer (`api/src/app/jobs/job-service.process.ts`) runs three duties side by side.
+The event relay delivers publication rows (section 3.6). The settlement ends each lost password reset (S4 design section 3.5). The end check finishes a job whose Kestra execution ended while its worker died (eng-lead ruling R41 (c)).
 
-| Tick duty today                    | Evidence                                                                                  | New owner                                              |
-| ---------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| File, category, and value recovery | `api/src/app/jobs/job-service.ts:220`                                                     | Kestra retry and the `errors` branch                   |
-| User-kind admission                | `api/src/app/jobs/job-service.ts:221`                                                     | Removed. No job blocks another (J1).                   |
-| Batch recovery and closing writes  | `api/src/app/jobs/job-service.ts:224-227`                                                 | Kestra retry and `finalize`                            |
-| Batch dispatch                     | `api/src/app/jobs/job-service.ts:228`, `api/src/app/jobs/job-batch-dispatcher.ts:159,175` | Kestra `ForEach`                                       |
-| Command polls                      | `api/src/app/jobs/job-service.ts:230`                                                     | The `pollCommands` step (section 7)                    |
-| Detail cache expiry                | `api/src/app/jobs/job-service.ts:233`                                                     | A Kestra `Schedule` flow that calls an expiry endpoint |
-| Sync follow-ups after an OU change | `api/src/app/jobs/job-service.ts:236`, `api/src/app/jobs/job-service.ts:249-300`          | The `orgUnitSync` workflow (section 7)                 |
+The old tick duties other than the relay moved to Kestra:
+file, category, and value recovery to the Kestra retry and the `errors` branch; batch recovery and closing writes to the Kestra retry and `finalize`; batch dispatch to the Kestra `ForEach`; command polls to the `pollCommands` step (section 7); detail cache expiry to the `job_detail_expiry` schedule flow; and sync follow-ups after an OU change to the `orgUnitSync` workflow. The user-kind admission was removed, because no job blocks another (J1). The API planner left; the `split` step replaces it.
 
-The API planner leaves too (`api/src/app/jobs/job-planner.ts:387-420`). The `split` step replaces it [Flow step 1].
-The event relay timer stays (`api/src/app/jobs/job-service.process.ts:39-41`, `api/src/app/jobs/job-service.ts:710-787`). It delivers events and holds no orchestration (section 9).
+The end check works as follows:
+
+- One run claims at most 10 due open executions through `cc.claim_open_executions(10)` (migration 094). The claim uses `FOR UPDATE OF e SKIP LOCKED`, takes no lock on a job row, and moves `end_check_at` 60 seconds ahead. That database claim is the lock across API processes. A row is due when it is open, its job is not deleted, `end_tries` is below 5, `end_check_at` is empty or past, and its Kestra execution ID matches `^[A-Za-z0-9_-]{1,64}$`. Password resets hold `api:<job>` IDs, so the check never claims them.
+- For each claimed row, in order, `OrchestrationService.jobFlowEnded(kestraExecutionId, old)` asks Kestra whether the execution ended. The execution read has an 8 MB limit, because a job with 100 batches exceeds the API default of 64 KB. Every ended answer needs both rules. First, the state rule: the state is one of the eight ended states of Kestra 1.3.37 (`SUCCESS`, `WARNING`, `FAILED`, `KILLED`, `CANCELLED`, `RETRIED`, `SKIPPED`, `RESUBMITTED`). A 404 replaces only that state rule. It counts only for a row older than 10 minutes when `healthy()` passes after the 404. A wrong address answers 404 for every job, and a young row asks no health question. Second, the batch-flow rule, checked on both paths (an ended state and a qualified 404): a search with the original parent ID in `triggerExecutionId`, the nine living states in `state`, and `size=1` answers a numeric `total` of 0. A living or unknown state, a living batch flow, a young row, a failed health check, a failed or unreadable search, a 401, a 5xx, or a timeout ends nothing.
+- For each ended execution, the check calls `cc.record_end_try(executionId, tries)` first and starts the small `job_finalize` flow only when that record answers true. The record adds one try when the row is still open and `end_tries` equals the claimed value, and it sets the next check 5 minutes, 30 minutes, 3 hours, and 24 hours after tries 1 to 4. Each start logs one line with the job ID, the execution ID, and `try N of 5`. A fault of one row leaves the other rows. No transaction is open during a Kestra call.
+- `job_finalize` (deployment/kestra/job-finalize.yaml) takes the customer, job, correlation, and execution IDs from the database, never from a person. Its one request is the `finalizeFailed` request of `job_execution` with `failed: true` and no task retry, so one task attempt runs. The flow concurrency is 1 with `QUEUE`. Kestra's HTTP client sends the request of one 503 answer a second time about a second apart, as it does for the other job flows. That repeat stays inside the one task attempt: it starts no second flow and sends no second Google write, and a repeated `finalize` answers `done` without a second finish event. The worker runs `finalize` and writes the outcome, so a job with a failed batch gets the outcomes of the errors branch.
+
+The end check never does the following. It never restarts or replays a Kestra execution, because that would run a failed batch again and send to Google again. It never starts a batch or a `begin` call. No SQL of the check writes an execution status, a count, or an outcome. It never ends a job while its flow or one of its batch flows lives. After five tries the job stays `running` and the log names it; that limit is accepted.
 
 ## 7. Job types
 

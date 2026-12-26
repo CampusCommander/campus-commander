@@ -5,11 +5,14 @@ import {
   jobEventsChannel,
   queryGenerationKey,
 } from '@campus/application-contracts';
+import { Logger } from '@nestjs/common';
 
 /** The relay runs on its own five-second timer (design section 3.6). */
 export const JOB_RELAY_MS = 5_000;
 /** One relay run reads at most 500 rows (design section 3.6). */
 export const JOB_RELAY_LIMIT = 500;
+/** One end check claims at most 10 open executions (R41 (c)). */
+export const JOB_END_CHECK_LIMIT = 10;
 
 interface QueryResult {
   rows: Record<string, unknown>[];
@@ -30,6 +33,30 @@ export interface JobServiceCache {
 export interface JobServiceOptions {
   database: JobServiceDatabase;
   cache: JobServiceCache;
+  orchestration?: JobServiceOrchestration;
+  logger?: Pick<Logger, 'log'>;
+}
+
+/** The two orchestration calls of the end check. Tests supply a double. */
+export interface JobServiceOrchestration {
+  jobFlowEnded(kestraExecutionId: string, old: boolean): Promise<boolean>;
+  startJobFinalize(ids: {
+    customerId: string;
+    jobId: string;
+    correlationId: string;
+    executionId: string;
+  }): Promise<string>;
+}
+
+/** One due open execution of `cc.claim_open_executions` (migration 094). */
+interface EndCheckRow {
+  customerId: string;
+  jobId: string;
+  correlationId: string;
+  executionId: string;
+  kestraExecutionId: string;
+  tries: number;
+  old: boolean;
 }
 
 /** One publication element of the relay (design section 3.6). */
@@ -47,19 +74,26 @@ interface PublicationElement {
 }
 
 /**
- * The job event relay of design section 3.6, and the settlement of lost password resets. It runs
- * inside the API process as one instance and delivers every publication row. It holds no
- * orchestration and no job state.
+ * The job event relay of design section 3.6, the settlement of lost password resets, and the
+ * end check of R41 (c). It runs inside the API process as one instance and delivers every
+ * publication row. The end check asks Kestra whether an open execution has ended, records each
+ * try, and starts the one `job_finalize` flow. It never restarts or replays a flow, writes no
+ * execution status, count, or outcome, and starts no batch or `begin` call.
  */
 export class JobService {
   private readonly database: JobServiceDatabase;
   private readonly cache: JobServiceCache;
+  private readonly orchestration?: JobServiceOrchestration;
+  private readonly logger: Pick<Logger, 'log'>;
   private relaying = false;
   private settling = false;
+  private finishing = false;
 
   constructor(options: JobServiceOptions) {
     this.database = options.database;
     this.cache = options.cache;
+    this.orchestration = options.orchestration;
+    this.logger = options.logger ?? new Logger('JobService');
   }
 
   private async rows(text: string, values: unknown[] = []) {
@@ -84,6 +118,55 @@ export class JobService {
       return true;
     } finally {
       this.settling = false;
+    }
+  }
+
+  /**
+   * The end check of R41 (c). One run claims at most 10 due open executions and handles them one
+   * after the other. For each ended execution it records one try first, and starts `job_finalize`
+   * only when the record answers true. A fault of one row leaves the other rows. No transaction
+   * stays open during a Kestra call, and one run executes at a time in this process; the claim
+   * row locks are the lock across API processes.
+   */
+  async finishEndedJobs(): Promise<boolean> {
+    if (this.finishing) return false;
+    this.finishing = true;
+    try {
+      const rows = await this.result<EndCheckRow[]>(
+        'SELECT cc.claim_open_executions($1) AS result',
+        [JOB_END_CHECK_LIMIT],
+      );
+      if (!Array.isArray(rows)) return true;
+      if (!this.orchestration)
+        throw new Error('Orchestration is not configured.');
+      for (const row of rows) {
+        try {
+          const ended = await this.orchestration.jobFlowEnded(
+            String(row.kestraExecutionId),
+            Boolean(row.old),
+          );
+          if (!ended) continue;
+          const recorded = await this.result<boolean>(
+            'SELECT cc.record_end_try($1,$2) AS result',
+            [row.executionId, Number(row.tries)],
+          );
+          if (recorded !== true) continue;
+          this.logger.log(
+            `Job ${row.jobId} execution ${row.executionId}: finalize try ${Number(row.tries) + 1} of 5`,
+          );
+          await this.orchestration.startJobFinalize({
+            customerId: String(row.customerId),
+            jobId: String(row.jobId),
+            correlationId: String(row.correlationId),
+            executionId: String(row.executionId),
+          });
+        } catch {
+          // A fault of one row leaves the other rows.
+        }
+      }
+      return true;
+    } finally {
+      this.finishing = false;
     }
   }
 

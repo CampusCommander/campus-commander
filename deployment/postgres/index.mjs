@@ -194,6 +194,7 @@ export async function loadMigrations() {
       '091-user-export-jobs',
       '092-user-import-jobs',
       '093-user-export-plan',
+      '094-job-end-check',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -787,6 +788,16 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
           cc.create_user_export_job(uuid,integer,text,uuid,jsonb,uuid,integer),
           cc.read_user_export_execution(uuid,integer,text,text,integer),
           cc.job_file_visible(uuid,integer,uuid) TO ${role}`,
+      );
+    }
+    if (migrations.some(({ id }) => id === '094-job-end-check')) {
+      // Jobs end check (R41 (c)). The runtime role alone executes the claim and the try record.
+      // Both are SECURITY DEFINER with the fixed search path, and PUBLIC holds nothing (the
+      // migration revokes it).
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION
+          cc.claim_open_executions(integer),
+          cc.record_end_try(uuid,integer) TO ${role}`,
       );
     }
   } finally {
