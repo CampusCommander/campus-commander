@@ -1167,6 +1167,7 @@ try {
   results.push(
     ...(await qualifyUserImportValidationJobs({
       migrator: migrators[0],
+      runtime,
       connect,
       close,
       issuer,

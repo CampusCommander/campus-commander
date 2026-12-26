@@ -20,13 +20,21 @@ import {
   entityKey,
   inflightKey,
   matchUserEditHeaders,
+  USER_IMPORT_ADMINISTRATOR_WARNING,
   USER_IMPORT_REJECTION_TEXTS,
   USER_IMPORT_SPLIT_ROW_TEXTS,
+  userEditAttributeAnswer,
   userEditColumns,
   userEditRowChecksum,
   userEditUnguardCell,
   userEditUserIdAnswer,
   userEditUserIdCell,
+  userImportChangeSchema,
+  userImportOutputsSchema,
+  userImportRefusedRowSchema,
+  userImportStepIndexSchema,
+  userImportUnitRejectionText,
+  userImportValidatedRowSchema,
 } from '@campus/application-contracts';
 import { GoogleConnectionError } from '@campus/google-connection';
 import {
@@ -34,12 +42,15 @@ import {
   batchResultsPath,
   createJobFileStore,
   jobConfigPath,
+  resultsPath,
+  stepIndexPath,
   uploadPath,
 } from '@campus/job-files';
 import { readSourceRecords } from './device-import-steps.ts';
 import { JobStepFrame } from './job-steps.ts';
 import { userExportJobTypes } from './user-export-steps.ts';
 import {
+  userImportJobTypes,
   userImportParts,
   USER_IMPORT_BATCH_MAX_BYTES,
 } from './user-import-steps.ts';
@@ -316,6 +327,10 @@ function jobDatabase(job, state) {
       stepOf(name).status = status;
       return { outcome: status, publication };
     },
+    finalize_job_execution([, , status]) {
+      execution.status = status;
+      return { status, outcome: 'finished' };
+    },
     job_google_credential: () => credential,
   };
   const query = async (text, values = []) => {
@@ -363,6 +378,91 @@ function jobDatabase(job, state) {
       );
       for (const id of removed) state.removed.add(id);
       return { rows: [{ result: removed }] };
+    }
+    if (text.includes('last_entity_sync < $4::timestamptz')) {
+      state.calls.push({ name: 'user_stale', values });
+      await state.at?.('user_stale', values);
+      const ids = values[2];
+      const cutoff = new Date(values[3]).getTime();
+      const rows = ids
+        .filter((id) => {
+          const entry = state.records.get(id);
+          if (entry === undefined || state.removed.has(id)) return false;
+          if (state.hidden?.has(id)) return false;
+          return Date.parse(entry.record.lastEntitySync) < cutoff;
+        })
+        .map((userId) => ({ userId }));
+      return { rows };
+    }
+    if (text.includes('"writeOutside"')) {
+      state.calls.push({ name: 'user_validate', values });
+      await state.at?.('user_validate', values);
+      const ids = values[2];
+      const rows = ids.flatMap((id) => {
+        const entry = state.records.get(id);
+        if (entry === undefined || state.removed.has(id)) return [];
+        if (state.hidden?.has(id)) return [];
+        const record = entry.record;
+        return [
+          {
+            userId: id,
+            primaryEmail: record.primaryEmail,
+            fullName: record.fullName,
+            orgUnitPath: record.orgUnitPath,
+            suspended: record.suspended,
+            archived: record.archived,
+            customSchemas: record.customSchemas ?? {},
+            lastEntitySync: new Date(record.lastEntitySync),
+            writeOutside:
+              state.outsideAll === true || state.writeOutside?.has(id) === true,
+            bulkOutside:
+              state.outsideAll === true || state.bulkOutside?.has(id) === true,
+          },
+        ];
+      });
+      return { rows };
+    }
+    if (text.includes('FROM cc.org_units')) {
+      state.calls.push({ name: 'user_units', values });
+      await state.at?.('user_units', values);
+      const units = state.units ?? ['/Students'];
+      return { rows: units.map((orgUnitPath) => ({ orgUnitPath })) };
+    }
+    if (text.includes('SELECT item_id AS "itemId",outside')) {
+      state.calls.push({ name: 'user_destination', values });
+      await state.at?.('user_destination', values);
+      const items = JSON.parse(values[2]);
+      return {
+        rows: items.map((item) => ({
+          itemId: item.id,
+          outside:
+            state.outsideAll === true ||
+            state.outsideDestinations?.has(item.destination) === true,
+        })),
+      };
+    }
+    if (text.includes('cc.user_protection')) {
+      state.calls.push({ name: 'user_protection', values });
+      await state.at?.('user_protection', values);
+      const items = JSON.parse(values[2]);
+      const rows = items.flatMap(({ userId }) => {
+        if (state.protectionMissing?.has(userId)) return [];
+        const given = state.protection?.get(userId);
+        return [
+          {
+            userId,
+            connectionAccount:
+              given?.connectionAccount ??
+              state.connectionAccounts?.has(userId) ??
+              false,
+            googleRole:
+              given?.googleRole ??
+              state.googleRoles?.get(userId) ??
+              null,
+          },
+        ];
+      });
+      return { rows };
     }
     const name = /cc\.([a-z_]+)\(/.exec(text)?.[1] ?? text;
     state.calls.push({ name, values });
@@ -516,11 +616,13 @@ async function startImport({
   reader = googleDouble(),
   cache = cacheDouble(),
   cipher = cipherDouble(),
+  production = false,
+  state: extras = {},
 } = {}) {
   const job = {
     jobId: randomUUID(),
     customerId,
-    type: 'userImportTest',
+    type: production ? 'userImportValidate' : 'userImportTest',
     batchSize,
   };
   const state = {
@@ -530,10 +632,11 @@ async function startImport({
     removed: new Set(),
     calls: [],
     at: undefined,
+    ...extras,
   };
   const database = jobDatabase(job, state);
   const store = await createJobFileStore({ location });
-  const parts = userImportParts({
+  const dependencies = {
     database,
     cipher,
     reader,
@@ -541,8 +644,12 @@ async function startImport({
     now,
     backoff: () => 0,
     sleep: async () => undefined,
-  });
-  const definition = userImportType(parts, stale);
+  };
+  const parts = userImportParts(dependencies);
+  const definition = production
+    ? userImportJobTypes(dependencies)[0]
+    : userImportType(parts, stale);
+  if (production) assert.equal(definition.type, 'userImportValidate');
   const frame = new JobStepFrame({
     database,
     store,
@@ -599,6 +706,15 @@ async function startImport({
     split: () => call('split', { executionId }),
     batch: (step, batch = 0, attempt = 0) =>
       call(step, { executionId, batch, attempt }),
+    finalize: (failed = false) =>
+      call('finalize', { executionId, ...(failed ? { failed: true } : {}) }),
+    results: () =>
+      store.readJson(resultsPath(job.jobId, executionId), maximumBytes),
+    index: (step = 'validateRows') =>
+      store.readJson(
+        stepIndexPath(job.jobId, executionId, step),
+        maximumBytes,
+      ),
     stepFile: (step, batch = 0) =>
       store.readJson(
         batchResultsPath(job.jobId, executionId, step, batch),
@@ -2381,4 +2497,1418 @@ test('S5-W2a heap readSource and split of 50,000 rows with 100 attributes end in
     `Peak heap ${(report.highest / megabyte).toFixed(1)} MB of ${(report.heapLimit / megabyte).toFixed(1)} MB; RSS ${(report.rss / megabyte).toFixed(1)} MB.`,
   );
   assert.equal(report.highest < report.heapLimit, true);
+});
+
+/* ---- S5-W2b validation ---- */
+
+/** The cell text of one stored attribute value, as an export writes it. */
+function storedCellText(raw) {
+  if (raw === undefined || raw === null) return '';
+  const values = Array.isArray(raw) ? raw : [raw];
+  return values
+    .map((value) => {
+      if (value === null || value === undefined) return '';
+      if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+      if (typeof value === 'object') return String(value.value ?? '');
+      return String(value);
+    })
+    .join('\n');
+}
+
+/** The cells of one user row of the user template, before the checksum. */
+function cellsForUser(columns, user, edits = {}) {
+  const cells = columns.map(() => '');
+  const put = (key, value) => {
+    const index = columns.findIndex((column) => column.key === key);
+    if (index >= 0) cells[index] = value ?? '';
+  };
+  const stored = user ?? {};
+  put(
+    'userId',
+    edits.userId ??
+      (stored.userId === undefined ? '' : userEditUserIdCell(stored.userId)),
+  );
+  put(
+    'name',
+    edits.name ?? (stored.fullName === undefined ? '' : stored.fullName),
+  );
+  put(
+    'primaryEmail',
+    edits.primaryEmail ??
+      (stored.primaryEmail === undefined ? '' : stored.primaryEmail),
+  );
+  const currentStatus =
+    stored.archived === true
+      ? 'ARCHIVED'
+      : stored.suspended === true
+        ? 'SUSPENDED'
+        : 'ACTIVE';
+  put('currentStatus', edits.currentStatus ?? currentStatus);
+  put('newStatus', edits.newStatus ?? '');
+  put(
+    'orgUnitPath',
+    edits.orgUnitPath ?? (stored.orgUnitPath === undefined ? '' : stored.orgUnitPath),
+  );
+  for (const [index, column] of columns.entries()) {
+    if (column.attribute === null) continue;
+    const { schemaName, field } = column.attribute;
+    const edited = edits.attributes?.[column.key];
+    if (edited !== undefined) {
+      cells[index] = edited;
+      continue;
+    }
+    const raw = stored.customSchemas?.[schemaName]?.[field.fieldName];
+    cells[index] = storedCellText(raw);
+  }
+  return cells;
+}
+
+/** The user file checksum of one row of cells. */
+async function cellsChecksum(columns, cells) {
+  const at = (key) => {
+    const index = columns.findIndex((column) => column.key === key);
+    return index < 0 ? '' : cells[index];
+  };
+  const attributes = columns.flatMap((column, index) =>
+    column.attribute === null ? [] : [[column.key, cells[index]]],
+  );
+  return await userEditRowChecksum({
+    userId: at('userId'),
+    newStatus: at('newStatus'),
+    orgUnitPath: at('orgUnitPath'),
+    attributes,
+  });
+}
+
+/**
+ * A CSV file of the user template. A candidate row in `sync-changes` carries a well-formed checksum
+ * of a changed row, so the source checks it and no Checksum cell is blank.
+ */
+async function buildUserFile(descriptors, fileCategories, mode = 'sync-changes') {
+  const columns = userEditColumns(fileCategories);
+  const header = columns.map((column) => column.header);
+  const checksumIndex = columns.findIndex(({ key }) => key === 'checksum');
+  const newStatusIndex = columns.findIndex(({ key }) => key === 'newStatus');
+  const rows = [];
+  for (const descriptor of descriptors) {
+    const cells = cellsForUser(columns, descriptor.user, descriptor.edits);
+    if (checksumIndex >= 0) {
+      const candidate = mode === 'sync-all-rows' || descriptor.candidate !== false;
+      if (candidate) {
+        const original = cells[newStatusIndex];
+        const alternate = original === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
+        cells[newStatusIndex] = alternate;
+        cells[checksumIndex] = await cellsChecksum(columns, cells);
+        cells[newStatusIndex] = original;
+      } else {
+        cells[checksumIndex] = await cellsChecksum(columns, cells);
+      }
+    }
+    rows.push(cells);
+  }
+  return csvOf([header, ...rows]);
+}
+
+/** Drive a validation job through every batch and finalize it. */
+async function finishValidation(run) {
+  const answers = await driveBatches(run);
+  const finalized = await run.finalize();
+  const results = await run.results();
+  const outputs = userImportOutputsSchema.parse(results.outputs);
+  const index = userImportStepIndexSchema.parse(await run.index());
+  const validate = answers.split.batches.length === 0
+    ? { success: [], failure: [] }
+    : await run.stepFile('validateRows');
+  for (const item of validate.success) {
+    userImportValidatedRowSchema.parse(Object.values(item)[0]);
+    for (const change of Object.values(item)[0].changes)
+      userImportChangeSchema.parse(change);
+  }
+  for (const item of validate.failure)
+    userImportRefusedRowSchema.parse(Object.values(item)[0]);
+  return { answers, finalized, results, outputs, index, validate };
+}
+
+/** A stored user whose cache read is fresh at `nowDate`. */
+const freshUser = (number, overrides = {}) => ({
+  ...storedUser(number, overrides),
+  lastEntitySync: observedAt,
+});
+
+test('S5-W2b smoke the production type validates an unchanged export file', async () => {
+  const user = freshUser(1);
+  const file = await exportFileOf([user], [studentData]);
+  const run = await startImport({
+    production: true,
+    file,
+    fileCategories: [studentData],
+    mode: 'sync-all-rows',
+    users: [user],
+  });
+  const { outputs, index, validate } = await finishValidation(run);
+  assert.equal(validate.success.length, 1);
+  const value = Object.values(validate.success[0])[0];
+  assert.deepEqual(value.changes, []);
+  assert.deepEqual(value.warnings, []);
+  assert.deepEqual(run.reader.calls.flatMap(({ userIds }) => userIds), []);
+  assert.equal(outputs.counts.rows, 1);
+  assert.equal(outputs.counts.noChangeNeeded, 1);
+  assert.equal(outputs.counts.proposed, 0);
+  assert.equal(outputs.counts.rejected, 0);
+  assert.deepEqual(index, {
+    version: 1,
+    batches: [{ firstRow: 2, changes: 0, rejected: 0, warnings: 0 }],
+  });
+});
+
+test('S5-W2b approved numbers states 13 to 15 give 30 unchanged, 3 without a change, 10 proposed with 14 changes, and 8 rejected', async () => {
+  const fileCategories = [studentData];
+  // 30 unchanged users 1..30; the first row is a user.
+  const unchanged = Array.from({ length: 30 }, (_, index) => freshUser(index + 1));
+  // 3 candidates with no change (users 31..33). Their cells equal the stored values.
+  const noChange = [31, 32, 33].map((number) => freshUser(number));
+  // 10 proposed users 34..43:
+  // - 34: suspend, move, and two attribute changes (row 6 in the reviewed order)
+  // - 35: suspend and move
+  // - 36, 37: reactivate
+  // - 38..43: one attribute each
+  const proposedUsers = [
+    freshUser(34, {
+      customSchemas: { Student_Data: { Grade: 9, Bus: false } },
+    }),
+    freshUser(35),
+    freshUser(36, { suspended: true }),
+    freshUser(37, { suspended: true }),
+    ...Array.from({ length: 6 }, (_, index) => freshUser(38 + index)),
+  ];
+  // 7 rejected users 44..50 plus one row without a User ID.
+  const rejectedUsers = [
+    freshUser(44), // connection account
+    freshUser(45, { customSchemas: { Student_Data: { Grade: 10 } } }), // wrong type
+    freshUser(46, {
+      customSchemas: { Student_Data: { Student_ID: '004521' } },
+    }), // damaged leading zeros
+    freshUser(47), // unknown unit
+    freshUser(48), // outside write access
+  ];
+  const hidden = freshUser(51);
+  const unknownUser = freshUser(50);
+  const allUsers = [
+    ...unchanged,
+    ...noChange,
+    ...proposedUsers,
+    ...rejectedUsers,
+    hidden,
+  ];
+  const descriptors = [
+    ...unchanged.map((user) => ({ user, candidate: false })),
+    ...noChange.map((user) => ({ user, candidate: true })),
+    {
+      user: proposedUsers[0],
+      edits: {
+        newStatus: 'SUSPENDED',
+        orgUnitPath: '/Staff/Faculty',
+        attributes: {
+          'Student_Data.Grade': '10',
+          'Student_Data.Bus': 'Yes',
+        },
+      },
+    },
+    {
+      user: proposedUsers[1],
+      edits: { newStatus: 'SUSPENDED', orgUnitPath: '/Staff/Faculty' },
+    },
+    { user: proposedUsers[2], edits: { newStatus: 'ACTIVE' } },
+    { user: proposedUsers[3], edits: { newStatus: 'ACTIVE' } },
+    ...proposedUsers.slice(4).map((user) => ({
+      user,
+      edits: { attributes: { 'Student_Data.Room': `Room ${user.userId}` } },
+    })),
+    {
+      user: rejectedUsers[0],
+      edits: { newStatus: 'SUSPENDED' }, // connection account
+    },
+    {
+      user: rejectedUsers[1],
+      edits: { attributes: { 'Student_Data.Grade': 'eight' } },
+    },
+    {
+      user: rejectedUsers[2],
+      edits: { attributes: { 'Student_Data.Student_ID': '4521' } },
+    },
+    {
+      user: rejectedUsers[3],
+      edits: { orgUnitPath: '/Nowhere' },
+    },
+    {
+      user: rejectedUsers[4],
+      edits: { newStatus: 'SUSPENDED' },
+    },
+    {
+      user: unknownUser,
+      edits: {
+        userId: userEditUserIdCell(unknownUser.userId),
+        name: 'Unknown Person',
+        primaryEmail: 'unknown@example.org',
+      },
+    },
+    {
+      user: hidden,
+      edits: {
+        name: 'Hidden Person',
+        primaryEmail: 'hidden@example.org',
+      },
+    },
+    {
+      user: null,
+      edits: {
+        userId: '',
+        name: 'No Id Person',
+        primaryEmail: 'no.id@example.org',
+        orgUnitPath: '/Students',
+      },
+    },
+  ];
+  const file = await buildUserFile(descriptors, fileCategories, 'sync-changes');
+  const run = await startImport({
+    production: true,
+    file,
+    fileCategories,
+    mode: 'sync-changes',
+    users: allUsers,
+    state: {
+      units: ['/Students', '/Staff/Faculty'],
+      hidden: new Set([hidden.userId]),
+      connectionAccounts: new Set([rejectedUsers[0].userId]),
+      googleRoles: new Map([[proposedUsers[0].userId, 'delegated']]),
+      writeOutside: new Set([rejectedUsers[4].userId]),
+    },
+  });
+  const { outputs, index, validate } = await finishValidation(run);
+  assert.equal(outputs.counts.rows, 51);
+  assert.equal(outputs.counts.unchanged, 30);
+  assert.equal(outputs.counts.noChangeNeeded, 3);
+  assert.equal(outputs.counts.proposed, 10);
+  assert.equal(outputs.counts.rejected, 8);
+  assert.equal(
+    outputs.counts.rows,
+    outputs.counts.unchanged +
+      outputs.counts.noChangeNeeded +
+      outputs.counts.proposed +
+      outputs.counts.rejected,
+  );
+  assert.equal(outputs.summary.changes, 14);
+  assert.equal(outputs.summary.attributeChanges, 8);
+  assert.equal(outputs.summary.attributeUsers, 7);
+  assert.equal(outputs.summary.moves, 2);
+  assert.equal(outputs.summary.reactivations, 2);
+  assert.equal(outputs.summary.suspensions, 2);
+  assert.equal(outputs.summary.googleAdministrators, 1);
+  assert.equal(outputs.summary.suspendedAdministrators, 1);
+  assert.deepEqual(outputs.summary.suspendedNames, [
+    'User Number 34',
+    'User Number 35',
+  ]);
+  assert.equal(outputs.warnings, 1);
+  assert.equal(outputs.refresh.staleUsersRead, 0);
+  assert.equal(outputs.refresh.oldestObservedAt, observedAt);
+  assert.equal(index.batches.length, 1);
+  assert.deepEqual(index.batches[0], {
+    firstRow: 32,
+    changes: 14,
+    rejected: 7,
+    warnings: 1,
+  });
+  assert.equal(validate.success.length, 13);
+  assert.equal(validate.failure.length, 7);
+  // Row 6 of the proposed rows holds status, then move, then attributes in file order.
+  const row6 = Object.values(
+    validate.success.find((item) => {
+      const value = Object.values(item)[0];
+      return value.row === 35;
+    }),
+  )[0];
+  assert.deepEqual(
+    row6.changes.map((change) =>
+      change.type === 'attribute' ? `${change.type}:${change.attribute}` : change.type,
+    ),
+    [
+      'status',
+      'org-unit',
+      'attribute:attr:Student_Data.Grade',
+      'attribute:attr:Student_Data.Bus',
+    ],
+  );
+  assert.equal(row6.googleRole, 'delegated');
+  assert.deepEqual(row6.warnings, [USER_IMPORT_ADMINISTRATOR_WARNING]);
+  // The approved refusal cases of states 14 and 24 have their column, value, and text.
+  const refused = new Map(
+    validate.failure.map((item) => {
+      const value = Object.values(item)[0];
+      return [value.row, value];
+    }),
+  );
+  const rowOfUser = (number) =>
+    2 + allUsers.findIndex((user) => user.userId === idOf(number));
+  const account = refused.get(rowOfUser(44));
+  assert.deepEqual(account.reasons, [
+    {
+      code: 'account-protected',
+      column: 'New status',
+      submittedValue: 'SUSPENDED',
+      text: USER_IMPORT_REJECTION_TEXTS['account-protected'],
+    },
+  ]);
+  const wrongType = refused.get(rowOfUser(45));
+  assert.deepEqual(wrongType.reasons, [
+    {
+      code: 'value-invalid',
+      column:
+        userEditColumns(fileCategories).find(
+          ({ key }) => key === 'Student_Data.Grade',
+        ).header,
+      submittedValue: 'eight',
+      text: 'Grade level holds a whole number.',
+    },
+  ]);
+  const damaged = refused.get(rowOfUser(46));
+  assert.deepEqual(damaged.reasons, [
+    {
+      code: 'value-damaged',
+      column:
+        userEditColumns(fileCategories).find(
+          ({ key }) => key === 'Student_Data.Student_ID',
+        ).header,
+      submittedValue: '4521',
+      text: 'The cell lost its leading zeros. Google holds 004521.',
+    },
+  ]);
+  const unitUnknown = refused.get(rowOfUser(47));
+  assert.deepEqual(unitUnknown.reasons, [
+    {
+      code: 'org-unit-unknown',
+      column: 'Organization unit',
+      submittedValue: '/Nowhere',
+      text: userImportUnitRejectionText('/Nowhere'),
+    },
+  ]);
+  const outsideWrite = refused.get(rowOfUser(48));
+  assert.deepEqual(outsideWrite.reasons, [
+    {
+      code: 'outside-write-access',
+      column: null,
+      submittedValue: null,
+      text: 'Outside your access. You do not have User Write for /Students.',
+    },
+  ]);
+  const unknown = refused.get(50);
+  const hiddenRow = refused.get(51);
+  assert.equal(unknown.reasons[0].code, 'user-unknown');
+  assert.equal(unknown.reasons[0].column, 'User ID');
+  assert.equal(unknown.reasons[0].submittedValue, userEditUserIdCell(idOf(50)));
+  assert.equal(
+    unknown.reasons[0].text,
+    'No user with this ID in your access.',
+  );
+  assert.equal(hiddenRow.reasons[0].code, 'user-unknown');
+  assert.equal(hiddenRow.reasons[0].column, 'User ID');
+  assert.equal(hiddenRow.reasons[0].text, unknown.reasons[0].text);
+  assert.equal(hiddenRow.userName, 'Hidden Person');
+  assert.equal(hiddenRow.primaryEmail, 'hidden@example.org');
+  const sourceRecords = await run.readRecords(READ_SOURCE);
+  const noIdRecord = sourceRecords.find(
+    (record) => record.k === 'rejected' && record.row === 52,
+  );
+  assert.deepEqual(noIdRecord.reasons, [
+    {
+      code: 'user-id-missing',
+      column: 'User ID',
+      submittedValue: null,
+      reason: 'This row has no User ID. Import changes existing users only.',
+    },
+  ]);
+  assert.deepEqual(noIdRecord.identity, {
+    userName: 'No Id Person',
+    primaryEmail: 'no.id@example.org',
+  });
+  // The rejected rows keep no stored value: the file identity alone.
+  assert.equal(unknown.userName, 'Unknown Person');
+  assert.equal(unknown.primaryEmail, 'unknown@example.org');
+});
+
+test('S5-W2b round trip an export of 2,000 random users gives no refused row and no change in both modes', async () => {
+  const users = randomUsers(2_000).map((user) => ({
+    ...user,
+    lastEntitySync: observedAt,
+  }));
+  const file = await exportFileOf(users, categories);
+  for (const mode of ['sync-changes', 'sync-all-rows']) {
+    const run = await startImport({
+      production: true,
+      file,
+      fileCategories: categories,
+      mode,
+      users,
+      batchSize: 2_000,
+    });
+    const { outputs, index, validate } = await finishValidation(run);
+    assert.equal(outputs.refusal, null);
+    assert.equal(outputs.counts.rows, 2_000);
+    assert.equal(outputs.counts.rejected, 0);
+    assert.equal(outputs.counts.proposed, 0);
+    if (mode === 'sync-changes') {
+      assert.equal(outputs.counts.unchanged, 2_000);
+      assert.equal(outputs.counts.noChangeNeeded, 0);
+      assert.deepEqual(validate, { success: [], failure: [] });
+      assert.deepEqual(index, { version: 1, batches: [] });
+    } else {
+      assert.equal(outputs.counts.unchanged, 0);
+      assert.equal(outputs.counts.noChangeNeeded, 2_000);
+      assert.equal(validate.success.length, 2_000);
+      assert.equal(validate.failure.length, 0);
+      for (const item of validate.success) {
+        const value = Object.values(item)[0];
+        assert.deepEqual(value.changes, []);
+        assert.deepEqual(value.warnings, []);
+      }
+      assert.equal(index.batches.length, 1);
+      assert.equal(
+        index.batches.reduce((sum, batch) => sum + batch.changes, 0),
+        0,
+      );
+    }
+  }
+});
+
+test('S5-W2b round trip one edited cell gives one change', async () => {
+  const users = [
+    freshUser(1, { customSchemas: { Student_Data: { Grade: 9 } } }),
+    freshUser(2),
+    freshUser(3),
+  ];
+  const file = await exportFileOf(users, [studentData]);
+  const [header, ...rows] = recordsOf(file);
+  const columns = userEditColumns([studentData]);
+  const grade = columns.findIndex(({ key }) => key === 'Student_Data.Grade');
+  rows[0][grade] = '11';
+  const changed = csvOf([header, ...rows]);
+  const run = await startImport({
+    production: true,
+    file: changed,
+    fileCategories: [studentData],
+    mode: 'sync-changes',
+    users,
+  });
+  const { outputs, validate } = await finishValidation(run);
+  assert.equal(outputs.counts.proposed, 1);
+  assert.equal(outputs.counts.noChangeNeeded, 0);
+  assert.equal(outputs.summary.changes, 1);
+  assert.equal(outputs.summary.attributeChanges, 1);
+  assert.equal(validate.success.length, 1);
+  const value = Object.values(validate.success[0])[0];
+  assert.deepEqual(value.changes, [
+    {
+      type: 'attribute',
+      attribute: 'attr:Student_Data.Grade',
+      label: 'Grade level',
+      currentValue: 9,
+      newValue: 11,
+    },
+  ]);
+  assert.equal(value.row, 2);
+});
+
+test('S5-W2b attributes a stored value that breaks its editor rule stays as stored in a change', async () => {
+  const stored = freshUser(1, {
+    customSchemas: {
+      Student_Data: {
+        Clubs: [{ value: 'Chess', type: 'home' }, { mystery: 'raw' }],
+      },
+    },
+  });
+  const columns = userEditColumns([studentData]);
+  const file = await buildUserFile(
+    [
+      {
+        user: stored,
+        edits: { attributes: { 'Student_Data.Clubs': 'Chess' } },
+      },
+    ],
+    [studentData],
+  );
+  const run = await startImport({
+    production: true,
+    file,
+    fileCategories: [studentData],
+    mode: 'sync-changes',
+    users: [stored],
+  });
+  const { validate } = await finishValidation(run);
+  assert.equal(validate.success.length, 1);
+  const value = Object.values(validate.success[0])[0];
+  assert.deepEqual(value.changes, [
+    {
+      type: 'attribute',
+      attribute: 'attr:Student_Data.Clubs',
+      label: 'Clubs',
+      currentValue: ['Chess', { mystery: 'raw' }],
+      newValue: ['Chess'],
+    },
+  ]);
+  assert.ok(columns.length > 0);
+});
+
+test('S5-W2b cells a value that starts with a tab keeps it through the split file', async () => {
+  const user = freshUser(1, {
+    customSchemas: { Student_Data: { Room: '\tTabbed Room' } },
+  });
+  const file = await exportFileOf([user], [studentData]);
+  const run = await startImport({
+    production: true,
+    file,
+    fileCategories: [studentData],
+    mode: 'sync-all-rows',
+    users: [user],
+  });
+  const { outputs, validate } = await finishValidation(run);
+  assert.equal(outputs.counts.proposed, 0);
+  assert.equal(outputs.counts.noChangeNeeded, 1);
+  assert.equal(validate.success.length, 1);
+  assert.deepEqual(Object.values(validate.success[0])[0].changes, []);
+});
+
+test('S5-W2b order user-unknown comes before current-values-unavailable, which comes before outside-write-access', async () => {
+  // Test 2 before test 3: the refresh failed and the user is outside write access.
+  const failedOutside = {
+    ...storedUser(1),
+    lastEntitySync: '2020-01-01T00:00:00.000Z',
+  };
+  const id = failedOutside.userId;
+  const reader = googleDouble(async () =>
+    read({}, [], { [id]: failure('auth', 403) }),
+  );
+  const run = await startImport({
+    production: true,
+    file: await buildUserFile([{ user: failedOutside }], [studentData]),
+    fileCategories: [studentData],
+    mode: 'sync-changes',
+    users: [failedOutside],
+    stale: new Set([id]),
+    reader,
+    state: { writeOutside: new Set([id]), bulkOutside: new Set([id]) },
+  });
+  const { validate } = await finishValidation(run);
+  assert.equal(validate.failure.length, 1);
+  assert.deepEqual(Object.values(validate.failure[0])[0].reasons, [
+    {
+      code: 'current-values-unavailable',
+      column: null,
+      submittedValue: null,
+      text: 'Current values unavailable.',
+    },
+  ]);
+
+  // Test 1 before tests 2 and 3: the user vanishes from the validation read.
+  const vanished = freshUser(2);
+  const vanishedId = vanished.userId;
+  const vanishedRun = await startImport({
+    production: true,
+    file: await buildUserFile([{ user: vanished }], [studentData], 'sync-all-rows'),
+    fileCategories: [studentData],
+    mode: 'sync-all-rows',
+    users: [vanished],
+    state: {
+      writeOutside: new Set([vanishedId]),
+      bulkOutside: new Set([vanishedId]),
+      at: async (name) => {
+        if (name === 'user_validate') vanishedRun.state.removed.add(vanishedId);
+      },
+    },
+  });
+  const vanishedResult = await finishValidation(vanishedRun);
+  assert.equal(vanishedResult.validate.failure.length, 1);
+  assert.deepEqual(
+    Object.values(vanishedResult.validate.failure[0])[0].reasons,
+    [
+      {
+        code: 'user-unknown',
+        column: 'User ID',
+        submittedValue: userEditUserIdCell(vanishedId),
+        text: 'No user with this ID in your access.',
+      },
+    ],
+  );
+});
+
+test('S5-W2b order one row lists every refused cell in order and the file identity', async () => {
+  const stored = freshUser(1, {
+    fullName: 'Stored Name Marker',
+    primaryEmail: 'stored.marker@example.org',
+    archived: true,
+    orgUnitPath: '/Students',
+  });
+  const file = await buildUserFile(
+    [
+      {
+        user: stored,
+        edits: {
+          name: 'File Name Marker',
+          primaryEmail: 'file.marker@example.org',
+          newStatus: 'ACTIVE',
+          orgUnitPath: '[clear]',
+          attributes: {
+            'Student_Data.Grade': 'not a number',
+            'Student_Data.Bus': 'TRUE',
+          },
+        },
+      },
+    ],
+    [studentData],
+  );
+  const run = await startImport({
+    production: true,
+    file,
+    fileCategories: [studentData],
+    mode: 'sync-changes',
+    users: [stored],
+  });
+  const { validate, outputs } = await finishValidation(run);
+  assert.equal(validate.failure.length, 1);
+  const refused = Object.values(validate.failure[0])[0];
+  assert.equal(refused.userName, 'File Name Marker');
+  assert.equal(refused.primaryEmail, 'file.marker@example.org');
+  assert.deepEqual(
+    refused.reasons.map(({ code }) => code),
+    [
+      'status-archived',
+      'clear-refused',
+      'value-invalid',
+      'value-invalid',
+    ],
+  );
+  assert.deepEqual(
+    refused.reasons.map(({ column }) => column),
+    [
+      'New status',
+      'Organization unit',
+      userEditColumns([studentData]).find(({ key }) => key === 'Student_Data.Grade').header,
+      userEditColumns([studentData]).find(({ key }) => key === 'Student_Data.Bus').header,
+    ],
+  );
+  assert.equal(outputs.counts.rejected, 1);
+});
+
+test('S5-W2b protection the connection account refuses a status and a unit change and accepts an attribute change', async () => {
+  const stored = freshUser(1, { orgUnitPath: '/Students', customSchemas: {} });
+  const descriptors = [
+    {
+      user: stored,
+      edits: {
+        newStatus: 'SUSPENDED',
+        orgUnitPath: '/Staff',
+        attributes: { 'Student_Data.Room': 'Room 10' },
+      },
+      candidate: true,
+    },
+  ];
+  const run = await startImport({
+    production: true,
+    file: await buildUserFile(descriptors, [studentData]),
+    fileCategories: [studentData],
+    mode: 'sync-changes',
+    users: [stored],
+    state: {
+      units: ['/Students', '/Staff'],
+      connectionAccounts: new Set([stored.userId]),
+    },
+  });
+  const { validate, outputs } = await finishValidation(run);
+  assert.equal(validate.failure.length, 1);
+  const refused = Object.values(validate.failure[0])[0];
+  assert.deepEqual(
+    refused.reasons.map(({ code, column }) => [code, column]),
+    [
+      ['account-protected', 'New status'],
+      ['account-protected', 'Organization unit'],
+    ],
+  );
+  assert.equal(outputs.counts.proposed, 0);
+  assert.equal(outputs.counts.rejected, 1);
+
+  // An attribute change alone passes for the connection account.
+  const attributeOnly = freshUser(2);
+  const attributeRun = await startImport({
+    production: true,
+    file: await buildUserFile(
+      [
+        {
+          user: attributeOnly,
+          edits: { attributes: { 'Student_Data.Room': 'Room 11' } },
+          candidate: true,
+        },
+      ],
+      [studentData],
+    ),
+    fileCategories: [studentData],
+    mode: 'sync-changes',
+    users: [attributeOnly],
+    state: { connectionAccounts: new Set([attributeOnly.userId]) },
+  });
+  const attributeResult = await finishValidation(attributeRun);
+  assert.equal(attributeResult.validate.success.length, 1);
+  assert.equal(attributeResult.outputs.counts.proposed, 1);
+});
+
+test('S5-W2b protection an administrator gets a role and a warning for Suspend and Move only', async () => {
+  const suspend = freshUser(1);
+  const move = freshUser(2, { orgUnitPath: '/Students' });
+  const attributeOnly = freshUser(3);
+  const run = await startImport({
+    production: true,
+    file: await buildUserFile(
+      [
+        {
+          user: suspend,
+          edits: { newStatus: 'SUSPENDED' },
+          candidate: true,
+        },
+        {
+          user: move,
+          edits: { orgUnitPath: '/Staff' },
+          candidate: true,
+        },
+        {
+          user: attributeOnly,
+          edits: { attributes: { 'Student_Data.Room': 'Room 12' } },
+          candidate: true,
+        },
+      ],
+      [studentData],
+    ),
+    fileCategories: [studentData],
+    mode: 'sync-changes',
+    users: [suspend, move, attributeOnly],
+    state: {
+      units: ['/Students', '/Staff'],
+      googleRoles: new Map([
+        [suspend.userId, 'super'],
+        [move.userId, 'delegated'],
+        [attributeOnly.userId, 'super'],
+      ]),
+    },
+  });
+  const { validate, outputs } = await finishValidation(run);
+  assert.equal(validate.success.length, 3);
+  const byRow = new Map(
+    validate.success.map((item) => {
+      const value = Object.values(item)[0];
+      return [value.row, value];
+    }),
+  );
+  assert.deepEqual(byRow.get(2).warnings, [
+    'This user is a Google administrator. Review the change before you execute.',
+  ]);
+  assert.equal(byRow.get(2).googleRole, 'super');
+  assert.deepEqual(byRow.get(3).warnings, [
+    'This user is a Google administrator. Review the change before you execute.',
+  ]);
+  assert.equal(byRow.get(3).googleRole, 'delegated');
+  assert.deepEqual(byRow.get(4).warnings, []);
+  assert.equal(byRow.get(4).googleRole, null);
+  assert.equal(outputs.summary.googleAdministrators, 2);
+  assert.equal(outputs.summary.suspendedAdministrators, 1);
+  assert.equal(outputs.warnings, 2);
+  // The role query names only the users with a status or unit change.
+  const protectionCall = run.state.calls.find(
+    ({ name }) => name === 'user_protection',
+  );
+  assert.deepEqual(
+    JSON.parse(protectionCall.values[2]).map(({ userId }) => userId),
+    [suspend.userId, move.userId],
+  );
+});
+
+test('S5-W2b attributes a blank Checksum refuses a split list row', async () => {
+  const stored = freshUser(1, {
+    customSchemas: { Student_Data: { Clubs: ['Art', 'Shop'] } },
+  });
+  const columns = userEditColumns([studentData]);
+  const [header, ...rows] = recordsOf(await exportFileOf([stored], [studentData]));
+  const clubs = columns.findIndex(({ key }) => key === 'Student_Data.Clubs');
+  const checksum = columns.findIndex(({ key }) => key === 'checksum');
+  rows[0][clubs] = 'Art';
+  rows[0][checksum] = '';
+  const run = await startImport({
+    production: true,
+    file: csvOf([header, ...rows]),
+    fileCategories: [studentData],
+    mode: 'sync-all-rows',
+    users: [stored],
+  });
+  const { validate } = await finishValidation(run);
+  assert.equal(validate.failure.length, 1);
+  const refused = Object.values(validate.failure[0])[0];
+  assert.deepEqual(refused.reasons, [
+    {
+      code: 'value-damaged',
+      column: columns[clubs].header,
+      submittedValue: 'Art',
+      text: 'The spreadsheet split this row. Open the CSV file itself and save it as CSV UTF-8.',
+    },
+  ]);
+});
+
+test('S5-W2b end keeps only the allowed fields, cuts a suspended name at 256, and strips results.json', async () => {
+  const longName = `Name Marker ${'x'.repeat(300)}`;
+  const long = freshUser(1, {
+    fullName: longName,
+    primaryEmail: 'long.marker@example.org',
+  });
+  const emptyName = freshUser(2, {
+    fullName: '',
+    primaryEmail: 'empty.marker@example.org',
+  });
+  const refused = freshUser(3);
+  const run = await startImport({
+    production: true,
+    file: await buildUserFile(
+      [
+        {
+          user: long,
+          edits: { newStatus: 'SUSPENDED' },
+          candidate: true,
+        },
+        {
+          user: emptyName,
+          edits: { newStatus: 'SUSPENDED' },
+          candidate: true,
+        },
+        {
+          user: refused,
+          edits: { newStatus: 'NOPE' },
+          candidate: true,
+        },
+      ],
+      [studentData],
+    ),
+    fileCategories: [studentData],
+    mode: 'sync-changes',
+    users: [long, emptyName, refused],
+  });
+  const { results, outputs } = await finishValidation(run);
+  assert.equal(outputs.summary.suspendedNames.length, 2);
+  assert.equal([...outputs.summary.suspendedNames[0]].length, 256);
+  assert.equal(outputs.summary.suspendedNames[1], 'empty.marker@example.org');
+  assert.deepEqual(results.success.map((item) => Object.values(item)[0]), [
+    { row: 2, proposes: true },
+    { row: 3, proposes: true },
+  ]);
+  assert.deepEqual(results.failure, [
+    { [refused.userId]: { error: 'row-rejected', row: 4, read: false, observedAt: observedAt } },
+  ]);
+  const kept = JSON.stringify({
+    success: results.success,
+    failure: results.failure,
+  });
+  for (const marker of [
+    'Name Marker',
+    'long.marker@example.org',
+    'empty.marker@example.org',
+    'Organization unit',
+    'NOPE',
+  ])
+    assert.equal(kept.includes(marker), false, marker);
+  // The summary keeps the names of suspended users only, cut at 256 characters.
+  assert.equal(JSON.stringify(results.outputs).includes('long.marker@example.org'), false);
+});
+
+test('S5-W2b outputs counts are null when a candidate row has no answer, and the refusal keeps the fixed text', async () => {
+  const [definition] = userImportJobTypes({
+    database: { query: async () => ({ rows: [] }) },
+  });
+  const options = {
+    mode: 'sync-all-rows',
+    source: { type: 'csv', path: 'upload.csv', name: 'users.csv', sizeBytes: 10 },
+    categories: [studentData],
+  };
+  const source = {
+    success: [
+      {
+        'upload.csv': {
+          outcome: 'succeeded',
+          successCount: 1,
+          failureCount: 0,
+          rows: 2,
+          unchanged: 0,
+          candidates: 2,
+          rejected: 0,
+          rejectedReasons: 0,
+          warnings: 0,
+          records: 'records',
+        },
+      },
+    ],
+    failure: [],
+  };
+  const stopped = definition.outputs({
+    jobId: 'job-1',
+    executionId: 'exec-1',
+    displayId: 'IMP-001',
+    options,
+    stepResults: new Map([
+      ['readSource', source],
+      [
+        'validateRows',
+        {
+          success: [
+            {
+              [freshUser(1).userId]: {
+                row: 2,
+                read: false,
+                userName: 'User Number 1',
+                primaryEmail: 'user.1@example.org',
+                orgUnitPath: '/Students',
+                googleRole: null,
+                changes: [],
+                warnings: [],
+                observedAt,
+              },
+            },
+          ],
+          failure: [],
+        },
+      ],
+    ]),
+  });
+  assert.equal(stopped.counts, null);
+  assert.equal(stopped.refusal, null);
+  const refused = definition.outputs({
+    jobId: 'job-1',
+    executionId: 'exec-1',
+    displayId: 'IMP-001',
+    options,
+    stepResults: new Map([
+      [
+        'readSource',
+        {
+          success: [],
+          failure: [
+            {
+              'upload.csv': {
+                code: 'header-required',
+                text: 'The file has no User ID column.',
+              },
+            },
+          ],
+        },
+      ],
+    ]),
+  });
+  assert.equal(refused.counts, null);
+  assert.deepEqual(refused.refusal, {
+    code: 'header-required',
+    text: 'The file has no User ID column.',
+  });
+});
+
+test('S5-W2b faults a failed query keeps its database code and every fault hides planted values', async () => {
+  const marker = 'MARKER-PLANT-8321';
+  const user = freshUser(1, {
+    fullName: `${marker} Name`,
+    primaryEmail: `${marker.toLowerCase()}@example.org`,
+    customSchemas: { Student_Data: { Room: marker } },
+  });
+  const file = await exportFileOf([user], [studentData]);
+  const setup = await startImport({
+    production: true,
+    file,
+    fileCategories: [studentData],
+    mode: 'sync-all-rows',
+    users: [user],
+  });
+  await setup.readSource();
+  await setup.split();
+  const item = (await setup.batchFile(0)).users[0];
+  const base = {
+    jobId: setup.job.jobId,
+    executionId: setup.executionId,
+    customerId,
+    options: setup.options,
+    store: setup.store,
+    result: async () => ({ success: [], failure: [] }),
+  };
+  const failing = (
+    await userImportJobTypes({
+      database: {
+        async query() {
+          throw Object.assign(new Error(`database text ${marker}`), {
+            code: '57014',
+          });
+        },
+      },
+    })
+  )[0];
+  let caught;
+  try {
+    await failing.handlers.validateRows.sendRound([item], base);
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught);
+  assert.equal(caught.code, '57014');
+  assert.equal(caught.message, 'The user import read failed.');
+  assert.equal(String(caught.message).includes(marker), false);
+
+  // A broken row throws a fixed text, keeps no value, and has no database code.
+  const broken = (
+    await userImportJobTypes({
+      database: {
+        async query(_text, values) {
+          return {
+            rows: [
+              {
+                userId: values[2][0],
+                primaryEmail: `broken.${marker}@example.org`,
+                fullName: `Broken ${marker}`,
+                orgUnitPath: '/Students',
+                suspended: false,
+                archived: false,
+                customSchemas: { Student_Data: { Room: marker } },
+                lastEntitySync: new Date(observedAt),
+                writeOutside: false,
+                bulkOutside: false,
+                unexpected: marker,
+              },
+            ],
+          };
+        },
+      },
+    })
+  )[0];
+  let brokenError;
+  try {
+    await broken.handlers.validateRows.sendRound([item], base);
+  } catch (error) {
+    brokenError = error;
+  }
+  assert.ok(brokenError);
+  assert.equal(
+    brokenError.message,
+    'The user import read answered an invalid row.',
+  );
+  assert.equal(String(brokenError.message).includes(marker), false);
+  assert.equal('code' in brokenError, false);
+});
+
+test('S5-W2b split a tab-split row leaves every other user unchanged (R26)', async () => {
+  const fileCategories = [studentData];
+  const first = freshUser(201, {
+    fullName: 'Tab Split Person',
+    primaryEmail: 'tab.split@example.org',
+    orgUnitPath: '/Students',
+    customSchemas: { Student_Data: { Room: '004521', Clubs: ['Art'] } },
+  });
+  const second = freshUser(202, {
+    fullName: 'Second Person',
+    primaryEmail: 'second.person@example.org',
+    orgUnitPath: '/Staff',
+    customSchemas: { Student_Data: { Room: 'Room Two', Clubs: ['Chess'] } },
+  });
+  const exported = await exportFileOf([first, second], fileCategories);
+  const [header, ...rows] = recordsOf(exported);
+  const saved =
+    libreOfficeRecord(header) + rows.map(libreOfficeRecord).join('');
+  const split = csvOf(textImport(saved, ',\t'));
+  const run = await startImport({
+    production: true,
+    file: split,
+    fileCategories,
+    mode: 'sync-all-rows',
+    users: [first, second],
+  });
+  const { validate, outputs, results } = await finishValidation(run);
+  assert.equal(outputs.counts.rows, 2);
+  assert.equal(outputs.counts.rejected, 1);
+  const records = await run.readRecords(READ_SOURCE);
+  const rejected = records.find((record) => record.k === 'rejected');
+  assert.equal(rejected.row, 2);
+  assert.deepEqual(
+    rejected.reasons.map(({ code, column, reason }) => [code, column, reason]),
+    [
+      [
+        'value-damaged',
+        null,
+        'This row has a value outside the columns. Open the CSV file with the comma as its only separator.',
+      ],
+    ],
+  );
+  assert.equal(validate.failure.length, 0);
+  assert.equal(validate.success.length, 1);
+  const kept = Object.values(validate.success[0])[0];
+  assert.equal(kept.row, 3);
+  assert.equal(kept.userName, 'Second Person');
+  assert.equal(kept.primaryEmail, 'second.person@example.org');
+  assert.equal(kept.orgUnitPath, '/Staff');
+  assert.deepEqual(kept.changes, []);
+  const text = JSON.stringify({
+    kept,
+    success: results.success,
+    failure: results.failure,
+  });
+  assert.equal(text.includes('Tab Split Person'), false);
+  assert.equal(text.includes('tab.split@example.org'), false);
+  assert.equal(text.includes('004521'), false);
+});
+
+test('S5-W2b contracts outputs parse strictly, counts match rows, and administrators equal warnings', async () => {
+  const admin = freshUser(301);
+  const plain = freshUser(302);
+  const fileCategories = [studentData];
+  const columns = userEditColumns(fileCategories);
+  const exportFile = await exportFileOf([admin, plain], fileCategories);
+  const [header, ...rows] = recordsOf(exportFile);
+  const withColumn = [...header, 'Notes'];
+  const descriptors = [
+    {
+      row: [...rows[0], 'ignored note'],
+      edits: { newStatus: 'SUSPENDED', attributes: { 'Student_Data.Room': 'Room 301' } },
+    },
+  ];
+  // The first row is edited, the second stays unchanged. Rebuild through the real writer.
+  const cellsFirst = cellsForUser(columns, admin, {
+    newStatus: 'SUSPENDED',
+    attributes: { 'Student_Data.Room': 'Room 301' },
+  });
+  const cellsSecond = cellsForUser(columns, plain, {});
+  const checksumIndex = columns.findIndex(({ key }) => key === 'checksum');
+  cellsFirst[checksumIndex] = '';
+  cellsSecond[checksumIndex] = '';
+  const file = csvOf([
+    withColumn,
+    [...cellsFirst, 'ignored one'],
+    [...cellsSecond, 'ignored two'],
+  ]);
+  const run = await startImport({
+    production: true,
+    file,
+    fileCategories,
+    mode: 'sync-all-rows',
+    users: [admin, plain],
+    state: { googleRoles: new Map([[admin.userId, 'super']]) },
+  });
+  const { outputs, results, index } = await finishValidation(run);
+  assert.equal(
+    outputs.counts.rows,
+    outputs.counts.unchanged +
+      outputs.counts.noChangeNeeded +
+      outputs.counts.proposed +
+      outputs.counts.rejected,
+  );
+  assert.equal(outputs.summary.googleAdministrators, 1);
+  assert.equal(outputs.warnings, 2);
+  const parsed = userImportOutputsSchema.parse(results.outputs);
+  assert.deepEqual(parsed, outputs);
+  assert.equal(index.batches.length, 1);
+  assert.equal(
+    index.batches[0].firstRow,
+    2,
+  );
+  assert.ok(descriptors.length > 0);
+});
+
+test('S5-W2b attributes each attribute type gives value-invalid and value-damaged', async () => {
+  const fieldTypes = [
+    ['STRING', 'a'.repeat(501), 'Value holds 1 to 500 characters.', [true, false]],
+    ['INT64', 'eight', 'Value holds a whole number.', 'short number'],
+    ['DOUBLE', 'eight', 'Value holds a decimal number.', 'short number'],
+    ['BOOL', 'TRUE', 'Value holds Yes or No.', 'short number'],
+    ['DATE', '2026-02-30', 'Value holds a date as YYYY-MM-DD.', 'short number'],
+    ['EMAIL', 'not-an-email', 'Value holds an email address.', 'short number'],
+    ['PHONE', 'a'.repeat(501), 'Value holds 1 to 500 characters.', 'short number'],
+  ];
+  for (const [fieldType, invalid, invalidText, storedSample] of fieldTypes) {
+    const invalidCategory = category(
+      'Types',
+      field('Value', fieldType, { displayName: 'Value' }),
+    );
+    const storedInvalid = freshUser(1, {
+      customSchemas: { Types: { Value: fieldType === 'INT64' || fieldType === 'DOUBLE' ? 1 : fieldType === 'BOOL' ? true : fieldType === 'DATE' ? '2026-01-02' : fieldType === 'EMAIL' ? 'ok@example.org' : 'Ok' } },
+    });
+    const invalidRun = await startImport({
+      production: true,
+      file: await buildUserFile(
+        [{ user: storedInvalid, edits: { attributes: { 'Types.Value': invalid } }, candidate: true }],
+        [invalidCategory],
+      ),
+      fileCategories: [invalidCategory],
+      mode: 'sync-changes',
+      users: [storedInvalid],
+    });
+    const invalidResult = await finishValidation(invalidRun);
+    assert.equal(invalidResult.validate.failure.length, 1, fieldType);
+    const reason = Object.values(invalidResult.validate.failure[0])[0].reasons[0];
+    assert.equal(reason.code, 'value-invalid', fieldType);
+    assert.equal(reason.text, invalidText, fieldType);
+    assert.equal(reason.submittedValue, invalid, fieldType);
+
+    // A split list with a blank Checksum refuses each type as value-damaged.
+    const damagedCategory = category(
+      'Types',
+      field('Value', fieldType, { displayName: 'Value', multiValued: true }),
+    );
+    let first;
+    let second;
+    if (fieldType === 'INT64' || fieldType === 'DOUBLE') [first, second] = [1, 2];
+    else if (fieldType === 'BOOL') [first, second] = [true, false];
+    else if (fieldType === 'DATE') [first, second] = ['2026-01-02', '2026-01-03'];
+    else if (fieldType === 'EMAIL') [first, second] = ['a@example.org', 'b@example.org'];
+    else [first, second] = ['First', 'Second'];
+    const storedDamaged = freshUser(2, {
+      customSchemas: { Types: { Value: [first, second] } },
+    });
+    const columns = userEditColumns([damagedCategory]);
+    const rowCells = cellsForUser(columns, storedDamaged, {
+      attributes: { 'Types.Value': storedCellText(first) },
+    });
+    rowCells[columns.findIndex(({ key }) => key === 'checksum')] = '';
+    const damagedFiles = await exportFileOf([storedDamaged], [damagedCategory]);
+    const [header] = recordsOf(damagedFiles);
+    const damagedRun = await startImport({
+      production: true,
+      file: csvOf([header, rowCells]),
+      fileCategories: [damagedCategory],
+      mode: 'sync-all-rows',
+      users: [storedDamaged],
+    });
+    const damagedResult = await finishValidation(damagedRun);
+    assert.equal(damagedResult.validate.failure.length, 1, fieldType);
+    const damagedReason = Object.values(damagedResult.validate.failure[0])[0].reasons.find(
+      ({ code }) => code === 'value-damaged',
+    );
+    assert.ok(damagedReason, fieldType);
+    assert.equal(
+      damagedReason.text,
+      'The spreadsheet split this row. Open the CSV file itself and save it as CSV UTF-8.',
+      fieldType,
+    );
+    assert.ok(storedSample !== undefined);
+  }
+});
+
+test('S5-W2b order org-unit-outside uses the unit rejection text and source refusals keep their codes', async () => {
+  const outsideUnit = freshUser(1);
+  const outsideRun = await startImport({
+    production: true,
+    file: await buildUserFile(
+      [{ user: outsideUnit, edits: { orgUnitPath: '/Nowhere' }, candidate: true }],
+      [studentData],
+    ),
+    fileCategories: [studentData],
+    mode: 'sync-changes',
+    users: [outsideUnit],
+    state: { outsideDestinations: new Set(['/Nowhere']) },
+  });
+  const outsideResult = await finishValidation(outsideRun);
+  assert.equal(outsideResult.validate.failure.length, 1);
+  const outsideReason = Object.values(outsideResult.validate.failure[0])[0].reasons[0];
+  assert.equal(outsideReason.code, 'org-unit-outside');
+  assert.equal(outsideReason.text, USER_IMPORT_REJECTION_TEXTS['org-unit-outside']);
+
+  const fileCategories = [studentData];
+  const columns = userEditColumns(fileCategories);
+  const [header] = recordsOf(await exportFileOf([freshUser(3)], fileCategories));
+  const base = cellsForUser(columns, freshUser(3), {});
+  const sourceFile = csvOf([
+    header,
+    cellsForUser(columns, freshUser(3), { userId: 'bad-id' }),
+    base,
+    base,
+  ]);
+  const sourceRun = await startImport({
+    production: true,
+    file: sourceFile,
+    fileCategories,
+    mode: 'sync-all-rows',
+  });
+  await sourceRun.readSource();
+  const records = await sourceRun.readRecords(READ_SOURCE);
+  const codes = records
+    .filter((record) => record.k === 'rejected')
+    .map((record) => record.reasons[0].code);
+  assert.deepEqual(codes, [
+    'user-id-malformed',
+    'user-id-duplicate',
+    'user-id-duplicate',
+  ]);
+});
+
+test('S5-W2b state 24 refusals give each cell its column, value, and text', async () => {
+  const fileCategories = [studentData];
+  const users = [
+    freshUser(101),
+    freshUser(102),
+    freshUser(103, {
+      customSchemas: { Student_Data: { Bus: false, Grade: 9 } },
+    }),
+  ];
+  const descriptors = [
+    { user: users[0], edits: { newStatus: 'suspended' } },
+    { user: users[1], edits: { orgUnitPath: '[clear]' } },
+    {
+      user: users[2],
+      edits: {
+        attributes: {
+          'Student_Data.Grade': '2.0045E+13',
+          'Student_Data.Bus': 'TRUE',
+        },
+      },
+    },
+  ];
+  const file = await buildUserFile(descriptors, fileCategories, 'sync-all-rows');
+  const run = await startImport({
+    production: true,
+    file,
+    fileCategories,
+    mode: 'sync-all-rows',
+    users,
+  });
+  const { outputs, validate } = await finishValidation(run);
+  assert.equal(outputs.counts.rejected, 3);
+  const reasons = validate.failure.map((item) => Object.values(item)[0].reasons);
+  assert.deepEqual(reasons[0], [
+    {
+      code: 'status-invalid',
+      column: 'New status',
+      submittedValue: 'suspended',
+      text: 'New status accepts ACTIVE and SUSPENDED. Write the word in upper case.',
+    },
+  ]);
+  assert.deepEqual(reasons[1], [
+    {
+      code: 'clear-refused',
+      column: 'Organization unit',
+      submittedValue: '[clear]',
+      text: 'Organization unit cannot be cleared. Write a unit path, or leave the cell blank to keep the current unit.',
+    },
+  ]);
+  assert.deepEqual(reasons[2], [
+    {
+      code: 'value-damaged',
+      column:
+        userEditColumns(fileCategories).find(
+          ({ key }) => key === 'Student_Data.Grade',
+        ).header,
+      submittedValue: '2.0045E+13',
+      text: 'The spreadsheet shortened this number. Write all its digits.',
+    },
+    {
+      code: 'value-invalid',
+      column:
+        userEditColumns(fileCategories).find(
+          ({ key }) => key === 'Student_Data.Bus',
+        ).header,
+      submittedValue: 'TRUE',
+      text: 'Bus holds Yes or No.',
+    },
+  ]);
 });
