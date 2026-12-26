@@ -241,6 +241,16 @@ function maskOf(names: readonly string[]): string {
  */
 const IMPORT_READ_USERS = 50;
 
+/**
+ * The rounds of an import read with more than one request. Each request with an open user has one
+ * turn in each round, so no request takes the time of another one. The first round repeats nothing.
+ * In each later round a request repeats each kind of fault once, after at most this wait in
+ * milliseconds. A longer `Retry-After` does not extend the wait.
+ */
+const IMPORT_READ_WAITS: readonly number[] = [
+  0, 1_000, 2_000, 4_000, 8_000, 16_000,
+];
+
 /** The state of one user that an import read-back shows (S5 design section 7). */
 export interface UserImportRead {
   suspended: boolean;
@@ -813,9 +823,13 @@ export class GoogleUserReader {
    * The status, the unit, and every attribute of each user of an import read-back (S5 design
    * section 7). The query names no category, because a mask with a removed category answers 400
    * (C10). One request holds 50 users, one request after the other. Each user has its first request
-   * before any repeat leaves. An answer above the response limit fails the users of its own request
-   * (see `importRequest`), and each other thrown fault ends the read. After an abort the finished
-   * requests keep their answers, and no later request leaves.
+   * before any repeat leaves. A repeat holds only users of one first request, and the requests take
+   * turns (see `IMPORT_READ_WAITS`). So a lasting fault or a large answer hides no user of another
+   * request. The last request with an open user keeps every repeat of the batch service.
+   *
+   * An answer above the response limit fails the users of its own request (see `importRequest`), and
+   * each other thrown fault ends the read. After an abort the finished requests keep their answers,
+   * and no later request leaves.
    */
   async importReads(
     credential: DelegatedCredential,
@@ -828,13 +842,13 @@ export class GoogleUserReader {
     const values = new Map<string, UserImportRead>();
     const missing: string[] = [];
     const failed = new Map<string, BatchFailure>();
-    const faults: string[] = [];
-    const ask = async (
-      open: readonly string[],
-      options?: Partial<BatchOptions>,
-    ) => {
-      for (let start = 0; start < open.length; start += IMPORT_READ_USERS) {
-        const users = open.slice(start, start + IMPORT_READ_USERS);
+    /** The users without an answer yet, by request. */
+    let open: (readonly string[])[] = [];
+    for (let start = 0; start < userIds.length; start += IMPORT_READ_USERS)
+      open.push(userIds.slice(start, start + IMPORT_READ_USERS));
+    const ask = async (options?: Partial<BatchOptions>) => {
+      const next: string[][] = [];
+      for (const users of open) {
         const read = await this.importRequest(
           credential,
           users,
@@ -842,15 +856,27 @@ export class GoogleUserReader {
           options,
         );
         for (const [userId, value] of read.values) values.set(userId, value);
+        missing.push(...read.missing);
+        const faults: string[] = [];
         for (const [userId, part] of read.failed)
           if (options && ['quota', 'transient'].includes(part.kind))
             faults.push(userId);
           else failed.set(userId, part);
-        missing.push(...read.missing);
+        if (faults.length > 0) next.push(faults);
       }
+      open = next;
     };
-    await ask(userIds, { maxQuotaRetries: 0, maxTransientRetries: 0 });
-    await ask(faults);
+    for (const wait of IMPORT_READ_WAITS) {
+      if (open.length < 2) break;
+      const repeats = wait > 0 ? 1 : 0;
+      await ask({
+        maxQuotaRetries: repeats,
+        maxTransientRetries: repeats,
+        initialDelayMs: wait,
+        maxDelayMs: wait,
+      });
+    }
+    await ask();
     return { values, missing, failed };
   }
 

@@ -1831,8 +1831,7 @@ async function stubConnection(t, answer, form = 'declared') {
 }
 
 /** Read as the worker does. The test clock ends the read after 25 seconds. */
-function workerReads(userIds) {
-  const clock = testClock();
+function workerReads(userIds, clock = testClock()) {
   const deadline = new AbortController();
   const batch = new GoogleBatchService({
     now: clock.now,
@@ -1993,15 +1992,17 @@ test('S5-G1: an import read asks for each user once before it repeats one', asyn
   });
   const read = await importReads(users);
   same(
-    google.keys().slice(0, 5),
+    google.keys().slice(0, 7),
     [
       users.slice(0, 50),
       users.slice(50, 100),
       users.slice(100),
-      ['u1', ...late],
+      ['u1', 'u4'],
       ['u1'],
+      ['u60'],
+      ['u120'],
     ],
-    'no repeat leaves before the last user had its first request',
+    'each request has its first turn before a repeat, and a repeat mixes no two requests',
   );
   assert.deepEqual(failures(read), [
     ['u5', 'auth', 403],
@@ -2103,6 +2104,48 @@ test('S5-G1: a chunked or a gzip answer above the limit leaves the 200 other use
       `${form}: each user of the large answer fails`,
     );
     assert.equal(google.sent.length, 11, `${form}: 5 requests and 6 repeats`);
+    t.mock.restoreAll();
+  }
+});
+
+test('S5-G1: a quota stall lets no user hide the users of another request', async (t) => {
+  // After the stall, u1 keeps its fault, and the answer of u60 is above the limit of the client.
+  const users = importUsers(250);
+  const large = { Student: { Notes: 'x'.repeat(4 * 1024 * 1024) } };
+  const fault = (code, headers) => ({
+    status: code,
+    headers,
+    body: { error: { code } },
+  });
+  const cases = {
+    'a stall of 15 seconds': [15_000, fault(503)],
+    'a long Retry-After': [1, fault(429, { 'Retry-After': '30' })],
+  };
+  for (const [name, [stall, lasting]] of Object.entries(cases)) {
+    const clock = testClock();
+    await stubConnection(
+      t,
+      ({ key }) => {
+        if (key === 'u1') return lasting;
+        if (clock.time < stall) return fault(429);
+        return {
+          status: 200,
+          body: importState(key === 'u60' ? { customSchemas: large } : {}),
+        };
+      },
+      'chunked',
+    );
+    const read = await workerReads(users, clock);
+    same(
+      [...read.values.keys()].sort(),
+      [...users.slice(1, 50), ...users.slice(100)].sort(),
+      `${name}: each user beside u1 and each user of the other requests is read`,
+    );
+    same(
+      [...read.failed.keys()].sort(),
+      ['u1', ...users.slice(50, 100)].sort(),
+      `${name}: each other user fails`,
+    );
     t.mock.restoreAll();
   }
 });
