@@ -1313,8 +1313,8 @@ export async function qualifyUserExportJobs({
         // itself must ask for the ordinal order.
         assert.match(
           statements[0],
-          /\bORDER\s+BY\s+k\.ordinal\b/i,
-          'The read statement asks the ordinal order.',
+          /\bORDER\s+BY\s+k\.ordinal\s*$/i,
+          'The read statement asks the ordinal order alone.',
         );
         const expected = [];
         for (const id of asked) expected.push(await expectedRow(id));
