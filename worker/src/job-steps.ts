@@ -4884,14 +4884,17 @@ function joinRoundArrays(
 const UNSENT_PART_CODES = new Set([
   'skipped',
   'cancelled',
+  'interrupted',
   'connection-changed',
   'account-protected',
 ]);
 
 /**
  * True when a result entry shows that its item left the worker, or does not show whether it
- * left. A skipped, cancelled, `connection-changed`, or `account-protected` item without a sent
- * part did not leave. One sent part of an import item is enough (OU access S2-B3, scope item 7).
+ * left. A skipped, cancelled, `interrupted`, `connection-changed`, or `account-protected` item
+ * without a sent part did not leave. One sent part of an import item is enough (OU access S2-B3,
+ * scope item 7). A device command that Google holds also ends `interrupted`, but only `finalize`
+ * writes that entry, and `finalize` adds no path to the job.
  */
 function entryPossiblySent(entry: JobItem): boolean {
   const value = entry[entityId(entry)];

@@ -11840,6 +11840,11 @@ for (const family of ['account', 'value']) {
         ['denied'],
       ],
       [
+        'a journal answer that reads interrupted behind a send',
+        answerValue({ error: 'interrupted' }),
+        ['denied'],
+      ],
+      [
         'a journal answer in the round of other users',
         answerRecord(({ answer }) => ({
           round: 0,
@@ -12513,6 +12518,45 @@ test('user-write-outcomes: a user that never left stays interrupted after the re
       assert.deepEqual(writeUsers(run), sent, 'no second request');
       assert.equal(readUsers(run).includes('waiting'), false);
     }
+});
+
+test('user-write-outcomes: a user that never left adds no path to its job', async () => {
+  /** The paths that each finish call of one step and batch adds, from one call on. */
+  const addedPaths = (run, from = 0) => {
+    const added = {};
+    for (const values of finishValuesOf(run).slice(from))
+      added[values[2]] = { ...added[values[2]], [values[3]]: values[9] };
+    return added;
+  };
+  for (const family of writeFamilies) {
+    // The batch of `u1` is lost before its request, and the batch of `u3` never starts.
+    const run = await lostWrite(family, [1], losses['before its send']);
+    assert.deepEqual(writeUsers(run), ['u0', 'u2'], family);
+    // Three users move now. Only the request of `u0` left before its move.
+    for (const userId of ['u0', 'u1', 'u3'])
+      run.state.paths.set(userId, `/Schools/New/${userId}`);
+    const sends = finishValuesOf(run).length;
+    await run.endFailed();
+    const paths = { 0: ['/Schools/New/u0'], 1: [], 2: ['/Schools/u2'], 3: [] };
+    assert.deepEqual(
+      addedPaths(run, sends),
+      { verifyApiData: paths, updateEntityCache: paths },
+      family,
+    );
+
+    // One batch stops in its second round of three. `waiting` never left, and `outside` is skipped.
+    const mixed = await stoppedWrite(family);
+    await mixed.endFailed();
+    const left = stoppedUsers
+      .filter((userId) => writeUsers(mixed).includes(userId))
+      .map((userId) => `/Schools/${userId}`);
+    assert.equal(left.length, stoppedUsers.length - 2);
+    assert.deepEqual(
+      addedPaths(mixed),
+      { verifyApiData: { 0: left }, updateEntityCache: { 0: left } },
+      family,
+    );
+  }
 });
 
 test('user-write-outcomes: a batch call that still runs sends nothing after the first poll of the errors branch', async () => {
