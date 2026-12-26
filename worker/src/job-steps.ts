@@ -758,15 +758,17 @@ export class JobStepFrame implements JobStepRunner {
       const handler = definition.handlers[request.step];
       if (!handler || !('run' in handler))
         throw new JobStepError(409, 'step-unknown');
-      return await this.batchSingleStep(
-        request,
-        handler,
-        signal,
-        view,
-        job.displayId,
-        config.options,
-        definition,
-        config,
+      return await this.withBatchSlot(definition, () =>
+        this.batchSingleStep(
+          request,
+          handler,
+          signal,
+          view,
+          job.displayId,
+          config.options,
+          definition,
+          config,
+        ),
       );
     }
     if (!definition.steps.includes(request.step))
@@ -799,8 +801,9 @@ export class JobStepFrame implements JobStepRunner {
 
   /**
    * The slot of one batch call of a type that bounds its memory (card S5-B5). The bound covers
-   * the whole call: the handler reads and cells and the frame writes of its result files. A call
-   * waits before its claim, so no claim transaction stays open while it waits.
+   * the whole call: the handler reads and cells, the join of an after step, and the frame writes
+   * of its result files. A call waits before its claim, so no claim transaction stays open while
+   * it waits.
    */
   private async withBatchSlot<T>(
     definition: JobTypeDefinition,

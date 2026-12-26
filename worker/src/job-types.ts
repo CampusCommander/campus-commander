@@ -570,9 +570,9 @@ export interface JobTypeDefinition {
    */
   readonly dataKey?: string;
   /**
-   * The most batch calls of this type that one frame runs at once (card S5-B5). The bound covers
-   * the whole call: the handler and the frame writes of its result files. A call waits before its
-   * claim. The default is no bound.
+   * The most calls of this type that one frame runs at once (card S5-B5): its batch calls and its
+   * single steps of the batch route. The bound covers the whole call: the handler and the frame
+   * writes of its result files. A call waits before its claim. The default is no bound.
    */
   readonly batchConcurrency?: number;
   /** The batched steps in workflow order. The first entry is the data step. */
