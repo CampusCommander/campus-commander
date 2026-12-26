@@ -1148,7 +1148,7 @@ class UserValidateRowsStep implements JobExternalStep {
       );
     }
 
-    let protections = new Map<string, ProtectionRow>();
+    const protections = new Map<string, ProtectionRow>();
     if (needsProtection.length > 0) {
       let rows: readonly unknown[];
       try {
