@@ -66,7 +66,9 @@ const definition =
         reader: {},
         cache: {},
         orgUnits: {},
-        drive() {},
+        drive: () => {
+          throw new Error('no drive');
+        },
       })
     : userExportJobTypes({ database })[0];
 const frame = new JobStepFrame({
