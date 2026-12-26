@@ -73,7 +73,25 @@ const cacheOf = (overrides = {}) => {
   };
 };
 
-const serviceOf = ({ database, cache }) => new JobService({ database, cache });
+const serviceOf = ({ database, cache, orchestration, logger }) =>
+  new JobService({ database, cache, orchestration, logger });
+
+const endRow = (overrides = {}) => ({
+  customerId: CUSTOMER,
+  jobId: JOB,
+  correlationId: '33333333-3333-4333-8333-333333333333',
+  executionId: '44444444-4444-4444-8444-444444444444',
+  kestraExecutionId: 'kestra-job-1',
+  tries: 0,
+  old: false,
+  ...overrides,
+});
+
+const endDatabase = (rows, record = () => [{ result: true }]) =>
+  databaseOf([
+    ['SELECT cc.claim_open_executions($1) AS result', () => [{ result: rows }]],
+    ['SELECT cc.record_end_try($1,$2) AS result', record],
+  ]);
 
 const relayDatabase = (elements) =>
   databaseOf([
@@ -251,19 +269,20 @@ async function withTimers(check) {
   }
 }
 
-test('one timer runs the relay and the settlement, and a fault of one keeps the other', async () => {
+test('one timer runs the relay, the settlement, and the end check, and a fault of one keeps the others', async () => {
   const faults = {
     fails: async () => {
       throw new Error('the call failed');
     },
     'never ends': () => new Promise(() => undefined),
   };
+  const methods = ['relay', 'settleLostPasswordResets', 'finishEndedJobs'];
   for (const [fault, broken] of Object.entries(faults))
-    for (const name of ['relay', 'settleLostPasswordResets'])
+    for (const name of methods)
       await withTimers(async (timers) => {
         const service = serviceOf({ database: {}, cache: cacheOf() });
         const ran = [];
-        for (const method of ['relay', 'settleLostPasswordResets'])
+        for (const method of methods)
           service[method] = () => {
             ran.push(method);
             return method === name ? broken() : Promise.resolve(true);
@@ -278,10 +297,7 @@ test('one timer runs the relay and the settlement, and a fault of one keeps the 
           await new Promise((resolve) => setImmediate(resolve));
           assert.deepEqual(
             ran.toSorted(),
-            [
-              ...Array(tick).fill('relay'),
-              ...Array(tick).fill('settleLostPasswordResets'),
-            ],
+            methods.flatMap((method) => Array(tick).fill(method)).toSorted(),
             `${name} ${fault}`,
           );
         }
@@ -292,15 +308,24 @@ test('the timer settles lost resets in the database', async () => {
   const database = databaseOf([
     ['SELECT DISTINCT customer_id FROM cc.job_publications', () => []],
     ['SELECT cc.settle_lost_password_resets()', () => [{ result: 0 }]],
+    ['SELECT cc.claim_open_executions($1)', () => [{ result: [] }]],
   ]);
   await withTimers(async (timers) => {
-    const service = serviceOf({ database, cache: cacheOf() });
+    const service = serviceOf({
+      database,
+      cache: cacheOf(),
+      orchestration: {
+        jobFlowEnded: async () => false,
+        startJobFinalize: async () => 'execution-1',
+      },
+    });
     new JobServiceProcess(service).onApplicationBootstrap();
     timers[0].run();
     await new Promise((resolve) => setImmediate(resolve));
   });
   assert.deepEqual(database.calls.map(({ text }) => text).toSorted(), [
     'SELECT DISTINCT customer_id FROM cc.job_publications ORDER BY customer_id',
+    'SELECT cc.claim_open_executions($1) AS result',
     'SELECT cc.settle_lost_password_resets() AS result',
   ]);
 });
@@ -331,6 +356,8 @@ test('the relayer timer starts after bootstrap and shutdown clears it', async ()
       ran += 1;
       return true;
     };
+    service.settleLostPasswordResets = async () => true;
+    service.finishEndedJobs = async () => true;
     const process = new JobServiceProcess(service);
     process.onApplicationBootstrap();
     assert.deepEqual(starts, [JOB_RELAY_MS]);
@@ -342,5 +369,239 @@ test('the relayer timer starts after bootstrap and shutdown clears it', async ()
   } finally {
     globalThis.setInterval = originalSetInterval;
     globalThis.clearInterval = originalClearInterval;
+  }
+});
+
+test('stuck-jobs: each ended job records one try, logs try N of 5, and starts job_finalize once', async () => {
+  const first = endRow({ tries: 2 });
+  const second = endRow({
+    jobId: '22222222-2222-4222-8222-222222222222',
+    executionId: '55555555-5555-4555-8555-555555555555',
+    kestraExecutionId: 'kestra-job-2',
+  });
+  const logged = [];
+  const started = [];
+  const recorded = [];
+  let finish;
+  const database = endDatabase([first, second], (values) => {
+    recorded.push(values);
+    finish = values[0];
+    return [{ result: finish === first.executionId }];
+  });
+  const service = serviceOf({
+    database,
+    cache: cacheOf(),
+    orchestration: {
+      jobFlowEnded: async (kestraExecutionId) =>
+        kestraExecutionId === 'kestra-job-1',
+      startJobFinalize: async (ids) => {
+        started.push(ids);
+        return 'execution-1';
+      },
+    },
+    logger: { log: (message) => logged.push(message) },
+  });
+  assert.equal(await service.finishEndedJobs(), true);
+  assert.deepEqual(recorded, [[first.executionId, 2]]);
+  assert.deepEqual(started, [
+    {
+      customerId: first.customerId,
+      jobId: first.jobId,
+      correlationId: first.correlationId,
+      executionId: first.executionId,
+    },
+  ]);
+  assert.equal(logged.length, 1);
+  assert.ok(logged[0].includes(first.jobId), logged[0]);
+  assert.ok(logged[0].includes(first.executionId), logged[0]);
+  assert.ok(logged[0].includes('try 3 of 5'), logged[0]);
+  assert.equal(
+    database.calls.some((call) => call.text.includes('cc.record_end_try')) &&
+      database.calls.filter((call) => call.text.includes('cc.record_end_try'))
+        .length === 1,
+    true,
+  );
+  assert.equal(
+    await service.finishEndedJobs(),
+    true,
+    'a later run starts again',
+  );
+  assert.equal(started.length, 2, 'the second row counted as a try again');
+  assert.equal(logged.length, 2, 'each start logs one line');
+});
+
+test('stuck-jobs: the end check claims ten rows and handles them one after another', async () => {
+  const rows = [
+    endRow(),
+    endRow({
+      executionId: '66666666-6666-4666-8666-666666666666',
+      kestraExecutionId: 'kestra-job-2',
+    }),
+  ];
+  let releaseFirst;
+  const firstBlocked = new Promise((done) => {
+    releaseFirst = done;
+  });
+  const order = [];
+  const database = endDatabase(rows, (values) => {
+    order.push(`record:${values[0]}`);
+    return [{ result: true }];
+  });
+  const service = serviceOf({
+    database,
+    cache: cacheOf(),
+    orchestration: {
+      jobFlowEnded: async () => true,
+      startJobFinalize: async (ids) => {
+        order.push(`start:${ids.executionId}`);
+        if (ids.executionId === rows[0].executionId) await firstBlocked;
+        return 'execution-1';
+      },
+    },
+  });
+  const run = service.finishEndedJobs();
+  await new Promise((resolve) => setImmediate(resolve));
+  const claim = database.calls.find((call) =>
+    call.text.includes('cc.claim_open_executions'),
+  );
+  assert.deepEqual(claim.values, [10]);
+  assert.deepEqual(
+    order,
+    [`record:${rows[0].executionId}`, `start:${rows[0].executionId}`],
+    'the second row waits for the first',
+  );
+  releaseFirst();
+  assert.equal(await run, true);
+  assert.deepEqual(order, [
+    `record:${rows[0].executionId}`,
+    `start:${rows[0].executionId}`,
+    `record:${rows[1].executionId}`,
+    `start:${rows[1].executionId}`,
+  ]);
+});
+
+test('stuck-jobs: one end check run executes at a time', async () => {
+  let release;
+  const blocked = new Promise((done) => {
+    release = done;
+  });
+  const database = databaseOf([
+    [
+      'SELECT cc.claim_open_executions($1) AS result',
+      async () => {
+        await blocked;
+        return [{ result: [] }];
+      },
+    ],
+  ]);
+  const service = serviceOf({
+    database,
+    cache: cacheOf(),
+    orchestration: {
+      jobFlowEnded: async () => false,
+      startJobFinalize: async () => 'execution-1',
+    },
+  });
+  const first = service.finishEndedJobs();
+  assert.equal(await service.finishEndedJobs(), false);
+  release();
+  assert.equal(await first, true);
+});
+
+test('stuck-jobs: a start that fails after the record counts as a try', async () => {
+  const row = endRow();
+  const order = [];
+  const database = endDatabase([row], (values) => {
+    order.push(['record', values]);
+    return [{ result: true }];
+  });
+  const service = serviceOf({
+    database,
+    cache: cacheOf(),
+    orchestration: {
+      jobFlowEnded: async () => true,
+      startJobFinalize: async (ids) => {
+        order.push(['start', ids]);
+        throw new Error('Kestra refused the start');
+      },
+    },
+  });
+  assert.equal(await service.finishEndedJobs(), true);
+  assert.deepEqual(
+    order.map(([name]) => name),
+    ['record', 'start'],
+  );
+  assert.deepEqual(order[0][1], [row.executionId, 0]);
+  assert.equal(
+    database.calls.filter((call) => call.text.includes('cc.record_end_try'))
+      .length,
+    1,
+  );
+});
+
+test('stuck-jobs: a slow or failed check stops no row, no relay, and no settlement', async () => {
+  const failedRow = endRow();
+  const nextRow = endRow({
+    jobId: '22222222-2222-4222-8222-222222222222',
+    executionId: '55555555-5555-4555-8555-555555555555',
+    kestraExecutionId: 'kestra-job-2',
+  });
+  const started = [];
+  const database = endDatabase([failedRow, nextRow]);
+  const service = serviceOf({
+    database,
+    cache: cacheOf(),
+    orchestration: {
+      jobFlowEnded: async (kestraExecutionId) => {
+        if (kestraExecutionId === failedRow.kestraExecutionId)
+          throw new Error('Kestra timed out');
+        return true;
+      },
+      startJobFinalize: async (ids) => {
+        started.push(ids);
+        return 'execution-1';
+      },
+    },
+  });
+  assert.equal(await service.finishEndedJobs(), true);
+  assert.deepEqual(started, [
+    {
+      customerId: nextRow.customerId,
+      jobId: nextRow.jobId,
+      correlationId: nextRow.correlationId,
+      executionId: nextRow.executionId,
+    },
+  ]);
+  // A slow or failed end check leaves both the relay and the settlement running on every tick.
+  for (const fault of ['rejects', 'never ends']) {
+    await withTimers(async (timers) => {
+      const timerService = serviceOf({
+        database: {},
+        cache: cacheOf(),
+      });
+      const ran = [];
+      timerService.relay = async () => {
+        ran.push('relay');
+        return true;
+      };
+      timerService.settleLostPasswordResets = async () => {
+        ran.push('settleLostPasswordResets');
+        return true;
+      };
+      timerService.finishEndedJobs = () =>
+        fault === 'rejects'
+          ? Promise.reject(new Error('the check failed'))
+          : new Promise(() => undefined);
+      new JobServiceProcess(timerService).onApplicationBootstrap();
+      for (let tick = 1; tick <= 2; tick += 1) {
+        timers[0].run();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.deepEqual(
+          ran,
+          Array(tick).fill(['relay', 'settleLostPasswordResets']).flat(),
+          fault,
+        );
+      }
+    });
   }
 });
