@@ -1298,6 +1298,244 @@ async function expectDeepLayout(
   return layout;
 }
 
+/**
+ * The column boxes and text of the move report table at its current scroll offset: each
+ * heading, each cell, the sticky heading background, and the table and wrap measures
+ * (S4-F2).
+ */
+const tableColumns = (dialog: Locator) =>
+  dialog.evaluate((root) => {
+    const wrap = root.querySelector<HTMLElement>('.report-table-wrap')!;
+    const table = wrap.querySelector<HTMLElement>('table')!;
+    const body = root.querySelector<HTMLElement>('.export-body')!;
+    const wrapBox = wrap.getBoundingClientRect();
+    const textBox = (node: Node) => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      return range.getBoundingClientRect();
+    };
+    const inside = (inner: DOMRect, outer: DOMRect) =>
+      inner.left >= outer.left - 0.5 &&
+      inner.right <= outer.right + 0.5 &&
+      inner.top >= outer.top - 0.5 &&
+      inner.bottom <= outer.bottom + 0.5;
+    const opaque = (color: string) => {
+      const channels = color.match(/^rgba?\(([^)]+)\)$/)?.[1]?.split(',');
+      if (!channels) return false;
+      return channels.length < 4 || Number(channels[3]) >= 1;
+    };
+    const flat = (text: string | null | undefined) =>
+      (text ?? '').replace(/\s+/g, ' ').trim();
+    const heads = [...wrap.querySelectorAll<HTMLElement>('thead th')].map(
+      (th) => {
+        const box = th.getBoundingClientRect();
+        const style = getComputedStyle(th);
+        return {
+          text: flat(th.textContent),
+          width: box.width,
+          left: box.left,
+          right: box.right,
+          top: box.top,
+          bottom: box.bottom,
+          textInside: inside(textBox(th), box),
+          sticky: style.position === 'sticky',
+          opaque: opaque(style.backgroundColor),
+        };
+      },
+    );
+    const rows = [...wrap.querySelectorAll<HTMLElement>('tbody tr')].map(
+      (row) =>
+        [...row.querySelectorAll<HTMLElement>('td')].map((td) => {
+          const box = td.getBoundingClientRect();
+          const child = td.querySelector<HTMLElement>(
+            '.new-value, .not-updated, .status-chip',
+          );
+          return {
+            width: box.width,
+            left: box.left,
+            right: box.right,
+            top: box.top,
+            bottom: box.bottom,
+            text: flat(td.textContent),
+            textInside: inside(textBox(td), box),
+            child: child
+              ? {
+                  text: flat(child.textContent),
+                  inside:
+                    inside(child.getBoundingClientRect(), box) &&
+                    inside(textBox(child), box),
+                }
+              : null,
+          };
+        }),
+    );
+    return {
+      wrap: {
+        width: wrap.clientWidth,
+        height: wrap.clientHeight,
+        scrollWidth: wrap.scrollWidth,
+        left: wrapBox.left,
+        right: wrapBox.right,
+      },
+      tableWidth: table.getBoundingClientRect().width,
+      scrollLeft: wrap.scrollLeft,
+      scrollTop: wrap.scrollTop,
+      pageOverflow:
+        document.documentElement.scrollWidth -
+        document.documentElement.clientWidth,
+      bodyOverflowX: body.scrollWidth - body.clientWidth,
+      heads,
+      rows,
+    };
+  });
+
+/** Scroll the report table fully right and down `down` pixels (S4-F2). */
+const scrollTableEnd = (dialog: Locator, down: number) =>
+  dialog.evaluate((root, pixels) => {
+    const wrap = root.querySelector<HTMLElement>('.report-table-wrap')!;
+    const maxLeft = wrap.scrollWidth - wrap.clientWidth;
+    wrap.scrollLeft = maxLeft;
+    wrap.scrollTop = pixels;
+    return {
+      maxLeft,
+      maxTop: wrap.scrollHeight - wrap.clientHeight,
+      scrollLeft: wrap.scrollLeft,
+      scrollTop: wrap.scrollTop,
+    };
+  }, down);
+
+/** Put the report table back at its start after a scroll check (S4-F2). */
+const resetTableScroll = (dialog: Locator) =>
+  dialog.evaluate((root) => {
+    const wrap = root.querySelector<HTMLElement>('.report-table-wrap')!;
+    wrap.scrollLeft = 0;
+    wrap.scrollTop = 0;
+  });
+
+/**
+ * Check the actual heading and cell widths and the text containment of the 768x650 move
+ * table at rest and after scrolling it right and down 40 px (S4-F2, round 5). With
+ * `down` the table must scroll vertically and pass a row under the sticky heading.
+ */
+async function expectShortMoveColumns(
+  dialog: Locator,
+  state: string,
+  headings: string[],
+  down: boolean,
+  shot?: string,
+) {
+  const near = (actual: number, expected: number, label: string) =>
+    expect(Math.abs(actual - expected), label).toBeLessThanOrEqual(1);
+  const checkCells = (
+    columns: Awaited<ReturnType<typeof tableColumns>>,
+    prefix: string,
+  ) => {
+    for (const [rowIndex, cells] of columns.rows.entries()) {
+      expect(cells.length, `${prefix} row ${rowIndex} cells`).toBe(
+        headings.length,
+      );
+      for (const [index, cell] of cells.entries()) {
+        near(
+          cell.width,
+          columns.heads[index]!.width,
+          `${prefix} row ${rowIndex} col ${index} width`,
+        );
+        expect(
+          cell.textInside,
+          `${prefix} row ${rowIndex} col ${index} ${cell.text}`,
+        ).toBe(true);
+        if (cell.child)
+          expect(
+            cell.child.inside,
+            `${prefix} row ${rowIndex} col ${index} ${cell.child.text}`,
+          ).toBe(true);
+      }
+      expect(
+        cells.at(-1)!.width,
+        `${prefix} row ${rowIndex} last cell width`,
+      ).toBeGreaterThanOrEqual(250);
+    }
+  };
+
+  const rest = await tableColumns(dialog);
+  expect(
+    rest.heads.map((head) => head.text),
+    state,
+  ).toEqual(headings);
+  expect(rest.wrap.width, `${state} wrap`).toBe(686);
+  expect(rest.tableWidth, `${state} table`).toBeGreaterThan(rest.wrap.width);
+  expect(rest.wrap.scrollWidth, `${state} scroll width`).toBeGreaterThan(
+    rest.wrap.width,
+  );
+  expect(rest.pageOverflow, `${state} page overflow`).toBe(0);
+  expect(rest.bodyOverflowX, `${state} body overflow`).toBe(0);
+  const lastHead = rest.heads.at(-1)!;
+  expect(lastHead.width, `${state} last heading width`).toBeGreaterThanOrEqual(
+    250,
+  );
+  for (const head of rest.heads) {
+    expect(head.width, `${state} ${head.text} width`).toBeGreaterThan(0);
+    expect(head.textInside, `${state} ${head.text} heading text`).toBe(true);
+    expect(head.sticky, `${state} ${head.text} sticky`).toBe(true);
+    expect(head.opaque, `${state} ${head.text} opaque`).toBe(true);
+  }
+  checkCells(rest, state);
+
+  const moved = await scrollTableEnd(dialog, 40);
+  const after = await tableColumns(dialog);
+  if (shot)
+    await dialog.page().screenshot({ path: join(shots, `${shot}.png`) });
+  expect(moved.maxLeft, `${state} sideways range`).toBeGreaterThan(0);
+  expect(after.scrollLeft, `${state} right edge`).toBe(moved.maxLeft);
+  expect(moved.maxTop, `${state} vertical range`).toBeGreaterThanOrEqual(
+    down ? 40 : 0,
+  );
+  expect(after.scrollTop, `${state} scrolled down`).toBe(
+    Math.min(40, moved.maxTop),
+  );
+  expect(after.pageOverflow, `${state} scrolled page overflow`).toBe(0);
+  expect(after.bodyOverflowX, `${state} scrolled body overflow`).toBe(0);
+  const head = after.heads.at(-1)!;
+  expect(head.width, `${state} scrolled heading width`).toBeGreaterThanOrEqual(
+    250,
+  );
+  expect(head.left, `${state} heading left`).toBeGreaterThanOrEqual(
+    after.wrap.left - 0.5,
+  );
+  expect(head.right, `${state} heading right`).toBeLessThanOrEqual(
+    after.wrap.right + 0.5,
+  );
+  expect(head.textInside, `${state} scrolled heading text`).toBe(true);
+  checkCells(after, `${state} scrolled`);
+  // The rows that pass under the sticky heading share the heading's column span.
+  const covered = after.rows.filter((cells) => {
+    const last = cells.at(-1)!;
+    return last.top < head.bottom - 0.5 && last.bottom > head.top + 0.5;
+  });
+  if (down)
+    expect(covered.length, `${state} row under heading`).toBeGreaterThan(0);
+  for (const [rowIndex, cells] of covered.entries()) {
+    const last = cells.at(-1)!;
+    near(last.left, head.left, `${state} covered ${rowIndex} left`);
+    near(last.width, head.width, `${state} covered ${rowIndex} width`);
+  }
+  if (covered.length) {
+    const owner = await dialog.evaluate((root) => {
+      const wrap = root.querySelector<HTMLElement>('.report-table-wrap')!;
+      const last = [...wrap.querySelectorAll<HTMLElement>('thead th')].at(-1)!;
+      const box = last.getBoundingClientRect();
+      const hit = document.elementFromPoint(
+        box.left + box.width / 2,
+        box.top + box.height / 2,
+      );
+      return !!hit && (hit === last || last.contains(hit));
+    });
+    expect(owner, `${state} heading on top`).toBe(true);
+  }
+  await resetTableScroll(dialog);
+  return { rest, after, moved };
+}
+
 /** Axe finds no violation inside the open dialog. */
 async function expectNoAxe(page: Page, state: string) {
   const { violations } = await new AxeBuilder({ page })
@@ -1888,6 +2126,153 @@ test.describe('the browser states of Move to OU', () => {
         await expectNoAxe(page, state);
       }
     });
+
+  test('short move paths keep the last column readable in review and results at 768x650', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 768, height: 650 });
+    const { dialog } = await openReview(page);
+    for (const colorScheme of ['light', 'dark'] as const) {
+      const state = `move-short-768x650-review-${colorScheme}`;
+      await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+      await settle(page);
+      await page.screenshot({ path: join(shots, `${state}.png`) });
+      const review = await expectShortMoveColumns(
+        dialog,
+        state,
+        [
+          'User',
+          'Primary email',
+          'Current organization unit',
+          'New organization unit',
+        ],
+        true,
+        `${state}-right`,
+      );
+      expect(review.rest.rows, state).toHaveLength(6);
+      expect(
+        review.rest.rows.map((cells) => cells.at(-1)!.child?.text),
+        state,
+      ).toEqual([HS, 'Not updated', HS, 'Not updated', HS, HS]);
+      await expectNoAxe(page, state);
+    }
+
+    await button(dialog, 'Move 4 users').click();
+    await expect(step(dialog, 'Results')).toBeFocused();
+    await settle(page);
+    for (const colorScheme of ['light', 'dark'] as const) {
+      const state = `move-short-768x650-results-${colorScheme}`;
+      await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+      await settle(page);
+      await page.screenshot({ path: join(shots, `${state}.png`) });
+      const results = await expectShortMoveColumns(
+        dialog,
+        state,
+        [
+          'User',
+          'Primary email',
+          'Current organization unit',
+          'New organization unit',
+          'Outcome',
+        ],
+        false,
+        `${state}-right`,
+      );
+      expect(results.rest.rows, state).toHaveLength(4);
+      expect(
+        results.rest.rows.map((cells) => cells.at(-1)!.child?.text),
+        state,
+      ).toEqual(['Succeeded', 'Succeeded', 'Failed', 'Succeeded']);
+      expect(
+        results.rest.rows.map((cells) => cells[3]!.child?.text),
+        state,
+      ).toEqual([HS, HS, HS, HS]);
+      await expectNoAxe(page, state);
+    }
+  });
+
+  test('a 12-user short-path move keeps the outcome chip inside its column after scrolling down at 768x650', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 768, height: 650 });
+    const campus = new MoveCampus(people.slice(0, 12), 0);
+    for (const user of campus.users) user.orgUnitPath = MS;
+    const dialog = await openMove(page, campus);
+    await chooseHighSchool(dialog);
+    await reviewMove(dialog);
+
+    for (const colorScheme of ['light', 'dark'] as const) {
+      const state = `move-short12-768x650-review-${colorScheme}`;
+      await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+      await settle(page);
+      await page.screenshot({ path: join(shots, `${state}.png`) });
+      const review = await expectShortMoveColumns(
+        dialog,
+        state,
+        [
+          'User',
+          'Primary email',
+          'Current organization unit',
+          'New organization unit',
+        ],
+        true,
+        `${state}-right`,
+      );
+      expect(review.rest.rows, state).toHaveLength(10);
+      expect(
+        review.rest.rows.map((cells) => cells.at(-1)!.child?.text),
+        state,
+      ).toEqual(Array<string>(10).fill(HS));
+      await expect(dialog.locator('.pager-text')).toHaveText(
+        '1–10 of 12 users',
+      );
+      await expectNoAxe(page, state);
+    }
+
+    await button(dialog, 'Move 12 users').click();
+    await expect(step(dialog, 'Results')).toBeFocused();
+    await settle(page);
+    for (const colorScheme of ['light', 'dark'] as const) {
+      const state = `move-short12-768x650-results-${colorScheme}`;
+      await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+      await settle(page);
+      await page.screenshot({ path: join(shots, `${state}.png`) });
+      const results = await expectShortMoveColumns(
+        dialog,
+        state,
+        [
+          'User',
+          'Primary email',
+          'Current organization unit',
+          'New organization unit',
+          'Outcome',
+        ],
+        true,
+        `${state}-right`,
+      );
+      expect(results.rest.rows, state).toHaveLength(10);
+      expect(
+        results.rest.rows.map((cells) => cells.at(-1)!.child?.text),
+        state,
+      ).toEqual([
+        'Succeeded',
+        'Succeeded',
+        'Succeeded',
+        'Succeeded',
+        'Succeeded',
+        'Succeeded',
+        'Succeeded',
+        'Failed',
+        'Succeeded',
+        'Succeeded',
+      ]);
+      expect(
+        results.rest.rows.map((cells) => cells[3]!.child?.text),
+        state,
+      ).toEqual(Array<string>(10).fill(HS));
+      await expectNoAxe(page, state);
+    }
+  });
 
   test('a preview refusal that arrives after Close shows at the next destination step once', async ({
     page,
