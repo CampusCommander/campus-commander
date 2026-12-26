@@ -5,6 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createServer } from 'node:http';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -753,6 +754,140 @@ test('the request guard refuses every call outside the one list read', async (t)
   // The one allowed call does reach the transport, so the guard is not a blanket refusal.
   await assert.rejects(client.request({ url: listUrl, method: 'GET' }), /sent/);
   assert.equal(sent, 1);
+});
+
+/** Start a local server for the list URL and point every origin of the client to it. */
+async function startListServer(t) {
+  const received = [];
+  const server = createServer(async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    received.push([request.method, decodeURIComponent(request.url), body]);
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end('{}');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close() && server.closeAllConnections());
+  const client = new OAuth2Client();
+  client.setCredentials({
+    access_token: 'fixture',
+    expiry_date: Date.now() + 3_600_000,
+  });
+  client.transporter.defaults.fetchImplementation = (url, init) =>
+    fetch(
+      `http://127.0.0.1:${server.address().port}${url.pathname}${url.search}`,
+      init,
+    );
+  return { client, received };
+}
+
+test('live-guard-rest: the fleet guard refuses each option and query outside the list read', async (t) => {
+  const observer = observeReaderRequests();
+  t.after(() => observer.stop());
+  const { client, received } = await startListServer(t);
+  const params = { customer: customerId };
+  const valid = { url: listUrl, method: 'GET', params };
+  for (const [label, options] of [
+    ['a POST method', { ...valid, method: 'POST' }],
+    [
+      'a POST in a query name',
+      { ...valid, params: { ...params, $httpMethod: 'DELETE' } },
+    ],
+    [
+      'a POST in the URL query',
+      { url: `${listUrl}?$httpMethod=DELETE`, method: 'GET' },
+    ],
+    [
+      'a method override header',
+      { ...valid, headers: { 'x-http-method-override': 'DELETE' } },
+    ],
+    ['a data body', { ...valid, data: { id: 'user-1001' } }],
+    ['a raw body', { ...valid, body: '{}' }],
+    ['a changed base URL', { ...valid, baseURL: 'https://other.example.org' }],
+    ['an adapter', { ...valid, adapter: (config, next) => next(config) }],
+    ['one user', { url: `${listUrl}/user-1001`, method: 'GET' }],
+    ['an unknown query name', { ...valid, params: { ...params, extra: '1' } }],
+    ['an unknown URL query name', { url: `${listUrl}?extra=1`, method: 'GET' }],
+  ]) {
+    await assert.rejects(
+      client.request(options),
+      { code: 'request-refused' },
+      label,
+    );
+    assert.deepEqual(received, [], label);
+  }
+  // Each query name that `userPages` sends passes the guard.
+  const allowed = {
+    url: listUrl,
+    method: 'GET',
+    params: {
+      customer: customerId,
+      projection: 'full',
+      maxResults: 500,
+      fields: 'nextPageToken,users(id)',
+      pageToken: 'page-2',
+    },
+  };
+  await client.request(allowed);
+  assert.equal(received.length, 1);
+  assert.equal(received[0][0], 'GET');
+  const query = new URL(received[0][1], 'https://example.invalid').searchParams;
+  assert.deepEqual(
+    [...query.keys()].sort(),
+    Object.keys(allowed.params).sort(),
+  );
+});
+
+test('live-guard-rest: a fleet request changed after the call keeps the read values', async (t) => {
+  const observer = observeReaderRequests();
+  t.after(() => observer.stop());
+  const { client, received } = await startListServer(t);
+  for (const [label, mutate] of [
+    [
+      'the URL',
+      (options) => {
+        options.url = `${listUrl}/user-1001`;
+      },
+    ],
+    [
+      'the method',
+      (options) => {
+        options.method = 'POST';
+      },
+    ],
+    [
+      'a query value',
+      (options) => {
+        options.params.projection = 'minimal';
+      },
+    ],
+    [
+      'a new query name',
+      (options) => {
+        options.params.$httpMethod = 'DELETE';
+      },
+    ],
+  ]) {
+    const before = received.length;
+    const options = {
+      url: listUrl,
+      method: 'GET',
+      params: { customer: customerId, projection: 'full' },
+    };
+    const sending = client.request(options);
+    mutate(options);
+    await sending;
+    assert.equal(received.length, before + 1, label);
+    assert.equal(received[before][0], 'GET', label);
+    const sent = new URL(received[before][1], 'https://example.invalid');
+    assert.equal(sent.pathname, '/admin/directory/v1/users', label);
+    assert.deepEqual(
+      [...sent.searchParams.keys()],
+      ['customer', 'projection'],
+      label,
+    );
+    assert.equal(sent.searchParams.get('projection'), 'full', label);
+  }
 });
 
 test('the sanitizer clears every tenant value, and the guard names a hit', async (t) => {
