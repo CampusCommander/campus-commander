@@ -52,6 +52,7 @@ import { qualifyAssetScopeKinds } from './asset-scope-kinds.integration.mjs';
 import { qualifyUserAccountJobs } from './user-account-jobs.integration.mjs';
 import { qualifyUserPasswordReset } from './user-password-reset.integration.mjs';
 import { qualifyUserPasswordResetRoutes } from './user-password-reset-routes.integration.mjs';
+import { qualifyUserExportRoutes } from './user-export-routes.integration.mjs';
 import { qualifyOwnJobRoutes } from './own-job-routes.integration.mjs';
 import { qualifyUserProtection } from './user-protection.integration.mjs';
 import { qualifyJobVisibility } from './job-visibility.integration.mjs';
@@ -758,6 +759,16 @@ try {
   // Users S4-R2: the reset routes, from the edge to the functions of 087 and 089.
   results.push(
     ...(await qualifyUserPasswordResetRoutes({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
+    })),
+  );
+  // Users S5-B5: the two user export routes, from the edge to the functions of 083, 084, 091, and 093.
+  results.push(
+    ...(await qualifyUserExportRoutes({
       runtime,
       migrator: migrators[0],
       connect,

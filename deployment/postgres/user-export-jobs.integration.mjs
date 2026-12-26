@@ -1189,7 +1189,7 @@ export async function qualifyUserExportJobs({
     await addUnit(O);
     const insideOnly = await person([], [RIGHTS, [R]]);
     const wholeDomain = await person(RIGHTS);
-    const stamp = new Date('2026-03-04T05:06:07.000Z');
+    const stamp = new Date(Date.now() - 60 * 60 * 1000);
     const readUser = (name, path, columns = {}) =>
       admin(
         `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,full_name,
