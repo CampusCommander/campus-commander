@@ -74,31 +74,47 @@ One import job runs the changes (IMP-2). Its job page shows each result.
 
 A spreadsheet program can change an export before the import reads it. The [measured record](../research/user-file-spreadsheet-round-trip.md) holds each case. The text import of Excel starts a new row at each line end of a cell. A person who can edit the notes of one device can write the line `device-other,,,DISABLED,` there. After the split, that line disabled another device through the rights of the person who imports the file.
 
-**The rule.** A cell leaves as `[read only]` when a later line of it can name a device. The rule reads the first filled cell of the line, without the spaces, tabs, and quotes around it. That cell ends at a comma, a semicolon, or a tab. The cells behind it do not count, because Device ID must be the first column. The first filled cell can name a device in two forms:
+**The rule for a named device.** A cell leaves as `[read only]` when a later line of it can name a device. The rule reads the first filled cell of the line, without the spaces, tabs, and quotes around it. That cell ends at a comma, a semicolon, or a tab. The cells behind it do not count, because Device ID must be the first column. The first filled cell can name a device in two forms:
 
 - **A Device ID.** The import accepts each text of letters, digits, hyphens, and underscores.
 - **A formula that can give a text.** It starts with `=`, `+`, or `@`, or it starts with a minus sign and holds `&`. In Excel, `-0&A2` gave `0` and the ID of row 2. The measured record names 26 formulas with a minus sign. The 14 of them without `&` gave a number or an error. An apostrophe before the minus sign counts without `&`. As the quote sign, it joins the next cells of the row to the formula.
 
 The rule also reads each look-alike character that LibreOffice writes as ASCII in an older character set. The Checksum cell plays no part, because a planted line can carry one.
 
-- The rule covers each cell of an edit export, as a CSV file and as a Google Sheet. It covers each cell of the rejected rows file too, also the reason.
+**The rule for a formula.** A split can also put a formula at the start of a cell. Excel then runs it, and its cell shows data of other devices. A cell leaves as `[read only]` in four more cases:
+
+- **Behind a semicolon.** The part behind a `;` starts a formula. Excel splits a CSV file there in a Windows region with that list separator.
+- **Into the next cell.** The last part of the value stands behind a `;`, or it is the last line of two or more. It starts with `+` or `-`, and it ends with an operator, for example `Math; -`. A split at `;` does not end a cell at the comma, so the next cell of the row can complete a formula.
+- **An open quote.** The value has two or more lines, and the last one is empty or ends with a comma, a semicolon, or a tab. In the text import, the next cells of the row then stand outside their quotes.
+- **On a later line.** A cell of a later line starts a formula. The line up to its first `;` counts too, with its commas, because `+5,5&A2` is one formula there. A list line with words stays, for example `- charger missing`.
+
+A formula starts with `=`, `+`, `-`, or `@`. A phone number and a number with a sign are no formula alone. This rule covers a report too. The file also has quotes around each cell with a `;` or a tab, so a guard tab holds when Tab is a separator beside the comma. "A formula behind a split" in the measured record holds the tests and the limits.
+
+These points hold for both rules:
+
+- They cover each cell of an edit export, as a CSV file and as a Google Sheet. They cover each cell of the rejected rows file too, also the reason.
 - A cell with a character that a program drops leaves as `[read only]`. So does a cell above 32,768 UTF-8 bytes with its guard. Only the rejected rows file can hold such a long cell, because an export accepts at most 4,096 characters in a value.
 - The import keeps the stored value of a `[read only]` cell, in both modes. So a saved sheet does not reset that value. The row checksum covers the text `[read only]`, so an unedited row reads as unchanged. The person can write a new value over it.
 - The import refuses a file whose first column is not Device ID. A split of such a file can put a value with one line into that column.
 - Excel reads the guard tab of an `.ods` file as a space. The import takes one leading space as the guard when a formula sign follows. A person who types one space there loses it. The export guards a value with spaces before a formula sign, so a stored space stays. A report gets the same guard.
-- A report keeps each value. It has no Device ID column, so no import reads it.
+- A report keeps a line that names a device. It has no Device ID column, so no import reads it.
 
-**The cost.** The rule cannot tell these ordinary later lines from an ID or a formula. A value with one of them leaves as `[read only]`:
+**The cost.** The rules cannot tell these ordinary values from an ID or a formula. A value with one of them leaves an edit export as `[read only]`:
 
-| Later line of a value                                                          | Example                              |
-| ------------------------------------------------------------------------------ | ------------------------------------ |
-| One word, one number, or a date with hyphens                                   | `Repaired`, `INC-0042`, `2026-03-01` |
-| One word, and then a comma, a semicolon, or a tab                              | `Returned, hinge broken`             |
-| A line that starts with `=`, `+`, or `@`                                       | `+1 555 0100`, `@front desk`         |
-| A hyphen or a bullet first, with an `&` in the line or an apostrophe before it | `- keys & charger`, `'- bag`         |
-| Hyphens or underscores alone, or one bullet                                    | `-----`, `•`                         |
+| In a value                                                                                       | Example                                                   | In a report                                                                         |
+| ------------------------------------------------------------------------------------------------ | --------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| A later line with one word, one number, or a date with hyphens                                   | `Repaired`, `INC-0042`, `2026-03-01`                      | Stays                                                                               |
+| A later line with one word, and then a comma, a semicolon, or a tab                              | `Returned, hinge broken`                                  | Stays                                                                               |
+| A later line that starts with `=`, `+`, or `@`                                                   | `+1 555 0100`, `@front desk`, `+1-555-0100, ask for Ana`  | `+1 555 0100` stays. `@front desk` and `+1-555-0100, ask for Ana` are `[read only]` |
+| A later line with a hyphen or a bullet first, and an `&` in it or an apostrophe before it        | `- keys & charger`, `'- bag`                              | `'- bag` stays. `- keys & charger` is `[read only]`                                 |
+| A later line with hyphens or underscores alone, or one bullet                                    | `-----`, `•`                                              | Stays. A last line `-----` is `[read only]`                                         |
+| A later line with a hyphen first, and a cell name, a bracket, a colon, or a percent sign         | `- room A2`, `- charger (missing)`, `- keys: two`, `- 5%` | `[read only]`                                                                       |
+| A formula sign behind a comma or a tab on a later line                                           | `x y, @front desk`                                        | `[read only]`                                                                       |
+| A formula sign behind a semicolon, on any line                                                   | `Room 4; @front desk`, `Bus 7; -late`                     | `[read only]`                                                                       |
+| A last line, or a part behind the last semicolon, that starts and ends with a plus or minus sign | `Blood type; +`, `Math; -`, a last line `- charger -`     | `[read only]`                                                                       |
+| Two or more lines, and the last one is empty or ends with a comma, a semicolon, or a tab         | A note with an empty last line                            | `[read only]`                                                                       |
 
-Each other later line stays in the file, for example `Screen replaced`, `Back in cart 4, shelf 2`, `- charger missing`, and `Status: broken`. The grid and a report show each value. In the rejected rows file, an edited value of this kind leaves as `[read only]` too. The person then writes it again.
+Each other later line stays in the file, for example `Screen replaced`, `Back in cart 4, shelf 2`, `- charger missing`, and `Status: broken`. The grid shows each value. In the rejected rows file, an edited value of this kind leaves as `[read only]` too. The person then writes it again.
 
 **The limits.**
 
@@ -108,7 +124,8 @@ Each other later line stays in the file, for example `Screen replaced`, `Back in
 - **A number or a date.** Excel turns `3/4` into `4-Mar`, and `+1-555-0100` into `-654`. Such a text has the form of a Device ID, so it names a device only when an ID is such a text. The rule covers `+`, and it does not cover the other lines of this kind.
 - **Rare character sets and UTF-7.** The limits of the user file hold for the device file too.
 - **An open apostrophe in LibreOffice.** A person can type the apostrophe as the string delimiter. A value with one apostrophe at its start, for example `'23 refresh`, then takes the next lines of the file into its cell. A text of another device can end that cell and fill the cells behind it. The rule reads one value at a time, so it does not cover this case. The review shows the changes. No run measured it.
-- **Not measured.** The apostrophe as the quote sign of the text import, a semicolon or a tab beside the comma, and the option that merges separators. The rule covers them by the split rules of the record.
+- **A formula with other settings of the text import.** With Tab as the only separator, Excel runs a formula behind a tab. With the apostrophe as the quote sign, or with none, Excel runs a formula behind a comma.
+- **Not measured for a line that names a device.** The apostrophe as the quote sign of the text import, a semicolon or a tab beside the comma, and the option that merges separators. The rule covers them by the split rules of the record.
 
 ### Review, execute, or cancel
 

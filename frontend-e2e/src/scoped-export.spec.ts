@@ -259,6 +259,7 @@ const finishedDetail = {
     columns: 10,
     expiresAt: '2026-12-30T14:25:00.000Z',
     sheetUrl: null,
+    canDownload: true,
   },
 };
 

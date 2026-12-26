@@ -81,7 +81,8 @@ export type JobStatus = z.infer<typeof jobStatusSchema>;
  * section 7.1), and a value job holds `set-attributes` (document B section 7.2). The one import job
  * of Execute holds `apply-device-import` (IMP-2 addendum G1), a change report job holds
  * `report-changes` (audit design section 8), and an account job holds one of the six account
- * actions (S4 design section 1). */
+ * actions (S4 design section 1). The last three belong to the export, the validation, and the import
+ * of Google users (user export design section 4). */
 export const jobActionSchema = z.enum([
   'update-device-annotations',
   'refresh-inventory',
@@ -105,6 +106,9 @@ export const jobActionSchema = z.enum([
   'sign-out-users',
   'require-password-change',
   'reset-password',
+  'export-users',
+  'validate-user-import',
+  'apply-user-import',
 ]);
 export type JobAction = z.infer<typeof jobActionSchema>;
 export const JOB_ACTION_LABELS: Readonly<Record<JobAction, string>> = {
@@ -135,7 +139,18 @@ export const JOB_ACTION_LABELS: Readonly<Record<JobAction, string>> = {
   'sign-out-users': 'Sign out users',
   'require-password-change': 'Require password change',
   'reset-password': 'Reset password',
+  // The three file jobs of Google users (user export design section 4).
+  'export-users': 'Export users',
+  'validate-user-import': 'Validate user import',
+  'apply-user-import': 'Import changes',
 };
+
+/** The export jobs of devices and users. Only these carry a purpose and a file. */
+const isExport = (action: JobAction): boolean =>
+  action === 'export-devices' || action === 'export-users';
+/** The validation jobs of devices and users. Only these carry a source and a plan. */
+const isValidation = (action: JobAction): boolean =>
+  action === 'validate-device-import' || action === 'validate-user-import';
 
 /** A running full sync knows no total. Its pending count stays unknown. */
 export const jobProgressSchema = z
@@ -345,21 +360,18 @@ export const jobSummarySchema = z
     cancelRequest: jobCancelRequestSchema.nullable(),
   })
   .refine(
-    (summary) =>
-      summary.exportSummary === null || summary.action === 'export-devices',
+    (summary) => summary.exportSummary === null || isExport(summary.action),
     { message: 'Only an export job carries an export summary.' },
   )
   .refine(
-    (summary) =>
-      summary.importSummary === null ||
-      summary.action === 'validate-device-import',
+    (summary) => summary.importSummary === null || isValidation(summary.action),
     { message: 'Only a validation job carries an import summary.' },
   )
   .refine(
     (summary) =>
       summary.phase === null ||
-      summary.action === 'export-devices' ||
-      summary.action === 'validate-device-import',
+      isExport(summary.action) ||
+      isValidation(summary.action),
     { message: 'Only an export or a validation job carries a phase.' },
   )
   .refine(
@@ -641,6 +653,9 @@ export const jobDetailSchema = jobSummarySchema
         expiresAt: timestamp.nullable(),
         /** The link of a Sheet, built from the stored spreadsheet ID. A CSV file carries none. */
         sheetUrl: z.url().max(2048).nullable().default(null),
+        /** Whether the file rule gives this person the file of this run (user export design section 10).
+         * Google Drive decides who opens a Sheet, so this answer hides no Sheet link. */
+        canDownload: z.boolean(),
       })
       .nullable(),
     /** The source of a validation job (design sections 1 and 6). It stays null for another job. */
@@ -685,29 +700,25 @@ export const jobDetailSchema = jobSummarySchema
         'A Deprovision job carries its reason, and another job carries none.',
     },
   )
-  .refine(
-    (detail) =>
-      detail.exportFile === null || detail.action === 'export-devices',
-    { message: 'Only an export job carries a file.' },
-  )
+  .refine((detail) => detail.exportFile === null || isExport(detail.action), {
+    message: 'Only an export job carries a file.',
+  })
   .refine(
     (detail) =>
       (detail.importSource === null && detail.plan === null) ||
-      detail.action === 'validate-device-import',
+      isValidation(detail.action),
     { message: 'Only a validation job carries a source and a plan.' },
   )
   .refine(
     (detail) =>
       (detail.planJobs === null && detail.executionCounts === null) ||
-      detail.action === 'validate-device-import',
+      isValidation(detail.action),
     { message: 'Only a validation job carries the jobs and counts of a plan.' },
   )
   .refine(
     (detail) =>
-      detail.action !== 'export-devices' &&
-      detail.action !== 'validate-device-import'
-        ? true
-        : detail.importDisplayId === null,
+      detail.importDisplayId === null ||
+      !(isExport(detail.action) || isValidation(detail.action)),
     {
       message:
         'An export or a validation job links no other job, because a plan links its own jobs.',

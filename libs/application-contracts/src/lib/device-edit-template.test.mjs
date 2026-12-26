@@ -35,9 +35,15 @@ import {
   deviceEditStatusCellIntent,
   deviceEditUnescapeCell,
   deviceImportModeSchema,
+  deviceReportFileValue,
   matchDeviceEditHeaders,
 } from './device-edit-template.ts';
-import { asciiOf } from './spreadsheet.fixture.mjs';
+import {
+  asciiOf,
+  ordinaryTexts,
+  refusedTexts,
+  splitFormulas,
+} from './spreadsheet.fixture.mjs';
 
 const columns = DEVICE_EDIT_TEMPLATE_COLUMNS;
 const column = (key) => {
@@ -761,7 +767,7 @@ test('an ordinary value of several lines stays in the file', () => {
   for (const line of [
     ...['Screen replaced', 'Back in cart 4, shelf 2', 'Room 12; shelf 2'],
     ...['- charger missing', '\u2022 charger missing', '\u2013 no charger'],
-    ...['* charger', '- A2', '\u2014 \u2014', '(555) 0100', '3/4/2026', '50%'],
+    ...['* charger', '\u2014 \u2014', '(555) 0100', '3/4/2026', '50%'],
     ...['Status: broken', 'Returned.', 'a/b', 'Zo\u00eb', '', '  ', '"', ','],
     // Device ID is the first column, so only the first cell of a line can name a device.
     ...['x y,device-9,,DISABLED,', ', and no charger'],
@@ -772,6 +778,71 @@ test('an ordinary value of several lines stays in the file', () => {
   // The first line never starts a row.
   for (const value of ['device-9', 'device-9,,,DISABLED,\nRoom 12', '=A2', ''])
     assert.equal(deviceEditFileValue(value), value);
+});
+
+test('a value that a split can run as a formula leaves as read only, also in a report', () => {
+  const holds = (value, expected) => {
+    for (const write of [deviceEditFileValue, deviceReportFileValue])
+      assert.equal(write(value), expected, JSON.stringify(value));
+  };
+  for (const value of [
+    ...splitFormulas.map(([, text]) => text),
+    ...refusedTexts,
+    // A dash line with an operator behind its last word joins the next cell.
+    ...['Loaner bag\n- charger -', 'Loaner bag\n- charger /'],
+  ])
+    holds(value, '[read only]');
+  for (const value of ordinaryTexts) holds(value, value);
+  // The text import runs a formula in each cell of a later line, not only in the first one.
+  for (const line of [
+    ...['=A2', '+A2', '@A2', ' "=A2', 'x y,=A2', 'x y, "=A2,z', 'x y;+A2'],
+    // Tab can end a cell too.
+    ...['x y\t=A2', 'x y\t"+A2\tz'],
+    // At `;` alone, the line is one cell up to its first `;`, so a comma stands inside the formula.
+    ...['+5,5&A2', '- charger,OFFSET(A2,1,0)', '- charger,A2'],
+    // The cost of that rule: a comma between two numbers with a sign.
+    '-0.5, +1 555 0100',
+    // With a minus sign: a cell, a function, another sheet, and a program.
+    ...[
+      '-A2',
+      '- A2',
+      '--A2',
+      '- room A2',
+      'x y,-A2,z',
+      '- A:A',
+      '- \uff21\uff12',
+    ],
+    ...[
+      '-SUM(A2:A3)',
+      '- NOW()',
+      "-'S'!A1",
+      '-S!A1',
+      "-x|'y'!A1",
+      '-"x"',
+      '-[1]',
+    ],
+    // A look-alike comma, a look-alike sign, and a look-alike line end before the cell.
+    ...['x y\uff0c=A2', 'x y,\uff1dA2', '- x\u2028A2'],
+    // An apostrophe behind a space opens the name of a sheet, also in the next cell.
+    ...["- x 's", "- 's", "- x's 's"],
+  ])
+    for (const value of [between(line), `x y\r${line}`, `\n${line}\nx y`])
+      holds(value, '[read only]');
+  // Excel reads these words as names and shows #NAME?, or it keeps the text.
+  for (const line of [
+    ...['- charger missing', '- charger', '- charger missing; cable ok'],
+    ...['  - charger missing', '- 2 keys', '- room 12', "- it's broken"],
+    ...['- w/o case, hinge ok', '- hinge-side crack.', '- Cafe\u0301'],
+    ...['- \u5b66', '- charger missing, screen cracked', "- the kids' bag"],
+    ...["- the 90's bag", "- Cafe\u0301's bag", '- charger\tcable'],
+  ])
+    holds(between(line), between(line));
+  // No import reads a report, so it keeps a line that names a device.
+  const reported = ['device-9,,,DISABLED,x', '+1 555 0100, ask for Ana'];
+  for (const line of reported.map(between)) {
+    assert.equal(deviceReportFileValue(line), line);
+    assert.equal(deviceEditFileValue(line), '[read only]');
+  }
 });
 
 test('a look-alike character at any place of a planted line counts as its ASCII character', () => {

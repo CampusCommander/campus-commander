@@ -37,6 +37,7 @@ import {
   type JobStartInput,
 } from '../jobs/job-start';
 import { JobScheduleReads } from '../jobs/job-schedule-reads';
+import { jobFileVisibleSql } from '../jobs/job-visibility';
 import {
   committedExportConfirmationJobId,
   confirmationAttemptJobIds,
@@ -285,6 +286,21 @@ function creationOf(
     batchConcurrency,
   };
 }
+
+/**
+ * The execution of one export and the file rule for that same execution, in one statement. So both
+ * answers come from one snapshot, also for an execution that the caller names. A refused, a hidden,
+ * and an unknown job give no row.
+ */
+const EXPORT_FILE_SQL = `WITH answer AS MATERIALIZED (
+    SELECT cc.read_export_execution($1::uuid,$2::integer,$3::text,$4::text,$5::integer) AS result)
+  SELECT answer.result FROM answer
+  JOIN cc.jobs j ON j.job_id=(answer.result->>'jobId')::uuid
+  WHERE ${jobFileVisibleSql({
+    actor: '$1',
+    version: '$2',
+    execution: "(answer.result#>>'{execution,executionId}')::uuid",
+  })}`;
 
 /** The execution row of `cc.read_export_execution`. */
 interface ExportExecution {
@@ -1039,8 +1055,8 @@ export class DeviceExports {
 
   /**
    * The published file of one export (design 5.7). Another customer's display ID, an invisible
-   * job, and a job of another kind all read as a missing job. The file opens before the answer
-   * starts, so a storage fault still answers 503.
+   * job, a file that the person cannot have, and a job of another kind all read as a missing job. The
+   * file opens before the answer starts, so a storage fault still answers 503.
    */
   async file(
     session: SessionResponse,
@@ -1053,17 +1069,13 @@ export class DeviceExports {
     let result: Record<string, unknown> | null | undefined;
     try {
       result = (
-        await this.database.connection.query(
-          'SELECT cc.read_export_execution($1::uuid,$2::integer,$3::text,$4::text,' +
-            '$5::integer) AS result',
-          [
-            session.identity.id,
-            session.identity.permissionVersion,
-            current.customerId,
-            displayId,
-            executionNumber ?? null,
-          ],
-        )
+        await this.database.connection.query(EXPORT_FILE_SQL, [
+          session.identity.id,
+          session.identity.permissionVersion,
+          current.customerId,
+          displayId,
+          executionNumber ?? null,
+        ])
       ).rows[0]?.['result'] as Record<string, unknown> | null | undefined;
     } catch (error) {
       throw new ServiceUnavailableException(

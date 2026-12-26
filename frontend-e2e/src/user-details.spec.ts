@@ -1732,6 +1732,8 @@ test('recovers the accepted receipt across a details page round trip (R3-B)', as
 test('keeps the accepted receipt through the polling cap and a details page round trip (R4-A)', async ({
   page,
 }) => {
+  // The loop below spends 600 reads, one after the other.
+  test.setTimeout(120_000);
   await openUsers(page);
   await detailsControl(page, 'Amara Okafor').click();
   await expect(
@@ -1762,10 +1764,10 @@ test('keeps the accepted receipt through the polling cap and a details page roun
     }
     await expect(card).toContainText(text);
   };
-  // The editor spends its 120-read budget while the job stays running.
-  await advanceUntil('The job is still running.', 150);
-  // The 120 editor reads and the card's first continuation read used the same receipt.
-  expect(jobReads).toBeGreaterThanOrEqual(121);
+  // The editor spends its 600-read budget while the job stays running.
+  await advanceUntil('The job is still running.', 750);
+  // The 600 editor reads and the card's first continuation read used the same receipt.
+  expect(jobReads).toBeGreaterThanOrEqual(601);
   expect(previewPosts).toBe(1);
 
   // The person leaves before the job has any provider effect.
@@ -1780,7 +1782,7 @@ test('keeps the accepted receipt through the polling cap and a details page roun
   await expect(card).toContainText('Saving to Google…');
   await expect(page.locator('.attribute-form')).toHaveCount(0);
   // Reentry read the same UAT-015 receipt; it prepared no second preview.
-  expect(jobReads).toBeGreaterThanOrEqual(122);
+  expect(jobReads).toBeGreaterThanOrEqual(602);
   expect(previewPosts).toBe(1);
 
   // The job settles, and the recovered card shows the new value.

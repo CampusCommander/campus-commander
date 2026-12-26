@@ -589,6 +589,7 @@ describe('the shared export and import dialog with a made-up grid', () => {
           columns: 2,
           expiresAt: ago(-60),
           sheetUrl: null,
+          canDownload: true,
         },
       }),
     );
