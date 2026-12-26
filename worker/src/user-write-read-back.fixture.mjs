@@ -33,7 +33,7 @@ const families = {
     },
     third: { orgUnitPath: '/Schools/C' },
     reader: 'accountReads',
-    cacheFunction: 'apply_user_account_job_values',
+    cacheFunctions: ['apply_user_account_job_values'],
     textOf: userAccountFailureText,
     // One action for each write call of the family.
     writeActions: ['move-org-unit', 'sign-out'],
@@ -44,11 +44,29 @@ const families = {
     observed: { StudentInfo: { Homeroom: 'B12' } },
     third: { customSchemas: { StudentInfo: { Homeroom: 'C7' } } },
     reader: 'valueReads',
-    cacheFunction: 'apply_user_attribute_job_values',
+    cacheFunctions: ['apply_user_attribute_job_values'],
     textOf: userAttributeFailureText,
     writeActions: ['value'],
     // The value job repeats the same values ten times after no answer, 500, 502, 503, and 504.
     requestsOf: (status) => ([0, 500].includes(status) ? 11 : 1),
+  },
+  import: {
+    observed: {
+      suspended: true,
+      suspensionReason: 'ADMIN',
+      orgUnitPath: '/Schools/B',
+      customSchemas: { StudentInfo: { Homeroom: 'B12' } },
+    },
+    third: { orgUnitPath: '/Schools/C' },
+    reader: 'importReads',
+    cacheFunctions: [
+      'apply_user_account_job_values',
+      'apply_user_attribute_job_values',
+    ],
+    textOf: userAccountFailureText,
+    writeActions: ['import'],
+    // One request holds all changes of one user, and a part without an answer never repeats.
+    requestsOf: () => 1,
   },
 };
 
@@ -75,7 +93,7 @@ export function readBackTests(family, batchDouble) {
     observed,
     third,
     reader,
-    cacheFunction,
+    cacheFunctions,
     textOf,
     writeActions,
     requestsOf,
@@ -101,20 +119,29 @@ export function readBackTests(family, batchDouble) {
     const { time } = directory.clock;
     return (second) => new Date(time + second * 1000).toISOString();
   };
-  /** The user and the time of each row that the cache function got. */
-  const cached = (run) =>
-    run.database
-      .valuesOf(cacheFunction)
-      .flatMap((values) => JSON.parse(values[3]))
-      .map(({ userId, observedAt }) => [userId, observedAt]);
+  /** The user and the time of each row that the cache functions got, once per pair. */
+  const cached = (run) => {
+    const pairs = cacheFunctions.flatMap((name) =>
+      run.database.valuesOf(name).flatMap((values) => JSON.parse(values[3])),
+    );
+    const seen = new Set();
+    return pairs
+      .map(({ userId, observedAt }) => [userId, observedAt])
+      .filter((pair) => {
+        const key = pair.join('\u0000');
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+  };
   /** The number of write requests that Google got for each user. */
   const requests = ({ directory }) => {
     const counts = {};
-    for (const { key } of directory.patches())
+    for (const { key } of directory.writes())
       counts[key] = (counts[key] ?? 0) + 1;
     return counts;
   };
-  const isWrite = ({ method }) => method === 'PATCH';
+  const isWrite = ({ method }) => method === 'PATCH' || method === 'PUT';
 
   test(`S4-W4 ${family}: the reads leave at seconds 40, 60, and 90, and only for the users without a match`, async () => {
     const showsAt = { first: 1, second: 47, third: 61, never: 91 };
@@ -307,12 +334,16 @@ export function readBackTests(family, batchDouble) {
   test(`S4-W4 ${family}: the users of a chunk without an answer stay for the next pass, and the other chunk goes on`, async () => {
     const userIds = Array.from({ length: 251 }, (_, index) => `u${index}`);
     const expired = new DOMException('The time ended.', 'TimeoutError');
+    /** Abort the signal argument of one read call, in the position that the family takes. */
+    const abortRead = (read, values) =>
+      family === 'import'
+        ? read(values[0], values[1], AbortSignal.abort(expired))
+        : read(values[0], values[1], values[2], AbortSignal.abort(expired));
     for (const [name, firstRead] of [
       ['the read throws', () => Promise.reject(expired)],
       [
         'the time of the chunk ends',
-        (read, credential, ids, mask) =>
-          read(credential, ids, mask, AbortSignal.abort(expired)),
+        (read, ...values) => abortRead(read, values),
       ],
     ]) {
       const run = await start(userIds);
@@ -940,9 +971,10 @@ export function readBackTests(family, batchDouble) {
     for (const [name, [hooks, afterRepeat]] of Object.entries(cases)) {
       run = await start(['u1'], hooks);
       assert.equal((await run.complete()).status, 'needs-review', name);
-      // The account job repeats no request after a fault, so its user keeps the code of the 503.
+      // The account and import jobs repeat no request after a fault, so the user keeps the code
+      // of the 503.
       const fallback =
-        afterRepeat && family === 'account'
+        afterRepeat && family !== 'value'
           ? 'provider-unavailable'
           : 'invalid-response';
       for (const step of ['updateApiData', 'verifyApiData']) {

@@ -22,6 +22,16 @@ const STATES = [
     ['cancelled', 'conflict', 'conflict', 'cancelled'],
   ],
   [
+    'cancelled',
+    { status: 'cancelled' },
+    [null, 'conflict', 'conflict', 'conflict'],
+  ],
+  [
+    'needs-review',
+    { status: 'needs-review' },
+    [null, 'conflict', 'conflict', 'conflict'],
+  ],
+  [
     'executed',
     { first: 'execute' },
     ['executed', 'executed', 'executed', 'conflict'],
@@ -81,7 +91,8 @@ export function qualifyUserImportApplyJobs(given) {
         const second = await addJob(actor, family.change);
         const words = new Map([
           [actor, 'requester'],
-          [`import-${actor}`, 'name of the requester'],
+          [`import-${actor}`, 'subject of the requester'],
+          [`Name import-${actor}`, 'name of the requester'],
           [plan.job, 'job'],
           [plan.run, 'run'],
           [plan.displayId, 'job number'],
@@ -116,7 +127,7 @@ export function qualifyUserImportApplyJobs(given) {
           if (step === 'read' && shown)
             assert.equal(
               shown.changedByDisplayName,
-              options.first ? `import-${actor}` : null,
+              options.first ? `Name import-${actor}` : null,
               label,
             );
           answers.push(
