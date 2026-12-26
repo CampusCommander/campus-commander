@@ -84,6 +84,7 @@ import {
   UserAttributeEditFlow,
   isTerminalJobStatus,
 } from './user-attribute-edit-flow';
+import { UserAccountConfirmationStore } from './user-account-confirmation.store';
 import {
   UserAttributeConfirmationStore,
   type PendingAttributeConfirmation,
@@ -146,6 +147,10 @@ type BulkStep =
 
 type ReviewView = 'eligible' | 'unchanged' | 'excluded';
 type ResultView = JobAttributeRowView;
+
+/** The key of the kept confirmation of Set attributes from Bulk Actions. */
+export const bulkSelectionScope = ({ gridId, tabId }: UserSelectionKey) =>
+  `bulk-selection:${gridId}:${tabId}`;
 
 /**
  * The outcome buckets of a value job that the results equation names after Succeeded and
@@ -639,7 +644,16 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
     return this.setupSubtitle();
   });
 
-  private done = false;
+  private closing = false;
+  /** The preview, rows, and job of this dialog belong to the person who opened it. */
+  private readonly takenOver = inject(UserAccountConfirmationStore).takeover();
+  /**
+   * The dialog closed, or another person took the tab over. A late answer changes nothing here, and
+   * a late click sends nothing. The session changes before the screen does, so this asks the store.
+   */
+  private get done(): boolean {
+    return this.closing || this.takenOver();
+  }
   /** The confirmation entry of this dialog, stable across dismissal and reopening. */
   private scopeKey = '';
   /** This dialog restored a confirmation that an earlier dialog left behind. */
@@ -655,10 +669,13 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
   constructor() {
     // A retained confirmation changes phase while this dialog is open: it may lose its
     // answer, hand over an accepted receipt, or refuse. Only a restored dialog applies it.
+    // Another person never sees this dialog. The store keeps the confirmation for its person.
     effect(() => {
       const entry = this.confirmations.pending(this.scopeKey);
+      const takenOver = this.takenOver();
       untracked(() => {
-        if (this.restored) this.applyEntry(entry);
+        if (takenOver) this.end();
+        else if (this.restored) this.applyEntry(entry);
       });
     });
   }
@@ -672,8 +689,8 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
       this.confirmationScope() ??
       (prepared
         ? `bulk-preview:${prepared.previewId}`
-        : `bulk-selection:${this.selection().gridId}:${this.selection().tabId}`);
-    const entry = this.confirmations.pending(this.scopeKey);
+        : bulkSelectionScope(this.selection()));
+    const entry = this.kept();
     if (entry) {
       this.restored = true;
       this.applyEntry(entry);
@@ -690,13 +707,31 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
-    this.done = true;
+    this.closing = true;
   }
 
-  protected close(): void {
-    if (this.done) return;
-    this.done = true;
+  /**
+   * Close the dialog. A new step can put the scrim or another button under the pointer. The second
+   * click of a double click was meant for the step before, so it closes nothing.
+   */
+  protected close(click?: MouseEvent): void {
+    if ((click?.detail ?? 0) <= 1) this.end();
+  }
+
+  private end(): void {
+    if (this.closing) return;
+    this.closing = true;
     this.closed.emit();
+  }
+
+  /**
+   * The kept confirmation that this dialog continues. A running job of Bulk Actions blocks no other
+   * change (G17). A grid save resumes its own job (K26).
+   */
+  private kept(): PendingAttributeConfirmation | null {
+    const entry = this.confirmations.pending(this.scopeKey);
+    const bulk = this.scopeKey === bulkSelectionScope(this.selection());
+    return bulk && entry?.phase === 'accepted' ? null : entry;
   }
 
   /** Bring the step in line with a confirmation that outlives the dialog (R1-B). */
@@ -872,6 +907,7 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
 
   /** Validate, prepare the preview, and open the review (state 09). */
   protected async review(): Promise<void> {
+    if (this.done) return;
     const draft = this.draft();
     const mode = this.activeMode();
     this.attempted.set(true);
@@ -880,7 +916,7 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
     if (this.valueError()) return;
     // An unresolved confirmation keeps its preview. This dialog must not prepare a
     // replacement save while the first acceptance is unknown (R1-B).
-    const pending = this.confirmations.pending(this.scopeKey);
+    const pending = this.kept();
     if (pending && pending.phase !== 'refused') {
       this.restored = true;
       this.applyEntry(pending);
@@ -926,7 +962,7 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
     if (this.confirmationPending()) return;
     this.reviewRequest += 1;
     if (this.prepared()) {
-      this.close();
+      this.end();
       return;
     }
     this.preview.set(null);
@@ -958,7 +994,7 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
     cursor: string | null,
   ): Promise<void> {
     const preview = this.preview();
-    if (!preview) return;
+    if (this.done || !preview) return;
     const request = ++this.reviewRequest;
     const previewId = preview.previewId;
     this.reviewLoading.set(true);
@@ -1016,7 +1052,7 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
   ): void {
     this.confirmations.resolve(preview.previewId);
     this.scopeChanged.emit(message);
-    this.close();
+    this.end();
   }
 
   private applyReviewPage(page: UserAttributeTargetsPage): void {
@@ -1076,7 +1112,7 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
   /** Confirm the preview, then follow the job to its result (state 10). */
   protected async confirm(): Promise<void> {
     const preview = this.preview();
-    if (!preview || !this.canConfirm()) return;
+    if (this.done || !preview || !this.canConfirm()) return;
     await this.submitConfirmation(preview, this.confirmationNames());
   }
 
@@ -1151,7 +1187,8 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
       return;
     }
     // Hand the accepted receipt to the store before any dialog state clears, so a
-    // dismissed dialog loses neither the job nor its follow-up (R1-B).
+    // dismissed dialog loses neither the job nor its follow-up (R1-B). The page follows the
+    // job through that record, so a closed dialog reports nothing.
     this.confirmations.accept(
       submittedBy,
       this.scopeKey,
@@ -1159,8 +1196,8 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
       names,
       answer.value.displayId,
     );
-    this.reportAccepted(answer.value.displayId);
     if (this.done) return;
+    this.reportAccepted(answer.value.displayId);
     this.confirming.set(false);
     this.displayId.set(answer.value.displayId);
     this.receiptStatus.set(answer.value.status);
@@ -1218,7 +1255,7 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
     cursor: string | null,
   ): Promise<void> {
     const displayId = this.displayId();
-    if (!displayId) return;
+    if (this.done || !displayId) return;
     const request = ++this.resultRequest;
     this.resultLoading.set(true);
     this.resultError.set(null);

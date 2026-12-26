@@ -1,10 +1,10 @@
-import { signal } from '@angular/core';
+import { signal, type WritableSignal } from '@angular/core';
 import { TestBed, type ComponentFixture } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { provideRouter } from '@angular/router';
 import { MatSelect } from '@angular/material/select';
 import type { MatChipInputEvent } from '@angular/material/chips';
-import { vi } from 'vitest';
+import { vi, type Mock } from 'vitest';
 import type {
   JobAttributeRow,
   JobDetail,
@@ -218,10 +218,13 @@ describe('the Set attributes dialog', () => {
   let fixture: ComponentFixture<UserAttributeBulkDialog>;
   let element: HTMLElement;
   let dialog: DialogInternals;
+  /** The person of an ended session, until somebody signs in again. */
+  const interruptedPrincipalId = signal<string | null>(null);
 
   beforeEach(() => {
     // A retained confirmation lives in the tab. One test never reads another test's record.
     sessionStorage.clear();
+    interruptedPrincipalId.set(null);
     bulk = {
       prepare: vi.fn().mockResolvedValue({ ok: true, value: preview() }),
       readTargetsPage: vi.fn().mockResolvedValue({
@@ -261,7 +264,14 @@ describe('the Set attributes dialog', () => {
         provideRouter([]),
         { provide: UserAttributeBulkFlow, useValue: bulk },
         { provide: UserAttributeEditFlow, useValue: edit },
-        ...(session ? [{ provide: AuthStore, useValue: { session } }] : []),
+        ...(session
+          ? [
+              {
+                provide: AuthStore,
+                useValue: { session, interruptedPrincipalId },
+              },
+            ]
+          : []),
       ],
     });
     fixture = TestBed.createComponent(UserAttributeBulkDialog);
@@ -315,12 +325,14 @@ describe('the Set attributes dialog', () => {
   /** Mount a second dialog against the same root stores, as a reopening does. */
   function reopen(
     prepared: UserAttributePreview | null = null,
+    confirmationScope: string | null = null,
   ): ComponentFixture<UserAttributeBulkDialog> {
     const next = TestBed.createComponent(UserAttributeBulkDialog);
     next.componentRef.setInput('selection', { gridId: 'users', tabId });
     next.componentRef.setInput('selected', 25);
     next.componentRef.setInput('categories', categories);
     next.componentRef.setInput('prepared', prepared);
+    next.componentRef.setInput('confirmationScope', confirmationScope);
     next.detectChanges();
     return next;
   }
@@ -907,10 +919,11 @@ describe('the Set attributes dialog', () => {
     }
     await reopened.whenStable();
     reopened.detectChanges();
-    expect((reopened.nativeElement as HTMLElement).textContent).toContain(
-      'UAT-014',
-    );
-    expect(edit.waitForJob).toHaveBeenCalledTimes(1);
+    // The page follows that job. The next dialog starts at its setup.
+    const host = reopened.nativeElement as HTMLElement;
+    expect(host.textContent).not.toContain('UAT-014');
+    expect(buttonIn(host, 'Review')).toBeDefined();
+    expect(edit.waitForJob).not.toHaveBeenCalled();
   });
 
   it('keeps an uncertain confirmation and replays it instead of a replacement (R1-B)', async () => {
@@ -1715,5 +1728,285 @@ describe('the Set attributes dialog', () => {
     const store = TestBed.inject(UserAttributeConfirmationStore);
     expect(store.pending(gridScope)?.phase).toBe('uncertain');
     expect(store.pending(gridScope)?.preview.previewId).toBe(previewId);
+  });
+
+  const bulkScope = `bulk-selection:users:${tabId}`;
+  const lee = { identity: { id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd' } };
+  const kim = { identity: { id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee' } };
+  const submit = () => button('Set attributes on 18 users')!;
+
+  describe('a running job of an earlier change', () => {
+    /** Lee opens Set attributes beside a job of the last change. */
+    async function openBesideJob(): Promise<void> {
+      sessionStorage.setItem(
+        `${USER_ATTRIBUTE_CONFIRMATION_PREFIX}${lee.identity.id}.${bulkScope}`,
+        JSON.stringify({
+          userId: bulkScope,
+          submittedBy: lee.identity.id,
+          preview: preview({
+            previewId: '2f1c6a0e-6d3b-4a1f-9f0e-3c4ce0b6a913',
+          }),
+          attributeNames: ['Programs'],
+          edits: [],
+          message: '',
+          phase: 'accepted',
+          displayId: 'UAT-013',
+        }),
+      );
+      build(null, categories, '', signal(lee));
+      await settle();
+    }
+
+    it('opens no job: the dialog starts at its setup', async () => {
+      await openBesideJob();
+      expect(dialog.step()).toBe('setup');
+      expect(text()).not.toContain('UAT-013');
+      expect(edit.waitForJob).not.toHaveBeenCalled();
+    });
+
+    it('stops no second change: Review reaches its own confirm and its own job', async () => {
+      await openBesideJob();
+      await openProgramsReview();
+      expect(bulk.prepare).toHaveBeenCalledOnce();
+      submit().click();
+      await settle();
+      expect(edit.confirm.mock.calls).toEqual([
+        [previewId, 'a'.repeat(64), 'grid'],
+      ]);
+      expect(edit.waitForJob.mock.calls.map(([job]) => job)).toEqual([
+        'UAT-014',
+      ]);
+      expect(dialog.step()).toBe('result');
+    });
+  });
+
+  describe('a change of the person without a reload', () => {
+    type Use = 'bulk' | 'grid';
+    const gridScope = `grid:users:${tabId}`;
+    const grid = preview({ source: 'edit-list', changes: null });
+    let session: WritableSignal<typeof lee | null>;
+    let closed: Mock<() => void>;
+    let accepted: Mock<(displayId: string) => void>;
+
+    /** Lee opens the review of Set attributes, or the review of a grid save. */
+    async function openReview(use: Use): Promise<void> {
+      session = signal<typeof lee | null>(lee);
+      if (use === 'grid') build(grid, categories, '', session, gridScope);
+      else build(null, categories, '', session);
+      closed = vi.fn();
+      accepted = vi.fn();
+      fixture.componentInstance.closed.subscribe(closed);
+      fixture.componentInstance.accepted.subscribe(accepted);
+      if (use === 'bulk') await openProgramsReview();
+      await flush();
+    }
+
+    // The page prepares the preview of a grid save, so its dialog waits for four answers.
+    it.each([
+      ['preview', 'bulk'],
+      ['rows', 'bulk'],
+      ['confirm', 'bulk'],
+      ['job', 'bulk'],
+      ['results', 'bulk'],
+      ['rows', 'grid'],
+      ['confirm', 'grid'],
+      ['job', 'grid'],
+      ['results', 'grid'],
+    ] as const)(
+      'closes the dialog, and ignores its late %s answer (%s)',
+      async (route, use) => {
+        const requests = {
+          preview: bulk.prepare,
+          rows: bulk.readTargetsPage,
+          confirm: edit.confirm,
+          job: edit.waitForJob,
+          results: bulk.readRowsPage,
+        };
+        const request = requests[route] as Mock<() => Promise<unknown>>;
+        const answer = await request();
+        const held = deferred<unknown>();
+        request.mockClear().mockReturnValue(held.promise);
+        await openReview(use);
+        if (route !== 'preview' && route !== 'rows') {
+          submit().click();
+          await flush();
+        }
+        expect(request).toHaveBeenCalledOnce();
+        const state = () => ({
+          text: text(),
+          accepted: accepted.mock.calls,
+          sent: Object.values(requests).map(({ mock }) => mock.calls.length),
+        });
+        const before = structuredClone(state());
+
+        // The answer for Lee arrives before the screen follows the session of Kim.
+        session.set(kim);
+        held.resolve(answer);
+        for (let index = 0; index < 8; index += 1) await Promise.resolve();
+        await flush();
+        expect(closed).toHaveBeenCalledOnce();
+        expect(state()).toEqual(before);
+      },
+    );
+
+    it.each(['bulk', 'grid'] as const)(
+      'confirms nothing for a click that meets the new person (%s)',
+      async (use) => {
+        await openReview(use);
+        const [next, confirm] = [button('Next review page')!, submit()];
+        session.set(kim);
+        next.click();
+        confirm.click();
+        await flush();
+        expect(closed).toHaveBeenCalledOnce();
+        expect(edit.confirm).not.toHaveBeenCalled();
+        expect(bulk.readTargetsPage).toHaveBeenCalledOnce();
+      },
+    );
+
+    it('prepares nothing for a click on Review that meets the new person', async () => {
+      await openReview('bulk');
+      button('Back')!.click();
+      await flush();
+      const review = button('Review')!;
+      session.set(kim);
+      review.click();
+      await flush();
+      expect(closed).toHaveBeenCalledOnce();
+      expect(bulk.prepare).toHaveBeenCalledOnce();
+    });
+
+    it.each(['bulk', 'grid'] as const)(
+      'keeps an unclear confirm for the person who sent it (%s)',
+      async (use) => {
+        const unclear = 'Retry the confirmation to keep the same preview.';
+        edit.confirm.mockResolvedValueOnce({
+          ok: false,
+          message: 'The network failed before the server answered.',
+          uncertain: true,
+        });
+        await openReview(use);
+        submit().click();
+        await settle();
+        expect(text()).toContain(unclear);
+        session.set(kim);
+        await flush();
+        expect(closed).toHaveBeenCalledOnce();
+        fixture.destroy();
+
+        const scope = use === 'grid' ? gridScope : bulkScope;
+        const store = TestBed.inject(UserAttributeConfirmationStore);
+        expect(store.pending(scope)).toBeNull();
+        session.set(lee);
+        TestBed.tick();
+        const next =
+          use === 'grid' ? reopen(grid, gridScope) : reopen(null, null);
+        await settle(next);
+        const host = next.nativeElement as HTMLElement;
+        expect(host.textContent).toContain(unclear);
+        buttonIn(host, 'Set attributes on 18 users')!.click();
+        await settle(next);
+        const [first, second, ...more] = edit.confirm.mock.calls;
+        expect(second).toEqual(first);
+        expect(more).toEqual([]);
+      },
+    );
+
+    it('stays open when the same person gets a new access', async () => {
+      await openReview('bulk');
+      session.set({ identity: { ...lee.identity } });
+      await flush();
+      expect(closed).not.toHaveBeenCalled();
+      expect(dialog.step()).toBe('review');
+    });
+
+    it.each([
+      ['an ended session', lee.identity.id],
+      ['a failed session read', null],
+    ])('stays open through %s', async (_, interrupted) => {
+      await openReview('bulk');
+      session.set(null);
+      interruptedPrincipalId.set(interrupted);
+      await flush();
+      interruptedPrincipalId.set(null);
+      session.set(lee);
+      await flush();
+      expect(closed).not.toHaveBeenCalled();
+      submit().click();
+      await settle();
+      expect(edit.confirm).toHaveBeenCalledOnce();
+      expect(dialog.step()).toBe('result');
+    });
+  });
+
+  it.each([
+    ['Cancel', 'setup'],
+    ['Cancel', 'preparing'],
+    ['Close', 'progress'],
+    ['Done', 'unreadable'],
+    ['Done', 'result'],
+  ])(
+    'closes on one click on %s (%s), and not on the second click of a double click',
+    async (label, step) => {
+      const open = deferred<unknown>();
+      if (step === 'preparing') bulk.prepare.mockReturnValue(open.promise);
+      if (step === 'progress') edit.waitForJob.mockReturnValue(open.promise);
+      if (step === 'unreadable')
+        edit.waitForJob.mockResolvedValue({ ok: false, message: 'No answer.' });
+      build();
+      const closed = vi.fn<() => void>();
+      fixture.componentInstance.closed.subscribe(closed);
+      if (step !== 'setup') await openProgramsReview();
+      if (dialog.step() === 'review') {
+        submit().click();
+        await flush();
+      }
+      expect(dialog.step()).toBe(step);
+      const click = (target: Element, detail: number) =>
+        target.dispatchEvent(new MouseEvent('click', { detail }));
+      const control = [
+        ...element.querySelectorAll('.export-actions button'),
+      ].find((item) => item.textContent?.trim() === label)!;
+      const scrim = element.querySelector('.picker-scrim')!;
+      const head = element.querySelector('.export-tools button:last-child')!;
+      for (const target of [scrim, head, control]) click(target, 2);
+      expect(closed).not.toHaveBeenCalled();
+      click(control, 1);
+      expect(closed).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    ['the scrim', '.picker-scrim'],
+    ['the head button', '.export-tools button:last-child'],
+  ])('closes on one click on %s', (_, selector) => {
+    build();
+    const closed = vi.fn<() => void>();
+    fixture.componentInstance.closed.subscribe(closed);
+    element
+      .querySelector(selector)!
+      .dispatchEvent(new MouseEvent('click', { detail: 1 }));
+    expect(closed).toHaveBeenCalledOnce();
+  });
+
+  it('logs nothing when Escape closed the dialog before the confirm answered', async () => {
+    const held = deferred<unknown>();
+    edit.confirm.mockReturnValue(held.promise);
+    build();
+    await openProgramsReview();
+    submit().click();
+    await flush();
+    const log = [vi.spyOn(console, 'warn'), vi.spyOn(console, 'error')];
+    element
+      .querySelector('.export-dialog')!
+      .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    fixture.destroy();
+    held.resolve(receipt);
+    const store = TestBed.inject(UserAttributeConfirmationStore);
+    await vi.waitFor(() =>
+      expect(store.pending(bulkScope)?.displayId).toBe('UAT-014'),
+    );
+    for (const messages of log) expect(messages.mock.calls).toEqual([]);
+    vi.restoreAllMocks();
   });
 });
