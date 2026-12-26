@@ -802,6 +802,102 @@ export function readBackTests(family, batchDouble) {
     assert.deepEqual(run.directory.reads(), []);
   });
 
+  test('user-write-outcomes: a round ends in less than 5 seconds of real time', async () => {
+    for (const failed of [undefined, true]) {
+      const run = await start(['u1'], { shows: () => 'old' });
+      await run.step('updateApiData');
+      const { clock } = run.directory;
+      const begun = clock.time;
+      for (const [round, second] of [0, 40, 60, 90].entries()) {
+        clock.time = begun + second * 1000;
+        const started = performance.now();
+        const { done } = await run.round(round, { failed });
+        const milliseconds = performance.now() - started;
+        assert.ok(milliseconds < 5_000, `round ${round}: ${milliseconds} ms`);
+        assert.equal(done, second === 90);
+      }
+    }
+  });
+
+  test('user-write-outcomes: a stop between two write rounds sends the later round once, on the repeat', async (t) => {
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    let expired = false;
+    t.mock.method(AbortSignal, 'timeout', (milliseconds) =>
+      expired ? AbortSignal.abort() : timeout(milliseconds),
+    );
+    const userIds = ['u1', 'u2', 'u3'];
+    const all = { u1: 1, u2: 1, u3: 1 };
+    /** The stop, the user of the round that it ends, and the requests before the repeat. */
+    const cases = {
+      'the worker stops': [(worker) => worker.abort(), 'u1', { u1: 1 }],
+      'the time of the round ends': [() => (expired = true), 'u1', { u1: 1 }],
+      'the worker stops after a 429': [
+        (worker) => worker.abort(),
+        'u2',
+        { u1: 1, u2: 1 },
+      ],
+    };
+    for (const [name, [stop, last, before]] of Object.entries(cases)) {
+      const worker = new AbortController();
+      const busy = last === 'u2';
+      const run = await start(
+        userIds,
+        {
+          answer: (part, serve) => {
+            if (!isWrite(part) || part.key !== 'u2' || !busy) return serve();
+            stop(worker);
+            return googleError(429, 'rateLimitExceeded');
+          },
+        },
+        { options: { roundSize: 1 } },
+      );
+      const { writeJson } = run.store;
+      run.store.writeJson = async (path, ...values) => {
+        await writeJson(path, ...values);
+        if (!busy && path.endsWith('/updateApiData/batchResults0.round1.json'))
+          stop(worker);
+      };
+      await assert.rejects(
+        run.step('updateApiData', { signal: worker.signal }),
+        unavailable,
+        name,
+      );
+      assert.deepEqual(requests(run), before, name);
+      run.store.writeJson = writeJson;
+      expired = false;
+      await run.complete();
+      assert.deepEqual(requests(run), all, name);
+      const entries = await run.entries();
+      assert.deepEqual(
+        userIds.map((userId) => entries[userId].outcome),
+        ['succeeded', busy ? 'unknown' : 'succeeded', 'succeeded'],
+        name,
+      );
+    }
+  });
+
+  test('user-write-outcomes: an Unknown user names no policy of Google', async () => {
+    const run = await start(['unknown', 'refused'], {
+      answer: (part, serve, round) => {
+        if (!isWrite(part)) return serve();
+        return part.key === 'unknown' && round === 0
+          ? googleError(503, 'backendError')
+          : googleError(403, 'domainPolicy');
+      },
+    });
+    assert.equal((await run.complete()).status, 'needs-review');
+    const { unknown, refused } = await run.entries();
+    assert.deepEqual([unknown.outcome, refused.outcome], ['unknown', 'failed']);
+    assert.equal(textOf(refused.error), 'Google policy restricts this change.');
+    assert.doesNotMatch(textOf(unknown.fallback), /policy/);
+    // Only the value job repeats a request after a 503, and its repeat gets the 403.
+    if (family === 'value')
+      assert.equal(
+        textOf(unknown.fallback),
+        'Campus Commander could not confirm this change in Google.',
+      );
+  });
+
   test('S4-W5: no Unknown user names a refusal of Google', async () => {
     const fault = googleError(503, 'backendError');
     /** The first write gets a 503, and the repeat of the value job gets this answer. */
