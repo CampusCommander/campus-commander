@@ -684,6 +684,140 @@ for (const [purpose, name, letter, last] of [
     ]);
   });
 
+/** The cells of one raw record. The import reader refuses a cell of 16,384 characters or more. */
+function rawCells(record) {
+  const cells = [];
+  let cell = '';
+  let quoted = false;
+  for (let index = 0; index < record.length; index += 1) {
+    const sign = record[index];
+    if (quoted && sign === '"' && record[index + 1] === '"') {
+      cell += '"';
+      index += 1;
+    } else if (sign === '"') quoted = !quoted;
+    else if (!quoted && sign === ',') {
+      cells.push(cell);
+      cell = '';
+    } else cell += sign;
+  }
+  return [...cells, cell];
+}
+
+/**
+ * The line of the one user and the payload at the cut. The byte pass takes a multi-line cell, and
+ * its line ends disappear, so the lines around it join. Without the unit check behind the byte pass,
+ * the joined line passes 32,758 units and the payload stands at unit 32,759. Every value stays
+ * inside the documented limits: at most 50 values of 500 code points in a list, and 100 attributes.
+ */
+async function assertLongCellJoinedWithinLimits(
+  purpose,
+  categories,
+  info,
+  column,
+  columns,
+) {
+  const payload = 'x=A2&A3;z';
+  const users = [userRow(4, { custom_schemas: { S: info } })];
+  const text = await (
+    await startExport({
+      users,
+      options: { purpose, columns, categories },
+    })
+  ).complete();
+  const body = text.replace(/^\ufeff/, '');
+  const records = body.split('\r\n');
+  const record = records[1];
+  assert.equal(rawCells(record)[column], '[read only]');
+  for (const line of body.split(/\r\n|\r|\n/)) {
+    assert.ok(line.length <= 32_758, `A line has ${line.length} units.`);
+    assert.ok(
+      csvTextBytes(line) <= 65_534,
+      `A line has ${csvTextBytes(line)} bytes.`,
+    );
+  }
+  assert.notEqual(
+    record.slice(32_759, 32_759 + payload.length),
+    payload,
+    'The payload still stands at the cut.',
+  );
+  return { text, users };
+}
+
+test('a joined line of the edit file after the byte pass keeps both line limits', async () => {
+  const wide = '\u5b66';
+  const cjkNames = Array.from(
+    { length: 44 },
+    (_, index) => `C${String(index).padStart(2, '0')}`,
+  );
+  const asciiNames = Array.from(
+    { length: 50 },
+    (_, index) => `A${String(index).padStart(2, '0')}`,
+  );
+  const categories = [
+    category(
+      'S',
+      ...cjkNames.map((name) => field(name)),
+      field('Notes', 'STRING', { multiValued: true }),
+      ...asciiNames.map((name) => field(name)),
+    ),
+  ];
+  // Notes has 20 lines. Without the second unit check its 20 lines join into one line of 38,402
+  // units, and the payload starts at unit 32,759.
+  const info = {
+    ...Object.fromEntries(cjkNames.map((name) => [name, wide.repeat(500)])),
+    Notes: Array.from({ length: 20 }, () => wide.repeat(500)),
+    ...Object.fromEntries(
+      asciiNames.map((name, index) => [
+        name,
+        index === 38
+          ? `${'k'.repeat(394)}x=A2&A3;z${'k'.repeat(97)}`
+          : 'k'.repeat(500),
+      ]),
+    ),
+  };
+  const { text, users } = await assertLongCellJoinedWithinLimits(
+    'edit',
+    categories,
+    info,
+    50,
+    [],
+  );
+  await assertUnchanged(text, categories, users);
+});
+
+test('a joined line of a report after the byte pass keeps both line limits', async () => {
+  const wide = '\u5b66';
+  const categories = [
+    category(
+      'S',
+      field('Clubs', 'STRING', { multiValued: true }),
+      field('Notes', 'STRING', { multiValued: true }),
+      field('Skills', 'STRING', { multiValued: true }),
+    ),
+  ];
+  // One line feed in the first value gives Notes two lines. Without the second unit check its two
+  // lines join into one line of 33,184 units, and the payload starts at unit 32,759.
+  const info = {
+    Clubs: Array.from({ length: 50 }, () => 'n'.repeat(500)),
+    Notes: [
+      `a\n${wide.repeat(498)}`,
+      ...Array.from({ length: 39 }, () => wide.repeat(500)),
+    ],
+    Skills: [
+      ...Array.from({ length: 15 }, () => 'm'.repeat(500)),
+      `${'m'.repeat(76)}x=A2&A3;z${'m'.repeat(415)}`,
+    ],
+  };
+  await assertLongCellJoinedWithinLimits('report', categories, info, 4, [
+    'fullName',
+    'primaryEmail',
+    'orgUnitPath',
+    'attr:S.Clubs',
+    'attr:S.Notes',
+    'attr:S.Skills',
+  ]);
+});
+
 test('a line of 65,534 bytes stays whole, and one byte more takes its longest attribute alone', async () => {
   // Each letter has three bytes and one unit, so the line reaches this limit long before the units.
   const values = (rest) => [
