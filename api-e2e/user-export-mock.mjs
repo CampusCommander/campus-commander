@@ -128,7 +128,7 @@ export async function qualifyUserExportOnMock({
   );
   assert.equal(editRows.length, 3, 'The edit file holds three rows.');
   results.push(
-    'the user export an admin runs on the mock stack completes and its edit file matches the headers: pass',
+    'S5-B5 the user export an admin runs on the mock stack completes and its edit file matches the headers: pass',
   );
 
   // 2. The report file.
@@ -171,7 +171,7 @@ export async function qualifyUserExportOnMock({
     'The report holds the three selected users in the descending grid sort.',
   );
   results.push(
-    'the user export report an admin runs on the mock stack completes and holds the selected users: pass',
+    'S5-B5 the user export report an admin runs on the mock stack completes and holds the selected users: pass',
   );
   return results;
 }
