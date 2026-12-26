@@ -104,6 +104,12 @@ const resultFileSchema = z.object({
   success: z.array(z.unknown()),
   failure: z.array(z.unknown()),
 });
+/** The form of `results.json`. A file of another execution is a fault. */
+const endedFileSchema = (jobId: string, executionId: string) =>
+  resultFileSchema.extend({
+    jobId: z.literal(jobId),
+    executionId: z.literal(executionId),
+  });
 function singleEntry<T = unknown>(value: unknown, what: string): [string, T] {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     throw new Error(`The ${what} is not a JSON object.`);
@@ -161,8 +167,9 @@ function addOutcomes(
 async function readOutcomes(
   store: JobFileStore,
   path: string,
+  schema: typeof resultFileSchema = resultFileSchema,
 ): Promise<Map<string, UserAttributeOutcome>> {
-  const document = resultFileSchema.parse(
+  const document = schema.parse(
     await store.readJson(path, maximumResultsFileBytes),
   );
   return addOutcomes(
@@ -241,7 +248,11 @@ export interface UserAttributeJobOutcomes {
     UserAttributeOutcome
   > | null)[];
 }
-/** The outcomes of each batch. While the execution runs, a user with an open read-back is Pending. */
+/**
+ * The outcomes of each batch. While the execution runs, a user with an open read-back is Pending. A
+ * terminal execution reads its `results.json` alone, as `readUserAccountRows` does. A missing file
+ * and a user without an entry throw.
+ */
 export async function readUserAttributeJobOutcomes(
   store: JobFileStore,
   input: {
@@ -252,15 +263,39 @@ export async function readUserAttributeJobOutcomes(
     readonly config: UserAttributeJobConfig;
   },
 ): Promise<UserAttributeJobOutcomes> {
-  if (input.executionId === null || input.targetCount <= 0)
+  const { jobId, executionId } = input;
+  if (executionId === null || input.targetCount <= 0)
     return { failed: 0, byBatch: [] };
-  const batchCount = Math.ceil(input.targetCount / input.config.batchSize);
+  const { batchSize, rowCountByUser } = input.config;
+  const batchCount = Math.ceil(input.targetCount / batchSize);
+  const failedRows = (
+    outcomes: ReadonlyMap<string, UserAttributeOutcome>,
+  ): number => {
+    let rows = 0;
+    for (const [userId, { outcome }] of outcomes)
+      if (outcome === 'failed') rows += rowCountByUser.get(userId) ?? 0;
+    return rows;
+  };
+  if (input.terminal) {
+    const outcomes = await readOutcomes(
+      store,
+      resultsPath(jobId, executionId),
+      endedFileSchema(jobId, executionId),
+    );
+    for (const userId of rowCountByUser.keys())
+      if (!outcomes.has(userId))
+        throw new Error('The result file holds no entry of a user.');
+    return {
+      failed: failedRows(outcomes),
+      byBatch: Array.from({ length: batchCount }, () => outcomes),
+    };
+  }
   const byBatch: (Map<string, UserAttributeOutcome> | null)[] = [];
   let failed = 0;
   for (let batch = 0; batch < batchCount; batch += 1) {
     const resultPath = batchResultsPath(
-      input.jobId,
-      input.executionId,
+      jobId,
+      executionId,
       VALUE_RESULT_STEP,
       batch,
     );
@@ -269,21 +304,16 @@ export async function readUserAttributeJobOutcomes(
       outcomes = await readOutcomes(store, resultPath);
     else {
       const recordedPath = batchResultsPath(
-        input.jobId,
-        input.executionId,
+        jobId,
+        executionId,
         VALUE_RECORDED_STEP,
         batch,
       );
-      if (await store.exists(recordedPath)) {
-        const recorded = await readOutcomes(store, recordedPath);
-        outcomes = input.terminal ? recorded : withOpenReadBack(recorded);
-      }
+      if (await store.exists(recordedPath))
+        outcomes = withOpenReadBack(await readOutcomes(store, recordedPath));
     }
     byBatch.push(outcomes);
-    if (outcomes !== null)
-      for (const [userId, outcome] of outcomes)
-        if (outcome.outcome === 'failed')
-          failed += input.config.rowCountByUser.get(userId) ?? 0;
+    if (outcomes !== null) failed += failedRows(outcomes);
   }
   return { failed, byBatch };
 }
@@ -420,10 +450,7 @@ export async function readUserAccountRows(
     outcomes = await readAccountOutcomes(
       store,
       resultsPath(jobId, execution.id),
-      resultFileSchema.extend({
-        jobId: z.literal(jobId),
-        executionId: z.literal(execution.id),
-      }),
+      endedFileSchema(jobId, execution.id),
     );
   const rows: JobAccountRow[] = [];
   for (const [index, item] of data.users.entries()) {

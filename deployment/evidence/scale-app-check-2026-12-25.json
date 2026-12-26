@@ -1,0 +1,699 @@
+{
+  "schemaVersion": 1,
+  "check": "scale-app-check",
+  "google": "live",
+  "status": "failed",
+  "differences": ["units outside: 210 instead of 209"],
+  "differencesExplained": [
+    "The check counts the test root as a unit outside. The 209 of the seed evidence and of verify leaves the test root out.",
+    "The unit counts of the app are correct: 40 units below the test root, the test root, 209 other units, and the root of the domain."
+  ],
+  "recordedAt": "2026-12-25T23:34:12.333Z",
+  "sourceRevision": "6ba6d46c776e1fbfe20c3b75a0a238b12dff9e6a",
+  "nodeVersion": "v24.19.0",
+  "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
+  "cpuCount": 32,
+  "command": "npm exec -- nx run api-e2e:scale-app-check --skip-nx-cache",
+  "limitations": [
+    "The containers have no memory limit and no CPU limit. The database and the query cache keep their data in memory.",
+    "The read gate stands in the path. It adds one step, and it asks Google for answers without compression.",
+    "One person reads at a time, on one computer. Other work ran on this computer, and loadAverage gives its size.",
+    "docker stats gives one memory value each 2 seconds, so a shorter peak does not show. The value at rest is one sample.",
+    "The browser times start at the click and end when the right rows and the right texts show. No limit is recorded for them.",
+    "The health check, the last sync, and the last comparison come from a client outside the check. The check waited at its last file write during this sync.",
+    "The sign-in is simulated. The run holds no write, no batch, no quota answer, no device, no Drive file, and no person with limited access."
+  ],
+  "expected": {
+    "users": 2012,
+    "testUsers": 2000,
+    "otherUsers": 12,
+    "suspended": 50,
+    "units": 40,
+    "otherUnits": 209
+  },
+  "verifyBefore": {
+    "status": "passed",
+    "outcome": "completed",
+    "recordedAt": "2026-12-25T23:33:09.337Z",
+    "testUsers": 2000,
+    "units": 40,
+    "suspended": 50,
+    "otherUsers": 12,
+    "otherUnits": 209,
+    "differences": {
+      "users": 0,
+      "units": 0,
+      "categories": 0
+    },
+    "requests": {
+      "read": {
+        "sent": 7,
+        "accepted": 7,
+        "quotaAnswers": 0,
+        "withoutAnswer": 0
+      }
+    }
+  },
+  "verifyAfter": {
+    "status": "passed",
+    "outcome": "completed",
+    "recordedAt": "2026-12-25T23:36:41.663Z",
+    "testUsers": 2000,
+    "units": 40,
+    "suspended": 50,
+    "otherUsers": 12,
+    "otherUnits": 209,
+    "differences": {
+      "users": 0,
+      "units": 0,
+      "categories": 0
+    },
+    "requests": {
+      "read": {
+        "sent": 7,
+        "accepted": 7,
+        "quotaAnswers": 0,
+        "withoutAnswer": 0
+      }
+    }
+  },
+  "googleNamesBeforeKey": {
+    "api": {
+      "namesAsked": 5,
+      "namesAtGate": 5,
+      "hostLines": 5,
+      "hostLinesAtGate": 5
+    },
+    "worker": {
+      "namesAsked": 5,
+      "namesAtGate": 5,
+      "hostLines": 5,
+      "hostLinesAtGate": 5
+    }
+  },
+  "gateBeforeKey": {},
+  "storage": {
+    "containers": 7,
+    "volumes": 0,
+    "writableFoldersOutsideRunFolder": 0
+  },
+  "healthCheck": {
+    "failures": {
+      "user-changes": "delegation-not-authorized",
+      "user-schema-changes": "delegation-not-authorized",
+      "user-sign-out": "delegation-not-authorized"
+    },
+    "refusedTokens": 3,
+    "sentTokens": 0
+  },
+  "syncs": [
+    {
+      "seconds": 6.4,
+      "status": "ready",
+      "userCount": 2012,
+      "requests": {
+        "token": {
+          "sent": 5,
+          "refused": 0,
+          "statuses": {
+            "200": 5
+          },
+          "quotaAnswers": 0,
+          "requestBytes": 3970,
+          "responseBytes": 1900,
+          "durationMs": 779
+        },
+        "tokeninfo": {
+          "sent": 5,
+          "refused": 0,
+          "statuses": {
+            "200": 5
+          },
+          "quotaAnswers": 0,
+          "requestBytes": 0,
+          "responseBytes": 1110,
+          "durationMs": 436
+        },
+        "read users": {
+          "sent": 5,
+          "refused": 0,
+          "statuses": {
+            "200": 5
+          },
+          "quotaAnswers": 0,
+          "requestBytes": 0,
+          "responseBytes": 1734363,
+          "durationMs": 3004
+        }
+      }
+    },
+    {
+      "seconds": 5.2,
+      "status": "ready",
+      "userCount": 2012,
+      "requests": {
+        "token": {
+          "sent": 5,
+          "refused": 0,
+          "statuses": {
+            "200": 5
+          },
+          "quotaAnswers": 0,
+          "requestBytes": 3970,
+          "responseBytes": 1900,
+          "durationMs": 749
+        },
+        "tokeninfo": {
+          "sent": 5,
+          "refused": 0,
+          "statuses": {
+            "200": 5
+          },
+          "quotaAnswers": 0,
+          "requestBytes": 0,
+          "responseBytes": 1110,
+          "durationMs": 430
+        },
+        "read users": {
+          "sent": 5,
+          "refused": 0,
+          "statuses": {
+            "200": 5
+          },
+          "quotaAnswers": 0,
+          "requestBytes": 0,
+          "responseBytes": 1734359,
+          "durationMs": 2671
+        }
+      }
+    },
+    {
+      "seconds": 5.2,
+      "status": "ready",
+      "userCount": 2012,
+      "requests": {
+        "token": {
+          "sent": 5,
+          "refused": 0,
+          "statuses": {
+            "200": 5
+          },
+          "quotaAnswers": 0,
+          "requestBytes": 3970,
+          "responseBytes": 1900,
+          "durationMs": 699
+        },
+        "tokeninfo": {
+          "sent": 5,
+          "refused": 0,
+          "statuses": {
+            "200": 5
+          },
+          "quotaAnswers": 0,
+          "requestBytes": 0,
+          "responseBytes": 1110,
+          "durationMs": 438
+        },
+        "read users": {
+          "sent": 5,
+          "refused": 0,
+          "statuses": {
+            "200": 5
+          },
+          "quotaAnswers": 0,
+          "requestBytes": 0,
+          "responseBytes": 1734351,
+          "durationMs": 2743
+        }
+      }
+    }
+  ],
+  "data": {
+    "testUsers": 2000,
+    "equal": 2000,
+    "suspended": 50,
+    "units": 40,
+    "unitsWithSeedCount": 40,
+    "otherUsers": 12,
+    "differing": {}
+  },
+  "orgUnits": {
+    "state": "granted",
+    "below": 40,
+    "outside": 210,
+    "listsTestRoot": true,
+    "listsDomainRoot": true,
+    "outsideWithoutTestRoot": 209,
+    "total": 251
+  },
+  "pages": {
+    "fullName": {
+      "rows": 2012,
+      "users": 2012
+    },
+    "status": {
+      "rows": 2012,
+      "users": 2012
+    }
+  },
+  "memory": {
+    "api": {
+      "restMiB": 143.3,
+      "syncPeakMiB": 209.8,
+      "pageReadsPeakMiB": 374
+    },
+    "worker": {
+      "restMiB": 105.2,
+      "syncPeakMiB": 182.6,
+      "pageReadsPeakMiB": 175.2
+    },
+    "samples": 31
+  },
+  "p95LimitMs": 1000,
+  "apiSpeed": [
+    {
+      "operation": "first page",
+      "cache": "empty cache",
+      "samples": 100,
+      "p95Ms": 19.62,
+      "medianMs": 14.92,
+      "minMs": 12.67,
+      "maxMs": 29.37
+    },
+    {
+      "operation": "first page",
+      "cache": "filled cache",
+      "samples": 100,
+      "p95Ms": 11.6,
+      "medianMs": 10.13,
+      "minMs": 8.78,
+      "maxMs": 12.07
+    },
+    {
+      "operation": "sort by name",
+      "cache": "empty cache",
+      "samples": 100,
+      "p95Ms": 16.73,
+      "medianMs": 13.57,
+      "minMs": 12.15,
+      "maxMs": 17.71
+    },
+    {
+      "operation": "sort by name",
+      "cache": "filled cache",
+      "samples": 100,
+      "p95Ms": 12.07,
+      "medianMs": 10.22,
+      "minMs": 8.46,
+      "maxMs": 23.43
+    },
+    {
+      "operation": "sort by unit",
+      "cache": "empty cache",
+      "samples": 100,
+      "p95Ms": 18.47,
+      "medianMs": 15.27,
+      "minMs": 13.22,
+      "maxMs": 28.39
+    },
+    {
+      "operation": "sort by unit",
+      "cache": "filled cache",
+      "samples": 100,
+      "p95Ms": 10.42,
+      "medianMs": 8.84,
+      "minMs": 8.01,
+      "maxMs": 11.56
+    },
+    {
+      "operation": "one unit",
+      "cache": "empty cache",
+      "samples": 100,
+      "p95Ms": 11.14,
+      "medianMs": 8.95,
+      "minMs": 8.19,
+      "maxMs": 21.8
+    },
+    {
+      "operation": "one unit",
+      "cache": "filled cache",
+      "samples": 100,
+      "p95Ms": 9.13,
+      "medianMs": 7.23,
+      "minMs": 6.45,
+      "maxMs": 11.23
+    },
+    {
+      "operation": "suspended",
+      "cache": "empty cache",
+      "samples": 100,
+      "p95Ms": 14.11,
+      "medianMs": 11.06,
+      "minMs": 8.8,
+      "maxMs": 23.79
+    },
+    {
+      "operation": "suspended",
+      "cache": "filled cache",
+      "samples": 100,
+      "p95Ms": 10.15,
+      "medianMs": 8.52,
+      "minMs": 6.69,
+      "maxMs": 11.7
+    },
+    {
+      "operation": "name search",
+      "cache": "empty cache",
+      "samples": 100,
+      "p95Ms": 13.07,
+      "medianMs": 10.87,
+      "minMs": 9.57,
+      "maxMs": 21.45
+    },
+    {
+      "operation": "name search",
+      "cache": "filled cache",
+      "samples": 100,
+      "p95Ms": 9.31,
+      "medianMs": 8.14,
+      "minMs": 6.91,
+      "maxMs": 10.2
+    },
+    {
+      "operation": "one attribute value",
+      "cache": "empty cache",
+      "samples": 100,
+      "p95Ms": 31.47,
+      "medianMs": 28.43,
+      "minMs": 26.9,
+      "maxMs": 45.35
+    },
+    {
+      "operation": "one attribute value",
+      "cache": "filled cache",
+      "samples": 100,
+      "p95Ms": 12.35,
+      "medianMs": 9.82,
+      "minMs": 8.37,
+      "maxMs": 16.66
+    },
+    {
+      "operation": "offset 1900",
+      "cache": "empty cache",
+      "samples": 100,
+      "p95Ms": 15.76,
+      "medianMs": 13.13,
+      "minMs": 11.81,
+      "maxMs": 16.75
+    },
+    {
+      "operation": "offset 1900",
+      "cache": "filled cache",
+      "samples": 100,
+      "p95Ms": 11.84,
+      "medianMs": 9.81,
+      "minMs": 8.05,
+      "maxMs": 20.71
+    },
+    {
+      "operation": "select all",
+      "cache": "no query cache",
+      "samples": 100,
+      "p95Ms": 6.83,
+      "medianMs": 5.84,
+      "minMs": 4.95,
+      "maxMs": 8.01
+    }
+  ],
+  "browserSpeed": [
+    {
+      "action": "open the Users page",
+      "samples": 5,
+      "medianMs": 240.4,
+      "minMs": 218.2,
+      "maxMs": 251.2
+    },
+    {
+      "action": "sort by unit",
+      "samples": 5,
+      "medianMs": 51.6,
+      "minMs": 48.2,
+      "maxMs": 52.6
+    },
+    {
+      "action": "filter by unit",
+      "samples": 5,
+      "medianMs": 53.4,
+      "minMs": 47.6,
+      "maxMs": 55.4
+    },
+    {
+      "action": "filter by suspended",
+      "samples": 5,
+      "medianMs": 49.8,
+      "minMs": 48.7,
+      "maxMs": 56.8
+    },
+    {
+      "action": "search by name",
+      "samples": 5,
+      "medianMs": 48.8,
+      "minMs": 48,
+      "maxMs": 51.9
+    },
+    {
+      "action": "go to the last page",
+      "samples": 5,
+      "medianMs": 48.3,
+      "minMs": 47.6,
+      "maxMs": 65.1
+    },
+    {
+      "action": "select all",
+      "samples": 5,
+      "medianMs": 329.6,
+      "minMs": 329.4,
+      "maxMs": 329.8
+    }
+  ],
+  "gateAfterMeasurements": {
+    "token": {
+      "sent": 18,
+      "refused": 3,
+      "statuses": {
+        "200": 18
+      },
+      "quotaAnswers": 0,
+      "requestBytes": 14395,
+      "responseBytes": 6842,
+      "durationMs": 2854
+    },
+    "tokeninfo": {
+      "sent": 18,
+      "refused": 0,
+      "statuses": {
+        "200": 18
+      },
+      "quotaAnswers": 0,
+      "requestBytes": 0,
+      "responseBytes": 4073,
+      "durationMs": 1586
+    },
+    "read customers": {
+      "sent": 1,
+      "refused": 0,
+      "statuses": {
+        "200": 1
+      },
+      "quotaAnswers": 0,
+      "requestBytes": 0,
+      "responseBytes": 68,
+      "durationMs": 576
+    },
+    "read domains": {
+      "sent": 1,
+      "refused": 0,
+      "statuses": {
+        "200": 1
+      },
+      "quotaAnswers": 0,
+      "requestBytes": 0,
+      "responseBytes": 634,
+      "durationMs": 211
+    },
+    "read users": {
+      "sent": 15,
+      "refused": 0,
+      "statuses": {
+        "200": 15
+      },
+      "quotaAnswers": 0,
+      "requestBytes": 0,
+      "responseBytes": 5203073,
+      "durationMs": 8418
+    },
+    "read orgunits": {
+      "sent": 1,
+      "refused": 0,
+      "statuses": {
+        "200": 1
+      },
+      "quotaAnswers": 0,
+      "requestBytes": 0,
+      "responseBytes": 49628,
+      "durationMs": 220
+    },
+    "read schemas": {
+      "sent": 1,
+      "refused": 0,
+      "statuses": {
+        "200": 1
+      },
+      "quotaAnswers": 0,
+      "requestBytes": 0,
+      "responseBytes": 4279,
+      "durationMs": 198
+    }
+  },
+  "lastSync": {
+    "seconds": 5.7,
+    "status": "ready",
+    "failure": null,
+    "userCount": 2012,
+    "requests": {
+      "token": {
+        "sent": 5,
+        "refused": 0,
+        "statuses": {
+          "200": 5
+        },
+        "quotaAnswers": 0,
+        "requestBytes": 3970,
+        "responseBytes": 1900,
+        "durationMs": 838
+      },
+      "tokeninfo": {
+        "sent": 5,
+        "refused": 0,
+        "statuses": {
+          "200": 5
+        },
+        "quotaAnswers": 0,
+        "requestBytes": 0,
+        "responseBytes": 1110,
+        "durationMs": 447
+      },
+      "read users": {
+        "sent": 5,
+        "refused": 0,
+        "statuses": {
+          "200": 5
+        },
+        "quotaAnswers": 0,
+        "requestBytes": 0,
+        "responseBytes": 1734355,
+        "durationMs": 2886
+      }
+    }
+  },
+  "lastData": {
+    "testUsers": 2000,
+    "equal": 2000,
+    "suspended": 50,
+    "units": 40,
+    "unitsWithSeedCount": 40,
+    "otherUsers": 12,
+    "differing": {},
+    "rows": 2012,
+    "differentUsers": 2012,
+    "numbersOnce": true,
+    "lowestNumber": 1,
+    "highestNumber": 2000
+  },
+  "gateAtEnd": {
+    "token": {
+      "sent": 23,
+      "refused": 3,
+      "statuses": {
+        "200": 23
+      },
+      "quotaAnswers": 0,
+      "requestBytes": 18365,
+      "responseBytes": 8742,
+      "durationMs": 3692
+    },
+    "tokeninfo": {
+      "sent": 23,
+      "refused": 0,
+      "statuses": {
+        "200": 23
+      },
+      "quotaAnswers": 0,
+      "requestBytes": 0,
+      "responseBytes": 5183,
+      "durationMs": 2033
+    },
+    "read customers": {
+      "sent": 1,
+      "refused": 0,
+      "statuses": {
+        "200": 1
+      },
+      "quotaAnswers": 0,
+      "requestBytes": 0,
+      "responseBytes": 68,
+      "durationMs": 576
+    },
+    "read domains": {
+      "sent": 1,
+      "refused": 0,
+      "statuses": {
+        "200": 1
+      },
+      "quotaAnswers": 0,
+      "requestBytes": 0,
+      "responseBytes": 634,
+      "durationMs": 211
+    },
+    "read users": {
+      "sent": 20,
+      "refused": 0,
+      "statuses": {
+        "200": 20
+      },
+      "quotaAnswers": 0,
+      "requestBytes": 0,
+      "responseBytes": 6937428,
+      "durationMs": 11304
+    },
+    "read orgunits": {
+      "sent": 1,
+      "refused": 0,
+      "statuses": {
+        "200": 1
+      },
+      "quotaAnswers": 0,
+      "requestBytes": 0,
+      "responseBytes": 49628,
+      "durationMs": 220
+    },
+    "read schemas": {
+      "sent": 1,
+      "refused": 0,
+      "statuses": {
+        "200": 1
+      },
+      "quotaAnswers": 0,
+      "requestBytes": 0,
+      "responseBytes": 4279,
+      "durationMs": 198
+    }
+  },
+  "loadAverage": {
+    "highestInSyncs": 5.6,
+    "highestInApiSpeed": 5.1,
+    "highestInBrowserSpeed": 5.5,
+    "atLastSync": 5.5
+  },
+  "checkSeconds": 67.9
+}

@@ -981,6 +981,44 @@ test('a new worker never signs a user out again that an older one recorded', asy
   assert.equal((await run.entries('updateApiData')).u1.error, 'unknown');
 });
 
+test('user-write-outcomes: a stopped sign-out job keeps each accepted user', async () => {
+  const userIds = ['accepted', 'lost'];
+  /** The job file that no attempt can write. */
+  const stops = {
+    'before the first poll': 'none',
+    'at the file of the write round': 'updateApiData/batchResults0.round1.json',
+    'at the final file of the write': 'updateApiData/batchResults0.json',
+    'at the file of a poll round': 'verifyApiData/batchResults0.round1.json',
+    'at the final file of the polls': 'verifyApiData/batchResults0.json',
+  };
+  for (const action of ['sign-out', 'require-password-change'])
+    for (const [place, file] of Object.entries(stops))
+      for (const polls of [false, true]) {
+        const name = `${action}: ${place}, ${polls ? 'with' : 'without'} polls`;
+        const directory = directoryFor(action, userIds, {
+          answer: (part, serve) =>
+            part.path.includes('/lost') ? null : serve(),
+        });
+        const run = await start({ action, userIds, directory });
+        run.refuseWrites((path) => path.endsWith(file));
+        for (const attempt of [0, 1, 2])
+          await run.step('updateApiData', { attempt }).catch(() => undefined);
+        if (file.startsWith('verifyApiData'))
+          await run.round(0).catch(() => undefined);
+        if (polls) await run.endFailed();
+        else await run.finalize({ failed: true });
+        const { success, failure } = await run.results();
+        assert.deepEqual(success.map(Object.keys), [['accepted']], name);
+        assert.equal(success[0].accepted.verifiedBy, 'write-response', name);
+        assert.deepEqual(
+          failure.map(({ lost }) => lost.outcome),
+          ['unknown'],
+          name,
+        );
+        assert.deepEqual(sentUsers(run), userIds, `${name}: one request each`);
+      }
+});
+
 test('an item that does not fit its job throws before a request', async () => {
   const cases = {
     'another action': ['reactivate', accountItem('u1', 'suspend')],

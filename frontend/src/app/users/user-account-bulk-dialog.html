@@ -1,0 +1,452 @@
+<div class="picker-scrim" aria-hidden="true" (click)="close($event)"></div>
+<div class="picker-wrap">
+  <section
+    class="export-dialog"
+    [class.is-wide]="wide()"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="account-title"
+    aria-describedby="account-sub"
+    tabindex="-1"
+    cdkTrapFocus
+    [cdkTrapFocusAutoCapture]="true"
+    (keydown.escape)="close()"
+  >
+    <header class="export-head">
+      <div class="export-titles">
+        <h2 id="account-title" #dialogTitle tabindex="-1" cdkFocusInitial>
+          {{ text().title }}
+        </h2>
+        <p id="account-sub" class="export-sub">
+          @if (displayId(); as id) { {{ BULK_JOB_PREFIX }}<a
+            [routerLink]="['/jobs', id]"
+            >{{ id }}</a
+          >
+          @if (jobStatus(); as status) { · {{ status }} } } @else { {{
+          selectedText() }} }
+        </p>
+      </div>
+      <div class="export-tools">
+        <button
+          mat-icon-button
+          type="button"
+          [attr.aria-label]="ACCOUNT_HELP_LABEL"
+          aria-controls="account-help"
+          [attr.aria-expanded]="helpOpen()"
+          [class.is-on]="helpOpen()"
+          (click)="helpOpen.set(!helpOpen())"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true">info</span>
+        </button>
+        <button
+          mat-icon-button
+          type="button"
+          aria-label="Close"
+          (click)="close($event)"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true"
+            >close</span
+          >
+        </button>
+      </div>
+    </header>
+
+    <div class="export-main">
+      <div class="export-body">
+        @if (helpOpen()) {
+        <aside
+          id="account-help"
+          class="attribute-help"
+          aria-labelledby="account-help-title"
+        >
+          <h3 id="account-help-title">{{ ACCOUNT_HELP_TITLE }}</h3>
+          <ul>
+            @for (line of ACCOUNT_HELP_LINES; track line) {
+            <li>{{ line }}</li>
+            }
+          </ul>
+        </aside>
+        } @if (step() === 'preparing' || step() === 'progress') {
+        <div class="step">
+          <h3 #stepHeading class="wait" tabindex="-1" aria-live="polite">
+            {{ waitText() }}
+          </h3>
+          <mat-progress-bar
+            mode="indeterminate"
+            [attr.aria-label]="waitText()"
+          ></mat-progress-bar>
+        </div>
+        } @else if (step() === 'error') {
+        <div class="step">
+          <div class="action-note error" role="alert">
+            <p>{{ problem()?.text }}</p>
+          </div>
+        </div>
+        } @else if (step() === 'confirm') { @if (text().confirm; as confirm) {
+        <div class="step">
+          <section class="confirm-text">
+            <h3 #stepHeading tabindex="-1">{{ submitLabel() }}</h3>
+            @for (line of confirm.text; track line) {
+            <p>{{ line }}</p>
+            } @if (preview()?.googleAdministrators; as count) {
+            <p class="meta-line stale warn">
+              <span class="material-symbols-outlined" aria-hidden="true"
+                >warning</span
+              >
+              <span>{{ confirmAdministratorsText(count) }}</span>
+            </p>
+            } @if (preview()?.excluded; as count) {
+            <p class="meta-line">{{ stayOutText(count) }}</p>
+            }
+          </section>
+          <div>
+            <mat-form-field
+              appearance="outline"
+              subscriptSizing="dynamic"
+              class="bulk-field phrase"
+            >
+              <mat-label>{{ confirmPhraseLabel(confirm.phrase) }}</mat-label>
+              <input
+                matInput
+                autocomplete="off"
+                spellcheck="false"
+                [errorStateMatcher]="phraseMatcher"
+                [ngModel]="phrase()"
+                [ngModelOptions]="{ standalone: true }"
+                (ngModelChange)="setPhrase($event)"
+                [attr.aria-describedby]="
+                  phraseInvalid() ? 'account-phrase-error' : null
+                "
+              />
+            </mat-form-field>
+            @if (phraseInvalid()) {
+            <p id="account-phrase-error" class="field-error" role="alert">
+              {{ phraseMismatchText(confirm.phrase) }}
+            </p>
+            }
+          </div>
+        </div>
+        } } @else {
+        <div class="step report" [attr.aria-busy]="table().loading()">
+          <h3 #stepHeading class="visually-hidden" tabindex="-1">
+            {{ step() === 'review' ? BULK_REVIEW_LABEL : 'Results' }}
+          </h3>
+          <div [class]="step() === 'review' ? 'report-counts' : 'rs-sum'">
+            @if (terms().length) {
+            <dl class="count-equation">
+              @for (term of terms(); track term.label) { @if (!$first) {
+              <span class="count-sign" aria-hidden="true"
+                >{{ $index === 1 ? '=' : '+' }}</span
+              >
+              }
+              <div
+                [class]="term.tone ? 'count-term tone-' + term.tone : 'count-term'"
+              >
+                <dd>{{ term.count.toLocaleString('en-US') }}</dd>
+                <dt>{{ term.label }}</dt>
+              </div>
+              }
+            </dl>
+            } @if (step() === 'results') { @if (finishedLine()) {
+            <p class="rs-ended">{{ finishedLine() }}</p>
+            } } @else { @if (text().line; as line) {
+            <p class="change-line">
+              {{ line }} @if (text().aside; as aside) {
+              <span class="aside">{{ aside }}</span>
+              }
+            </p>
+            } @if (preview()?.googleAdministrators; as count) {
+            <p class="meta-line stale warn">
+              <span class="material-symbols-outlined" aria-hidden="true"
+                >warning</span
+              >
+              <span>{{ administratorsText(count) }}</span>
+            </p>
+            } @if (preview()?.outside; as count) {
+            <p class="meta-line">{{ outsideText(count) }}</p>
+            } }
+          </div>
+
+          <section
+            class="report-panel"
+            [attr.aria-label]="step() === 'review' ? 'Preview rows' : 'Results'"
+          >
+            <div class="report-views">
+              <nav
+                mat-tab-nav-bar
+                class="report-tabs"
+                [tabPanel]="rowsPanel"
+                [attr.aria-label]="
+                  step() === 'review' ? 'Review view' : RESULTS_VIEW_LABEL
+                "
+              >
+                @for (tab of tabs(); track tab.view) {
+                <button
+                  mat-tab-link
+                  type="button"
+                  [active]="tab.view === table().view()"
+                  (click)="openView(tab.view)"
+                >
+                  {{ tab.label }} @if (tab.count !== undefined) {
+                  <span [class]="'tab-count ' + (tab.tone ?? '')"
+                    >{{ tab.count.toLocaleString('en-US') }}</span
+                  >
+                  }
+                </button>
+                }
+              </nav>
+            </div>
+            <mat-tab-nav-panel #rowsPanel>
+              @if (table().failed()) {
+              <div class="report-error" role="alert">
+                <p>
+                  {{ step() === 'review' ?
+                  ATTRIBUTE_GRID_PREVIEW_UNAVAILABLE_TEXT :
+                  BULK_ROWS_UNAVAILABLE_TEXT }}
+                </p>
+                <button mat-stroked-button type="button" (click)="retryRows()">
+                  {{ ATTRIBUTE_RETRY_ROWS_LABEL }}
+                </button>
+              </div>
+              } @else {
+              <div
+                #rowsRegion
+                class="report-table-wrap"
+                role="region"
+                [attr.aria-label]="
+                  step() === 'review' ? 'Preview rows table' : 'Results table'
+                "
+                tabindex="0"
+              >
+                <table
+                  class="report-table bulk acct"
+                  [class.rs]="step() === 'results'"
+                  [class.no-values]="!columns()"
+                >
+                  <caption class="visually-hidden">
+                    {{ step() === 'review' ? 'Preview of the proposed changes' :
+                    'Results of job ' + displayId() }}
+                  </caption>
+                  <colgroup>
+                    <col />
+                    <col />
+                    @if (columns()) {
+                    <col />
+                    <col />
+                    } @if (step() === 'results') {
+                    <col />
+                    }
+                  </colgroup>
+                  <thead>
+                    <tr>
+                      <th scope="col">{{ BULK_USER_COLUMN }}</th>
+                      <th scope="col">{{ BULK_EMAIL_COLUMN }}</th>
+                      @if (columns(); as heads) {
+                      <th scope="col">{{ heads.current }}</th>
+                      <th scope="col">{{ heads.next }}</th>
+                      } @if (step() === 'results') {
+                      <th scope="col">{{ BULK_OUTCOME_COLUMN }}</th>
+                      }
+                    </tr>
+                  </thead>
+                  <tbody>
+                    @for (row of table().rows(); track row.userId) {
+                    <tr>
+                      <td [attr.data-label]="BULK_USER_COLUMN">
+                        <span class="user-cell">
+                          <a
+                            class="user-link"
+                            [routerLink]="['/users', row.userId]"
+                            [attr.aria-label]="'Open details for ' + row.user"
+                          >
+                            <span
+                              class="material-symbols-outlined"
+                              aria-hidden="true"
+                              >visibility</span
+                            >
+                          </a>
+                          <span class="user-text">
+                            <span class="nw" [title]="row.user"
+                              >{{ row.user }}</span
+                            >
+                            @if (row.excluded) {
+                            <span class="row-excluded">{{ row.excluded }}</span>
+                            } @if (row.role) {
+                            <span class="row-warning">
+                              <span
+                                class="material-symbols-outlined"
+                                aria-hidden="true"
+                                >warning</span
+                              >
+                              <span>{{ row.role }}</span>
+                            </span>
+                            }
+                          </span>
+                        </span>
+                      </td>
+                      <td [attr.data-label]="BULK_EMAIL_COLUMN">
+                        <span class="cut" [title]="row.email"
+                          >{{ row.email }}</span
+                        >
+                      </td>
+                      @if (columns(); as heads) {
+                      <td [attr.data-label]="heads.current">
+                        <span class="cut current-value">{{ row.current }}</span>
+                      </td>
+                      <td [attr.data-label]="heads.next">
+                        @if (row.next === null) {
+                        <span class="not-updated"
+                          >{{ ATTRIBUTE_NOT_UPDATED_TEXT }}</span
+                        >
+                        } @else {
+                        <span class="val-new">
+                          <span
+                            class="material-symbols-outlined"
+                            aria-hidden="true"
+                            >arrow_forward</span
+                          >
+                          <span class="cut new-value">{{ row.next }}</span>
+                        </span>
+                        }
+                      </td>
+                      } @if (row.outcome; as outcome) {
+                      <td [attr.data-label]="BULK_OUTCOME_COLUMN">
+                        <span
+                          [class]="'status-chip small tone-' + outcome.tone"
+                        >
+                          <span class="dot" aria-hidden="true"></span>
+                          {{ outcome.label }}
+                        </span>
+                        @if (outcome.note) {
+                        <span [class]="'outcome-reason tone-' + outcome.tone"
+                          >{{ outcome.note }}</span
+                        >
+                        }
+                      </td>
+                      }
+                    </tr>
+                    } @empty {
+                    <tr class="message-row">
+                      <td
+                        [attr.colspan]="
+                          2 +
+                          (columns() ? 2 : 0) +
+                          (step() === 'results' ? 1 : 0)
+                        "
+                      >
+                        <div role="status">
+                          <p>{{ emptyText() }}</p>
+                        </div>
+                      </td>
+                    </tr>
+                    }
+                  </tbody>
+                </table>
+              </div>
+              }
+            </mat-tab-nav-panel>
+            <!-- A page button keeps the focus when it reaches the last page (UI-09). -->
+            <div class="report-pager">
+              <span class="pager-text" role="status">{{ pagerText() }}</span>
+              <span class="pager-buttons">
+                <button
+                  mat-icon-button
+                  type="button"
+                  disabledInteractive
+                  [attr.aria-label]="
+                    step() === 'review'
+                      ? 'Previous review page'
+                      : 'Previous results page'
+                  "
+                  [disabled]="table().pageIndex() === 0"
+                  (click)="table().previousPage()"
+                >
+                  <span class="material-symbols-outlined" aria-hidden="true"
+                    >chevron_left</span
+                  >
+                </button>
+                <button
+                  mat-icon-button
+                  type="button"
+                  disabledInteractive
+                  [attr.aria-label]="
+                    step() === 'review' ? 'Next review page' : 'Next results page'
+                  "
+                  [disabled]="!table().hasNext()"
+                  (click)="table().nextPage()"
+                >
+                  <span class="material-symbols-outlined" aria-hidden="true"
+                    >chevron_right</span
+                  >
+                </button>
+              </span>
+            </div>
+          </section>
+        </div>
+        }
+      </div>
+    </div>
+
+    <div class="export-actions">
+      <span class="export-state" role="status"
+        >@if (step() === 'review' && preview()?.proposed === 0) {{{
+        ACCOUNT_NOTHING_PROPOSED_TEXT }}} @else if (step() === 'results') {{{
+        executedLine() }}}</span
+      >
+      @switch (step()) { @case ('review') {
+      <button mat-button type="button" (click)="close($event)">
+        {{ BULK_CANCEL_LABEL }}
+      </button>
+      <button
+        mat-flat-button
+        type="button"
+        [disabled]="!canContinue()"
+        (click)="proceed()"
+      >
+        {{ text().confirm ? ACCOUNT_CONTINUE_LABEL : submitLabel() }}
+      </button>
+      } @case ('confirm') {
+      <button mat-stroked-button type="button" (click)="back()">
+        {{ BULK_BACK_LABEL }}
+      </button>
+      <button
+        mat-flat-button
+        type="button"
+        [class.destructive]="text().confirm?.destructive"
+        [disabled]="!canSubmit()"
+        (click)="submit()"
+      >
+        {{ submitLabel() }}
+      </button>
+      } @case ('results') {
+      <button mat-flat-button type="button" (click)="close($event)">
+        {{ BULK_DONE_LABEL }}
+      </button>
+      } @case ('error') { @switch (problem()?.action) { @case ('retry') {
+      <button mat-button type="button" (click)="close($event)">Close</button>
+      <button mat-flat-button type="button" (click)="retry()">
+        {{ ATTRIBUTE_RETRY_ROWS_LABEL }}
+      </button>
+      } @case ('job') {
+      <a mat-stroked-button [routerLink]="['/jobs', displayId()]">View job</a>
+      <button mat-flat-button type="button" (click)="close($event)">
+        {{ BULK_DONE_LABEL }}
+      </button>
+      } @default {
+      <button mat-button type="button" (click)="close($event)">
+        {{ BULK_CANCEL_LABEL }}
+      </button>
+      @if (problem()?.action === 'again') {
+      <button mat-flat-button type="button" (click)="tryAgain()">
+        {{ ACCOUNT_TRY_AGAIN_LABEL }}
+      </button>
+      } } } } @case ('preparing') {
+      <button mat-button type="button" (click)="close($event)">
+        {{ BULK_CANCEL_LABEL }}
+      </button>
+      } @default {
+      <button mat-button type="button" (click)="close($event)">Close</button>
+      } }
+    </div>
+  </section>
+</div>

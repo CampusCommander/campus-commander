@@ -222,6 +222,40 @@ test('an off-contract job step body answers 400 and never reaches the frame', as
   }
 });
 
+test('user-write-outcomes: a poll body takes failed true and refuses each other value', async () => {
+  const body = {
+    step: 'verifyApiData',
+    ...jobStepIdentity(),
+    executionId: randomUUID(),
+    round: 0,
+    attempt: 0,
+  };
+  const dispatch = async (value) => {
+    const answer = response();
+    const received = [];
+    await handleJobStepDispatch(
+      request('/dispatch/job-step', value),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async run(taken) {
+          received.push(taken);
+          return { done: true, waitSeconds: 0 };
+        },
+      },
+    );
+    return { status: answer.status, received };
+  };
+  for (const taken of [body, { ...body, failed: true }])
+    assert.deepEqual(await dispatch(taken), { status: 200, received: [taken] });
+  for (const failed of [false, null, 'true', 1, {}])
+    assert.deepEqual(
+      await dispatch({ ...body, failed }),
+      { status: 400, received: [] },
+      JSON.stringify(failed),
+    );
+});
+
 test('a job step frame refusal answers its status and code', async () => {
   for (const [statusCode, code] of [
     [409, 'job-state-refused'],

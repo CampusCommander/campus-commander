@@ -14,6 +14,7 @@ import {
   batchResultsPath,
   createJobFileStore,
   jobConfigPath,
+  resultsPath,
 } from '@campus/job-files';
 
 /**
@@ -1129,8 +1130,10 @@ test('a UAT page answers a skipped entry and both cancelled entries and the Fail
     1024 * 1024,
   );
   await store.writeJson(
-    batchResultsPath(jobId, executionId, 'verifyApiData', 0),
+    resultsPath(jobId, executionId),
     {
+      jobId,
+      executionId,
       success: [{ u1: { outcome: 'succeeded' } }],
       failure: [
         { u2: { error: 'skipped', reason: 'permission-changed' } },
@@ -1257,6 +1260,12 @@ test('S4-W4: an open read-back reads Pending while the value job runs, and Unkno
         success,
         failure,
       });
+  await write(resultsPath(jobId, executionId), {
+    jobId,
+    executionId,
+    success: files.verifyApiData[0][0],
+    failure: [...files.verifyApiData[0][1], ...files.updateApiData[1][1]],
+  });
   for (const batch of [0, 1])
     await write(batchPath(jobId, executionId, 'updateApiData', batch), {
       batch,
@@ -1312,6 +1321,137 @@ test('S4-W4: an open read-back reads Pending while the value job runs, and Unkno
       status,
     );
     assert.deepEqual(body.totals, { all: 4, failed: 1 }, status);
+  }
+});
+
+test('user-write-outcomes: an ended value job reads results.json alone', async () => {
+  const jobId = '14141414-1414-4414-8414-141414141414';
+  const executionId = '69696969-6969-4969-8969-696969696969';
+  const store = await createJobFileStore({ location: artifactRoot });
+  const write = (path, value) => store.writeJson(path, value, 1024 * 1024);
+  const users = ['u1', 'u2', 'u3', 'u4'].map((userId) => ({
+    [userId]: {
+      primaryEmail: `${userId}@example.org`,
+      rows: ['Grade', 'Homeroom'].map((fieldName) => ({
+        schemaName: 'StudentInfo',
+        fieldName,
+        before: 5,
+        requested: 6,
+      })),
+    },
+  }));
+  await write(jobConfigPath(jobId), {
+    type: 'userAttributeUpdate',
+    jobId,
+    batchSize: 2,
+    options: { rowCount: 8 },
+    data: { users, recorded: {} },
+  });
+  for (const batch of [0, 1])
+    await write(batchPath(jobId, executionId, 'updateApiData', batch), {
+      batch,
+      users: users.slice(batch * 2, batch * 2 + 2),
+    });
+  // A round file proved `u1`, so the send file still names it Unknown. Batch 1 left no step file.
+  const unconfirmed = { error: 'unknown', fallback: 'invalid-response' };
+  await write(batchResultsPath(jobId, executionId, 'updateApiData', 0), {
+    success: [],
+    failure: [{ u1: unconfirmed }, { u2: unconfirmed }],
+  });
+  const results = {
+    jobId,
+    executionId,
+    success: [{ u1: { outcome: 'succeeded' } }],
+    failure: [
+      { u2: unconfirmed },
+      { u3: { outcome: 'failed', error: 'permission-denied' } },
+      { u4: { error: 'interrupted' } },
+    ],
+  };
+  const read = async (execution_status, execution_id, view) => {
+    const row = typedRow({
+      job_id: jobId,
+      display_id: 'UAT-014',
+      kind: 'user-attribute-update',
+      type: 'userAttributeUpdate',
+      target_count: 4,
+      execution_id,
+      execution_status,
+    });
+    activeDb = database([
+      ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+      ['FROM cc.job_execution_steps s', []],
+      ['p.display_name AS requested_by_name', [row]],
+      [
+        'FROM unnest($2::int[]',
+        (values) =>
+          values[1].map((_ordinal, index) => ({
+            input_index: index + 1,
+            display_name: 'Grade',
+          })),
+      ],
+    ]);
+    currentSession = session();
+    return get(`/api/jobs/UAT-014/attribute-rows?view=${view}`);
+  };
+  const unavailable = {
+    status: 503,
+    body: { reason: 'job-store-unavailable' },
+  };
+  assert.deepEqual(await read('failed', executionId, 'all'), unavailable);
+
+  await write(resultsPath(jobId, executionId), results);
+  const failedRows = [
+    ['u3', 'failed', 'Google denied this change for the user.'],
+    ['u4', 'failed', 'The job stopped before it wrote this user.'],
+  ];
+  const rows = [
+    ['u1', 'succeeded', null],
+    [
+      'u2',
+      'unknown',
+      'Campus Commander could not confirm this change in Google.',
+    ],
+    ...failedRows,
+  ];
+  for (const status of [
+    'completed',
+    'completed-with-errors',
+    'needs-review',
+    'failed',
+    'cancelled',
+  ])
+    for (const [view, expected] of [
+      ['all', rows],
+      ['failed', failedRows],
+    ]) {
+      const answer = await read(status, executionId, view);
+      assert.equal(answer.status, 200, JSON.stringify(answer.body));
+      assert.deepEqual(
+        answer.body.rows.map(({ userId, outcome, failureText }) => [
+          userId,
+          outcome,
+          failureText,
+        ]),
+        expected.flatMap((row) => [row, row]),
+        `${status} ${view}`,
+      );
+      assert.deepEqual(answer.body.totals, { all: 8, failed: 4 }, status);
+    }
+
+  // A file of another execution, a user without an entry, and a repeated user are faults.
+  for (const [last, change] of [
+    ['a', { executionId }],
+    ['b', { failure: results.failure.slice(1) }],
+    ['c', { failure: [...results.failure, { u1: unconfirmed }] }],
+  ]) {
+    const other = `${executionId.slice(0, -1)}${last}`;
+    await write(resultsPath(jobId, other), {
+      ...results,
+      executionId: other,
+      ...change,
+    });
+    assert.deepEqual(await read('failed', other, 'all'), unavailable, last);
   }
 });
 
@@ -1372,8 +1512,10 @@ test('a typed UAT route reads its value rows from the job files and hides anothe
     1024 * 1024,
   );
   await store.writeJson(
-    batchResultsPath(jobId, executionId, 'verifyApiData', 0),
+    resultsPath(jobId, executionId),
     {
+      jobId,
+      executionId,
       success: [{ u1: { outcome: 'succeeded' } }],
       failure: [],
     },
