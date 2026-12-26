@@ -327,14 +327,19 @@ export async function qualifyPasswordSearchOnMock({
     else for await (const chunk of input) search.write(chunk);
     note(source, search, path);
   };
+  /** The text of an error for an output. An error that holds a secret gives a fixed text. */
+  const safeText = (error, text) => {
+    const all = { depth: null, maxStringLength: null, maxArrayLength: null };
+    return holdsSecret(inspect(error, all))
+      ? 'the text of this error holds a secret'
+      : text;
+  };
   /** Run one step of a source. A step that fails is a problem of the pass, and the next step runs. */
   const step = async (source, run) => {
     try {
       await run();
     } catch (error) {
-      const secret = holdsSecret(`${error.message}`);
-      const text = secret ? 'its error text holds a secret' : error.message;
-      problems.add(`${title(source)}: ${text}`);
+      problems.add(`${title(source)}: ${safeText(error, error.message)}`);
     }
   };
 
@@ -700,12 +705,6 @@ export async function qualifyPasswordSearchOnMock({
     for (const { stream, bytes } of output.held.splice(0))
       if (!holdsSecret(bytes)) stream.write(bytes);
   };
-  /** An error with a secret in its text stays back, and a fixed text replaces it. */
-  const safeError = (error) => {
-    const all = { depth: null, maxStringLength: null, maxArrayLength: null };
-    if (!holdsSecret(inspect(error, all))) return error;
-    return new Error('A check failed, and its text holds a secret.');
-  };
 
   return await readRedis(async (connect) => {
     const monitor = connect();
@@ -717,7 +716,7 @@ export async function qualifyPasswordSearchOnMock({
     // An uncaught error ends the test process during the cases, and `output` holds its report.
     process.once('exit', () => release(output));
     const results = [];
-    let failure = null;
+    const failures = [];
     let resetMs = 0;
     try {
       const resetsAt = performance.now();
@@ -731,7 +730,7 @@ export async function qualifyPasswordSearchOnMock({
       resetMs = performance.now() - resetsAt - searchMs;
       await runOwnCases();
     } catch (error) {
-      failure = safeError(error);
+      failures.push(safeText(error, error.stack));
     }
     try {
       await plant(monitor, commands);
@@ -749,6 +748,7 @@ export async function qualifyPasswordSearchOnMock({
           `${title(source)}: no marker (${missingOf(source).join('; ')})`,
       );
     const report = [
+      ['each case ends as expected', failures],
       ['no source holds a password', [...hits]],
       ['each source shows its marker', missing],
       ['each source is complete', [...problems]],
@@ -756,11 +756,7 @@ export async function qualifyPasswordSearchOnMock({
       .filter(([, lines]) => lines.length > 0)
       .map(([check, lines]) => [`${check}:`, ...lines].join('\n  '));
     if (report.length > 0)
-      throw new Error(
-        `The password search failed.\n${report.join('\n')}`,
-        failure ? { cause: failure } : undefined,
-      );
-    if (failure) throw failure;
+      throw new Error(`The password search failed.\n${report.join('\n')}`);
     const added = Math.round((performance.now() - startedAt - resetMs) / 1_000);
     return [
       ...results,
