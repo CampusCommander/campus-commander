@@ -436,7 +436,9 @@ async function runSignOutSteps(tools) {
   const subjectRole = await readRole('role-read-subject', target.subject);
   if (typeof subjectRole.holdsRole !== 'boolean')
     throw halt('subject-id-unknown');
-  const subjectIds = roleAssigneeIds(subjectRole.answers);
+  // Only the answer that ended the validated read names the subject. A rejected earlier attempt
+  // carries an error body, and its items never count.
+  const subjectIds = roleAssigneeIds([subjectRole.answers.at(-1)]);
   if (subjectIds.length !== 1) throw halt('subject-id-unknown');
   if (first.id.toLowerCase() === subjectIds[0].toLowerCase())
     throw halt('user-is-delegated-subject');
