@@ -2603,7 +2603,7 @@ function workerStateReads(userIds, clock = testClock()) {
   return userStateReads(userIds, deadline.signal, batch);
 }
 
-test('S5-W2a: userStates answers the state, the removal, and the refusal of each user', async (t) => {
+test('S5-W2a userStates answers the state, the removal, and the refusal of each user', async (t) => {
   const Student = { Student_ID: '00123', Programs: [{ value: 'Band' }] };
   const refusals = { gone: [404, 'notFound'], denied: [403, 'forbidden'] };
   const { google, scopes } = stubBatch(t, ({ key, query }) => {
@@ -2712,7 +2712,7 @@ test('S5-W2a: userStates answers the state, the removal, and the refusal of each
   ]);
 });
 
-test('S5-W2a: userStates reads 100 users with 100 attributes of 500 characters in two requests', async (t) => {
+test('S5-W2a userStates reads 100 users with 100 attributes of 500 characters in two requests', async (t) => {
   const text = 'x'.repeat(500);
   const attributes = Object.fromEntries(
     Array.from({ length: 100 }, (_, index) => [`Field_${index}`, text]),
@@ -2755,7 +2755,7 @@ test('S5-W2a: userStates reads 100 users with 100 attributes of 500 characters i
   assert.equal(scopes.length, 2, 'a refused list takes no token');
 });
 
-test('S5-W2a: userStates repeats a faulty user in turns and hides no user of a later part', async (t) => {
+test('S5-W2a userStates repeats a faulty user in turns and hides no user of a later part', async (t) => {
   const fault = (code, headers) => ({
     status: code,
     headers,
