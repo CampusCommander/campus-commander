@@ -31,11 +31,14 @@ import { countText } from './user-attribute-messages';
 import { userDescriptor } from './user-descriptor';
 import { ADMIN_ROLE_LABELS, STATUS_LABELS } from './user-fields';
 
-/** The account actions of the Bulk Actions menu. S4-F2 adds Move to OU. */
-export type AccountBulkAction = Exclude<
-  UserAccountPreviewAction,
-  'move-org-unit'
->;
+/** The account actions of the Bulk Actions menu, in the order of state 01. */
+export type AccountBulkAction = UserAccountPreviewAction;
+
+/** The line above the tabs of one review. A move names its destination. */
+export type AccountActionLine =
+  | string
+  | ((destination: string) => string)
+  | null;
 
 /** The texts of one action (S4 notes, states 01, 03 to 05, 08, and 09). */
 export interface AccountActionText {
@@ -50,7 +53,7 @@ export interface AccountActionText {
     readonly values: (target: UserAccountTarget) => readonly [string, string];
   } | null;
   /** The line above the tabs, and its second part in the secondary color. */
-  readonly line: string | null;
+  readonly line: AccountActionLine;
   readonly aside: string | null;
   /** The button that sends the confirm: "Suspend 20 users". */
   readonly submit: (proposed: number) => string;
@@ -102,6 +105,23 @@ export const ACCOUNT_ACTIONS: Readonly<
     submit: (proposed) => `Reactivate ${users(proposed)}`,
     confirm: null,
   },
+  'move-org-unit': {
+    label: 'Move to OU',
+    title: 'Move to OU',
+    columns: {
+      current: 'Current organization unit',
+      next: 'New organization unit',
+      values: ({ orgUnitPath, newValue }) => [
+        orgUnitPath,
+        typeof newValue === 'string' ? newValue : '',
+      ],
+    },
+    line: (destination) =>
+      `These users get the Google settings of ${destination}.`,
+    aside: null,
+    submit: (proposed) => `Move ${users(proposed)}`,
+    confirm: null,
+  },
   'sign-out': {
     label: 'Sign out',
     title: 'Sign out users',
@@ -138,9 +158,13 @@ export const ACCOUNT_ACTIONS: Readonly<
 export const ACCOUNT_MENU: readonly AccountBulkAction[] = [
   'suspend',
   'reactivate',
+  'move-org-unit',
   'sign-out',
   'require-password-change',
 ];
+
+export const ACCOUNT_FIND_UNIT_LABEL = 'Find an organization unit';
+export const ACCOUNT_UNITS_LOADING_TEXT = 'Loading organization units…';
 
 export const ACCOUNT_HELP_LABEL = 'Help for account actions';
 export const ACCOUNT_HELP_TITLE = 'Account actions';
@@ -160,6 +184,30 @@ export const ACCOUNT_NOTHING_PROPOSED_TEXT = 'No user needs this change.';
 /** "1 selected user", or "25,000 selected users". `bulkSelectedUsersText` writes no separator. */
 export function accountSelectedText(selected: number): string {
   return countLabel(selected, 'selected user', 'selected users');
+}
+
+/** The subtitle of the dialog: the count, and the destination of Move to OU. */
+export function accountSubtitleText(
+  selected: number,
+  destination: string | null = null,
+): string {
+  const count = accountSelectedText(selected);
+  return destination ? `${count} · ${destination}` : count;
+}
+
+/** The chosen line under the destination tree of Move to OU. */
+export function accountSelectedPathText(path: string): string {
+  return `Selected: ${path}`;
+}
+
+/** A destination outside the write access (400 destination-outside-scope). */
+export function destinationOutsideText(path: string): string {
+  return `You cannot move users to ${path}. Choose an organization unit in your access.`;
+}
+
+/** A destination that is no longer in Google (409 destination-not-found). */
+export function destinationNotFoundText(path: string): string {
+  return `${path} is no longer in Google. Choose another organization unit.`;
 }
 
 /** The warning line under the counts of the review. */
@@ -224,6 +272,7 @@ const EXCLUSION_TEXT: Readonly<
   'connection-account': 'Excluded · Used for the Google connection',
   'already-suspended': 'Excluded · Already suspended',
   'already-active': 'Excluded · Already active',
+  'already-in-org-unit': 'Excluded · Already in this organization unit',
 };
 
 /** One rendered row of the review or of the results. */
@@ -346,22 +395,42 @@ const REFUSAL_TEXT = {
   // The confirm step shows this refusal with the word. An action without a word never gets it.
   'phrase-mismatch': PREVIEW_UNAVAILABLE_TEXT,
   unavailable: PREVIEW_UNAVAILABLE_TEXT,
+  // The destination refusals of Move to OU. Each one returns to the destination step.
+  'destination-outside-scope': destinationOutsideText,
+  'destination-not-found': destinationNotFoundText,
 } as const;
 export type AccountRefusal = keyof typeof REFUSAL_TEXT;
+
+/** Whether one refusal belongs to the destination step of Move to OU. */
+export function isDestinationRefusal(refusal: AccountRefusal): boolean {
+  return (
+    refusal === 'destination-outside-scope' ||
+    refusal === 'destination-not-found'
+  );
+}
 
 /** The refusals that another preview of the same selection answers again. */
 const FINAL_REFUSALS: ReadonlySet<AccountRefusal> = new Set<AccountRefusal>([
   'selection-expired',
   'nothing-selected',
   'selection-too-large',
+  'destination-outside-scope',
+  'destination-not-found',
 ]);
 
 /** The text of one refusal, and whether Try again can help. */
-export function accountRefusal(refusal: AccountRefusal): {
+export function accountRefusal(
+  refusal: AccountRefusal,
+  destination = '',
+): {
   text: string;
   again: boolean;
 } {
-  return { text: REFUSAL_TEXT[refusal], again: !FINAL_REFUSALS.has(refusal) };
+  const text = REFUSAL_TEXT[refusal];
+  return {
+    text: typeof text === 'function' ? text(destination) : text,
+    again: !FINAL_REFUSALS.has(refusal),
+  };
 }
 
 /** A confirm without a clear answer. It does not prove that no job exists. */

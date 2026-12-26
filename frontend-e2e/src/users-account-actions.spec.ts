@@ -638,6 +638,7 @@ test.describe('the four actions', () => {
       'Set attributes',
       'Suspend',
       'Reactivate',
+      'Move to OU',
       'Sign out',
       'Require password change',
     ]);
@@ -1644,9 +1645,9 @@ test.describe('the measures of the spacing review', () => {
     expect(panel.right).toBeCloseTo(bulk.right, 0);
     const items = await menu.getByRole('menuitem').all();
     const boxes = await Promise.all(items.map(boxOf));
-    expect(boxes.map(({ height }) => height)).toEqual([48, 48, 48, 48, 48]);
+    expect(boxes.map(({ height }) => height)).toEqual([48, 48, 48, 48, 48, 48]);
     expect(boxes[0].y - panel.y).toBe(8);
-    expect(panel.bottom - boxes[4].bottom).toBe(8);
+    expect(panel.bottom - boxes[5].bottom).toBe(8);
     const labels = await Promise.all(
       items.map((item) => boxOf(item.locator('.mat-mdc-menu-item-text'))),
     );

@@ -11,12 +11,18 @@ import type {
   UserAccountWriteBody,
 } from '@campus/google-connection';
 import { z } from 'zod';
-import type { JobItem, JobItemScope, JobTypeDefinition } from './job-types';
+import type {
+  JobItem,
+  JobItemScope,
+  JobStepContext,
+  JobTypeDefinition,
+} from './job-types';
 import {
   changedUsers,
   entityIdOf,
   userWriteFailure,
   userWriteSteps,
+  type UserWriteDatabase,
   type UserWriteDependencies,
   type UserWriteOperation,
   type UserWriteRefusal,
@@ -169,6 +175,41 @@ SELECT u.user_id AS "userId",u.connection_account AS "connectionAccount"
   FROM person CROSS JOIN LATERAL
     cc.user_protection(person.id,person.permission_version,$3::jsonb) u`;
 
+/**
+ * Refuse the connection account and any user without a protection row (S4 design section 6). The
+ * account job and the user import share this statement and this rule. A caller that protects only
+ * some of its users passes only those users.
+ */
+export async function refuseUserProtection(
+  database: Pick<UserWriteDatabase, 'query'>,
+  users: readonly { readonly userId: string }[],
+  context: Pick<JobStepContext, 'customerId' | 'executionId'>,
+): Promise<ReadonlyMap<string, UserWriteRefusal>> {
+  const answer = await database.query(protectionStatement, [
+    context.customerId,
+    context.executionId,
+    JSON.stringify(users.map(({ userId }) => ({ userId }))),
+  ]);
+  const free = new Set<unknown>();
+  const connection = new Set<unknown>();
+  for (const row of answer.rows)
+    (row['connectionAccount'] === false ? free : connection).add(row['userId']);
+  const refused = new Map<string, UserWriteRefusal>();
+  for (const { userId } of users)
+    if (connection.has(userId))
+      refused.set(userId, {
+        outcome: 'failed',
+        failure: 'account-protected',
+      });
+    // A missing row is a refusal, never "not protected" (migration 087).
+    else if (!free.has(userId))
+      refused.set(userId, {
+        outcome: 'skipped',
+        reason: 'permission-changed',
+      });
+  return refused;
+}
+
 /** The account job type definition (S4 design section 1). */
 export function userAccountJobTypes(
   dependencies: UserAccountJobDependencies,
@@ -182,33 +223,8 @@ export function userAccountJobTypes(
   > = {
     options: (raw) => accountOptionsSchema.parse(raw),
     request: accountUserOf,
-    refuse: async (users, context) => {
-      const answer = await dependencies.database.query(protectionStatement, [
-        context.customerId,
-        context.executionId,
-        JSON.stringify(users.map(({ userId }) => ({ userId }))),
-      ]);
-      const free = new Set<unknown>();
-      const connection = new Set<unknown>();
-      for (const row of answer.rows)
-        (row['connectionAccount'] === false ? free : connection).add(
-          row['userId'],
-        );
-      const refused = new Map<string, UserWriteRefusal>();
-      for (const { userId } of users)
-        if (connection.has(userId))
-          refused.set(userId, {
-            outcome: 'failed',
-            failure: 'account-protected',
-          });
-        // A missing row is a refusal, never "not protected" (migration 087).
-        else if (!free.has(userId))
-          refused.set(userId, {
-            outcome: 'skipped',
-            reason: 'permission-changed',
-          });
-      return refused;
-    },
+    refuse: (users, context) =>
+      refuseUserProtection(dependencies.database, users, context),
     // A user who already chose a new password no longer carries the flag, so a later read proves
     // less than the answer. The other actions of this set need the read-back.
     answerProves: ({ action }) => action === 'require-password-change',

@@ -8,6 +8,7 @@ import { createJobFileStore } from '@campus/job-files';
 import { JobStepFrame } from './job-steps.ts';
 import { userExportJobTypes } from './user-export-steps.ts';
 import { importJobType } from './device-import-steps.ts';
+import { userImportApplyJobTypes } from './user-import-apply-job-types.ts';
 
 const { location, job, executionId, batches, failed } = JSON.parse(
   process.argv[2],
@@ -24,6 +25,7 @@ const importSteps = [
   'updateEntityCache',
   'validateRows',
 ];
+const writeSteps = ['updateApiData', 'verifyApiData', 'updateEntityCache'];
 const execution = {
   jobId: job.jobId,
   startedAt: null,
@@ -33,7 +35,9 @@ const execution = {
       ? importSteps.map((name) =>
           step(name, name === 'readSource' ? 1 : batches),
         )
-      : [step('buildExport', batches), step('aggregateDataset', 1)],
+      : job.type === 'userImportApply'
+        ? writeSteps.map((name) => step(name, batches))
+        : [step('buildExport', batches), step('aggregateDataset', 1)],
 };
 const database = {
   async query(text, values) {
@@ -48,12 +52,16 @@ const database = {
 const store = await createJobFileStore({ location });
 /** The highest heap before a read. Each measurement follows a garbage collection. */
 let highest = 0;
+/** The highest process RSS beside the heap, because the worker container holds 512 MiB. */
+let highestRss = 0;
 const measured = {
   ...store,
   async readJson(path, maxBytes) {
     if (globalThis.gc) {
       globalThis.gc();
-      highest = Math.max(highest, process.memoryUsage().heapUsed);
+      const usage = process.memoryUsage();
+      highest = Math.max(highest, usage.heapUsed);
+      highestRss = Math.max(highestRss, usage.rss);
     }
     return await store.readJson(path, maxBytes);
   },
@@ -70,7 +78,20 @@ const definition =
           throw new Error('no drive');
         },
       })
-    : userExportJobTypes({ database })[0];
+    : job.type === 'userImportApply'
+      ? userImportApplyJobTypes({
+          database,
+          credential: {
+            open: () => {
+              throw new Error('no credential');
+            },
+          },
+          writer: {},
+          reader: {},
+          cache: {},
+          now: () => new Date(),
+        })[0]
+      : userExportJobTypes({ database })[0];
 const frame = new JobStepFrame({
   database,
   store: measured,
@@ -87,4 +108,8 @@ const answer = await frame.run(
   },
   new AbortController().signal,
 );
-print({ answer, highest });
+print({
+  answer,
+  highest,
+  rss: Math.max(highestRss, process.memoryUsage().rss),
+});

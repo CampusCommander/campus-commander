@@ -272,6 +272,131 @@ async function assertImportResults({ job, executionId, ids, cell }, status) {
   assert.equal(text.includes(cell), false, 'results.json holds a cell.');
 }
 
+/**
+ * Write the job files of one user import change job before its last step. Each user has one changed
+ * attribute in a category of 100 attributes, and each read-back entry holds the whole category.
+ */
+async function writeImportApply(users, attributes = 100) {
+  const store = await createJobFileStore({ location });
+  const write = (path, value) => store.writeJson(path, value, maximumBytes);
+  const executionId = randomUUID();
+  const job = {
+    jobId: randomUUID(),
+    customerId: 'C0123456',
+    displayId: 'IMP-201',
+    type: 'userImportApply',
+    configPath: 'jobConfig.json',
+    batchSize,
+    createdAt: null,
+  };
+  const ids = Array.from({ length: users }, (_, number) => idOf(number));
+  const schema = 'Student_Data';
+  const field = 'Field1';
+  const observedAt = new Date(Date.now() - 1_000).toISOString();
+  const category = { [field]: 'new' };
+  for (let number = 2; number <= attributes; number += 1)
+    category[`Field${number}`] = `value-${String(number).padStart(8, '0')}`;
+  await write(jobConfigPath(job.jobId), {
+    ...job,
+    options: {
+      roundSize: 250,
+      fields: [
+        {
+          schemaName: schema,
+          fieldName: field,
+          fieldType: 'STRING',
+          multiValued: false,
+        },
+      ],
+    },
+    data: {
+      users: ids.map((id, index) => ({
+        [id]: {
+          row: index + 2,
+          primaryEmail: `${id}@example.org`,
+          changes: [
+            {
+              type: 'attribute',
+              attribute: `attr:${schema}.${field}`,
+              label: field,
+              currentValue: 'old',
+              newValue: 'new',
+            },
+          ],
+        },
+      })),
+      recorded: Object.fromEntries(
+        ids.map((id) => [
+          id,
+          { orgUnitPath: '/Students/Grade 9', name: 'Example User' },
+        ]),
+      ),
+    },
+  });
+  const batches = Math.ceil(users / batchSize);
+  for (let batch = 0; batch < batches; batch += 1) {
+    const batchIds = ids.slice(batch * batchSize, (batch + 1) * batchSize);
+    await write(
+      batchResultsPath(job.jobId, executionId, 'updateApiData', batch),
+      {
+        success: [],
+        failure: [],
+      },
+    );
+    await write(
+      batchResultsPath(job.jobId, executionId, 'verifyApiData', batch),
+      {
+        success: batchIds.map((id) => ({
+          [id]: {
+            outcome: 'succeeded',
+            googleStatus: 200,
+            googleReason: null,
+            reason: null,
+            observedAt,
+            verifiedBy: 'read-back',
+            observed: { customSchemas: { [schema]: category } },
+          },
+        })),
+        failure: [],
+      },
+    );
+  }
+  return { location, job, executionId, batches, ids, observedAt };
+}
+
+/** Hold that results.json names each user in order and keeps no read value. */
+async function assertImportApplyResults(
+  { job, executionId, ids, observedAt },
+  status,
+) {
+  const text = await readFile(
+    join(location, 'jobs', resultsPath(job.jobId, executionId)),
+    'utf8',
+  );
+  const results = JSON.parse(text);
+  assert.equal(results.status, status);
+  assert.deepEqual(results.failure, []);
+  assert.ok(
+    isDeepStrictEqual(
+      results.success,
+      ids.map((id) => ({
+        [id]: { outcome: 'succeeded', observedAt, verifiedBy: 'read-back' },
+      })),
+    ),
+    'results.json names each user in order with its kept outcome.',
+  );
+  assert.equal(
+    text.includes('value-'),
+    false,
+    'results.json holds an observed value.',
+  );
+  assert.equal(
+    text.includes('customSchemas'),
+    false,
+    'results.json holds observed categories.',
+  );
+}
+
 test('finalize-memory: the child has the heap of the worker container', async () => {
   const { heapLimit, answer } = finalizeInChild(await writeExport(1, 1));
   assert.equal(Math.round(heapLimit / megabyte), 259);
@@ -346,4 +471,32 @@ test('import-failure-memory: 50,000 refused rows with a status cell of 2,000 cha
       force: true,
     });
   }
+});
+
+/** The largest user import change job of the product. Both branches share its files. */
+let largestImport;
+const largestImportRun = () => (largestImport ??= writeImportApply(50_000));
+
+test('S5-W3: an import of 50,000 users ends within the heap of the worker', async () => {
+  const run = await largestImportRun();
+  const { answer } = finalizeInChild(run);
+  assert.deepEqual(answer, {
+    status: 'completed',
+    successCount: 50_000,
+    failureCount: 0,
+  });
+  await assertImportApplyResults(run, 'completed');
+});
+
+test('S5-W3: the errors branch ends the same import within the heap of the worker', async () => {
+  const run = await largestImportRun();
+  const path = resultsPath(run.job.jobId, run.executionId);
+  await rm(join(location, 'jobs', path), { force: true });
+  const { answer } = finalizeInChild(run, { failed: true });
+  assert.deepEqual(answer, {
+    status: 'failed',
+    successCount: 50_000,
+    failureCount: 0,
+  });
+  await assertImportApplyResults(run, 'failed');
 });
