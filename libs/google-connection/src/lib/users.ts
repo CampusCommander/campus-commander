@@ -812,9 +812,10 @@ export class GoogleUserReader {
   /**
    * The status, the unit, and every attribute of each user of an import read-back (S5 design
    * section 7). The query names no category, because a mask with a removed category answers 400
-   * (C10). One request holds 50 users, one request after the other. An answer above the response
-   * limit fails the users of its own request, and each other fault ends the read. After an abort
-   * the finished requests keep their answers, and no later request leaves.
+   * (C10). One request holds 50 users, one request after the other. Each user has its first request
+   * before any repeat leaves, so a user with a lasting fault hides no other user. An answer above
+   * the response limit fails the users of its own request, and each other fault ends the read.
+   * After an abort the finished requests keep their answers, and no later request leaves.
    */
   async importReads(
     credential: DelegatedCredential,
@@ -827,39 +828,70 @@ export class GoogleUserReader {
     const values = new Map<string, UserImportRead>();
     const missing: string[] = [];
     const failed = new Map<string, BatchFailure>();
-    for (let start = 0; start < userIds.length; start += IMPORT_READ_USERS) {
-      const users = userIds.slice(start, start + IMPORT_READ_USERS);
-      try {
-        const read = await this.maskedReads(
+    const faults: string[] = [];
+    const ask = async (
+      open: readonly string[],
+      options?: Partial<BatchOptions>,
+    ) => {
+      for (let start = 0; start < open.length; start += IMPORT_READ_USERS) {
+        const users = open.slice(start, start + IMPORT_READ_USERS);
+        const read = await this.importRequest(
           credential,
           users,
-          () => ({
-            projection: 'full',
-            fields: 'suspended,suspensionReason,orgUnitPath,customSchemas',
-          }),
-          importReadAnswer,
           signal,
+          options,
         );
         for (const [userId, value] of read.values) values.set(userId, value);
-        for (const [userId, part] of read.failed) failed.set(userId, part);
+        for (const [userId, part] of read.failed)
+          if (options && ['quota', 'transient'].includes(part.kind))
+            faults.push(userId);
+          else failed.set(userId, part);
         missing.push(...read.missing);
-      } catch (error) {
-        if (
-          !(error instanceof GoogleConnectionError) ||
-          error.code !== 'invalid-response'
-        )
-          throw error;
-        for (const userId of users)
-          failed.set(userId, {
-            kind: 'invalid-response',
-            status: 200,
-            reason: null,
-            attempts: { quota: 0, transient: 0 },
-            body: null,
-          });
       }
-    }
+    };
+    await ask(userIds, { maxQuotaRetries: 0, maxTransientRetries: 0 });
+    await ask(faults);
     return { values, missing, failed };
+  }
+
+  /** One request of an import read. An answer above the response limit fails each of its users. */
+  private async importRequest(
+    credential: DelegatedCredential,
+    userIds: readonly string[],
+    signal: AbortSignal,
+    options?: Partial<BatchOptions>,
+  ): Promise<UserReads<UserImportRead>> {
+    try {
+      return await this.maskedReads(
+        credential,
+        userIds,
+        () => ({
+          projection: 'full',
+          fields: 'suspended,suspensionReason,orgUnitPath,customSchemas',
+        }),
+        importReadAnswer,
+        signal,
+        options,
+      );
+    } catch (error) {
+      if (
+        !(error instanceof GoogleConnectionError) ||
+        error.code !== 'invalid-response'
+      )
+        throw error;
+      const failure: BatchFailure = {
+        kind: 'invalid-response',
+        status: 200,
+        reason: null,
+        attempts: { quota: 0, transient: 0 },
+        body: null,
+      };
+      return {
+        values: new Map(),
+        missing: [],
+        failed: new Map(userIds.map((userId) => [userId, failure])),
+      };
+    }
   }
 
   /** One `users.get` part for each user of a read-back, with the read-only user scope. */
@@ -869,6 +901,7 @@ export class GoogleUserReader {
     query: () => NonNullable<BatchRequest['query']>,
     parse: (body: unknown) => T,
     signal: AbortSignal,
+    options?: Partial<BatchOptions>,
   ): Promise<UserReads<T>> {
     if (userIds.length === 0)
       return { values: new Map(), missing: [], failed: new Map() };
@@ -894,6 +927,7 @@ export class GoogleUserReader {
         batchUrl: batchEndpoint,
         requests,
         parse,
+        options,
         getClient: async (runSignal) => {
           try {
             return await scopedClient(

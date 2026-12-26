@@ -1953,6 +1953,41 @@ test('S5-G1: an import read asks for 50 users at a time', async (t) => {
   assert.equal(scopes.length, 3, 'a refused list takes no token');
 });
 
+test('S5-G1: an import read asks for each user once before it repeats one', async (t) => {
+  // u1 never answers, u4, u60, and u120 answer late, and Google refuses u5.
+  const users = importUsers(120);
+  const late = ['u4', 'u60', 'u120'];
+  const { google } = stubBatch(t, ({ key }, round) => {
+    if (key === 'u1') return null;
+    if (key === 'u5' || (late.includes(key) && round < 3)) {
+      const status = key === 'u5' ? 403 : key === 'u60' ? 429 : 503;
+      return { status, body: { error: { code: status, errors: [] } } };
+    }
+    return { status: 200, body: importState() };
+  });
+  const read = await importReads(users);
+  same(
+    google.keys().slice(0, 5),
+    [
+      users.slice(0, 50),
+      users.slice(50, 100),
+      users.slice(100),
+      ['u1', ...late],
+      ['u1'],
+    ],
+    'no repeat leaves before the last user had its first request',
+  );
+  assert.deepEqual(failures(read), [
+    ['u5', 'auth', 403],
+    ['u1', 'transient', 0],
+  ]);
+  same(
+    [...read.values.keys()].sort(),
+    users.filter((userId) => !['u1', 'u5'].includes(userId)).sort(),
+    'each other user is read',
+  );
+});
+
 test('S5-G1: an answer above the limit fails its own 50 users', async (t) => {
   const users = importUsers(120);
   const large = { Student: { Notes: 'x'.repeat(4 * 1024 * 1024) } };
