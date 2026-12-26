@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
+import { createServer } from 'node:http';
 import test from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
+import { gzipSync } from 'node:zlib';
 import { JWT, OAuth2Client } from 'google-auth-library';
 import { GOOGLE_CAPABILITIES } from '@campus/application-contracts';
 import { GoogleBatchService } from './batch.ts';
@@ -1795,28 +1797,52 @@ const failures = ({ failed }) =>
   [...failed].map(([userId, { kind, status }]) => [userId, kind, status]);
 
 /**
- * Answer as `stubBatch` does, below the real client. So the client itself ends an answer above its
- * limit.
+ * Answer as `stubBatch` does, from a local server. So the client itself ends an answer above its
+ * limit. The server declares the length of its answer, or it sends chunks or gzip.
  */
-function stubConnection(t, answer) {
+async function stubConnection(t, answer, form = 'declared') {
   const stubbed = stubBatch(t, answer);
   OAuth2Client.prototype.request.mock.restore();
+  const server = createServer(async (request, response) => {
+    const { headers, data } = await stubbed.google.client.request({
+      headers: request.headers,
+      body: Buffer.concat(await request.toArray()).toString(),
+    });
+    response.setHeader('content-type', headers.get('content-type'));
+    if (form === 'declared')
+      response.setHeader('content-length', Buffer.byteLength(data));
+    // Headers without a length, sent before the body, make a chunked answer.
+    if (form === 'gzip') response.setHeader('content-encoding', 'gzip');
+    response.flushHeaders();
+    response.end(form === 'gzip' ? gzipSync(data) : data);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const url = `http://127.0.0.1:${server.address().port}`;
   const transport = Object.getPrototypeOf(new OAuth2Client().transporter);
   const { request } = transport;
   t.mock.method(transport, 'request', function (options) {
-    return request.call(this, {
-      ...options,
-      fetchImplementation: async (_url, { headers, body }) => {
-        const reply = await stubbed.google.client.request({
-          headers: Object.fromEntries(headers),
-          body,
-        });
-        reply.headers.set('content-length', Buffer.byteLength(reply.data));
-        return new Response(reply.data, { headers: reply.headers });
-      },
-    });
+    return request.call(this, { ...options, url });
   });
   return stubbed;
+}
+
+/** Read as the worker does. The test clock ends the read after 25 seconds. */
+function workerReads(userIds) {
+  const clock = testClock();
+  const deadline = new AbortController();
+  const batch = new GoogleBatchService({
+    now: clock.now,
+    random: clock.random,
+    sleep: async (milliseconds, abort) => {
+      await clock.sleep(milliseconds, abort);
+      if (clock.time >= 25_000) deadline.abort();
+    },
+  });
+  return importReads(userIds, deadline.signal, batch);
 }
 
 test('S5-G1: an import read answers the state of each user', async (t) => {
@@ -1913,7 +1939,7 @@ test('S5-G1: an import read asks for 50 users at a time', async (t) => {
   const customSchemas = (userId) => ({
     Student: users.indexOf(userId) < 50 ? list : attributes,
   });
-  const { google, scopes } = stubConnection(t, ({ key }) => ({
+  const { google, scopes } = await stubConnection(t, ({ key }) => ({
     status: 200,
     body: importState({ customSchemas: customSchemas(key) }),
   }));
@@ -1988,10 +2014,30 @@ test('S5-G1: an import read asks for each user once before it repeats one', asyn
   );
 });
 
+test('S5-G1: one user with a lasting fault leaves 249 of 250 users read', async (t) => {
+  const users = importUsers(250);
+  const fault = (code) => ({ status: code, body: { error: { code } } });
+  const lasting = { 'a 429': fault(429), 'a 503': fault(503), nothing: null };
+  for (const [name, reply] of Object.entries(lasting)) {
+    const { google } = stubBatch(t, ({ key }) =>
+      key === 'u1' ? reply : { status: 200, body: importState() },
+    );
+    const read = await workerReads(users);
+    same([...read.values.keys()], users.slice(1), `${name} hides no user`);
+    assert.deepEqual(failures(read), [['u1', 'aborted', 0]], name);
+    assert.deepEqual(
+      google.keys().slice(5),
+      Array(6).fill(['u1']),
+      `${name}: after the five first requests, only this user repeats`,
+    );
+    t.mock.restoreAll();
+  }
+});
+
 test('S5-G1: an answer above the limit fails its own 50 users', async (t) => {
   const users = importUsers(120);
   const large = { Student: { Notes: 'x'.repeat(4 * 1024 * 1024) } };
-  const { google } = stubConnection(t, ({ key }) => ({
+  const { google } = await stubConnection(t, ({ key }) => ({
     status: 200,
     body: importState(key === 'u60' ? { customSchemas: large } : {}),
   }));
@@ -2030,6 +2076,35 @@ test('S5-G1: an answer above the limit fails its own 50 users', async (t) => {
     code: 'request-failed',
   });
   assert.equal(refused.google.sent.length, 2);
+});
+
+test('S5-G1: a chunked or a gzip answer above the limit leaves the 200 other users read', async (t) => {
+  // The client counts the bytes of these answers, and the batch service sees a lost request.
+  const users = importUsers(250);
+  const large = { Student: { Notes: 'x'.repeat(4 * 1024 * 1024) } };
+  for (const form of ['chunked', 'gzip']) {
+    const { google } = await stubConnection(
+      t,
+      ({ key }) => ({
+        status: 200,
+        body: importState(key === 'u60' ? { customSchemas: large } : {}),
+      }),
+      form,
+    );
+    const read = await workerReads(users);
+    same(
+      [...read.values.keys()],
+      [...users.slice(0, 50), ...users.slice(100)],
+      `${form}: each user of the other requests is read`,
+    );
+    same(
+      failures(read),
+      users.slice(50, 100).map((userId) => [userId, 'aborted', 0]),
+      `${form}: each user of the large answer fails`,
+    );
+    assert.equal(google.sent.length, 11, `${form}: 5 requests and 6 repeats`);
+    t.mock.restoreAll();
+  }
 });
 
 test('S5-G1: an abort between two calls keeps the finished answers', async (t) => {
