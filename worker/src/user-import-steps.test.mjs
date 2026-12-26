@@ -2081,6 +2081,7 @@ async function writeHeapImport(rows, attributes) {
   );
   const header = columns.map(({ header: cell }) => cell);
   const writer = createCsvWriter();
+  const tail = 'x'.repeat(48);
   let bytes = 0;
   const chunks = (async function* () {
     let chunk = writer.start() + writer.row(header);
@@ -2092,8 +2093,10 @@ async function writeHeapImport(rows, attributes) {
         'ACTIVE',
         '',
         '/Students',
-        ...Array.from({ length: attributes }, (_, index) =>
-          `v${String(number).padStart(6, '0')}-${String(index + 1).padStart(3, '0')}-xyz`,
+        ...Array.from(
+          { length: attributes },
+          (_, index) =>
+            `v${String(number).padStart(6, '0')}-${String(index + 1).padStart(3, '0')}-${tail}`,
         ),
       ]);
       if (number % 500 === 0) {
@@ -2109,27 +2112,27 @@ async function writeHeapImport(rows, attributes) {
       yield buffer;
     }
   })();
-  await store.write(uploadPath(job.jobId), chunks, maximumBytes);
-  await store.writeJson(
-    jobConfigPath(job.jobId),
-    {
-      ...job,
-      correlationId: randomUUID(),
-      options: {
-        mode: 'sync-all-rows',
-        source: {
-          type: 'csv',
-          path: uploadPath(job.jobId),
-          name: 'users-for-editing-IMP-001.csv',
-          sizeBytes: bytes,
+  await store.write(uploadPath(job.jobId), chunks, 1_000_000_000);
+    await store.writeJson(
+      jobConfigPath(job.jobId),
+      {
+        ...job,
+        correlationId: randomUUID(),
+        options: {
+          mode: 'sync-all-rows',
+          source: {
+            type: 'csv',
+            path: uploadPath(job.jobId),
+            name: 'users-for-editing-IMP-001.csv',
+            sizeBytes: bytes,
+          },
+          categories: [bigCategory],
         },
-        categories: [bigCategory],
+        data: { users: [] },
       },
-      data: { users: [] },
-    },
-    maximumBytes,
-  );
-  return { job };
+      1_000_000_000,
+    );
+    return { job };
 }
 
 test('S5-W2a heap readSource and split of 50,000 rows with 100 attributes end in a heap of 259 MB', async (context) => {
