@@ -885,3 +885,476 @@ test('S5-W3: no log and no error holds a value of a user', async (t) => {
   }
   assert.ok(failed.length > 0);
 });
+
+test('S5-W3: an unreadable or wrongly typed read value leaves the whole user Unknown', async () => {
+  const timeout = () =>
+    Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' });
+  const boolField = field('Access', {
+    schemaName: 'Campus',
+    fieldType: 'BOOL',
+  });
+  const boolList = field('Flags', {
+    schemaName: 'Campus',
+    fieldType: 'BOOL',
+    multiValued: true,
+  });
+  const countField = field('Count', { fieldType: 'INT64' });
+  const cases = [
+    {
+      name: 'an unreadable Boolean',
+      fields: [boolField],
+      stored: { Campus: { Access: 'unreadable' } },
+      change: change.attr({
+        category: 'Campus',
+        field: 'Access',
+        from: 'unreadable',
+        to: false,
+      }),
+    },
+    {
+      name: 'a Boolean list entry without a value',
+      fields: [boolList],
+      stored: { Campus: { Flags: [{ type: 'home' }] } },
+      change: change.attr({
+        category: 'Campus',
+        field: 'Flags',
+        from: [{ type: 'home' }],
+        to: [{ value: false }],
+      }),
+    },
+    {
+      name: 'a Boolean read for a text change',
+      fields: [field('Homeroom')],
+      stored: { StudentInfo: { Homeroom: false } },
+      change: change.attr({ from: 'B11', to: 'Bus' }),
+    },
+    {
+      name: 'a Boolean read for the text false',
+      fields: [field('Homeroom')],
+      stored: { StudentInfo: { Homeroom: false } },
+      change: change.attr({ from: 'B11', to: 'false' }),
+    },
+    {
+      name: 'a Boolean read for a whole number',
+      fields: [countField],
+      stored: { StudentInfo: { Count: true } },
+      change: change.attr({ field: 'Count', from: '1', to: 1 }),
+    },
+    {
+      name: 'a Boolean read for a decimal number',
+      fields: [field('Rate', { fieldType: 'DOUBLE' })],
+      stored: { StudentInfo: { Rate: true } },
+      change: change.attr({ field: 'Rate', from: 2.5, to: 1 }),
+    },
+    {
+      name: 'an unreadable whole number',
+      fields: [countField],
+      stored: { StudentInfo: { Count: 'unreadable' } },
+      change: change.attr({ field: 'Count', from: '1', to: 1 }),
+    },
+    {
+      name: 'a padded whole number',
+      fields: [countField],
+      stored: { StudentInfo: { Count: ' 7 ' } },
+      change: change.attr({ field: 'Count', from: '1', to: 7 }),
+    },
+    {
+      name: 'a whole number with a leading zero',
+      fields: [countField],
+      stored: { StudentInfo: { Count: '07' } },
+      change: change.attr({ field: 'Count', from: '1', to: 7 }),
+    },
+    {
+      name: 'a decimal number written with an exponent',
+      fields: [field('Rate', { fieldType: 'DOUBLE' })],
+      stored: { StudentInfo: { Rate: '1.5e0' } },
+      change: change.attr({ field: 'Rate', from: 2.5, to: 1.5 }),
+    },
+    {
+      name: 'an unsafe whole number',
+      fields: [countField],
+      stored: { StudentInfo: { Count: '9007199254740992' } },
+      change: change.attr({
+        field: 'Count',
+        from: '1',
+        to: 9007199254740992,
+      }),
+    },
+    {
+      name: 'a list for a single value',
+      fields: [field('Homeroom')],
+      stored: { StudentInfo: { Homeroom: ['Bus', 'Rail'] } },
+      change: change.attr({ from: 'B11', to: ['Bus', 'Rail'] }),
+    },
+    {
+      name: 'a Boolean list entry unreadable beside a value',
+      fields: [boolList],
+      stored: { Campus: { Flags: [{ type: 'home' }, false] } },
+      change: change.attr({
+        category: 'Campus',
+        field: 'Flags',
+        from: [{ value: true }],
+        to: [{ value: false }],
+      }),
+    },
+    {
+      name: 'a Boolean list with an extra entry',
+      fields: [boolList],
+      stored: { Campus: { Flags: [{ value: false }, true] } },
+      change: change.attr({
+        category: 'Campus',
+        field: 'Flags',
+        from: [{ value: true }],
+        to: [{ value: false }],
+      }),
+    },
+    {
+      name: 'a Boolean list with an unreadable entry in the request and the read',
+      fields: [boolList],
+      stored: { Campus: { Flags: [{ type: 'home' }, false] } },
+      change: change.attr({
+        category: 'Campus',
+        field: 'Flags',
+        from: [{ value: true }],
+        to: [{ type: 'home' }, { value: false }],
+      }),
+    },
+    {
+      name: 'a requested Boolean that is unreadable',
+      fields: [boolField],
+      stored: { Campus: { Access: 'unreadable' } },
+      change: change.attr({
+        category: 'Campus',
+        field: 'Access',
+        from: true,
+        to: 'unreadable',
+      }),
+    },
+    {
+      name: 'an infinite decimal number',
+      fields: [field('Rate', { fieldType: 'DOUBLE' })],
+      stored: { StudentInfo: { Rate: `1${'0'.repeat(400)}` } },
+      change: change.attr({
+        field: 'Rate',
+        from: '1',
+        to: `1${'0'.repeat(400)}`,
+      }),
+    },
+  ];
+  for (const { name, fields, stored, change: attributeChange } of cases) {
+    let sent = 0;
+    const run = await startImport({
+      items: [importRow('u1', [attributeChange])],
+      options: { fields },
+      hooks: {
+        outer: (_round, { body }) => {
+          if (!/^(PATCH|PUT) /m.test(body)) return undefined;
+          sent += 1;
+          return timeout();
+        },
+      },
+    });
+    seedSchemas(run, 'u1', stored);
+    assert.deepEqual(
+      await run.complete(),
+      { status: 'needs-review', successCount: 0, failureCount: 1 },
+      name,
+    );
+    const entry = (await run.entries()).u1;
+    assert.equal(entry.outcome, 'unknown', name);
+    assert.equal(entry.reason, 'value-differs', name);
+    assert.equal(sent, 1, name);
+    assert.equal(run.directory.reads().length, 3, name);
+    assert.deepEqual(run.sleeps, [40_000, 20_000, 30_000], name);
+    assert.deepEqual(
+      run.database.valuesOf('apply_user_attribute_job_values'),
+      [],
+      name,
+    );
+    assert.deepEqual(
+      run.database.valuesOf('apply_user_account_job_values'),
+      [],
+      name,
+    );
+    assert.deepEqual(run.events, [], name);
+  }
+});
+
+test('S5-W3: an unproved change of one user leaves it out of the cache', async () => {
+  const fields = [field('Access', { schemaName: 'Campus', fieldType: 'BOOL' })];
+  const run = await startImport({
+    items: [
+      importRow(
+        'u1',
+        [
+          change.attr({
+            category: 'Campus',
+            field: 'Access',
+            from: 'unreadable',
+            to: false,
+          }),
+        ],
+        { row: 2 },
+      ),
+      importRow(
+        'u2',
+        [
+          change.attr({
+            category: 'Campus',
+            field: 'Access',
+            from: true,
+            to: false,
+          }),
+        ],
+        { row: 3 },
+      ),
+    ],
+    options: { fields },
+    hooks: {
+      answer: (part, serve) => {
+        if (part.method === 'GET') return serve();
+        if (part.key === 'u1') return null;
+        serve();
+        return { status: 200, body: { id: 'u2' } };
+      },
+    },
+  });
+  seedSchemas(run, 'u1', { Campus: { Access: 'unreadable' } });
+  seedSchemas(run, 'u2', { Campus: { Access: true } });
+  assert.deepEqual(await run.complete(), {
+    status: 'needs-review',
+    successCount: 1,
+    failureCount: 1,
+  });
+  const entries = await run.entries();
+  assert.equal(entries.u1.outcome, 'unknown');
+  assert.equal(entries.u1.reason, 'value-differs');
+  assert.equal(entries.u2.outcome, 'succeeded');
+  const calls = run.database.valuesOf('apply_user_attribute_job_values');
+  assert.equal(calls.length, 1);
+  const entities = JSON.parse(calls[0][3]);
+  assert.deepEqual(
+    entities.map(({ userId }) => userId),
+    ['u2'],
+  );
+  assert.deepEqual(entities[0].covered, ['Campus']);
+  assert.deepEqual(run.database.valuesOf('apply_user_account_job_values'), []);
+});
+
+test('S5-W3: a readable canonical read value still proves the change', async () => {
+  const cases = [
+    {
+      name: 'a Boolean',
+      fields: [field('Access', { schemaName: 'Campus', fieldType: 'BOOL' })],
+      stored: { Campus: { Access: false } },
+      read: { Campus: { Access: false } },
+      change: change.attr({
+        category: 'Campus',
+        field: 'Access',
+        from: true,
+        to: false,
+      }),
+    },
+    {
+      name: 'a Boolean as its text',
+      fields: [field('Access', { schemaName: 'Campus', fieldType: 'BOOL' })],
+      stored: { Campus: { Access: false } },
+      read: { Campus: { Access: 'false' } },
+      change: change.attr({
+        category: 'Campus',
+        field: 'Access',
+        from: true,
+        to: false,
+      }),
+    },
+    {
+      name: 'a Boolean list entry with a value',
+      fields: [
+        field('Flags', {
+          schemaName: 'Campus',
+          fieldType: 'BOOL',
+          multiValued: true,
+        }),
+      ],
+      stored: { Campus: { Flags: [{ value: false, type: 'home' }] } },
+      read: { Campus: { Flags: [{ value: 'false', type: 'home' }] } },
+      change: change.attr({
+        category: 'Campus',
+        field: 'Flags',
+        from: [{ value: true }],
+        to: [{ value: false }],
+      }),
+    },
+    {
+      name: 'a whole number as its text',
+      fields: [field('Count', { fieldType: 'INT64' })],
+      stored: { StudentInfo: { Count: 7 } },
+      read: { StudentInfo: { Count: '7' } },
+      change: change.attr({ field: 'Count', from: 3, to: 7 }),
+    },
+    {
+      name: 'a decimal number as its text',
+      fields: [field('Rate', { fieldType: 'DOUBLE' })],
+      stored: { StudentInfo: { Rate: 1.5 } },
+      read: { StudentInfo: { Rate: '1.5' } },
+      change: change.attr({ field: 'Rate', from: 2.5, to: 1.5 }),
+    },
+    {
+      name: 'a text',
+      fields: [field('Homeroom')],
+      stored: { StudentInfo: { Homeroom: 'Bus' } },
+      read: { StudentInfo: { Homeroom: 'Bus' } },
+      change: change.attr({ from: 'B11', to: 'Bus' }),
+    },
+    {
+      name: 'an email in another case',
+      fields: [
+        field('Contact', {
+          schemaName: 'Campus',
+          fieldType: 'EMAIL',
+        }),
+      ],
+      stored: { Campus: { Contact: 'robin@example.org' } },
+      read: { Campus: { Contact: 'robin@example.org' } },
+      change: change.attr({
+        category: 'Campus',
+        field: 'Contact',
+        from: 'old@example.org',
+        to: 'Robin@Example.org',
+      }),
+    },
+    {
+      name: 'a clear with an empty list',
+      fields: [
+        field('Flags', {
+          schemaName: 'Campus',
+          fieldType: 'BOOL',
+          multiValued: true,
+        }),
+      ],
+      stored: { Campus: { Flags: [{ value: true }] } },
+      read: { Campus: { Flags: [] } },
+      change: change.clear({
+        category: 'Campus',
+        field: 'Flags',
+        from: [{ value: true }],
+      }),
+    },
+  ];
+  for (const { name, fields, stored, read, change: attributeChange } of cases) {
+    const run = await startImport({
+      items: [importRow('u1', [attributeChange])],
+      options: { fields },
+      hooks: { shows: () => ({ customSchemas: read }) },
+    });
+    seedSchemas(run, 'u1', stored);
+    assert.equal((await run.complete()).status, 'completed', name);
+    assert.equal((await run.entries()).u1.outcome, 'succeeded', name);
+    assert.equal(run.directory.reads().length, 1, name);
+  }
+});
+
+test('S5-W3: a provider echo of a submitted value stays out of every result', async () => {
+  const marker = 'planted-provider-value-XYZ';
+  const echo = (status, source) => ({
+    status,
+    body: {
+      error: {
+        code: status,
+        message: marker,
+        ...(source === 'errors'
+          ? { errors: [{ reason: marker }] }
+          : { status: marker }),
+      },
+    },
+  });
+  const outcomes = [
+    [400, 'failed', 'request-failed', null],
+    [503, 'unknown', 'unknown', 'provider-unavailable'],
+  ];
+  const finalizes = {
+    ordinary: async (run) => await run.complete(),
+    'errors before a poll': async (run) => {
+      await run.step('updateApiData');
+      return await run.finalize({ failed: true });
+    },
+    'errors after a poll': async (run) => {
+      await run.step('updateApiData');
+      return await run.endFailed();
+    },
+  };
+  for (const source of ['errors', 'status'])
+    for (const [status, outcome, code, fallback] of outcomes)
+      for (const delivery of ['onResponse', 'final map'])
+        for (const [path, finalize] of Object.entries(finalizes)) {
+          const label = `${source}, ${status}, ${delivery}, ${path}`;
+          const run = await startImport({
+            items: [
+              importRow('u1', [change.attr({ from: 'B11', to: marker })]),
+            ],
+            hooks: {
+              answer: (part, serve) =>
+                part.method === 'GET' ? serve() : echo(status, source),
+            },
+          });
+          if (delivery === 'final map') {
+            const { writer } = run.directory;
+            const send = writer.writeImports.bind(writer);
+            writer.writeImports = (credential, writes, signal, beforeSend) =>
+              send(credential, writes, signal, beforeSend, undefined);
+          }
+          const summary = await finalize(run);
+          assert.equal(
+            summary.status,
+            status === 400 ? 'failed' : 'needs-review',
+            label,
+          );
+          assert.equal(run.directory.writes().length, 1, label);
+          const steps =
+            path === 'errors before a poll'
+              ? ['updateApiData']
+              : ['updateApiData', 'verifyApiData'];
+          for (const step of steps) {
+            const entry = (await run.entries(step)).u1;
+            assert.equal(entry.outcome, outcome, `${label}, ${step}`);
+            assert.equal(entry.error, code, `${label}, ${step}`);
+            assert.equal(
+              entry.fallback,
+              fallback ?? undefined,
+              `${label}, ${step}`,
+            );
+            assert.equal(entry.googleStatus, status, `${label}, ${step}`);
+            assert.equal(
+              Object.hasOwn(entry, 'googleReason'),
+              false,
+              `${label}, ${step}`,
+            );
+            if (status === 400)
+              assert.equal(
+                Object.hasOwn(entry, 'reason'),
+                false,
+                `${label}, ${step}`,
+              );
+            assert.equal(
+              JSON.stringify(entry).includes(marker),
+              false,
+              `${label}, ${step}`,
+            );
+          }
+          assert.deepEqual(
+            run.database.valuesOf('apply_user_attribute_job_values'),
+            [],
+            label,
+          );
+          const results = await run.results();
+          assert.equal(JSON.stringify(results).includes(marker), false, label);
+          assert.equal(results.success.length, 0, label);
+          assert.equal(results.failure.length, 1, label);
+          const recorded = results.failure[0].u1;
+          assert.equal(recorded.outcome, outcome, label);
+          assert.equal(recorded.error, code, label);
+          assert.equal(recorded.fallback, fallback ?? undefined, label);
+          assert.equal(recorded.googleStatus, status, label);
+          assert.equal(Object.hasOwn(recorded, 'googleReason'), false, label);
+        }
+});

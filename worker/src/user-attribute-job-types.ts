@@ -554,6 +554,147 @@ function entries(value: unknown): (string | number | boolean)[] | null {
   return [value as string | number | boolean];
 }
 
+/**
+ * True when a read proves every requested attribute value of a user import (review round 1,
+ * R1). Both the requested value and the read value must be readable in the info type of the
+ * field, and so must every list entry. Equal canonical forms prove the change; an unreadable or
+ * wrongly typed value proves nothing. A clear matches only no value.
+ */
+export function provenValues(
+  requested: UserCustomSchemas,
+  observed: UserCustomSchemas,
+  fields: readonly WorkField[],
+): boolean {
+  const types = new Map(
+    fields.map((field) => [
+      `${field.schemaName}\u0000${field.fieldName}`,
+      field,
+    ]),
+  );
+  for (const [schemaName, attributes] of Object.entries(requested)) {
+    for (const [fieldName, wanted] of Object.entries(attributes ?? {})) {
+      const field = types.get(`${schemaName}\u0000${fieldName}`);
+      if (field === undefined) return false;
+      const observedSchema = ownValue(observed, schemaName);
+      const seen =
+        observedSchema !== null &&
+        typeof observedSchema === 'object' &&
+        !Array.isArray(observedSchema)
+          ? ownValue(observedSchema as Record<string, unknown>, fieldName)
+          : undefined;
+      if (!provesImportValue(wanted, seen, field)) return false;
+    }
+  }
+  return true;
+}
+
+/** One attribute value that its info type can read, in canonical form. */
+type ReadableValue = string | number | boolean;
+
+/** The canonical form of one scalar value, or undefined when its info type cannot read it. */
+function readableValue(
+  value: unknown,
+  fieldType: string | null,
+): ReadableValue | undefined {
+  if (fieldType === 'BOOL') {
+    if (value === true || value === 'true') return true;
+    if (value === false || value === 'false') return false;
+    return undefined;
+  }
+  if (fieldType === 'INT64') {
+    if (typeof value !== 'number' && typeof value !== 'string')
+      return undefined;
+    if (typeof value === 'string' && !/^-?(?:0|[1-9][0-9]*)$/.test(value))
+      return undefined;
+    const number = Number(value);
+    return Number.isSafeInteger(number) ? number : undefined;
+  }
+  if (fieldType === 'DOUBLE') {
+    if (typeof value !== 'number' && typeof value !== 'string')
+      return undefined;
+    if (
+      typeof value === 'string' &&
+      !/^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/.test(value)
+    )
+      return undefined;
+    const number = Number(value);
+    return Number.isFinite(number) ? number : undefined;
+  }
+  if (
+    fieldType === 'STRING' ||
+    fieldType === 'DATE' ||
+    fieldType === 'EMAIL' ||
+    fieldType === 'PHONE'
+  )
+    return typeof value === 'string' ? value : undefined;
+  return undefined;
+}
+
+/** One list entry as a readable value. An object entry reads its own `value` alone. */
+function readableEntry(
+  entry: unknown,
+  fieldType: string | null,
+): ReadableValue | undefined {
+  let scalar = entry;
+  if (entry !== null && typeof entry === 'object') {
+    if (Array.isArray(entry) || !Object.hasOwn(entry, 'value'))
+      return undefined;
+    scalar = (entry as { value?: unknown }).value;
+  }
+  return readableValue(scalar, fieldType);
+}
+
+/** The readable entries of one value, or null when the value or one entry is unreadable. */
+function readableEntries(
+  value: unknown,
+  field: WorkField,
+): ReadableValue[] | null {
+  if (value === null || value === undefined) return [];
+  const raw = Array.isArray(value) ? value : [value];
+  if (!field.multiValued && raw.length > 1) return null;
+  const values: ReadableValue[] = [];
+  for (const entry of raw) {
+    const scalar = readableEntry(entry, field.fieldType);
+    if (scalar === undefined) return null;
+    values.push(scalar);
+  }
+  return values;
+}
+
+/** Whether two readable values are equal in the canonical form of the field type. */
+function sameReadableValue(
+  wanted: ReadableValue,
+  seen: ReadableValue,
+  fieldType: string | null,
+): boolean {
+  if (
+    fieldType === 'EMAIL' &&
+    typeof wanted === 'string' &&
+    typeof seen === 'string'
+  )
+    return wanted.toLowerCase() === seen.toLowerCase();
+  return wanted === seen;
+}
+
+/** Whether one read value proves one requested value. A clear matches no value alone. */
+function provesImportValue(
+  wanted: unknown,
+  seen: unknown,
+  field: WorkField,
+): boolean {
+  if (wanted === null) {
+    if (seen === null || seen === undefined) return true;
+    return Array.isArray(seen) && seen.length === 0;
+  }
+  const left = readableEntries(wanted, field);
+  const right = readableEntries(seen, field);
+  if (left === null || right === null || left.length === 0) return false;
+  if (left.length !== right.length) return false;
+  return left.every((value, index) =>
+    sameReadableValue(value, right[index]!, field.fieldType),
+  );
+}
+
 /** Compare two scalar values in the canonical form of their field type. */
 function sameScalar(
   wanted: string | number | boolean,

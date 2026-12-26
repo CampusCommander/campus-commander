@@ -8,6 +8,8 @@ import {
 } from '@campus/application-contracts';
 import {
   userImportWriteBodySchema,
+  type BatchFailure,
+  type BatchResponseEvent,
   type CredentialCipher,
   type GoogleUserWriter,
   type UserImportRead,
@@ -20,6 +22,7 @@ import {
   changedValues,
   customSchemasOf,
   ownValue,
+  provenValues,
   sameJson,
   setOwn,
   type CustomSchemaValue,
@@ -74,6 +77,91 @@ interface ImportUser extends UserWriteUser {
   readonly suspended: boolean;
   readonly orgUnitPath: string;
   readonly destination: string | null;
+}
+
+/**
+ * The fixed provider reason codes that an import result entry keeps. Any other provider text is
+ * dropped from the event and from the final result map, so no submitted value reaches a file
+ * (review round 1, R2).
+ */
+const IMPORT_REASONS: ReadonlySet<string> = new Set([
+  'invalid',
+  'forbidden',
+  'notFound',
+  'conflict',
+  'conditionNotMet',
+  'rateLimitExceeded',
+  'userRateLimitExceeded',
+  'quotaExceeded',
+  'dailyLimitExceeded',
+  'backendError',
+  'domainPolicy',
+  'access_denied',
+  'admin_policy_enforced',
+  'unauthorized_client',
+  'invalid_grant',
+  'invalid_client',
+  'deleted_client',
+  'accessNotConfigured',
+  'invalid_scope',
+  'insufficientPermissions',
+  'userNotFound',
+  'orgUnitsNotSupported',
+  'invalidField',
+  'invalidQuery',
+  'invalidSchema',
+  'invalidUserKey',
+  'invalidCustomer',
+  'invalidProjection',
+  'invalidAlt',
+  'domainNotFound',
+  'parse-failed',
+  'page-limit',
+  'quota-time-limit',
+  'missing-part',
+  'network',
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'credential-rejected',
+  'delegation-not-authorized',
+  'api-not-enabled',
+  'policy-restricted',
+  'network-failure',
+  'scope-mismatch',
+  'permission-denied',
+  'quota',
+  'provider-unavailable',
+  'invalid-response',
+  'wrong-customer',
+  'request-failed',
+  'key-unavailable',
+]);
+
+/** Keep one provider reason only when it is a fixed known code. */
+function safeImportReason(reason: string | null): string | null {
+  return reason !== null && IMPORT_REASONS.has(reason) ? reason : null;
+}
+
+/** Drop arbitrary provider text from one part failure. */
+function safeImportFailure(failure: BatchFailure): BatchFailure {
+  const reason = safeImportReason(failure.reason);
+  return reason === failure.reason ? failure : { ...failure, reason };
+}
+
+/** Drop arbitrary provider text from one write answer event. */
+function safeImportEvent(
+  event: BatchResponseEvent<string>,
+): BatchResponseEvent<string> {
+  const { outcome } = event;
+  if (outcome.kind === 'success') return event;
+  const failure = safeImportFailure(outcome.failure);
+  if (failure === outcome.failure) return event;
+  if (outcome.kind === 'retry')
+    return { ...event, outcome: { ...outcome, failure } };
+  return { ...event, outcome: { ...outcome, failure } };
 }
 
 /** Parse the job options that the change job needs. The text is fixed and holds no value. */
@@ -222,11 +310,12 @@ function importUserOf(
 function importHolds(user: ImportUser, read: UserImportRead): boolean {
   if (user.changesStatus && read.suspended !== user.suspended) return false;
   if (user.changesUnit && read.orgUnitPath !== user.orgUnitPath) return false;
-  if (
-    user.categories.length > 0 &&
-    changedValues(user.requestedSchemas, read.customSchemas, user.fields)
-  )
-    return false;
+  if (user.categories.length > 0) {
+    if (changedValues(user.requestedSchemas, read.customSchemas, user.fields))
+      return false;
+    if (!provenValues(user.requestedSchemas, read.customSchemas, user.fields))
+      return false;
+  }
   return true;
 }
 
@@ -423,14 +512,25 @@ export function userImportApplyJobTypes(
       database: dependencies.database,
       credential: dependencies.credential,
       writer: {
-        send: (credential, requests, signal, beforeSend, onResponse) =>
-          dependencies.writer.writeImports(
+        send: async (credential, requests, signal, beforeSend, onResponse) => {
+          const result = await dependencies.writer.writeImports(
             credential,
             requests.map(({ userId, body }) => ({ userId, body })),
             signal,
             beforeSend,
-            onResponse,
-          ),
+            async (event) => {
+              await onResponse(safeImportEvent(event));
+            },
+          );
+          let changed = false;
+          const failed = new Map<string, BatchFailure>();
+          for (const [userId, failure] of result.failed) {
+            const safe = safeImportFailure(failure);
+            if (safe !== failure) changed = true;
+            failed.set(userId, safe);
+          }
+          return changed ? { succeeded: result.succeeded, failed } : result;
+        },
       },
       reader: {
         mask: () => [
