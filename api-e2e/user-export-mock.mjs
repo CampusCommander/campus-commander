@@ -22,6 +22,7 @@ export async function qualifyUserExportOnMock({
     jobListSchema,
     matchUserEditHeaders,
     userEditColumns,
+    userEditUnguardCell,
     userExportFileName,
     userExportReceiptSchema,
     userReportHeaders,
@@ -165,7 +166,7 @@ export async function qualifyUserExportOnMock({
     }),
   );
   assert.deepEqual(
-    reportRows.map((cells) => cells[1]),
+    reportRows.map((cells) => userEditUnguardCell(cells[1], 'text')),
     [...selected].reverse().map((user) => user.primary_email),
     'The report holds the three selected users in the descending grid sort.',
   );
