@@ -379,11 +379,20 @@ test('S5-W3: an item outside its options sends nothing', async () => {
       importRow('u1', [change.attr({ category: 'Other', field: 'Homeroom' })]),
       baseFields,
     ],
+    'a field of the options with an extra key': [
+      importRow('u1', [change.attr()]),
+      [{ ...baseFields[0], extra: true }],
+    ],
+    'an option outside the schema': [
+      importRow('u1', [change.status()]),
+      baseFields,
+      { unexpected: true },
+    ],
   };
-  for (const [name, [item, fields]] of Object.entries(cases)) {
+  for (const [name, [item, fields, extra = {}]] of Object.entries(cases)) {
     const run = await startImport({
       items: [item],
-      options: { fields },
+      options: { fields, ...extra },
     });
     await assert.rejects(run.step('updateApiData'), unavailable, name);
     assert.equal(run.directory.tokens(), 0, name);
