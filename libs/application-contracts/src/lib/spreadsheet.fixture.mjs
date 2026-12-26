@@ -129,15 +129,25 @@ export const quotedFormulas = [
   ['behind the guard tab', formula, 'none'],
   ['that a decimal comma joins to the next cell', 'Mon;+5', '&CONCAT(A:A);y'],
 ];
+/**
+ * Whether the last cell of a record takes the next row at `;`. A quote opens a cell at its start only, a
+ * doubled quote closes nothing, and an open quote reads over the record end (the record, "A long line at
+ * a semicolon").
+ */
+export const joinsNextRow = (record) =>
+  /(?:^|[;\r\n])"/.test(
+    record.replace(/(^|[;\r\n])"(?:[^"]|"")*"(?!")/g, '$1'),
+  );
 /** Values with a `;`, a comma, or two lines that stay in each file. */
 export const ordinaryTexts = [
   ...['Mon; Tue', '+1 555 0100; +1 555 0101', '+15550100; +15550101'],
-  ...['Room 4, near the door', 'Room 4\nnear the door'],
+  ...['Room 4, near the door', 'Room 4\nnear the door', 'Room 4; '],
 ];
 /** The accepted cost of the rule: ordinary values that leave as `[read only]`. */
 export const refusedTexts = [
   ...['Room 4; @front desk', 'Bus 7; -late', 'Blood type; +', 'Math; -'],
   ...['Grade\n+', 'Repaired\n-----', 'Call\n+15550100, ask for Ana\nBack'],
+  ...['Room 4;', 'ana.lee@example.org;', 'Ask for "Ana;"'],
 ];
 /**
  * A cell that runs a planted call. A sign starts the formula, and Excel keeps a cell with a space or a

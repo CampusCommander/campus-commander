@@ -1527,13 +1527,14 @@ async function startUserWrite(scenario) {
       ),
   };
 }
-/** Each poll of the read-back waited for the answer of the poll before it. */
+/** Each poll of the read-back waited for the answer of the poll before it. A 503 names no wait. */
 function assertWaits(calls, waitSeconds) {
   const polls = calls.filter((call) => call.body.step === 'verifyApiData');
   for (const [index, poll] of polls.slice(1).entries())
     assert.ok(
-      poll.startedAt - polls[index].endedAt >= waitSeconds * 1000,
-      `round ${index + 1} left before its wait ended`,
+      polls[index].status !== 200 ||
+        poll.startedAt - polls[index].endedAt >= waitSeconds * 1000,
+      `poll ${index + 1} left before its wait ended`,
     );
 }
 
@@ -1614,6 +1615,110 @@ test('S4-W5: a Kestra restart during the wait repeats no batch step, and the job
       'verifyApiData 1',
       'verifyApiData 2',
       'finalize',
+    ],
+  );
+});
+
+/**
+ * One user write job of four batches that ends on the errors branch. One `finalize` with
+ * `failed: true` comes after each other call. Answers the calls and the polls of that branch.
+ */
+async function runFailedUserWrite(scenario) {
+  const job = await startUserWrite({
+    batches: 4,
+    pollRounds: 2,
+    waitSeconds: 2,
+    ...scenario,
+  });
+  await fixture.waitForState(job.executionId, 'FAILED');
+  const calls = await job.calls();
+  const finalizes = calls.filter(({ body }) => body.step === 'finalize');
+  assert.deepEqual(
+    finalizes.map(({ body }) => body.failed),
+    [true],
+  );
+  assert.ok(
+    calls.every(
+      (call) => call === finalizes[0] || call.endedAt <= finalizes[0].startedAt,
+    ),
+    'a call ran beside or after finalize',
+  );
+  const polls = calls.filter(
+    ({ body }) => body.step !== 'finalize' && body.failed === true,
+  );
+  for (const { body, authorized } of polls) {
+    assert.equal(authorized, true);
+    assert.equal(body.step, 'verifyApiData');
+    assert.deepEqual(
+      Object.keys(body).sort(),
+      [...STEP_KEYS.finalize, 'attempt', 'round'].sort(),
+    );
+  }
+  assertWaits(polls, 2);
+  return { calls, polls };
+}
+const lostBatch = {
+  fail: { batch: 2, step: 'updateApiData', calls: 99, status: 503 },
+};
+/** The calls of one request that always gets 503. Its task has three attempts, and the HTTP client
+ *  of Kestra sends each attempt two times. */
+const lostCalls = 6;
+
+test('user-write-outcomes: a job with one lost batch of four polls before its finalize', async () => {
+  const { calls, polls } = await runFailedUserWrite(lostBatch);
+  assert.deepEqual(
+    calls.filter(({ body }) => body.batch === 2).map(({ status }) => status),
+    Array(lostCalls).fill(503),
+  );
+  assert.deepEqual(
+    polls.map(({ body, status }) => [body.round, body.attempt, status]),
+    [
+      [0, 0, 200],
+      [1, 0, 200],
+      [2, 0, 200],
+    ],
+  );
+});
+
+test('user-write-outcomes: a poll of the errors branch that fails in each attempt still gets its finalize', async () => {
+  const { polls } = await runFailedUserWrite({
+    ...lostBatch,
+    pollFailRound: 1,
+    pollFailCalls: 99,
+  });
+  assert.deepEqual(
+    polls.map(({ body, status }) => [body.round, status]),
+    [[0, 200], ...Array(lostCalls).fill([1, 503])],
+  );
+});
+
+test('user-write-outcomes: a job with a failed split gets no poll and still gets its finalize', async () => {
+  const { calls, polls } = await runFailedUserWrite({ splitStatus: 503 });
+  assert.deepEqual(polls, []);
+  assert.deepEqual(
+    calls.map(({ body }) => body.step),
+    ['begin', ...Array(lostCalls).fill('split'), 'finalize'],
+  );
+});
+
+test('user-write-outcomes: a failed poll of the main loop starts the polls of the errors branch', async () => {
+  // The main loop takes each failure, so round 1 of the errors branch gets its answer.
+  const { calls, polls } = await runFailedUserWrite({
+    pollFailRound: 1,
+    pollFailCalls: lostCalls,
+  });
+  assert.deepEqual(
+    calls
+      .filter(({ body }) => body.step === 'verifyApiData' && !body.failed)
+      .map(({ body, status }) => [body.round, status]),
+    [[0, 200], ...Array(lostCalls).fill([1, 503])],
+  );
+  assert.deepEqual(
+    polls.map(({ body, status }) => [body.round, status]),
+    [
+      [0, 200],
+      [1, 200],
+      [2, 200],
     ],
   );
 });

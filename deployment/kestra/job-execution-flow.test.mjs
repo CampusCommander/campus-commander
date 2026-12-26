@@ -531,12 +531,41 @@ test('job_execution_poll finalizes on both ends and holds no finally block', asy
   assertRequestForm(finalize);
   assert.deepEqual(bodyKeys(finalize), bodies.finalize);
   assert.equal(bodyKeys(finalize).includes('failed'), false);
-  assert.equal(definition.errors.length, 1);
-  const [failed] = definition.errors;
+  const failed = definition.errors.at(-1);
   assert.equal(failed.id, 'finalizeFailed');
   assertRequestForm(failed);
   assert.deepEqual(bodyKeys(failed), bodies.finalizeFailed);
   assert.match(failed.body, /"failed":\s*true/);
   assert.equal(definition.finally, undefined);
   assert.equal(/\nfinally:/.test(source), false);
+});
+
+test('user-write-outcomes: the errors branch polls and then finalizes', async () => {
+  const { definition } = await flow('job-execution-poll.yaml');
+  assert.deepEqual(
+    definition.errors.map(({ id }) => id),
+    ['pollFailed', 'finalizeFailed'],
+  );
+  // The loop has the form of `poll`. Its bound fails nothing, so `finalizeFailed` follows it.
+  const { failOnMaxReached, ...poll } = definition.tasks[3];
+  assert.equal(failOnMaxReached, true);
+  const [round, wait] = poll.tasks;
+  const own = (text) => text.replace('pollRound', 'pollFailedRound');
+  assert.deepEqual(definition.errors[0], {
+    ...poll,
+    id: 'pollFailed',
+    condition: own(poll.condition),
+    checkFrequency: { interval: 'PT1S', maxDuration: 'PT6H' },
+    tasks: [
+      {
+        ...round,
+        id: 'pollFailedRound',
+        body: round.body.replace(
+          'taskrun.attemptsCount',
+          'taskrun.attemptsCount,\n  "failed": true',
+        ),
+      },
+      { ...wait, id: 'waitFailed', pauseDuration: own(wait.pauseDuration) },
+    ],
+  });
 });

@@ -11,6 +11,7 @@ import { startMock } from '@campuscommander/admin-sdk-mock';
 import { GOOGLE_CAPABILITIES } from '@campus/application-contracts';
 import { GoogleDeviceReader } from './devices.ts';
 import { validateServiceAccount } from './credential.ts';
+import { GoogleUserReader, GoogleUserWriter } from './users.ts';
 
 /** The device readers request one exact scope per capability. */
 const readerScopes = [
@@ -820,6 +821,93 @@ test('a refused PATCH changes no field', async () => {
   );
 
   assert.deepEqual(await read(), before, 'a refused PATCH changes no field');
+});
+
+test('S5-G1: one PATCH and one PUT of an import read back, and each other field stays', async () => {
+  const { customerId, adminEmail } = await mock.createDomain({
+    tier: 'small',
+    seed: 'import-fixture',
+    customSchemas: true,
+  });
+  const key = mock.credential(
+    customerId,
+    ['user-inventory', 'user-changes'].map(
+      (id) =>
+        GOOGLE_CAPABILITIES.find((capability) => capability.id === id).scope,
+    ),
+  );
+  const importer = {
+    serviceAccount: validateServiceAccount(key, key.client_id),
+    subject: adminEmail,
+  };
+  const signal = () => AbortSignal.timeout(timeout);
+  const users = new GoogleUserReader();
+  const writer = new GoogleUserWriter();
+  const everyone = await collect(
+    users.userPages(importer, customerId, signal()),
+  );
+  const student = everyone.find(
+    (user) => !user.suspended && user.customSchemas.StudentInfo?.Homeroom,
+  );
+  assert.ok(student, 'the seed holds an active student with a homeroom');
+  const { userId } = student;
+  const destination = everyone.find(
+    (user) => user.orgUnitPath !== student.orgUnitPath,
+  ).orgUnitPath;
+
+  /** Write one body and check its method, the state that the read-back shows, and the whole user. */
+  const step = async (method, body, state) => {
+    const methods = [];
+    const { succeeded, failed } = await writer.writeImports(
+      importer,
+      [{ userId, body }],
+      signal(),
+      undefined,
+      (event) => {
+        methods.push(event.request.method);
+      },
+    );
+    assert.deepEqual(methods, [method]);
+    assert.deepEqual([...succeeded], [[userId, [userId]]]);
+    assert.equal(failed.size, 0);
+    const read = await writer.importReads(importer, [userId], signal());
+    assert.deepEqual(read.values.get(userId), state);
+    const whole = await users.users(importer, customerId, [userId], signal());
+    assert.deepEqual(whole.users, [{ ...student, ...state }]);
+  };
+  // The seed holds none of these values.
+  const Homeroom = 'Import room';
+  const Programs = [{ value: 'Import A' }, { value: 'Import B' }];
+  const kept = { ...student.customSchemas.StudentInfo, Programs };
+  delete kept.Homeroom;
+  const moved = {
+    suspended: true,
+    suspensionReason: 'ADMIN',
+    orgUnitPath: destination,
+  };
+  await step(
+    'PATCH',
+    {
+      suspended: true,
+      orgUnitPath: destination,
+      customSchemas: { StudentInfo: { Homeroom, Programs } },
+    },
+    {
+      ...moved,
+      customSchemas: {
+        ...student.customSchemas,
+        StudentInfo: { ...kept, Homeroom },
+      },
+    },
+  );
+  await step(
+    'PUT',
+    { customSchemas: { StudentInfo: { Homeroom: null } } },
+    {
+      ...moved,
+      customSchemas: { ...student.customSchemas, StudentInfo: kept },
+    },
+  );
 });
 
 test('the mock releases every listener', async () => {
