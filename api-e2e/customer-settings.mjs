@@ -318,10 +318,31 @@ export async function qualifyCustomerSettings({
   assert.ok(cookie);
   const sessionKey = `cc:auth:session:${createHash('sha256').update(cookie.value).digest('hex')}`;
   assert.equal(await redis.del(sessionKey), 1);
-  await page.getByRole('button', { name: 'Refresh saved settings' }).click();
-  await expect(
-    page.getByRole('button', { name: 'Recheck access' }),
-  ).toBeVisible();
+  const recheck = page.getByRole('button', { name: 'Recheck access' });
+  const missing =
+    'After the session delete, neither the refresh click nor the page showed Recheck access.';
+  // Another request of the page can see the session end first. The settings page
+  // then already shows Recheck access and the refresh control is disabled.
+  if (!(await recheck.isVisible())) {
+    try {
+      await page
+        .getByRole('button', { name: 'Refresh saved settings' })
+        .click();
+    } catch (error) {
+      // The click cannot land when a request of the page ended the session while
+      // the click waited for the disabled refresh control.
+      const refresh = page.getByRole('button', {
+        name: 'Refresh saved settings',
+      });
+      if (
+        !(await recheck.isVisible()) ||
+        (await refresh.count()) !== 1 ||
+        !(await refresh.isDisabled())
+      )
+        throw new Error(missing, { cause: error });
+    }
+  }
+  await expect(recheck, missing).toBeVisible();
   const loginPage = await page.context().newPage();
   await qualificationSignIn(
     loginPage,
