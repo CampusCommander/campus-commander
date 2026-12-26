@@ -1843,12 +1843,10 @@ test('S5-G1: an import read answers the state of each user', async (t) => {
         body: { error: { code: status, errors: [{ reason }] } },
       };
     }
-    const { customSchemas, ...account } = answers[key];
     // Google answers the attributes to the full projection alone.
-    return {
-      status: 200,
-      body: query.projection === 'full' ? answers[key] : account,
-    };
+    const body = { ...answers[key] };
+    if (query.projection !== 'full') delete body.customSchemas;
+    return { status: 200, body };
   });
   const users = [
     ...Object.keys(answers),

@@ -875,9 +875,11 @@ test('S5-G1: one PATCH and one PUT of an import read back, and each other field 
     const whole = await users.users(importer, customerId, [userId], signal());
     assert.deepEqual(whole.users, [{ ...student, ...state }]);
   };
-  const Homeroom = 'B12';
-  const Programs = [{ value: 'ELL' }, { value: 'Band' }];
-  const { Homeroom: _old, ...kept } = student.customSchemas.StudentInfo;
+  // The seed holds none of these values.
+  const Homeroom = 'Import room';
+  const Programs = [{ value: 'Import A' }, { value: 'Import B' }];
+  const kept = { ...student.customSchemas.StudentInfo, Programs };
+  delete kept.Homeroom;
   const moved = {
     suspended: true,
     suspensionReason: 'ADMIN',
@@ -894,7 +896,7 @@ test('S5-G1: one PATCH and one PUT of an import read back, and each other field 
       ...moved,
       customSchemas: {
         ...student.customSchemas,
-        StudentInfo: { ...kept, Homeroom, Programs },
+        StudentInfo: { ...kept, Homeroom },
       },
     },
   );
@@ -903,10 +905,7 @@ test('S5-G1: one PATCH and one PUT of an import read back, and each other field 
     { customSchemas: { StudentInfo: { Homeroom: null } } },
     {
       ...moved,
-      customSchemas: {
-        ...student.customSchemas,
-        StudentInfo: { ...kept, Programs },
-      },
+      customSchemas: { ...student.customSchemas, StudentInfo: kept },
     },
   );
 });
