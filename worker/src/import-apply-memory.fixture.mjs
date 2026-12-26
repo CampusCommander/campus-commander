@@ -11,7 +11,6 @@ import { getHeapStatistics } from 'node:v8';
 import {
   batchResultsPath,
   createJobFileStore,
-  jobConfigPath,
   resultsPath,
 } from '@campus/job-files';
 import {

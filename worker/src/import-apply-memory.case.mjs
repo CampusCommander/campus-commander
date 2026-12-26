@@ -211,7 +211,7 @@ export function runChild(prepared, trial = 1) {
       maxBuffer: 32 * megabyte,
     },
   );
-  let report = {};
+  const report = {};
   for (const line of result.stdout.split('\n')) {
     if (!line.startsWith('{')) continue;
     try {
