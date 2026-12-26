@@ -270,6 +270,10 @@ class MoveCampus {
   readonly users: UserRow[];
   selected = 0;
   outside: number;
+  /** The administrator warning count of the next preview answer. */
+  googleAdministrators = 0;
+  /** The Google role warning of one user of the next preview answer. */
+  targetRoles: Record<string, 'super' | 'delegated'> = {};
   /** The answer of each `GET /api/users/account-org-units`. */
   treeAnswer: (() => DeviceOrgUnitTree) | null = null;
   treeHold: Promise<void> | null = null;
@@ -308,7 +312,7 @@ class MoveCampus {
         userName: user.fullName || null,
         primaryEmail: user.primaryEmail,
         orgUnitPath: user.orgUnitPath,
-        googleRole: null,
+        googleRole: this.targetRoles[user.fullName] ?? null,
         currentValue: user.orgUnitPath,
         newValue: user.orgUnitPath === destination ? null : destination,
         reason: user.orgUnitPath === destination ? 'already-in-org-unit' : null,
@@ -327,7 +331,7 @@ class MoveCampus {
       proposed: proposed.length,
       excluded: targets.length - proposed.length + this.outside,
       outside: this.outside,
-      googleAdministrators: 0,
+      googleAdministrators: this.googleAdministrators,
     });
     this.previews.push({ preview, targets, job: null });
     return preview;
@@ -915,6 +919,74 @@ async function expectWrapped(
   await page.setViewportSize({ width: 1440, height: 900 });
 }
 
+/**
+ * The row viewport below the sticky headings, and the reach of every row name and of
+ * the first row role warning in a compact-height review (S4-F2). A row can be taller
+ * than the viewport, so each box is tested at the table scroll position that brings it
+ * into the open area below the sticky headings.
+ */
+const compactRows = (dialog: Locator) =>
+  dialog.evaluate((root) => {
+    const wrap = root.querySelector<HTMLElement>('.report-table-wrap')!;
+    const body = root.querySelector<HTMLElement>('.export-body')!;
+    const head = wrap.querySelector<HTMLElement>('thead tr')!;
+    const rows = [...wrap.querySelectorAll<HTMLElement>('tbody tr')];
+    const rangeBox = (element: HTMLElement) => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      return range.getBoundingClientRect();
+    };
+    const reach = (element: HTMLElement) => {
+      wrap.scrollTop = 0;
+      const start = rangeBox(element);
+      const headBox = head.getBoundingClientRect();
+      const wrapBox = wrap.getBoundingClientRect();
+      const bodyBox = body.getBoundingClientRect();
+      const dialogBox = root.getBoundingClientRect();
+      const limit = Math.min(wrapBox.bottom, bodyBox.bottom, dialogBox.bottom);
+      const low = headBox.bottom + start.height / 2 + 0.5;
+      const high = limit - start.height / 2 - 0.5;
+      const center = start.top + start.height / 2;
+      const target = Math.max(low, Math.min(high, center));
+      const maxScroll = wrap.scrollHeight - wrap.clientHeight;
+      wrap.scrollTop = Math.max(0, Math.min(maxScroll, center - target));
+      const box = rangeBox(element);
+      const hitX = box.left + box.width / 2;
+      const hitY = box.top + box.height / 2;
+      const targetElement = document.elementFromPoint(hitX, hitY);
+      const result = {
+        text: element.textContent?.trim() ?? '',
+        fits: low <= high,
+        visible:
+          box.top >= headBox.bottom - 0.5 &&
+          box.bottom <= limit + 0.5 &&
+          box.left >= wrapBox.left - 0.5 &&
+          box.right <= wrapBox.right + 0.5,
+        hit:
+          !!targetElement &&
+          (targetElement === element || element.contains(targetElement)),
+      };
+      wrap.scrollTop = 0;
+      return result;
+    };
+    const headBox = head.getBoundingClientRect();
+    const names = rows.map((row) =>
+      reach(row.querySelector<HTMLElement>('.user-text .nw')!),
+    );
+    const roleSpan = rows[0]!.querySelector<HTMLElement>(
+      '.row-warning > span:last-child',
+    )!;
+    const role = reach(roleSpan);
+    return {
+      headHeight: headBox.height,
+      rowViewport: wrap.clientHeight - headBox.height,
+      rows: rows.length,
+      bodyScrolls: body.scrollHeight > body.clientHeight,
+      names,
+      role,
+    };
+  });
+
 /** A deep tree under /Students with a Terminal leaf, for the long-path layout checks. */
 function deepCampus(segment: string, depth: number) {
   const campus = new MoveCampus(MOVE_NAMES, 0);
@@ -1035,24 +1107,32 @@ const deepLayout = (dialog: Locator) =>
     let tableReport = null;
     let selectedReport = null;
     if (wrap) {
-      const wrapBox = wrap.getBoundingClientRect();
       tableReport = {
         clientHeight: wrap.clientHeight,
         scrollHeight: wrap.scrollHeight,
       };
       body.scrollTop = body.scrollHeight;
       wrap.scrollTop = wrap.scrollHeight;
+      wrap.scrollLeft = wrap.scrollWidth;
+      // Scrolling the body moves the table wrap, so measure both after the scroll.
+      const wrapBox = wrap.getBoundingClientRect();
+      const bodyAfter = body.getBoundingClientRect();
       const last =
         root.querySelector<HTMLElement>(
           'tbody tr:last-child td:last-child .new-value',
         ) ?? root.querySelector<HTMLElement>('tbody tr:last-child');
       if (last) {
         const box = last.getBoundingClientRect();
-        const top = Math.max(box.top, wrapBox.top, bodyBox.top, dialogBox.top);
+        const top = Math.max(
+          box.top,
+          wrapBox.top,
+          bodyAfter.top,
+          dialogBox.top,
+        );
         const bottom = Math.min(
           box.bottom,
           wrapBox.bottom,
-          bodyBox.bottom,
+          bodyAfter.bottom,
           dialogBox.bottom,
         );
         const visible = Math.max(0, bottom - top);
@@ -1095,6 +1175,7 @@ const deepLayout = (dialog: Locator) =>
       },
     );
     if (wrap) {
+      wrap.scrollLeft = 0;
       wrap.scrollTop = 0;
       body.scrollTop = 0;
     } else if (selected) {
@@ -1608,6 +1689,202 @@ test.describe('the browser states of Move to OU', () => {
         await settle(page);
         await page.screenshot({ path: join(shots, `${state}.png`) });
         await expectDeepLayout(dialog, state, true);
+        await expectNoAxe(page, state);
+      }
+    });
+
+  for (const compactCase of [
+    {
+      width: 768,
+      height: 650,
+      segment:
+        'NorthCentralDistrictMiddleAndHighSchoolInternationalBaccalaureateDiplomaProgramStudentsCampus',
+      depth: 2,
+      length: 206,
+    },
+    {
+      width: 1440,
+      height: 641,
+      segment:
+        'NORTHWESTWASHINGTONMIDDLEANDHIGHSCHOOLWESTCAMPUSMATHEMATICSWORKSHOPWESTWING',
+      depth: 3,
+      length: 247,
+    },
+  ])
+    test(`both move warning lines keep names, role, keyboard focus, and footer in reach at ${compactCase.width}x${compactCase.height}`, async ({
+      page,
+    }) => {
+      const { width, height, segment, depth, length } = compactCase;
+      const label = `${width}x${height}`;
+      await page.setViewportSize({ width, height });
+      const { campus, path, leafId } = deepCampus(segment, depth);
+      expect(path.length).toBe(length);
+      // Eight selected users, six proposed, two unseen, and one administrator.
+      campus.outside = 2;
+      campus.googleAdministrators = 1;
+      campus.targetRoles['Abdul Karim'] = 'super';
+      await openUsers(page, campus);
+      const menu = await openMenu(page);
+      await menuItem(menu, 'Move to OU').click();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog.locator('[role="treeitem"]')).toHaveCount(2);
+      await dialog.getByRole('searchbox').fill('Terminal');
+      await treeItem(dialog, leafId).click();
+      await expect(dialog.locator('.selected-path')).toHaveText(
+        `Selected: ${path}`,
+      );
+      await button(dialog, 'Review').click();
+      await expect(step(dialog, 'Review')).toBeFocused();
+      await settle(page);
+      await expect(dialog.locator('.export-sub')).toHaveText(
+        `8 selected users · ${path}`,
+      );
+      await expect(dialog.locator('.count-term dd')).toHaveText([
+        '8',
+        '6',
+        '2',
+      ]);
+      await expect(dialog.locator('.report-tabs button')).toHaveText([
+        'All 8',
+        'Proposed 6',
+        'Excluded 2',
+      ]);
+      const warnings = dialog.locator('.meta-line');
+      await expect(warnings).toHaveCount(2);
+      // The warning icon glyph sits inside the line, so read the text without icons.
+      const warningText = await warnings.evaluateAll((lines) =>
+        lines.map((line) => {
+          const copy = line.cloneNode(true) as HTMLElement;
+          copy
+            .querySelectorAll('.material-symbols-outlined')
+            .forEach((icon) => icon.remove());
+          return copy.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+        }),
+      );
+      expect(warningText).toEqual([
+        '1 proposed user is a Google administrator. Review this user before you continue.',
+        '2 selected users are outside your access and are left out of the job. The list does not show them.',
+      ]);
+      await expect(warnings.nth(0)).toBeVisible();
+      await expect(warnings.nth(1)).toBeVisible();
+      await expect(dialog.locator('.row-warning > span:last-child')).toHaveText(
+        ['Super admin'],
+      );
+      await expect(button(dialog, 'Move 6 users')).toBeEnabled();
+
+      for (const colorScheme of ['light', 'dark'] as const) {
+        const state = `move-compact-${label}-review-${colorScheme}`;
+        await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+        await settle(page);
+        await page.screenshot({ path: join(shots, `${state}.png`) });
+
+        // The rows keep a viewport below the sticky headings and the body scrolls.
+        const rows = await compactRows(dialog);
+        expect(rows.rows, `${state} row count`).toBe(6);
+        expect(
+          rows.rowViewport,
+          `${state} row viewport`,
+        ).toBeGreaterThanOrEqual(70);
+        expect(rows.bodyScrolls, `${state} body scrolls`).toBe(true);
+        expect(
+          rows.names.map((entry) => entry.text).sort(),
+          `${state} names`,
+        ).toEqual([...MOVE_NAMES].sort());
+        for (const name of rows.names) {
+          expect(name.fits, `${state} ${name.text} fits`).toBe(true);
+          expect(name.visible, `${state} ${name.text} visible`).toBe(true);
+          expect(name.hit, `${state} ${name.text} hit`).toBe(true);
+        }
+        expect(rows.role.text, `${state} role`).toBe('Super admin');
+        expect(rows.role.fits, `${state} role fits`).toBe(true);
+        expect(rows.role.visible, `${state} role visible`).toBe(true);
+        expect(rows.role.hit, `${state} role hit`).toBe(true);
+
+        // Tab to the table, scroll it to the end, then Tab to the first details link.
+        await dialog.locator('.report-tabs button').last().focus();
+        await page.keyboard.press('Tab');
+        await expect(dialog.locator('.report-table-wrap')).toBeFocused();
+        await page.keyboard.press('End');
+        await page.keyboard.press('Tab');
+        const focus = await dialog.evaluate((root) => {
+          const active = document.activeElement as HTMLElement | null;
+          const wrap = root.querySelector<HTMLElement>('.report-table-wrap')!;
+          const body = root.querySelector<HTMLElement>('.export-body')!;
+          const head = wrap.querySelector<HTMLElement>('thead tr')!;
+          const box = active?.getBoundingClientRect();
+          const wrapBox = wrap.getBoundingClientRect();
+          const bodyBox = body.getBoundingClientRect();
+          const headBox = head.getBoundingClientRect();
+          const center = box
+            ? document.elementFromPoint(
+                box.left + box.width / 2,
+                box.top + box.height / 2,
+              )
+            : null;
+          return {
+            link: active?.matches('tbody tr:first-child .user-link') ?? false,
+            label: active?.getAttribute('aria-label') ?? '',
+            belowHead:
+              !!box &&
+              box.top >= headBox.bottom - 0.5 &&
+              box.bottom <= wrapBox.bottom + 0.5 &&
+              box.bottom <= bodyBox.bottom + 0.5,
+            hit:
+              !!active &&
+              !!center &&
+              (center === active || active.contains(center)),
+          };
+        });
+        expect(focus.link, `${state} focus link`).toBe(true);
+        expect(focus.label, `${state} focus label`).toBe(
+          'Open details for Abdul Karim',
+        );
+        expect(focus.belowHead, `${state} focus below head`).toBe(true);
+        expect(focus.hit, `${state} focus hit`).toBe(true);
+
+        // Scrolling the body and table to the end reaches the last row and the footer.
+        const layout = await deepLayout(dialog);
+        expect(layout.pageOverflow, `${state} page overflow`).toBe(0);
+        expect(layout.dialog.overflowX, `${state} dialog overflow`).toBe(0);
+        expect(layout.body.overflowX, `${state} body overflow`).toBe(0);
+        expect(layout.table, `${state} table`).not.toBeNull();
+        expect(
+          layout.table!.clientHeight,
+          `${state} table viewport`,
+        ).toBeGreaterThanOrEqual(130);
+        expect(layout.last, `${state} last row`).not.toBeNull();
+        expect(
+          layout.last!.visible,
+          `${state} last row pixels`,
+        ).toBeGreaterThan(0);
+        expect(layout.last!.hit, `${state} last row hit`).toBe(true);
+        expect(layout.last!.text, `${state} last row text`).toContain(
+          'Terminal',
+        );
+        expect(layout.actions.contained, `${state} actions`).toBe(true);
+        expect(
+          layout.buttons.map((entry) => entry.text),
+          state,
+        ).toEqual(['Back', 'Move 6 users']);
+        for (const control of layout.buttons) {
+          expect(control.hit, `${state} ${control.text} hit`).toBe(true);
+          expect(
+            control.bottom,
+            `${state} ${control.text} bottom`,
+          ).toBeLessThanOrEqual(layout.dialog.bottom + 0.5);
+          expect(
+            control.bottom,
+            `${state} ${control.text} viewport`,
+          ).toBeLessThanOrEqual(layout.viewport.height + 0.5);
+          expect(
+            control.left,
+            `${state} ${control.text} left`,
+          ).toBeGreaterThanOrEqual(0);
+          expect(
+            control.right,
+            `${state} ${control.text} right`,
+          ).toBeLessThanOrEqual(layout.viewport.width);
+        }
         await expectNoAxe(page, state);
       }
     });
