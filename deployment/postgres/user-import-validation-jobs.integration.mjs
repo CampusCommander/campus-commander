@@ -35,7 +35,8 @@ import {
  */
 export function qualifyUserImportValidationJobs(given) {
   return withImportFixture(given, 'User import validation', async (fixture) => {
-    const { customer, admin, adminRow, call, check, checkTrial, refused } = fixture;
+    const { customer, admin, adminRow, call, check, checkTrial, refused } =
+      fixture;
     const { migrator, person, addJob, addRun, addPlan, ask } = fixture;
     const finalize = (run, status, success, failure) =>
       call(
@@ -278,7 +279,8 @@ export function qualifyUserImportValidationJobs(given) {
     const csvFor = async (rows, categories = []) => {
       const writer = createCsvWriter();
       const columns = userEditColumns(categories);
-      let text = writer.start() + writer.row(columns.map(({ header }) => header));
+      let text =
+        writer.start() + writer.row(columns.map(({ header }) => header));
       for (const row of rows) text += writer.row(await row);
       return text;
     };
@@ -312,7 +314,7 @@ export function qualifyUserImportValidationJobs(given) {
           .map(({ key }) => [key, values[key] ?? '']),
       });
       return columns.map(({ key }) =>
-        key === 'checksum' ? checksum : values[key] ?? '',
+        key === 'checksum' ? checksum : (values[key] ?? ''),
       );
     };
     const frameFor = async (actor, jobId, csv, reader, options = {}) => {
@@ -381,7 +383,13 @@ export function qualifyUserImportValidationJobs(given) {
             envelope: { sealed: true },
           }),
         },
-        reader: reader ?? { userStates: async () => ({ values: new Map(), missing: [], failed: new Map() }) },
+        reader: reader ?? {
+          userStates: async () => ({
+            values: new Map(),
+            missing: [],
+            failed: new Map(),
+          }),
+        },
         cache: {
           setRecords: noop,
           remove: noop,
@@ -398,7 +406,11 @@ export function qualifyUserImportValidationJobs(given) {
         store,
         types: new Map([[definition.type, definition]]),
       });
-      const identity = { customerId: customer, jobId, correlationId: randomUUID() };
+      const identity = {
+        customerId: customer,
+        jobId,
+        correlationId: randomUUID(),
+      };
       const signal = new AbortController().signal;
       const begun = await frame.run(
         {
@@ -414,7 +426,9 @@ export function qualifyUserImportValidationJobs(given) {
             step,
             ...identity,
             executionId: begun.executionId,
-            ...(['split', 'finalize', 'begin'].includes(step) ? {} : { attempt: 0 }),
+            ...(['split', 'finalize', 'begin'].includes(step)
+              ? {}
+              : { attempt: 0 }),
             ...extra,
           },
           signal,
@@ -439,7 +453,13 @@ export function qualifyUserImportValidationJobs(given) {
               batchResultsPath(jobId, begun.executionId, 'validateRows', 0),
               100_000_000,
             );
-      return { executionId: begun.executionId, results, validate, store, finalized };
+      return {
+        executionId: begun.executionId,
+        results,
+        validate,
+        store,
+        finalized,
+      };
     };
 
     try {
@@ -454,11 +474,24 @@ export function qualifyUserImportValidationJobs(given) {
           await addUnit(a, rootId);
           await addUnit(b, rootId);
           const actor = await person([]);
-          await addScoped(actor, ['users:read', 'users:write', 'users:bulk-actions'], [a]);
-          const visible = await addUser({ path: a, fullName: 'S5 W2B Visible' });
+          await addScoped(
+            actor,
+            ['users:read', 'users:write', 'users:bulk-actions'],
+            [a],
+          );
+          const visible = await addUser({
+            path: a,
+            fullName: 'S5 W2B Visible',
+          });
           const hidden = await addUser({ path: b, fullName: 'S5 W2B Hidden' });
-          const removed = await addUser({ path: a, fullName: 'S5 W2B Removed' });
-          await admin('UPDATE cc.users SET removed_at=clock_timestamp() WHERE customer_id=$1 AND user_id=$2', [customer, removed.userId]);
+          const removed = await addUser({
+            path: a,
+            fullName: 'S5 W2B Removed',
+          });
+          await admin(
+            'UPDATE cc.users SET removed_at=clock_timestamp() WHERE customer_id=$1 AND user_id=$2',
+            [customer, removed.userId],
+          );
           const unknownId = 'W2B-UNKNOWN';
           const googleCalls = [];
           const reader = {
@@ -475,12 +508,32 @@ export function qualifyUserImportValidationJobs(given) {
           };
           const jobId = await createJob(actor);
           const csv = await csvFor([
-            rowFor({ userId: hidden.userId, name: 'File Hidden Marker', email: 'file.hidden@example.org', path: a, newStatus: 'SUSPENDED' }),
-            rowFor({ userId: unknownId, name: 'File Unknown Marker', email: 'file.unknown@example.org', path: a, newStatus: 'SUSPENDED' }),
-            rowFor({ userId: removed.userId, name: 'File Removed Marker', email: 'file.removed@example.org', path: a, newStatus: 'SUSPENDED' }),
+            rowFor({
+              userId: hidden.userId,
+              name: 'File Hidden Marker',
+              email: 'file.hidden@example.org',
+              path: a,
+              newStatus: 'SUSPENDED',
+            }),
+            rowFor({
+              userId: unknownId,
+              name: 'File Unknown Marker',
+              email: 'file.unknown@example.org',
+              path: a,
+              newStatus: 'SUSPENDED',
+            }),
+            rowFor({
+              userId: removed.userId,
+              name: 'File Removed Marker',
+              email: 'file.removed@example.org',
+              path: a,
+              newStatus: 'SUSPENDED',
+            }),
           ]);
           const run = await frameFor(actor, jobId, csv, reader);
-          const refused = run.validate.failure.map((item) => Object.values(item)[0]);
+          const refused = run.validate.failure.map(
+            (item) => Object.values(item)[0],
+          );
           assert.equal(refused.length, 3);
           for (const row of refused)
             assert.equal(row.reasons.length, 1, JSON.stringify(row));
@@ -492,11 +545,14 @@ export function qualifyUserImportValidationJobs(given) {
             refused.map((row) => row.reasons[0].submittedValue),
             [hidden.userId, unknownId, removed.userId].map(userEditUserIdCell),
           );
-          assert.ok(refused.every((row) => row.reasons[0].column === 'User ID'));
+          assert.ok(
+            refused.every((row) => row.reasons[0].column === 'User ID'),
+          );
           assert.ok(
             refused.every(
               (row) =>
-                row.reasons[0].text === USER_IMPORT_REJECTION_TEXTS['user-unknown'],
+                row.reasons[0].text ===
+                USER_IMPORT_REJECTION_TEXTS['user-unknown'],
             ),
           );
           assert.deepEqual(
@@ -508,7 +564,13 @@ export function qualifyUserImportValidationJobs(given) {
             ],
           );
           const cores = refused.map(
-            ({ row: _row, userName: _name, primaryEmail: _email, reasons, ...rest }) => ({
+            ({
+              row: _row,
+              userName: _name,
+              primaryEmail: _email,
+              reasons,
+              ...rest
+            }) => ({
               ...rest,
               reasons: reasons.map(
                 ({ submittedValue: _value, ...reason }) => reason,
@@ -528,14 +590,28 @@ export function qualifyUserImportValidationJobs(given) {
           const fullReader = {
             async userStates(_credential, ids) {
               fullCalls.push([...ids]);
-              return { values: new Map(), missing: [...ids], failed: new Map() };
+              return {
+                values: new Map(),
+                missing: [...ids],
+                failed: new Map(),
+              };
             },
           };
           const fullJobId = await createJob(fullActor);
           const fullCsv = await csvFor([
-            rowFor({ userId: removed.userId, name: 'File Full Removed', email: 'file.full@example.org', path: a }),
+            rowFor({
+              userId: removed.userId,
+              name: 'File Full Removed',
+              email: 'file.full@example.org',
+              path: a,
+            }),
           ]);
-          const fullRun = await frameFor(fullActor, fullJobId, fullCsv, fullReader);
+          const fullRun = await frameFor(
+            fullActor,
+            fullJobId,
+            fullCsv,
+            fullReader,
+          );
           assert.deepEqual(fullCalls.flat(), []);
           assert.equal(fullRun.validate.success.length, 0);
           assert.equal(fullRun.validate.failure.length, 1);
@@ -562,7 +638,11 @@ export function qualifyUserImportValidationJobs(given) {
           const rootId = units.get(root);
           await addUnit(a, rootId);
           const actor = await person([]);
-          await addScoped(actor, ['users:read', 'users:write', 'users:bulk-actions'], [a]);
+          await addScoped(
+            actor,
+            ['users:read', 'users:write', 'users:bulk-actions'],
+            [a],
+          );
           const stale = await addUser({ path: a, fullName: 'S5 W2B Old' });
           const googleCalls = [];
           const refreshed = { ...stale, fullName: 'S5 W2B Refreshed' };
@@ -570,14 +650,26 @@ export function qualifyUserImportValidationJobs(given) {
             async userStates(_credential, ids) {
               googleCalls.push([...ids]);
               const values = new Map();
-              for (const id of ids) if (id === stale.userId) values.set(id, refreshed);
+              for (const id of ids)
+                if (id === stale.userId) values.set(id, refreshed);
               return { values, missing: [], failed: new Map() };
             },
           };
           const mixed = await createJob(actor);
           const csvMixed = await csvFor([
-            rowFor({ userId: stale.userId, name: stale.fullName, email: stale.primaryEmail, path: a, newStatus: 'SUSPENDED' }),
-            rowFor({ userId: 'W2B-MISSING', name: 'Missing Person', email: 'missing@example.org', path: a }),
+            rowFor({
+              userId: stale.userId,
+              name: stale.fullName,
+              email: stale.primaryEmail,
+              path: a,
+              newStatus: 'SUSPENDED',
+            }),
+            rowFor({
+              userId: 'W2B-MISSING',
+              name: 'Missing Person',
+              email: 'missing@example.org',
+              path: a,
+            }),
           ]);
           const mixedRun = await frameFor(actor, mixed, csvMixed, reader);
           assert.equal(mixedRun.results.outputs.counts.rows, 2);
@@ -591,9 +683,19 @@ export function qualifyUserImportValidationJobs(given) {
 
           const refusedJob = await createJob(actor);
           const csvRefused = await csvFor([
-            rowFor({ userId: 'W2B-MISSING-2', name: 'Missing Two', email: 'missing2@example.org', path: a }),
+            rowFor({
+              userId: 'W2B-MISSING-2',
+              name: 'Missing Two',
+              email: 'missing2@example.org',
+              path: a,
+            }),
           ]);
-          const refusedRun = await frameFor(actor, refusedJob, csvRefused, reader);
+          const refusedRun = await frameFor(
+            actor,
+            refusedJob,
+            csvRefused,
+            reader,
+          );
           assert.equal(refusedRun.results.outputs.counts.rows, 1);
           assert.equal(refusedRun.results.outputs.counts.proposed, 0);
           assert.equal(refusedRun.results.outputs.counts.rejected, 1);
@@ -613,7 +715,11 @@ export function qualifyUserImportValidationJobs(given) {
           await addUnit(a, rootId);
           await addUnit(b, rootId);
           const actor = await person([]);
-          await addScoped(actor, ['users:read', 'users:write', 'users:bulk-actions'], [a]);
+          await addScoped(
+            actor,
+            ['users:read', 'users:write', 'users:bulk-actions'],
+            [a],
+          );
           const moved = await addUser({ path: a, fullName: 'S5 W2B Mover' });
           const hiddenDestination = await addUser({
             path: a,
@@ -643,10 +749,30 @@ export function qualifyUserImportValidationJobs(given) {
           };
           const jobId = await createJob(actor);
           const csv = await csvFor([
-            rowFor({ userId: moved.userId, name: moved.fullName, email: moved.primaryEmail, path: a }),
-            rowFor({ userId: hiddenDestination.userId, name: hiddenDestination.fullName, email: hiddenDestination.primaryEmail, path: b }),
-            rowFor({ userId: missingDestination.userId, name: missingDestination.fullName, email: missingDestination.primaryEmail, path: outside }),
-            rowFor({ userId: missingInside.userId, name: missingInside.fullName, email: missingInside.primaryEmail, path: `${a}/NoSuch` }),
+            rowFor({
+              userId: moved.userId,
+              name: moved.fullName,
+              email: moved.primaryEmail,
+              path: a,
+            }),
+            rowFor({
+              userId: hiddenDestination.userId,
+              name: hiddenDestination.fullName,
+              email: hiddenDestination.primaryEmail,
+              path: b,
+            }),
+            rowFor({
+              userId: missingDestination.userId,
+              name: missingDestination.fullName,
+              email: missingDestination.primaryEmail,
+              path: outside,
+            }),
+            rowFor({
+              userId: missingInside.userId,
+              name: missingInside.fullName,
+              email: missingInside.primaryEmail,
+              path: `${a}/NoSuch`,
+            }),
           ]);
           const run = await frameFor(actor, jobId, csv, reader, {
             afterStep: async (step) => {
@@ -658,7 +784,9 @@ export function qualifyUserImportValidationJobs(given) {
             },
           });
           assert.deepEqual(googleCalls.flat(), [moved.userId]);
-          const refused = run.validate.failure.map((item) => Object.values(item)[0]);
+          const refused = run.validate.failure.map(
+            (item) => Object.values(item)[0],
+          );
           assert.equal(refused.length, 4);
           const byUser = new Map(
             run.validate.failure.map((item) => [
@@ -668,7 +796,10 @@ export function qualifyUserImportValidationJobs(given) {
           );
           const movedReason = byUser.get(moved.userId);
           assert.equal(movedReason.code, 'user-unknown');
-          assert.equal(movedReason.text, USER_IMPORT_REJECTION_TEXTS['user-unknown']);
+          assert.equal(
+            movedReason.text,
+            USER_IMPORT_REJECTION_TEXTS['user-unknown'],
+          );
           const hiddenReason = byUser.get(hiddenDestination.userId);
           const missingReason = byUser.get(missingDestination.userId);
           assert.equal(hiddenReason.code, 'org-unit-outside');
@@ -719,7 +850,10 @@ export function qualifyUserImportValidationJobs(given) {
                   'DELETE FROM cc.access_role_actions WHERE role_id=$1 AND action=$2',
                   [role, missing],
                 );
-                await admin('SELECT cc.recompute_access_scope(ARRAY[$1::uuid])', [actor]);
+                await admin(
+                  'SELECT cc.recompute_access_scope(ARRAY[$1::uuid])',
+                  [actor],
+                );
               },
             });
             const refused = Object.values(run.validate.failure[0])[0];
@@ -745,8 +879,12 @@ export function qualifyUserImportValidationJobs(given) {
           const rootId = units.get(root);
           await addUnit(a, rootId);
           const sharedId = `W2B-${randomUUID().slice(0, 8)}`;
-          await admin('ALTER TABLE cc.org_units DROP CONSTRAINT org_units_customer_id_fkey');
-          await admin('ALTER TABLE cc.users DROP CONSTRAINT users_customer_id_fkey');
+          await admin(
+            'ALTER TABLE cc.org_units DROP CONSTRAINT org_units_customer_id_fkey',
+          );
+          await admin(
+            'ALTER TABLE cc.users DROP CONSTRAINT users_customer_id_fkey',
+          );
           made.restoreCustomerFks = true;
           await addUnit(otherRoot, null, otherCustomer);
           await addUnit(otherUnit, null, otherCustomer);
@@ -765,17 +903,30 @@ export function qualifyUserImportValidationJobs(given) {
             lastSync: new Date().toISOString(),
           });
           const actor = await person([]);
-          await addScoped(actor, ['users:read', 'users:write', 'users:bulk-actions'], [a]);
+          await addScoped(
+            actor,
+            ['users:read', 'users:write', 'users:bulk-actions'],
+            [a],
+          );
           const googleCalls = [];
           const reader = {
             async userStates(_credential, ids) {
               googleCalls.push([...ids]);
-              return { values: new Map(), missing: [...ids], failed: new Map() };
+              return {
+                values: new Map(),
+                missing: [...ids],
+                failed: new Map(),
+              };
             },
           };
           const jobId = await createJob(actor);
           const csv = await csvFor([
-            rowFor({ userId: own.userId, name: own.fullName, email: own.primaryEmail, path: a }),
+            rowFor({
+              userId: own.userId,
+              name: own.fullName,
+              email: own.primaryEmail,
+              path: a,
+            }),
           ]);
           const run = await frameFor(actor, jobId, csv, reader);
           assert.deepEqual(googleCalls.flat(), []);
@@ -825,11 +976,17 @@ export function qualifyUserImportValidationJobs(given) {
           const removedRefused = fullRefused.get(fullUser.userId);
           assert.equal(removedRefused.reasons.length, 1);
           assert.equal(removedRefused.reasons[0].code, 'org-unit-unknown');
-          assert.equal(removedRefused.reasons[0].text, userImportUnitRejectionText(removedUnit));
+          assert.equal(
+            removedRefused.reasons[0].text,
+            userImportUnitRejectionText(removedUnit),
+          );
           const otherRefused = fullRefused.get(fullOther.userId);
           assert.equal(otherRefused.reasons.length, 1);
           assert.equal(otherRefused.reasons[0].code, 'org-unit-unknown');
-          assert.equal(otherRefused.reasons[0].text, userImportUnitRejectionText(otherUnit));
+          assert.equal(
+            otherRefused.reasons[0].text,
+            userImportUnitRejectionText(otherUnit),
+          );
         },
       );
 
@@ -895,7 +1052,10 @@ export function qualifyUserImportValidationJobs(given) {
               [customer],
             )
           )?.subject;
-          assert.ok(subject, 'The connection credential has a delegated subject.');
+          assert.ok(
+            subject,
+            'The connection credential has a delegated subject.',
+          );
           const root = unitPath('Protect');
           const a = `${root}/A`;
           await addUnit(root);
@@ -923,7 +1083,11 @@ export function qualifyUserImportValidationJobs(given) {
             readAt: null,
           };
           const actor = await person([]);
-          await addScoped(actor, ['users:read', 'users:write', 'users:bulk-actions'], [a]);
+          await addScoped(
+            actor,
+            ['users:read', 'users:write', 'users:bulk-actions'],
+            [a],
+          );
           const fresh = new Date().toISOString();
           const byEmail = await addUser({
             path: a,
@@ -986,7 +1150,10 @@ export function qualifyUserImportValidationJobs(given) {
             const row = Object.values(item)[0];
             assert.equal(row.reasons.length, 1);
             assert.equal(row.reasons[0].code, 'account-protected');
-            assert.equal(row.reasons[0].text, USER_IMPORT_REJECTION_TEXTS['account-protected']);
+            assert.equal(
+              row.reasons[0].text,
+              USER_IMPORT_REJECTION_TEXTS['account-protected'],
+            );
           }
           assert.equal(run.validate.success.length, 1);
           const accepted = Object.values(run.validate.success[0])[0];
@@ -997,24 +1164,41 @@ export function qualifyUserImportValidationJobs(given) {
       );
     } finally {
       for (const id of made.assignments)
-        await admin('DELETE FROM cc.access_scope_paths WHERE assignment_id=$1', [id]);
+        await admin(
+          'DELETE FROM cc.access_scope_paths WHERE assignment_id=$1',
+          [id],
+        );
       for (const id of made.assignments)
-        await admin('DELETE FROM cc.access_assignments WHERE assignment_id=$1', [id]);
+        await admin(
+          'DELETE FROM cc.access_assignments WHERE assignment_id=$1',
+          [id],
+        );
       for (const id of made.collections) {
         await admin(
           'DELETE FROM cc.org_unit_collection_entries WHERE collection_id=$1',
           [id],
         );
-        await admin('DELETE FROM cc.org_unit_collections WHERE collection_id=$1', [id]);
+        await admin(
+          'DELETE FROM cc.org_unit_collections WHERE collection_id=$1',
+          [id],
+        );
       }
       for (const id of made.roles) {
-        await admin('DELETE FROM cc.access_role_actions WHERE role_id=$1', [id]);
+        await admin('DELETE FROM cc.access_role_actions WHERE role_id=$1', [
+          id,
+        ]);
         await admin('DELETE FROM cc.access_roles WHERE role_id=$1', [id]);
       }
       for (const { customerId, userId: id } of made.users)
-        await admin('DELETE FROM cc.users WHERE customer_id=$1 AND user_id=$2', [customerId, id]);
+        await admin(
+          'DELETE FROM cc.users WHERE customer_id=$1 AND user_id=$2',
+          [customerId, id],
+        );
       for (const { customerId, id } of made.units)
-        await admin('DELETE FROM cc.org_units WHERE customer_id=$1 AND org_unit_id=$2', [customerId, id]);
+        await admin(
+          'DELETE FROM cc.org_units WHERE customer_id=$1 AND org_unit_id=$2',
+          [customerId, id],
+        );
       if (made.restoreCustomerFks) {
         await admin(
           'ALTER TABLE cc.users ADD CONSTRAINT users_customer_id_fkey FOREIGN KEY(customer_id) REFERENCES cc.google_connection(customer_id)',

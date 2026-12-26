@@ -641,10 +641,7 @@ class UserSelectStaleStep implements JobExternalStep {
   private readonly dependencies: UserImportDependencies;
   private readonly now: () => Date;
 
-  constructor(
-    dependencies: UserImportDependencies,
-    now: () => Date,
-  ) {
+  constructor(dependencies: UserImportDependencies, now: () => Date) {
     this.dependencies = dependencies;
     this.now = now;
   }
@@ -697,10 +694,7 @@ interface RowCells {
   primaryEmail: string;
 }
 
-function rowCellsOf(
-  item: JobItem,
-  header: UserImportHeader,
-): RowCells {
+function rowCellsOf(item: JobItem, header: UserImportHeader): RowCells {
   const value = valueOf(item);
   const row = Number(value['row']);
   const cells = Array.isArray(value['cells'])
@@ -753,8 +747,7 @@ async function readUploadHeader(
   if (cells === null)
     throw new Error('The user import header could not be read.');
   const answer = readUserImportHeader(cells, options);
-  if (!answer.ok)
-    throw new Error('The user import header could not be read.');
+  if (!answer.ok) throw new Error('The user import header could not be read.');
   return { header: answer.header, cells };
 }
 
@@ -771,9 +764,10 @@ interface RowWork {
   readonly reasons: UserImportReason[];
   /** Where the attribute reasons start, so a late unit refusal keeps its place. */
   readonly attributeReasonStart: number;
-  readonly statusChange:
-    | { currentValue: 'active' | 'suspended'; newValue: 'active' | 'suspended' }
-    | null;
+  readonly statusChange: {
+    currentValue: 'active' | 'suspended';
+    newValue: 'active' | 'suspended';
+  } | null;
   readonly changes: UserImportChange[];
   /** The matched live unit path, or the cell when no unit matches. */
   unitDestination: string | null;
@@ -1135,10 +1129,7 @@ class UserValidateRowsStep implements JobExternalStep {
     }
 
     for (const work of works) {
-      if (
-        work.statusChange !== null ||
-        work.unitChange !== null
-      )
+      if (work.statusChange !== null || work.unitChange !== null)
         needsProtection.push(work.id);
     }
     // Rebuild the change order: status first, then the unit, then the attributes in file order.
@@ -1148,7 +1139,13 @@ class UserValidateRowsStep implements JobExternalStep {
       const attributes = work.changes.filter(
         (change) => change.type === 'attribute',
       );
-      work.changes.splice(0, work.changes.length, ...status, ...unit, ...attributes);
+      work.changes.splice(
+        0,
+        work.changes.length,
+        ...status,
+        ...unit,
+        ...attributes,
+      );
     }
 
     let protections = new Map<string, ProtectionRow>();
@@ -1159,9 +1156,7 @@ class UserValidateRowsStep implements JobExternalStep {
           await this.dependencies.database.query(USER_PROTECTION_SQL, [
             context.customerId,
             context.executionId,
-            JSON.stringify(
-              needsProtection.map((userId) => ({ userId })),
-            ),
+            JSON.stringify(needsProtection.map((userId) => ({ userId }))),
           ])
         ).rows;
       } catch (error) {
@@ -1278,8 +1273,7 @@ class UserValidateRowsStep implements JobExternalStep {
     const sort = (items: JobItem[]) =>
       items.sort(
         (left, right) =>
-          (order.get(userIdOf(left)) ?? 0) -
-          (order.get(userIdOf(right)) ?? 0),
+          (order.get(userIdOf(left)) ?? 0) - (order.get(userIdOf(right)) ?? 0),
       );
     sort(success);
     sort(failure);
@@ -1368,7 +1362,8 @@ function userImportKeepFailure(item: JobItem): JobItem {
 
 /** The source entry of `readSource`, parsed, or undefined. */
 function sourceEntryOf(context: JobOutputsContext) {
-  const raw = context.stepResults.get(READ_SOURCE)?.success[0]?.[IMPORT_FILE_NAME];
+  const raw =
+    context.stepResults.get(READ_SOURCE)?.success[0]?.[IMPORT_FILE_NAME];
   const parsed = sourceEntrySchema.safeParse(raw);
   return parsed.success ? parsed.data : undefined;
 }
@@ -1424,7 +1419,8 @@ function userImportOutputs(
       if (change === null || typeof change !== 'object') continue;
       if (change.type === 'org-unit') unitChange = true;
       else if (change.type === 'status')
-        statusChange = typeof change.newValue === 'string' ? change.newValue : null;
+        statusChange =
+          typeof change.newValue === 'string' ? change.newValue : null;
     }
     const hasChanges = attrs > 0 || compact.length > 0;
     if (hasChanges) proposed += 1;
@@ -1492,7 +1488,11 @@ function userImportOutputs(
     },
     warnings,
     refusal,
-    source: { name: options.source.name, sizeBytes: options.source.sizeBytes, mode: options.mode },
+    source: {
+      name: options.source.name,
+      sizeBytes: options.source.sizeBytes,
+      mode: options.mode,
+    },
   };
 }
 
@@ -1553,9 +1553,7 @@ function userImportStatus(
     typeof counts === 'object' && counts !== null
       ? Number((counts as Record<string, unknown>)['rejected'] ?? 0)
       : 0;
-  return proposed === 0 && rejected > 0
-    ? 'completed-with-errors'
-    : 'completed';
+  return proposed === 0 && rejected > 0 ? 'completed-with-errors' : 'completed';
 }
 
 /** One kept row in `results.json`: its row number and whether it proposes a change. */
@@ -1565,9 +1563,7 @@ function userImportResultItem(item: JobItem): JobItem {
     typeof value['attributeChanges'] === 'number'
       ? value['attributeChanges']
       : 0;
-  const compact = Array.isArray(value['changes'])
-    ? value['changes'].length
-    : 0;
+  const compact = Array.isArray(value['changes']) ? value['changes'].length : 0;
   return {
     [userIdOf(item)]: {
       row: value['row'],

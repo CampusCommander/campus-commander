@@ -456,9 +456,7 @@ function jobDatabase(job, state) {
               state.connectionAccounts?.has(userId) ??
               false,
             googleRole:
-              given?.googleRole ??
-              state.googleRoles?.get(userId) ??
-              null,
+              given?.googleRole ?? state.googleRoles?.get(userId) ?? null,
           },
         ];
       });
@@ -711,10 +709,7 @@ async function startImport({
     results: () =>
       store.readJson(resultsPath(job.jobId, executionId), maximumBytes),
     index: (step = 'validateRows') =>
-      store.readJson(
-        stepIndexPath(job.jobId, executionId, step),
-        maximumBytes,
-      ),
+      store.readJson(stepIndexPath(job.jobId, executionId, step), maximumBytes),
     stepFile: (step, batch = 0) =>
       store.readJson(
         batchResultsPath(job.jobId, executionId, step, batch),
@@ -2547,7 +2542,8 @@ function cellsForUser(columns, user, edits = {}) {
   put('newStatus', edits.newStatus ?? '');
   put(
     'orgUnitPath',
-    edits.orgUnitPath ?? (stored.orgUnitPath === undefined ? '' : stored.orgUnitPath),
+    edits.orgUnitPath ??
+      (stored.orgUnitPath === undefined ? '' : stored.orgUnitPath),
   );
   for (const [index, column] of columns.entries()) {
     if (column.attribute === null) continue;
@@ -2584,7 +2580,11 @@ async function cellsChecksum(columns, cells) {
  * A CSV file of the user template. A candidate row in `sync-changes` carries a well-formed checksum
  * of a changed row, so the source checks it and no Checksum cell is blank.
  */
-async function buildUserFile(descriptors, fileCategories, mode = 'sync-changes') {
+async function buildUserFile(
+  descriptors,
+  fileCategories,
+  mode = 'sync-changes',
+) {
   const columns = userEditColumns(fileCategories);
   const header = columns.map((column) => column.header);
   const checksumIndex = columns.findIndex(({ key }) => key === 'checksum');
@@ -2593,7 +2593,8 @@ async function buildUserFile(descriptors, fileCategories, mode = 'sync-changes')
   for (const descriptor of descriptors) {
     const cells = cellsForUser(columns, descriptor.user, descriptor.edits);
     if (checksumIndex >= 0) {
-      const candidate = mode === 'sync-all-rows' || descriptor.candidate !== false;
+      const candidate =
+        mode === 'sync-all-rows' || descriptor.candidate !== false;
       if (candidate) {
         const original = cells[newStatusIndex];
         const alternate = original === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
@@ -2616,9 +2617,10 @@ async function finishValidation(run) {
   const results = await run.results();
   const outputs = userImportOutputsSchema.parse(results.outputs);
   const index = userImportStepIndexSchema.parse(await run.index());
-  const validate = answers.split.batches.length === 0
-    ? { success: [], failure: [] }
-    : await run.stepFile('validateRows');
+  const validate =
+    answers.split.batches.length === 0
+      ? { success: [], failure: [] }
+      : await run.stepFile('validateRows');
   for (const item of validate.success) {
     userImportValidatedRowSchema.parse(Object.values(item)[0]);
     for (const change of Object.values(item)[0].changes)
@@ -2658,7 +2660,10 @@ test('S5-W2b smoke the production type validates an unchanged export file', asyn
   const value = Object.values(validate.success[0])[0];
   assert.deepEqual(value.changes, []);
   assert.deepEqual(value.warnings, []);
-  assert.deepEqual(run.reader.calls.flatMap(({ userIds }) => userIds), []);
+  assert.deepEqual(
+    run.reader.calls.flatMap(({ userIds }) => userIds),
+    [],
+  );
   assert.equal(outputs.counts.rows, 1);
   assert.equal(outputs.counts.noChangeNeeded, 1);
   assert.equal(outputs.counts.proposed, 0);
@@ -2672,7 +2677,9 @@ test('S5-W2b smoke the production type validates an unchanged export file', asyn
 test('S5-W2b approved numbers states 13 to 15 give 30 unchanged, 3 without a change, 10 proposed with 14 changes, and 8 rejected', async () => {
   const fileCategories = [studentData];
   // 30 unchanged users 1..30; the first row is a user.
-  const unchanged = Array.from({ length: 30 }, (_, index) => freshUser(index + 1));
+  const unchanged = Array.from({ length: 30 }, (_, index) =>
+    freshUser(index + 1),
+  );
   // 3 candidates with no change (users 31..33). Their cells equal the stored values.
   const noChange = [31, 32, 33].map((number) => freshUser(number));
   // 10 proposed users 34..43:
@@ -2838,7 +2845,9 @@ test('S5-W2b approved numbers states 13 to 15 give 30 unchanged, 3 without a cha
   )[0];
   assert.deepEqual(
     row6.changes.map((change) =>
-      change.type === 'attribute' ? `${change.type}:${change.attribute}` : change.type,
+      change.type === 'attribute'
+        ? `${change.type}:${change.attribute}`
+        : change.type,
     ),
     [
       'status',
@@ -2871,10 +2880,9 @@ test('S5-W2b approved numbers states 13 to 15 give 30 unchanged, 3 without a cha
   assert.deepEqual(wrongType.reasons, [
     {
       code: 'value-invalid',
-      column:
-        userEditColumns(fileCategories).find(
-          ({ key }) => key === 'Student_Data.Grade',
-        ).header,
+      column: userEditColumns(fileCategories).find(
+        ({ key }) => key === 'Student_Data.Grade',
+      ).header,
       submittedValue: 'eight',
       text: 'Grade level holds a whole number.',
     },
@@ -2883,10 +2891,9 @@ test('S5-W2b approved numbers states 13 to 15 give 30 unchanged, 3 without a cha
   assert.deepEqual(damaged.reasons, [
     {
       code: 'value-damaged',
-      column:
-        userEditColumns(fileCategories).find(
-          ({ key }) => key === 'Student_Data.Student_ID',
-        ).header,
+      column: userEditColumns(fileCategories).find(
+        ({ key }) => key === 'Student_Data.Student_ID',
+      ).header,
       submittedValue: '4521',
       text: 'The cell lost its leading zeros. Google holds 004521.',
     },
@@ -2914,10 +2921,7 @@ test('S5-W2b approved numbers states 13 to 15 give 30 unchanged, 3 without a cha
   assert.equal(unknown.reasons[0].code, 'user-unknown');
   assert.equal(unknown.reasons[0].column, 'User ID');
   assert.equal(unknown.reasons[0].submittedValue, userEditUserIdCell(idOf(50)));
-  assert.equal(
-    unknown.reasons[0].text,
-    'No user with this ID in your access.',
-  );
+  assert.equal(unknown.reasons[0].text, 'No user with this ID in your access.');
   assert.equal(hiddenRow.reasons[0].code, 'user-unknown');
   assert.equal(hiddenRow.reasons[0].column, 'User ID');
   assert.equal(hiddenRow.reasons[0].text, unknown.reasons[0].text);
@@ -3121,7 +3125,11 @@ test('S5-W2b order user-unknown comes before current-values-unavailable, which c
   const vanishedId = vanished.userId;
   const vanishedRun = await startImport({
     production: true,
-    file: await buildUserFile([{ user: vanished }], [studentData], 'sync-all-rows'),
+    file: await buildUserFile(
+      [{ user: vanished }],
+      [studentData],
+      'sync-all-rows',
+    ),
     fileCategories: [studentData],
     mode: 'sync-all-rows',
     users: [vanished],
@@ -3187,20 +3195,19 @@ test('S5-W2b order one row lists every refused cell in order and the file identi
   assert.equal(refused.primaryEmail, 'file.marker@example.org');
   assert.deepEqual(
     refused.reasons.map(({ code }) => code),
-    [
-      'status-archived',
-      'clear-refused',
-      'value-invalid',
-      'value-invalid',
-    ],
+    ['status-archived', 'clear-refused', 'value-invalid', 'value-invalid'],
   );
   assert.deepEqual(
     refused.reasons.map(({ column }) => column),
     [
       'New status',
       'Organization unit',
-      userEditColumns([studentData]).find(({ key }) => key === 'Student_Data.Grade').header,
-      userEditColumns([studentData]).find(({ key }) => key === 'Student_Data.Bus').header,
+      userEditColumns([studentData]).find(
+        ({ key }) => key === 'Student_Data.Grade',
+      ).header,
+      userEditColumns([studentData]).find(
+        ({ key }) => key === 'Student_Data.Bus',
+      ).header,
     ],
   );
   assert.equal(outputs.counts.rejected, 1);
@@ -3433,7 +3440,9 @@ test('S5-W2b attributes a blank Checksum refuses a split list row', async () => 
     customSchemas: { Student_Data: { Clubs: ['Art', 'Shop'] } },
   });
   const columns = userEditColumns([studentData]);
-  const [header, ...rows] = recordsOf(await exportFileOf([stored], [studentData]));
+  const [header, ...rows] = recordsOf(
+    await exportFileOf([stored], [studentData]),
+  );
   const clubs = columns.findIndex(({ key }) => key === 'Student_Data.Clubs');
   const checksum = columns.findIndex(({ key }) => key === 'checksum');
   rows[0][clubs] = 'Art';
@@ -3526,7 +3535,10 @@ test('S5-W2b end keeps only the allowed fields, cuts a suspended name at 256, an
     suspensions: 2,
     googleAdministrators: 1,
     suspendedAdministrators: 1,
-    suspendedNames: [[...longName].slice(0, 256).join(''), 'empty.marker@example.org'],
+    suspendedNames: [
+      [...longName].slice(0, 256).join(''),
+      'empty.marker@example.org',
+    ],
   });
   assert.equal(outputs.warnings, 1);
   assert.equal(outputs.refresh.staleUsersRead, 1);
@@ -3534,12 +3546,22 @@ test('S5-W2b end keeps only the allowed fields, cuts a suspended name at 256, an
   assert.equal(outputs.summary.suspendedNames.length, 2);
   assert.equal([...outputs.summary.suspendedNames[0]].length, 256);
   assert.equal(outputs.summary.suspendedNames[1], 'empty.marker@example.org');
-  assert.deepEqual(results.success.map((item) => Object.values(item)[0]), [
-    { row: 2, proposes: true },
-    { row: 3, proposes: true },
-  ]);
+  assert.deepEqual(
+    results.success.map((item) => Object.values(item)[0]),
+    [
+      { row: 2, proposes: true },
+      { row: 3, proposes: true },
+    ],
+  );
   assert.deepEqual(results.failure, [
-    { [refused.userId]: { error: 'row-rejected', row: 4, read: false, observedAt: '2026-12-25T13:00:00.000Z' } },
+    {
+      [refused.userId]: {
+        error: 'row-rejected',
+        row: 4,
+        read: false,
+        observedAt: '2026-12-25T13:00:00.000Z',
+      },
+    },
   ]);
   const kept = JSON.stringify({
     success: results.success,
@@ -3556,7 +3578,10 @@ test('S5-W2b end keeps only the allowed fields, cuts a suspended name at 256, an
   ])
     assert.equal(kept.includes(marker), false, marker);
   // The summary keeps the names of suspended users only, cut at 256 characters.
-  assert.equal(JSON.stringify(results.outputs).includes('long.marker@example.org'), false);
+  assert.equal(
+    JSON.stringify(results.outputs).includes('long.marker@example.org'),
+    false,
+  );
   assert.equal(JSON.stringify(outputs.summary).includes('Room 77'), false);
 });
 
@@ -3566,7 +3591,12 @@ test('S5-W2b outputs counts are null when a candidate row has no answer, and the
   });
   const options = {
     mode: 'sync-all-rows',
-    source: { type: 'csv', path: 'upload.csv', name: 'users.csv', sizeBytes: 10 },
+    source: {
+      type: 'csv',
+      path: 'upload.csv',
+      name: 'users.csv',
+      sizeBytes: 10,
+    },
     categories: [studentData],
   };
   const source = {
@@ -3808,7 +3838,10 @@ test('S5-W2b contracts outputs parse strictly, counts match rows, and administra
   const descriptors = [
     {
       row: [...rows[0], 'ignored note'],
-      edits: { newStatus: 'SUSPENDED', attributes: { 'Student_Data.Room': 'Room 301' } },
+      edits: {
+        newStatus: 'SUSPENDED',
+        attributes: { 'Student_Data.Room': 'Room 301' },
+      },
     },
   ];
   // The first row is edited, the second stays unchanged. Rebuild through the real writer.
@@ -3852,22 +3885,29 @@ test('S5-W2b contracts outputs parse strictly, counts match rows, and administra
   const parsed = userImportOutputsSchema.parse(results.outputs);
   assert.deepEqual(parsed, outputs);
   assert.equal(index.batches.length, 1);
-  assert.equal(
-    index.batches[0].firstRow,
-    2,
-  );
+  assert.equal(index.batches[0].firstRow, 2);
   assert.ok(descriptors.length > 0);
 });
 
 test('S5-W2b attributes each attribute type gives value-invalid and value-damaged', async () => {
   const fieldTypes = [
-    ['STRING', 'a'.repeat(501), 'Value holds 1 to 500 characters.', [true, false]],
+    [
+      'STRING',
+      'a'.repeat(501),
+      'Value holds 1 to 500 characters.',
+      [true, false],
+    ],
     ['INT64', 'eight', 'Value holds a whole number.', 'short number'],
     ['DOUBLE', 'eight', 'Value holds a decimal number.', 'short number'],
     ['BOOL', 'TRUE', 'Value holds Yes or No.', 'short number'],
     ['DATE', '2026-02-30', 'Value holds a date as YYYY-MM-DD.', 'short number'],
     ['EMAIL', 'not-an-email', 'Value holds an email address.', 'short number'],
-    ['PHONE', 'a'.repeat(501), 'Value holds 1 to 500 characters.', 'short number'],
+    [
+      'PHONE',
+      'a'.repeat(501),
+      'Value holds 1 to 500 characters.',
+      'short number',
+    ],
   ];
   for (const [fieldType, invalid, invalidText, storedSample] of fieldTypes) {
     const invalidCategory = category(
@@ -3875,12 +3915,31 @@ test('S5-W2b attributes each attribute type gives value-invalid and value-damage
       field('Value', fieldType, { displayName: 'Value' }),
     );
     const storedInvalid = freshUser(1, {
-      customSchemas: { Types: { Value: fieldType === 'INT64' || fieldType === 'DOUBLE' ? 1 : fieldType === 'BOOL' ? true : fieldType === 'DATE' ? '2026-01-02' : fieldType === 'EMAIL' ? 'ok@example.org' : 'Ok' } },
+      customSchemas: {
+        Types: {
+          Value:
+            fieldType === 'INT64' || fieldType === 'DOUBLE'
+              ? 1
+              : fieldType === 'BOOL'
+                ? true
+                : fieldType === 'DATE'
+                  ? '2026-01-02'
+                  : fieldType === 'EMAIL'
+                    ? 'ok@example.org'
+                    : 'Ok',
+        },
+      },
     });
     const invalidRun = await startImport({
       production: true,
       file: await buildUserFile(
-        [{ user: storedInvalid, edits: { attributes: { 'Types.Value': invalid } }, candidate: true }],
+        [
+          {
+            user: storedInvalid,
+            edits: { attributes: { 'Types.Value': invalid } },
+            candidate: true,
+          },
+        ],
         [invalidCategory],
       ),
       fileCategories: [invalidCategory],
@@ -3889,7 +3948,8 @@ test('S5-W2b attributes each attribute type gives value-invalid and value-damage
     });
     const invalidResult = await finishValidation(invalidRun);
     assert.equal(invalidResult.validate.failure.length, 1, fieldType);
-    const reason = Object.values(invalidResult.validate.failure[0])[0].reasons[0];
+    const reason = Object.values(invalidResult.validate.failure[0])[0]
+      .reasons[0];
     assert.equal(reason.code, 'value-invalid', fieldType);
     assert.equal(reason.text, invalidText, fieldType);
     assert.equal(reason.submittedValue, invalid, fieldType);
@@ -3901,10 +3961,13 @@ test('S5-W2b attributes each attribute type gives value-invalid and value-damage
     );
     let first;
     let second;
-    if (fieldType === 'INT64' || fieldType === 'DOUBLE') [first, second] = [1, 2];
+    if (fieldType === 'INT64' || fieldType === 'DOUBLE')
+      [first, second] = [1, 2];
     else if (fieldType === 'BOOL') [first, second] = [true, false];
-    else if (fieldType === 'DATE') [first, second] = ['2026-01-02', '2026-01-03'];
-    else if (fieldType === 'EMAIL') [first, second] = ['a@example.org', 'b@example.org'];
+    else if (fieldType === 'DATE')
+      [first, second] = ['2026-01-02', '2026-01-03'];
+    else if (fieldType === 'EMAIL')
+      [first, second] = ['a@example.org', 'b@example.org'];
     else [first, second] = ['First', 'Second'];
     const storedDamaged = freshUser(2, {
       customSchemas: { Types: { Value: [first, second] } },
@@ -3925,9 +3988,9 @@ test('S5-W2b attributes each attribute type gives value-invalid and value-damage
     });
     const damagedResult = await finishValidation(damagedRun);
     assert.equal(damagedResult.validate.failure.length, 1, fieldType);
-    const damagedReason = Object.values(damagedResult.validate.failure[0])[0].reasons.find(
-      ({ code }) => code === 'value-damaged',
-    );
+    const damagedReason = Object.values(
+      damagedResult.validate.failure[0],
+    )[0].reasons.find(({ code }) => code === 'value-damaged');
     assert.ok(damagedReason, fieldType);
     assert.equal(
       damagedReason.text,
@@ -3943,7 +4006,13 @@ test('S5-W2b order org-unit-outside uses the unit rejection text and source refu
   const outsideRun = await startImport({
     production: true,
     file: await buildUserFile(
-      [{ user: outsideUnit, edits: { orgUnitPath: '/Nowhere' }, candidate: true }],
+      [
+        {
+          user: outsideUnit,
+          edits: { orgUnitPath: '/Nowhere' },
+          candidate: true,
+        },
+      ],
       [studentData],
     ),
     fileCategories: [studentData],
@@ -3953,13 +4022,19 @@ test('S5-W2b order org-unit-outside uses the unit rejection text and source refu
   });
   const outsideResult = await finishValidation(outsideRun);
   assert.equal(outsideResult.validate.failure.length, 1);
-  const outsideReason = Object.values(outsideResult.validate.failure[0])[0].reasons[0];
+  const outsideReason = Object.values(outsideResult.validate.failure[0])[0]
+    .reasons[0];
   assert.equal(outsideReason.code, 'org-unit-outside');
-  assert.equal(outsideReason.text, USER_IMPORT_REJECTION_TEXTS['org-unit-outside']);
+  assert.equal(
+    outsideReason.text,
+    USER_IMPORT_REJECTION_TEXTS['org-unit-outside'],
+  );
 
   const fileCategories = [studentData];
   const columns = userEditColumns(fileCategories);
-  const [header] = recordsOf(await exportFileOf([freshUser(3)], fileCategories));
+  const [header] = recordsOf(
+    await exportFileOf([freshUser(3)], fileCategories),
+  );
   const base = cellsForUser(columns, freshUser(3), {});
   const sourceFile = csvOf([
     header,
@@ -4007,7 +4082,11 @@ test('S5-W2b state 24 refusals give each cell its column, value, and text', asyn
       },
     },
   ];
-  const file = await buildUserFile(descriptors, fileCategories, 'sync-all-rows');
+  const file = await buildUserFile(
+    descriptors,
+    fileCategories,
+    'sync-all-rows',
+  );
   const run = await startImport({
     production: true,
     file,
@@ -4017,7 +4096,9 @@ test('S5-W2b state 24 refusals give each cell its column, value, and text', asyn
   });
   const { outputs, validate } = await finishValidation(run);
   assert.equal(outputs.counts.rejected, 3);
-  const reasons = validate.failure.map((item) => Object.values(item)[0].reasons);
+  const reasons = validate.failure.map(
+    (item) => Object.values(item)[0].reasons,
+  );
   assert.deepEqual(reasons[0], [
     {
       code: 'status-invalid',
@@ -4037,19 +4118,17 @@ test('S5-W2b state 24 refusals give each cell its column, value, and text', asyn
   assert.deepEqual(reasons[2], [
     {
       code: 'value-damaged',
-      column:
-        userEditColumns(fileCategories).find(
-          ({ key }) => key === 'Student_Data.Grade',
-        ).header,
+      column: userEditColumns(fileCategories).find(
+        ({ key }) => key === 'Student_Data.Grade',
+      ).header,
       submittedValue: '2.0045E+13',
       text: 'The spreadsheet shortened this number. Write all its digits.',
     },
     {
       code: 'value-invalid',
-      column:
-        userEditColumns(fileCategories).find(
-          ({ key }) => key === 'Student_Data.Bus',
-        ).header,
+      column: userEditColumns(fileCategories).find(
+        ({ key }) => key === 'Student_Data.Bus',
+      ).header,
       submittedValue: 'TRUE',
       text: 'Bus holds Yes or No.',
     },
