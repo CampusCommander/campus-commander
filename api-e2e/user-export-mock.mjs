@@ -24,6 +24,7 @@ export async function qualifyUserExportOnMock({
     userEditColumns,
     userExportFileName,
     userExportReceiptSchema,
+    userReportHeaders,
   } = await import('../libs/application-contracts/src/index.ts');
   const results = [];
 
@@ -156,11 +157,13 @@ export async function qualifyUserExportOnMock({
     `attachment; filename="${userExportFileName('report', report.displayId)}"`,
   );
   const [reportHeader, ...reportRows] = recordsOf(reportFile.text);
-  assert.deepEqual(reportHeader, [
-    'Name',
-    'Primary email',
-    'Organization unit',
-  ]);
+  assert.deepEqual(
+    reportHeader,
+    userReportHeaders({
+      columns: ['fullName', 'primaryEmail', 'orgUnitPath'],
+      categories,
+    }),
+  );
   assert.deepEqual(
     reportRows.map((cells) => cells[1]),
     [...selected].reverse().map((user) => user.primary_email),
