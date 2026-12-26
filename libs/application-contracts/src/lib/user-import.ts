@@ -36,6 +36,7 @@ import {
   USER_ATTRIBUTE_FIELD_LIMIT,
   userAccountGoogleRoleSchema,
   userAttributeCategoriesSchema,
+  userAttributeCategorySchema,
   userAttributeFieldSchema,
   userAttributeKeySchema,
   userAttributeRowValueSchema,
@@ -433,6 +434,36 @@ export const userImportJobOptionsSchema = z.strictObject({
   categories: userAttributeCategoriesSchema.shape.categories,
 });
 export type UserImportJobOptions = z.infer<typeof userImportJobOptionsSchema>;
+
+/** One changed attribute of a change job, as its options name the field. */
+export const userImportApplyFieldSchema = z.strictObject({
+  schemaName: userAttributeCategorySchema.shape.schemaName,
+  fieldName: userAttributeFieldSchema.shape.fieldName,
+  fieldType: userAttributeFieldSchema.shape.fieldType,
+  multiValued: userAttributeFieldSchema.shape.multiValued,
+});
+export type UserImportApplyField = z.infer<typeof userImportApplyFieldSchema>;
+
+/**
+ * The options of one change job (`userImportApply`). S5-B8 writes them into `jobConfig.json`, and
+ * the worker parses them. An empty `fields` list is valid, because a file can hold status changes
+ * alone.
+ */
+export const userImportApplyJobOptionsSchema = z
+  .strictObject({
+    roundSize: z.number().int().min(1).max(250),
+    fields: z.array(userImportApplyFieldSchema).max(USER_ATTRIBUTE_FIELD_LIMIT),
+  })
+  .refine(
+    ({ fields }) =>
+      new Set(
+        fields.map((entry) => `${entry.schemaName}\u0000${entry.fieldName}`),
+      ).size === fields.length,
+    { message: 'Each field occurs once.' },
+  );
+export type UserImportApplyJobOptions = z.infer<
+  typeof userImportApplyJobOptionsSchema
+>;
 
 /** What a row of `validateRows` holds in both of its forms. */
 const checkedRowShape = {

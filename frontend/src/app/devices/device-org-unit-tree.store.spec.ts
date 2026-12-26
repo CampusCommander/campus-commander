@@ -14,6 +14,10 @@ import {
   DEVICE_ORG_UNIT_TREE_REFRESH,
   DeviceOrgUnitTreeStore,
 } from './device-org-unit-tree.store';
+import {
+  USER_ACCOUNT_ORG_UNIT_TREE_REFRESH,
+  UserAccountOrgUnitTreeStore,
+} from '../users/user-account-org-unit-tree.store';
 
 const scope =
   'https://www.googleapis.com/auth/admin.directory.orgunit.readonly';
@@ -431,6 +435,97 @@ it('R1: a preview follow started after the tree follow leaves the tree follow ru
       throw new Error('The preview follow did not settle.');
   });
   expect(stream.jobReads).toEqual(['REF-001', 'REF-002']);
+});
+
+/** Both root tree stores with their own refresh instances (S4-F2). */
+function setupBoth(answer: (path: string) => Promise<Response>) {
+  const request = vi.fn(answer);
+  const deviceRefreshes = new FakeRefreshes();
+  const usersRefreshes = new FakeRefreshes();
+  TestBed.configureTestingModule({
+    providers: [
+      {
+        provide: AuthStore,
+        useValue: {
+          session: signal({ identity: { id: principal } }),
+          interruptedPrincipalId: signal<string | null>(null),
+          request,
+        },
+      },
+      { provide: DEVICE_ORG_UNIT_TREE_REFRESH, useValue: deviceRefreshes },
+      {
+        provide: USER_ACCOUNT_ORG_UNIT_TREE_REFRESH,
+        useValue: usersRefreshes,
+      },
+    ],
+  });
+  return {
+    device: TestBed.inject(DeviceOrgUnitTreeStore),
+    users: TestBed.inject(UserAccountOrgUnitTreeStore),
+    request,
+    deviceRefreshes,
+    usersRefreshes,
+  };
+}
+
+const rootNamed = (name: string, over: Partial<DeviceOrgUnitTree> = {}) =>
+  granted({
+    orgUnits: [
+      {
+        orgUnitId: 'ou-root',
+        name,
+        orgUnitPath: '/',
+        parentOrgUnitId: null,
+        writable: true,
+      },
+    ],
+    ...over,
+  });
+
+it('S4-F2: each store reads its own path', async () => {
+  const { device, users, request } = setupBoth(async (path) =>
+    Response.json(
+      path === '/api/users/account-org-units'
+        ? rootNamed('Users root')
+        : rootNamed('Devices root'),
+    ),
+  );
+  await device.load();
+  await users.load();
+  expect(request.mock.calls.map(([path]) => path)).toEqual([
+    '/api/devices/updates/org-units',
+    '/api/users/account-org-units',
+  ]);
+  expect(device.units()?.map((unit) => unit.name)).toEqual(['Devices root']);
+  expect(users.units()?.map((unit) => unit.name)).toEqual(['Users root']);
+});
+
+it('S4-F2: a load of one store does not stop the follower of the other store', async () => {
+  const { device, users, deviceRefreshes, usersRefreshes } = setupBoth(
+    async (path) =>
+      Response.json(
+        path === '/api/users/account-org-units'
+          ? rootNamed('Users root', { stale: true, refreshJobId: nextJobId })
+          : rootNamed('Devices root', { stale: true, refreshJobId: jobId }),
+      ),
+  );
+  await device.load();
+  const deviceStops = deviceRefreshes.stops;
+  const usersStops = usersRefreshes.stops;
+  await users.load();
+  // The users load starts its own follower and leaves the device follower alone.
+  expect(deviceRefreshes.stops).toBe(deviceStops);
+  expect(usersRefreshes.stops).toBe(usersStops + 1);
+  expect(deviceRefreshes.follows.map((entry) => entry.jobId)).toEqual([jobId]);
+  expect(usersRefreshes.follows.map((entry) => entry.jobId)).toEqual([
+    nextJobId,
+  ]);
+  // A new device load stops the device follower and leaves the users follower.
+  await device.load();
+  expect(deviceRefreshes.stops).toBe(deviceStops + 1);
+  expect(usersRefreshes.stops).toBe(usersStops + 1);
+  expect(deviceRefreshes.follows).toHaveLength(2);
+  expect(usersRefreshes.follows).toHaveLength(1);
 });
 
 it('R1: a tree follow started after a preview follow leaves the preview follow running', async () => {

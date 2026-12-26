@@ -26,6 +26,10 @@ import {
   USER_ATTRIBUTE_UPDATE_TYPE,
   userAttributeJobTypes,
 } from './user-attribute-job-types.ts';
+import {
+  USER_IMPORT_APPLY_TYPE,
+  userImportApplyJobTypes,
+} from './user-import-apply-job-types.ts';
 
 const maximumBytes = 1_000_000;
 const finished = ['succeeded', 'failed', 'cancelled', 'skipped'];
@@ -85,6 +89,43 @@ export function accountDirectory(
     /^\/admin\/directory\/v1\/users\/([^/]+)\/signOut$/.exec(part.path)?.[1];
   /** The number of sign-outs that Google did for each user. */
   const sessionsEnded = {};
+  const own = (object, key) =>
+    Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined;
+  const define = (object, key, value) =>
+    Object.defineProperty(object, key, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  const copySchemas = (schemas) => {
+    const copy = {};
+    for (const [category, attrs] of Object.entries(schemas ?? {})) {
+      const fields = {};
+      for (const [field, value] of Object.entries(attrs ?? {}))
+        define(fields, field, value);
+      define(copy, category, fields);
+    }
+    return copy;
+  };
+  const applySchemas = (user, customSchemas, method) => {
+    if (customSchemas === undefined) return;
+    const schemas = copySchemas(user.customSchemas);
+    for (const [category, attrs] of Object.entries(customSchemas)) {
+      let current = own(schemas, category);
+      if (current === undefined) {
+        current = {};
+        define(schemas, category, current);
+      }
+      for (const [field, value] of Object.entries(attrs ?? {})) {
+        if (value === null) {
+          if (method === 'PUT') delete current[field];
+        } else define(current, field, value);
+      }
+      if (Object.keys(current).length === 0) delete schemas[category];
+    }
+    user.customSchemas = schemas;
+  };
   const serve = (part) => {
     const userId = signOutUser(part) ?? part.key;
     const user = users.get(userId);
@@ -93,10 +134,14 @@ export function accountDirectory(
       sessionsEnded[userId] = (sessionsEnded[userId] ?? 0) + 1;
       return { status: 204 };
     }
-    if (part.method === 'PATCH') {
-      Object.assign(user, part.body);
-      if (user.suspended) user.suspensionReason ??= 'ADMIN';
-      else delete user.suspensionReason;
+    if (part.method === 'PATCH' || part.method === 'PUT') {
+      const { customSchemas, ...fields } = part.body ?? {};
+      Object.assign(user, fields);
+      applySchemas(user, customSchemas, part.method);
+      if (Object.hasOwn(fields, 'suspended')) {
+        if (user.suspended) user.suspensionReason ??= 'ADMIN';
+        else delete user.suspensionReason;
+      }
       return { status: 200, body: { ...user } };
     }
     const fields = part.query.fields?.split(',') ?? ['customSchemas'];
@@ -112,11 +157,24 @@ export function accountDirectory(
   };
   const google = fakeGoogle(
     (part, round) => {
-      if (part.method === 'PATCH')
+      if (part.method === 'PATCH' || part.method === 'PUT')
         writes.set(part.key, {
           time: clock.time,
           // A repeated request carries the same values, so the first one holds the old state.
-          before: writes.get(part.key)?.before ?? { ...users.get(part.key) },
+          before:
+            writes.get(part.key)?.before ??
+            (users.get(part.key) === undefined
+              ? {}
+              : {
+                  ...users.get(part.key),
+                  ...(users.get(part.key).customSchemas === undefined
+                    ? {}
+                    : {
+                        customSchemas: copySchemas(
+                          users.get(part.key).customSchemas,
+                        ),
+                      }),
+                }),
         });
       if (part.method === 'GET') {
         const second = secondOf(part.key);
@@ -144,6 +202,11 @@ export function accountDirectory(
     /** The token count of every call. */
     tokens: () => google.state.mints,
     patches: () => parts('PATCH'),
+    /** Every import or account write part in request order. */
+    writes: () =>
+      google.sent
+        .flat()
+        .filter((part) => part.method === 'PATCH' || part.method === 'PUT'),
     reads: () => parts('GET'),
     /** The read users by second, such as `{ 40: ['u1', 'u2'], 60: ['u2'] }`. */
     passes: () =>
@@ -370,6 +433,29 @@ const valueItem = (userId) => ({
   },
 });
 
+/** One job item of the import change job: a status, a unit, and an attribute change. */
+export const importItem = (userId) => ({
+  [userId]: {
+    row: 2,
+    primaryEmail: `${userId}@example.org`,
+    changes: [
+      { type: 'status', currentValue: 'active', newValue: 'suspended' },
+      {
+        type: 'org-unit',
+        currentValue: '/Schools/A',
+        newValue: '/Schools/B',
+      },
+      {
+        type: 'attribute',
+        attribute: 'attr:StudentInfo.Homeroom',
+        label: 'Homeroom',
+        currentValue: 'B11',
+        newValue: 'B12',
+      },
+    ],
+  },
+});
+
 /** The type key, the job type, the own options, and one job item of each user write family. */
 const families = {
   account: {
@@ -396,6 +482,22 @@ const families = {
     }),
     itemOf: valueItem,
   },
+  import: {
+    type: USER_IMPORT_APPLY_TYPE,
+    jobTypes: userImportApplyJobTypes,
+    optionsOf: () => ({
+      fields: [
+        {
+          schemaName: 'StudentInfo',
+          fieldName: 'Homeroom',
+          fieldType: 'STRING',
+          multiValued: false,
+        },
+      ],
+    }),
+    itemOf: importItem,
+    withSource: false,
+  },
 };
 
 /** The protection row of one user. */
@@ -413,7 +515,7 @@ export function holdReads(runs) {
   const held = { started: [], most: 0, release };
   let active = 0;
   for (const [index, { directory }] of runs.entries())
-    for (const name of ['accountReads', 'valueReads']) {
+    for (const name of ['accountReads', 'valueReads', 'importReads']) {
       const read = directory.writer[name].bind(directory.writer);
       directory.writer[name] = async (...values) => {
         held.started.push(index);
@@ -459,7 +561,7 @@ export async function startAccountRun(
   },
 ) {
   const correlationId = randomUUID();
-  const { type, jobTypes, optionsOf } = families[family];
+  const { type, jobTypes, optionsOf, withSource = true } = families[family];
   const state = {
     outside: new Set(),
     paths: new Map(),
@@ -512,7 +614,7 @@ export async function startAccountRun(
       createdBy: correlationId,
       createdOn: new Date(clock.time).toISOString(),
       options: {
-        source,
+        ...(withSource ? { source } : {}),
         roundSize: 250,
         ...optionsOf({ action, items }),
         ...options,

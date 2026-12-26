@@ -235,6 +235,12 @@
   margin-block: -4px;
 }
 
+/* Center the details icon on the name line, also when a second line sits under it (R9). */
+.user-cell:has(.row-warning, .row-excluded, .row-attribute) .user-link {
+  align-self: flex-start;
+  margin-block-start: -2px;
+}
+
 .user-cell .nw {
   min-width: 0;
   overflow: hidden;

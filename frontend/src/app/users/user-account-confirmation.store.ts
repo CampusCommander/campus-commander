@@ -24,7 +24,12 @@ export type AccountConfirmation = {
   | { readonly phase: 'sending' }
   | { readonly phase: 'unclear' }
   | { readonly phase: 'accepted'; readonly displayId: string }
-  | { readonly phase: 'refused'; readonly refusal: AccountRefusal }
+  | {
+      readonly phase: 'refused';
+      readonly refusal: AccountRefusal;
+      /** The destination of a 400 destination-outside-scope answer. */
+      readonly orgUnitPath?: string;
+    }
 );
 
 const storedSchema = z.strictObject({
@@ -130,6 +135,7 @@ export class UserAccountConfirmationStore {
         ...base,
         phase: 'refused',
         refusal: answer.refusal,
+        ...(answer.orgUnitPath ? { orgUnitPath: answer.orgUnitPath } : {}),
       });
     // An earlier confirm may have created the job, so only a final refusal ends it.
     else this.write(person, { ...base, phase: 'unclear' });
