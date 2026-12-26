@@ -45,7 +45,7 @@ export async function qualifyJobEndCheck({
       .then((answer) => answer.rows);
     return rows[0]?.result;
   };
-  const waitSeconds = async (executionId, client = admin) =>
+  const waitSeconds = async (executionId, client = migrator) =>
     Number(
       (
         await client.query(
@@ -539,14 +539,17 @@ export async function qualifyJobEndCheck({
           .then((answer) => answer.rows)
       )[0].pid;
       let observed;
+      const observer = await openRuntime();
       const orchestration = {
         jobFlowEnded: async (kestra) => {
           if (kestra !== row.kestra) return false;
           for (let attempt = 0; attempt < 40; attempt++) {
-            observed = await adminRow(
-              'SELECT state FROM pg_stat_activity WHERE pid=$1',
-              [pid],
-            );
+            observed = (
+              await observer.query(
+                'SELECT state FROM pg_stat_activity WHERE pid=$1',
+                [pid],
+              )
+            ).rows[0];
             if (observed?.state !== 'active') break;
             await new Promise((resolve) => setTimeout(resolve, 25));
           }
@@ -554,13 +557,17 @@ export async function qualifyJobEndCheck({
         },
         startJobFinalize: async () => 'execution-1',
       };
-      const service = serviceFor(runtime, orchestration);
-      assert.equal(await service.finishEndedJobs(), true);
-      assert.equal(
-        observed?.state,
-        'idle',
-        `the runtime connection is idle during the Kestra call (${observed?.state})`,
-      );
+      try {
+        const service = serviceFor(runtime, orchestration);
+        assert.equal(await service.finishEndedJobs(), true);
+        assert.equal(
+          observed?.state,
+          'idle',
+          `the runtime connection is idle during the Kestra call (${observed?.state})`,
+        );
+      } finally {
+        await close(observer);
+      }
     });
 
     await check('the claim takes no lock on a job row', async () => {
