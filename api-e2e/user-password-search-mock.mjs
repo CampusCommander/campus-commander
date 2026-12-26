@@ -714,7 +714,7 @@ export async function qualifyPasswordSearchOnMock({
     const commands = [];
     await monitor.monitor((command) => commands.push(command));
     const output = holdOutput();
-    // At its time limit the test process reports the failed step and ends, also during the cases.
+    // An uncaught error ends the test process during the cases, and `output` holds its report.
     process.once('exit', () => release(output));
     const results = [];
     let failure = null;
