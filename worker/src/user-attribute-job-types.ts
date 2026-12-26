@@ -359,7 +359,7 @@ function itemOf(item: JobItem): ValueJobItem {
 }
 
 /** Define one own data property. An accepted attribute name can be `constructor` or `__proto__`. */
-function setOwn(
+export function setOwn(
   target: Record<string, unknown>,
   key: string,
   value: unknown,
@@ -373,7 +373,7 @@ function setOwn(
 }
 
 /** Read one own data property of a dictionary. Inherited names never answer (review round 1, R1). */
-function ownValue(
+export function ownValue(
   source: Readonly<Record<string, unknown>>,
   key: string,
 ): unknown {
@@ -381,7 +381,7 @@ function ownValue(
 }
 
 /** Exact JSON equality, used to prove that a requested value survived parsing. */
-function sameJson(left: unknown, right: unknown): boolean {
+export function sameJson(left: unknown, right: unknown): boolean {
   if (left === right) return true;
   if (
     left === null ||
@@ -408,29 +408,54 @@ function sameJson(left: unknown, right: unknown): boolean {
   );
 }
 
-/** The requested values of one item as a Google customSchemas body. */
-function workUserOf(item: ValueJobItem, ordinal: number): WorkUser {
+/** One requested attribute of a Google customSchemas body. */
+export interface CustomSchemaValue {
+  readonly schemaName: string;
+  readonly fieldName: string;
+  readonly value: unknown;
+}
+
+/**
+ * Build the Google customSchemas form of one item's requested attributes. The shared builder of the
+ * value family and the user import keeps names such as `__proto__` and certifies that each
+ * requested value survived parsing.
+ */
+export function customSchemasOf(
+  rows: readonly CustomSchemaValue[],
+): UserCustomSchemas {
   const requested: Record<string, unknown> = {};
-  for (const row of item.rows) {
+  for (const row of rows) {
     let schema = ownValue(requested, row.schemaName);
     if (schema === undefined) {
       schema = {};
       setOwn(requested, row.schemaName, schema);
     }
-    setOwn(schema as Record<string, unknown>, row.fieldName, row.requested);
+    setOwn(schema as Record<string, unknown>, row.fieldName, row.value);
   }
   const customSchemas = userCustomSchemasSchema.parse(requested);
   // The accepted names include `constructor` and `__proto__`. Never certify a value that the
   // construction or the parser dropped: every requested row must remain an own value.
-  for (const row of item.rows) {
+  for (const row of rows) {
     const schema = ownValue(customSchemas, row.schemaName);
     const value =
       schema !== null && typeof schema === 'object' && !Array.isArray(schema)
         ? ownValue(schema as Record<string, unknown>, row.fieldName)
         : undefined;
-    if (value === undefined || !sameJson(value, row.requested))
+    if (value === undefined || !sameJson(value, row.value))
       throw new Error('The value job requested value did not survive parsing.');
   }
+  return customSchemas;
+}
+
+/** The requested values of one item as a Google customSchemas body. */
+function workUserOf(item: ValueJobItem, ordinal: number): WorkUser {
+  const customSchemas = customSchemasOf(
+    item.rows.map((row) => ({
+      schemaName: row.schemaName,
+      fieldName: row.fieldName,
+      value: row.requested,
+    })),
+  );
   return {
     ordinal,
     userId: item.userId,

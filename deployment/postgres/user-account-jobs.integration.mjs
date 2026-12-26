@@ -2059,6 +2059,174 @@ export async function qualifyUserAccountJobs({
     /** The user of each read-back request, in order. */
     const readUsers = ({ directory }) =>
       directory.reads().map((part) => part.key);
+    /** The default field of a user import change job in this suite. */
+    const importFields = (schemaName = 'UaSeed', fieldName = 'One') => [
+      {
+        schemaName,
+        fieldName,
+        fieldType: 'STRING',
+        multiValued: false,
+      },
+    ];
+    const importChanges = {
+      status: (from = 'active', to = 'suspended') => ({
+        type: 'status',
+        currentValue: from,
+        newValue: to,
+      }),
+      unit: (from = inside, to = outside) => ({
+        type: 'org-unit',
+        currentValue: from,
+        newValue: to,
+      }),
+      attr: ({
+        category = 'UaSeed',
+        field = 'One',
+        from = 'a',
+        to = 'b',
+        label = field,
+      } = {}) => ({
+        type: 'attribute',
+        attribute: `attr:${category}.${field}`,
+        label,
+        currentValue: from,
+        newValue: to,
+      }),
+    };
+    /**
+     * Start one import change job through the production frame, job type, and Google user writer.
+     * The directory starts with the cached state of the users. `between` runs once after the first
+     * write answer and before the next round.
+     */
+    const importRun = async (
+      actor,
+      userIds,
+      {
+        changes = [importChanges.attr()],
+        items,
+        fields,
+        destination = outside,
+        directory,
+        hooks = {},
+        recorded = {},
+        roundSize = 250,
+        between,
+        options = {},
+      } = {},
+    ) => {
+      directory ??= accountDirectory(batchDouble, userIds, {
+        orgUnitPath: inside,
+        ...hooks,
+      });
+      for (const userId of userIds) {
+        const row = await userRow(userId);
+        const user = directory.users.get(userId);
+        if (row === undefined || user === undefined) continue;
+        Object.assign(user, {
+          orgUnitPath: row.org_unit_path,
+          suspended: row.suspended,
+          ...(row.suspended
+            ? { suspensionReason: row.suspension_reason ?? 'ADMIN' }
+            : {}),
+          ...(row.custom_schemas === null
+            ? { customSchemas: {} }
+            : { customSchemas: structuredClone(row.custom_schemas) }),
+        });
+      }
+      const { writer } = directory;
+      let change = between;
+      const write = writer.writeImports.bind(writer);
+      writer.writeImports = async (...values) => {
+        const result = await write(...values);
+        await change?.();
+        change = undefined;
+        return result;
+      };
+      const job = await createJob(
+        runtime,
+        actor,
+        'userImportApply',
+        'apply-user-import',
+      );
+      const list = [];
+      if (items !== undefined) list.push(...items);
+      else {
+        let row = 2;
+        for (const userId of userIds) {
+          const stored = await userRow(userId);
+          list.push({
+            [userId]: {
+              row,
+              primaryEmail: stored?.primary_email ?? `${userId}@example.org`,
+              changes: structuredClone(changes),
+            },
+          });
+          row += 1;
+        }
+      }
+      const run = await startAccountRun(folder, {
+        family: 'import',
+        action: 'import',
+        userIds,
+        items: list,
+        directory,
+        recorded: Object.fromEntries(
+          userIds.map((userId) => [userId, recorded[userId] ?? inside]),
+        ),
+        options: {
+          fields: fields ?? importFields(),
+          roundSize,
+          ...options,
+        },
+        job: { ...job, customerId: customer },
+        database: runDatabase(),
+      });
+      const protection = () =>
+        run.database.calls.filter(({ text }) =>
+          text.includes('cc.user_protection('),
+        );
+      return Object.assign(run, {
+        protection,
+        /** The users that each protection read, the journal, and Google received. */
+        named: async () => ({
+          protection: protection().map(({ values }) =>
+            JSON.parse(values[2]).map(({ userId }) => userId),
+          ),
+          journal: (await run.journal(Math.ceil(userIds.length / roundSize)))
+            .sent,
+          google: directory.writes().map((part) => part.key),
+        }),
+      });
+    };
+    /** One import job item of a user in this suite. */
+    const importItemFor = async (userId, changes, row = 2) => {
+      const stored = await userRow(userId);
+      return {
+        [userId]: {
+          row,
+          primaryEmail: stored?.primary_email ?? `${userId}@example.org`,
+          changes: structuredClone(changes),
+        },
+      };
+    };
+    /** A user that carries the connection address as its primary email or as one alias. */
+    const connectionAccountUser = async ({
+      primaryEmail = false,
+      alias = false,
+    } = {}) => {
+      const userId = await addUser();
+      if (primaryEmail)
+        await admin('UPDATE cc.users SET primary_email=$2 WHERE user_id=$1', [
+          userId,
+          subject.toUpperCase(),
+        ]);
+      if (alias)
+        await admin(
+          'UPDATE cc.users SET aliases=jsonb_build_array($2::text) WHERE user_id=$1',
+          [userId, subject.toUpperCase()],
+        );
+      return userId;
+    };
 
     await check(
       'UA run: a user inside the scope succeeds, and no call names a user outside it',
@@ -2622,6 +2790,451 @@ export async function qualifyUserAccountJobs({
         );
         assert.equal((await run.complete()).status, 'completed');
         assert.deepEqual(await userRow(userId), before);
+      },
+    );
+
+    await check(
+      'UA run: an import sends only the users inside the scope',
+      async () => {
+        const stays = await addUser();
+        const recordedOutside = await addUser();
+        const nowOutside = await addUser({ org_unit_path: outside });
+        const destinationOutside = await addUser();
+        const items = [
+          await importItemFor(stays, [importChanges.attr()], 2),
+          await importItemFor(recordedOutside, [importChanges.attr()], 3),
+          await importItemFor(nowOutside, [importChanges.attr()], 4),
+          await importItemFor(destinationOutside, [importChanges.unit()], 5),
+        ];
+        const run = await importRun(
+          mover,
+          [stays, recordedOutside, nowOutside, destinationOutside],
+          {
+            items,
+            fields: importFields(),
+            recorded: { [recordedOutside]: outside },
+          },
+        );
+        assert.deepEqual(await run.complete(), {
+          status: 'completed-with-errors',
+          successCount: 1,
+          failureCount: 3,
+        });
+        const entries = await run.entries();
+        assert.equal(entries[stays].outcome, 'succeeded');
+        for (const userId of [recordedOutside, nowOutside, destinationOutside])
+          assert.deepEqual(entries[userId], skipped);
+        assert.deepEqual(await run.named(), {
+          protection: [],
+          journal: [stays],
+          google: [stays],
+        });
+        assert.deepEqual(
+          run.directory.writes().map(({ key }) => key),
+          [stays],
+        );
+        assert.equal((await userRow(stays)).custom_schemas.UaSeed.One, 'b');
+      },
+    );
+
+    await check(
+      'UA run: a right that goes between two rounds skips each later user of an import',
+      async () => {
+        const lose = (where) =>
+          `DELETE FROM cc.access_scope_paths WHERE principal_id=$1 AND ${where}`;
+        const losses = {
+          'the OU of the users': lose(`org_unit_path='${inside}'`),
+          'the destination': lose(`org_unit_path='${outside}'`),
+          'User Write': lose("action='users:write'"),
+          'User Bulk Actions': lose("action='users:bulk-actions'"),
+          'the account':
+            'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+        };
+        for (const [label, sql] of Object.entries(losses)) {
+          const rights = ['users:write', 'users:bulk-actions'];
+          const actor = await person(`import ${label}`, [], {
+            scoped: rights,
+            elsewhere: rights,
+          });
+          const [first, second] = [await addUser(), await addUser()];
+          const run = await importRun(actor, [first, second], {
+            changes: [importChanges.unit(inside, outside)],
+            fields: [],
+            roundSize: 1,
+            between: () => admin(sql, [actor]),
+          });
+          await run.step('updateApiData');
+          const entries = await run.entries('updateApiData');
+          assert.equal(entries[first].outcome, 'unknown', label);
+          assert.deepEqual(entries[second], skipped, label);
+          assert.deepEqual(
+            await run.named(),
+            { protection: [[first]], journal: [first], google: [first] },
+            label,
+          );
+          const screens = run.database.calls.filter(({ text }) =>
+            text.includes('screen_job_batch_scope'),
+          );
+          const firstScreen = JSON.parse(screens[0].values[2]);
+          assert.equal(
+            firstScreen.find(({ id }) => id === first).destination,
+            outside,
+            label,
+          );
+          const writes = run.directory.writes();
+          assert.equal(writes.length, 1, label);
+          assert.equal(writes[0].body.orgUnitPath, outside, label);
+        }
+      },
+    );
+
+    await check(
+      'UA run: an import never changes the status or the unit of the connection account',
+      async () => {
+        const variants = {
+          'a status change': [importChanges.status()],
+          'a unit change': [importChanges.unit()],
+          'a mixed row': [
+            importChanges.status(),
+            importChanges.unit(),
+            importChanges.attr(),
+          ],
+        };
+        for (const [label, changes] of Object.entries(variants))
+          for (const [contact, options] of [
+            ['the primary email', { primaryEmail: true }],
+            ['an alias', { alias: true }],
+          ]) {
+            const name = `${label}, ${contact}`;
+            const userId = await connectionAccountUser(options);
+            const before = await userRow(userId);
+            const run = await importRun(everyone, [userId], {
+              changes,
+              fields: importFields(),
+            });
+            assert.deepEqual(
+              await run.complete(),
+              { status: 'failed', successCount: 0, failureCount: 1 },
+              name,
+            );
+            const entry = (await run.entries())[userId];
+            assert.deepEqual(
+              [entry.outcome, entry.error],
+              ['failed', 'account-protected'],
+              name,
+            );
+            assert.deepEqual(run.directory.writes(), [], name);
+            assert.deepEqual(run.directory.reads(), [], name);
+            assert.deepEqual(await userRow(userId), before, name);
+            assert.deepEqual((await run.named()).google, [], name);
+          }
+        for (const [contact, column] of [
+          ['an alias', 'aliases=jsonb_build_array($2::text)'],
+          ['the primary email', 'primary_email=$2'],
+        ]) {
+          const [first, owner] = [await addUser(), await addUser()];
+          const items = [
+            await importItemFor(first, [importChanges.attr()], 2),
+            await importItemFor(owner, [importChanges.status()], 3),
+          ];
+          const run = await importRun(everyone, [first, owner], {
+            items,
+            fields: importFields(),
+            roundSize: 1,
+            between: () =>
+              admin(`UPDATE cc.users SET ${column} WHERE user_id=$1`, [
+                owner,
+                subject.toUpperCase(),
+              ]),
+          });
+          await run.step('updateApiData');
+          const entries = await run.entries('updateApiData');
+          assert.equal(entries[first].outcome, 'unknown', contact);
+          assert.deepEqual(
+            [entries[owner].outcome, entries[owner].error],
+            ['failed', 'account-protected'],
+            contact,
+          );
+          assert.deepEqual(
+            await run.named(),
+            {
+              protection: [[owner]],
+              journal: [first],
+              google: [first],
+            },
+            contact,
+          );
+        }
+      },
+    );
+
+    await check(
+      'UA run: an import changes an attribute of the connection account',
+      async () => {
+        for (const [contact, options] of [
+          ['the primary email', { primaryEmail: true }],
+          ['an alias', { alias: true }],
+        ]) {
+          const userId = await connectionAccountUser(options);
+          const before = await userRow(userId);
+          const run = await importRun(everyone, [userId], {
+            changes: [importChanges.attr()],
+            fields: importFields(),
+          });
+          assert.deepEqual(
+            await run.complete(),
+            { status: 'completed', successCount: 1, failureCount: 0 },
+            contact,
+          );
+          const entry = (await run.entries())[userId];
+          assert.equal(entry.outcome, 'succeeded', contact);
+          assert.deepEqual(
+            await run.named(),
+            {
+              protection: [],
+              journal: [userId],
+              google: [userId],
+            },
+            contact,
+          );
+          const after = await userRow(userId);
+          assert.deepEqual(
+            after.custom_schemas,
+            { UaSeed: { One: 'b' } },
+            contact,
+          );
+          assert.equal(after.suspended, before.suspended, contact);
+          assert.equal(after.org_unit_path, before.org_unit_path, contact);
+          assert.deepEqual(
+            run.directory.writes()[0].body,
+            { customSchemas: { UaSeed: { One: 'b' } } },
+            contact,
+          );
+        }
+        const [first, owner] = [await addUser(), await addUser()];
+        const items = [
+          await importItemFor(first, [importChanges.attr()], 2),
+          await importItemFor(owner, [importChanges.attr()], 3),
+        ];
+        const run = await importRun(everyone, [first, owner], {
+          items,
+          fields: importFields(),
+          roundSize: 1,
+          between: () =>
+            admin(
+              'UPDATE cc.users SET aliases=jsonb_build_array($2::text) WHERE user_id=$1',
+              [owner, subject.toUpperCase()],
+            ),
+        });
+        assert.deepEqual(await run.complete(), {
+          status: 'completed',
+          successCount: 2,
+          failureCount: 0,
+        });
+        assert.equal((await run.entries())[owner].outcome, 'succeeded');
+        assert.deepEqual((await run.named()).protection, []);
+      },
+    );
+
+    await check(
+      'UA run: a protection read that throws sends nothing for an import',
+      async () => {
+        const userId = await addUser();
+        const run = await importRun(everyone, [userId], {
+          changes: [importChanges.status()],
+          fields: [],
+        });
+        const { query } = run.database;
+        run.database.query = async (text, values) => {
+          if (text.includes('cc.user_protection('))
+            throw new Error('The protection read failed.');
+          return await query(text, values);
+        };
+        await assert.rejects(run.step('updateApiData'), {
+          message: 'job-step-unavailable',
+        });
+        assert.deepEqual(run.directory.writes(), []);
+        assert.deepEqual(run.directory.reads(), []);
+        assert.deepEqual((await run.journal(1)).sent, []);
+      },
+    );
+
+    await check('UA run: a cleared category leaves the cache', async () => {
+      const userId = await addUser({
+        custom_schemas: {
+          UaClear: { One: 'x' },
+          Kept: { X: 'keep' },
+        },
+      });
+      const run = await importRun(everyone, [userId], {
+        changes: [
+          importChanges.attr({
+            category: 'UaClear',
+            field: 'One',
+            from: 'x',
+            to: null,
+          }),
+        ],
+        fields: importFields('UaClear', 'One'),
+      });
+      assert.deepEqual(await run.complete(), {
+        status: 'completed',
+        successCount: 1,
+        failureCount: 0,
+      });
+      const entry = (await run.entries())[userId];
+      assert.equal(entry.outcome, 'succeeded');
+      assert.deepEqual(entry.observed.customSchemas, { UaClear: {} });
+      const write = run.directory.writes()[0];
+      assert.equal(write.method, 'PUT');
+      assert.deepEqual(write.body, {
+        customSchemas: { UaClear: { One: null } },
+      });
+      const row = await userRow(userId);
+      assert.deepEqual(row.custom_schemas, { Kept: { X: 'keep' } });
+      assert.equal(Object.hasOwn(row.custom_schemas, 'UaClear'), false);
+      const calls = run.database.calls.filter(({ text }) =>
+        text.includes('apply_user_attribute_job_values'),
+      );
+      assert.equal(calls.length, 1);
+      const entities = JSON.parse(calls[0].values[3]);
+      assert.deepEqual(
+        entities.map(({ covered }) => covered),
+        [['UaClear']],
+      );
+      assert.deepEqual(entities[0].observed, {});
+    });
+
+    await check(
+      'UA run: an import keeps each cached value that it does not change',
+      async () => {
+        const userId = await addUser({
+          custom_schemas: {
+            UaChanged: { One: 'old', Two: 'stay' },
+            UaOther: { Z: 'keep' },
+          },
+        });
+        const run = await importRun(everyone, [userId], {
+          changes: [
+            importChanges.attr({
+              category: 'UaChanged',
+              field: 'One',
+              from: 'old',
+              to: 'new',
+            }),
+          ],
+          fields: importFields('UaChanged', 'One'),
+        });
+        assert.deepEqual(await run.complete(), {
+          status: 'completed',
+          successCount: 1,
+          failureCount: 0,
+        });
+        const entry = (await run.entries())[userId];
+        assert.equal(entry.outcome, 'succeeded');
+        assert.deepEqual(entry.observed.customSchemas, {
+          UaChanged: { One: 'new', Two: 'stay' },
+        });
+        const row = await userRow(userId);
+        assert.deepEqual(row.custom_schemas, {
+          UaChanged: { One: 'new', Two: 'stay' },
+          UaOther: { Z: 'keep' },
+        });
+        const calls = run.database.calls.filter(({ text }) =>
+          text.includes('apply_user_attribute_job_values'),
+        );
+        const entities = JSON.parse(calls[0].values[3]);
+        assert.deepEqual(
+          entities.map(({ covered }) => covered),
+          [['UaChanged']],
+        );
+        assert.deepEqual(entities[0].observed, {
+          UaChanged: { One: 'new', Two: 'stay' },
+        });
+        // A newer observation of another job stays.
+        const other = await addUser({
+          custom_schemas: {
+            UaChanged: { One: 'old', Two: 'stay' },
+            UaOther: { Z: 'keep' },
+          },
+        });
+        const second = await importRun(everyone, [other], {
+          changes: [
+            importChanges.attr({
+              category: 'UaChanged',
+              field: 'One',
+              from: 'old',
+              to: 'new',
+            }),
+          ],
+          fields: importFields('UaChanged', 'One'),
+        });
+        await second.step('updateApiData');
+        const readAt = new Date(
+          second.directory.clock.time + 40_000,
+        ).toISOString();
+        const newer = await at('1 minute', readAt);
+        const latest = {
+          UaChanged: { One: 'newer', Two: 'newer' },
+          UaOther: { Z: 'newer' },
+        };
+        await admin(
+          'UPDATE cc.users SET custom_schemas=$2::jsonb, custom_schemas_changed_at=$3 WHERE user_id=$1',
+          [other, JSON.stringify(latest), newer],
+        );
+        await second.readBack();
+        assert.deepEqual(await second.finalize(), {
+          status: 'completed',
+          successCount: 1,
+          failureCount: 0,
+        });
+        assert.deepEqual((await userRow(other)).custom_schemas, latest);
+      },
+    );
+
+    await check(
+      'UA run: a failed import cache call repeats and ends with the right rows',
+      async () => {
+        const userId = await addUser();
+        const run = await importRun(everyone, [userId], {
+          changes: [
+            importChanges.status(),
+            importChanges.unit(),
+            importChanges.attr(),
+          ],
+          fields: importFields(),
+        });
+        await run.step('updateApiData');
+        run.directory.clock.time += 40_000;
+        let failed = false;
+        const { query } = run.database;
+        run.database.query = async (text, values) => {
+          if (!failed && text.includes('apply_user_attribute_job_values')) {
+            failed = true;
+            throw new Error('The cache write failed.');
+          }
+          return await query(text, values);
+        };
+        await assert.rejects(run.round(0), {
+          message: 'job-step-unavailable',
+        });
+        assert.equal(failed, true);
+        run.database.query = query;
+        const done = await run.round(0, { attempt: 1 });
+        assert.equal(done.done, true);
+        assert.deepEqual(await run.finalize(), {
+          status: 'completed',
+          successCount: 1,
+          failureCount: 0,
+        });
+        const row = await userRow(userId);
+        assert.equal(row.suspended, true);
+        assert.equal(row.suspension_reason, 'ADMIN');
+        assert.equal(row.org_unit_path, outside);
+        assert.deepEqual(row.custom_schemas, { UaSeed: { One: 'b' } });
+        const publishes = run.events.filter((entry) => entry.event);
+        assert.equal(publishes.length, 1);
+        assert.deepEqual(publishes[0].event.ids, [userId]);
       },
     );
   } finally {

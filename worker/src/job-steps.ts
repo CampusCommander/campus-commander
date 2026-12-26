@@ -3591,7 +3591,11 @@ export class JobStepFrame implements JobStepRunner {
           cancelRequested,
         );
         completedBatches += 1;
-        arrays.success.push(...merged.success);
+        arrays.success.push(
+          ...merged.success.map((entry) =>
+            definition.keepItem ? definition.keepItem(entry) : entry,
+          ),
+        );
         arrays.failure.push(...merged.failure);
         if (merged.failure.length > 0) failedBatches += 1;
         continue;

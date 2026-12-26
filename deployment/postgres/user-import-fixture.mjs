@@ -159,7 +159,7 @@ export async function withImportFixture(
     const id = randomUUID();
     people.push(id);
     await admin(
-      `INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$3)`,
+      `INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,'Name '||$3)`,
       [id, issuer, `import-${id}`],
     );
     await setGrants(id, grants);
@@ -207,9 +207,12 @@ export async function withImportFixture(
     };
     await admin(
       `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,folder_path,
-         status,success_count,failure_count,started_at,finished_at,run_subject,scope_revision)
+         status,success_count,failure_count,started_at,finished_at,run_subject,scope_revision,
+         cancel_requested_at,cancel_requested_by)
        SELECT $1::uuid,$2::uuid,1,'start',$1::text,$2::text||'/'||$1::text,$5::text,1,1,
-         clock_timestamp()-$4::interval,clock_timestamp()-$4::interval,p.id,p.scope_revision
+         clock_timestamp()-$4::interval,clock_timestamp()-$4::interval,p.id,p.scope_revision,
+         CASE WHEN $5::text='cancelled' THEN clock_timestamp()-$4::interval END,
+         CASE WHEN $5::text='cancelled' THEN p.id END
        FROM cc.application_principals p WHERE p.id=$3`,
       [plan.run, plan.job, actor, age, status],
     );
