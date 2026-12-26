@@ -47,6 +47,7 @@ import {
   JobListFailure,
 } from './job-types';
 import { EntityCacheError } from './entity-cache';
+import { BatchSlots } from './batch-slots';
 
 /**
  * The step endpoint frame of the job execution design (sections 5 to 7, 9, 14 slice 4). Kestra
@@ -431,6 +432,8 @@ export class JobStepFrame implements JobStepRunner {
   private readonly options: JobStepFrameOptions;
   /** The plan signal. A batch plan reads files only, so it holds no abortable call. */
   private readonly neverAborted = new AbortController().signal;
+  /** The batch slots of the types that bound their memory (card S5-B5). */
+  private readonly batchSlots = new Map<string, BatchSlots>();
 
   constructor(options: JobStepFrameOptions) {
     this.options = options;
@@ -755,15 +758,17 @@ export class JobStepFrame implements JobStepRunner {
       const handler = definition.handlers[request.step];
       if (!handler || !('run' in handler))
         throw new JobStepError(409, 'step-unknown');
-      return await this.batchSingleStep(
-        request,
-        handler,
-        signal,
-        view,
-        job.displayId,
-        config.options,
-        definition,
-        config,
+      return await this.withBatchSlot(definition, () =>
+        this.batchSingleStep(
+          request,
+          handler,
+          signal,
+          view,
+          job.displayId,
+          config.options,
+          definition,
+          config,
+        ),
       );
     }
     if (!definition.steps.includes(request.step))
@@ -779,25 +784,39 @@ export class JobStepFrame implements JobStepRunner {
       signal,
     );
     if ('rounds' in handler)
-      return await this.externalBatch(
-        request,
-        config,
-        definition,
-        handler,
-        context,
+      return await this.withBatchSlot(definition, () =>
+        this.externalBatch(request, config, definition, handler, context),
       );
     if ('verify' in handler)
-      return await this.verifyBatch(
-        request,
-        definition,
-        handler,
-        context,
-        config,
+      return await this.withBatchSlot(definition, () =>
+        this.verifyBatch(request, definition, handler, context, config),
       );
     // A poll step runs in the job flow, never through the batch route (card 6b ruling 2).
     if ('poll' in handler) throw new JobStepError(409, 'step-unknown');
     if (!('apply' in handler)) throw new JobStepError(409, 'step-unknown');
-    return await this.cacheBatch(request, definition, handler, context, config);
+    return await this.withBatchSlot(definition, () =>
+      this.cacheBatch(request, definition, handler, context, config),
+    );
+  }
+
+  /**
+   * The slot of one batch call of a type that bounds its memory (card S5-B5). The bound covers
+   * the whole call: the handler reads and cells, the join of an after step, and the frame writes
+   * of its result files. A call waits before its claim, so no claim transaction stays open while
+   * it waits.
+   */
+  private async withBatchSlot<T>(
+    definition: JobTypeDefinition,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const limit = definition.batchConcurrency;
+    if (limit === undefined) return await work();
+    let slots = this.batchSlots.get(definition.type);
+    if (slots === undefined) {
+      slots = new BatchSlots(limit);
+      this.batchSlots.set(definition.type, slots);
+    }
+    return await slots.run(work);
   }
 
   /** What the handler of one batch call receives. */

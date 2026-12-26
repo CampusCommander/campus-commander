@@ -4,7 +4,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { ASSET_ACTIONS } from '../../libs/application-contracts/src/lib/access.ts';
 import { ROLE_DEFINITIONS } from '../operations/seed-access.mjs';
 import { clearAccessRows } from './access-cleanup.mjs';
+import { clearJobs } from './job-cleanup.mjs';
 import { loadMigrations } from './index.mjs';
+import { userExportJobTypes } from '../../worker/src/user-export-steps.ts';
 
 const MIGRATION = '091-user-export-jobs';
 const RIGHT = 'users:export';
@@ -28,6 +30,7 @@ const DEVICE_EXPORT = ['deviceExport', 'export-devices'];
  * rows, and the suite removes those rows and restores the connection at its end.
  */
 export async function qualifyUserExportJobs({
+  runtime,
   migrator,
   connect,
   close,
@@ -36,6 +39,7 @@ export async function qualifyUserExportJobs({
   const results = [];
   const failures = [];
   const made = { principals: [], roles: [], collections: [], assignments: [] };
+  const madeJobs = [];
 
   const admin = async (text, values = []) =>
     (await migrator.query(text, values)).rows;
@@ -1176,6 +1180,325 @@ export async function qualifyUserExportJobs({
         });
       },
     );
+
+    // Users S5-B5: the read statement of the worker on PostgreSQL, as the runtime role, through
+    // the step `buildExport`. The rows the statement answers are compared, not only the cells.
+    const R = `/UX-${tag}-R`;
+    const O = `/UX-${tag}-O`;
+    await addUnit(R);
+    await addUnit(O);
+    const insideOnly = await person([], [RIGHTS, [R]]);
+    const wholeDomain = await person(RIGHTS);
+    const stamp = new Date(Date.now() - 60 * 60 * 1000);
+    const readUser = (name, path, columns = {}) =>
+      admin(
+        `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,full_name,
+           suspended,archived,two_step_enrolled,is_admin,is_delegated_admin,aliases,
+           last_entity_sync,last_login_time,creation_time,department,title,custom_schemas,removed_at)
+         SELECT customer_id,user_id,primary_email,org_unit_path,full_name,
+           COALESCE(suspended,false),COALESCE(archived,false),COALESCE(two_step_enrolled,false),
+           COALESCE(is_admin,false),COALESCE(is_delegated_admin,false),COALESCE(aliases,'[]'::jsonb),
+           clock_timestamp(),last_login_time,creation_time,department,title,
+           COALESCE(custom_schemas,'{}'::jsonb),removed_at
+         FROM jsonb_populate_record(NULL::cc.users,$1)`,
+        [
+          JSON.stringify({
+            customer_id: customer,
+            user_id: user(name),
+            primary_email: `${user(name)}@example.org`,
+            org_unit_path: path,
+            full_name: 'UX Name',
+            ...columns,
+          }),
+        ],
+      );
+    await readUser('read-in', R, {
+      full_name: 'Read Inside',
+      last_login_time: stamp,
+      creation_time: stamp,
+      two_step_enrolled: true,
+      department: 'Science',
+      title: 'Student',
+      custom_schemas: { Data: { Room: 'North' } },
+    });
+    await readUser('read-out', O, { full_name: 'Read Outside' });
+    await readUser('read-susp', R, { suspended: true });
+    await readUser('read-arch', R, { archived: true });
+    await readUser('read-admin', R, { is_admin: true });
+    await readUser('read-deleg', R, { is_delegated_admin: true });
+    await readUser('read-removed', R, { removed_at: new Date() });
+    const rowColumns = `u.user_id AS "userId",u.primary_email AS "primaryEmail",
+      u.org_unit_path AS "orgUnitPath",u.full_name AS "fullName",u.suspended,u.archived,
+      u.last_login_time AS "lastLoginTime",u.creation_time AS "creationTime",
+      u.two_step_enrolled AS "twoStepEnrolled",u.is_admin AS "isAdmin",
+      u.is_delegated_admin AS "isDelegatedAdmin",u.department,u.title,
+      u.custom_schemas AS "customSchemas"`;
+    const expectedRow = async (id) =>
+      (
+        await admin(
+          `SELECT ${rowColumns} FROM cc.users u WHERE u.customer_id=$1 AND u.user_id=$2`,
+          [customer, id],
+        )
+      )[0];
+    const executionOf = async (actor, ...names) => {
+      const job = randomUUID();
+      madeJobs.push(job);
+      await create(actor, names.map(user), { job });
+      return (
+        await call(
+          migrator,
+          'create_job_execution',
+          customer,
+          job,
+          'start',
+          `ux-${randomUUID()}`,
+          ['buildExport'],
+        )
+      ).executionId;
+    };
+    const oneExecution = await executionOf(insideOnly, 'read-in');
+    const wideExecution = await executionOf(wholeDomain, 'read-in');
+    const report = {
+      purpose: 'report',
+      columns: ['fullName', 'status', 'adminRole', 'department', 'title'],
+      categories: [],
+    };
+    const skippedEntry = { error: 'skipped', reason: 'permission-changed' };
+    /** Run the step `buildExport` on one session and hold the rows of its read statement. */
+    const stepRows = async (session, executionId, ids, options = report) => {
+      const seen = [];
+      const statements = [];
+      const query = async (text, values = []) => {
+        const answer = await session.query(text, values);
+        if (text.includes('cc.screen_job_batch_scope')) {
+          seen.push(answer.rows);
+          statements.push(text);
+        }
+        return answer;
+      };
+      const [definition] = userExportJobTypes({ database: { query } });
+      const arrays = await definition.handlers.buildExport.sendRound(
+        ids.map((id) => ({ [id]: {} })),
+        {
+          completedBatches: 0,
+          jobId: randomUUID(),
+          customerId: customer,
+          executionId,
+          displayId: 'EXP-001',
+          batch: 0,
+          options,
+        },
+      );
+      return { arrays, seen, statements };
+    };
+
+    await check(
+      'S5-B5 worker read the statement answers the rows of its own customer in the asked order',
+      async () => {
+        // The asked order is not the ID order, so only the ordinal gives it.
+        const asked = [
+          'read-susp',
+          'read-deleg',
+          'read-arch',
+          'read-in',
+          'read-admin',
+        ].map(user);
+        const { arrays, seen, statements } = await stepRows(
+          runtime,
+          oneExecution,
+          asked,
+        );
+        assert.equal(seen.length, 1, 'one read statement');
+        // PostgreSQL can return a small join in the asked order by its plan alone. The statement
+        // itself must ask for the ordinal order.
+        assert.match(
+          statements[0],
+          /\bORDER\s+BY\s+k\.ordinal\s*$/i,
+          'The read statement asks the ordinal order alone.',
+        );
+        const expected = [];
+        for (const id of asked) expected.push(await expectedRow(id));
+        assert.ok(
+          isDeepStrictEqual(seen[0], expected),
+          'The statement answers the asked rows in order.',
+        );
+        assert.ok(
+          isDeepStrictEqual(arrays.failure, []),
+          'No asked user fails.',
+        );
+        assert.ok(
+          isDeepStrictEqual(
+            arrays.success.map((entry) => Object.keys(entry)[0]),
+            asked,
+          ),
+          'The step keeps the asked order.',
+        );
+      },
+    );
+
+    await check(
+      'S5-B5 worker read a suspended or archived user keeps its status flag',
+      async () => {
+        for (const [name, status] of [
+          ['read-susp', 'Suspended'],
+          ['read-arch', 'Archived'],
+        ]) {
+          const id = user(name);
+          const { arrays } = await stepRows(runtime, wideExecution, [id]);
+          const [entry] = arrays.success;
+          assert.ok(
+            isDeepStrictEqual(entry[id].cells, [
+              'UX Name',
+              status,
+              'Not an admin',
+              '',
+              '',
+            ]),
+            `${name} keeps its status.`,
+          );
+          assert.ok(
+            isDeepStrictEqual(
+              [entry[id].cells.length, Object.keys(entry[id])[0]],
+              [5, 'cells'],
+              `${name} holds the cells alone.`,
+            ),
+          );
+        }
+      },
+    );
+
+    await check(
+      'S5-B5 worker read a super admin or delegated admin keeps its admin flag',
+      async () => {
+        for (const [name, role] of [
+          ['read-admin', 'Super admin'],
+          ['read-deleg', 'Delegated admin'],
+        ]) {
+          const id = user(name);
+          const { arrays } = await stepRows(runtime, wideExecution, [id]);
+          const [entry] = arrays.success;
+          assert.ok(
+            isDeepStrictEqual(entry[id].cells, [
+              'UX Name',
+              'Active',
+              role,
+              '',
+              '',
+            ]),
+            `${name} keeps its admin role.`,
+          );
+        }
+      },
+    );
+
+    await check(
+      'S5-B5 worker read two executions read under their own person and scope',
+      async () => {
+        const ids = [user('read-out')];
+        const narrow = await stepRows(runtime, oneExecution, ids);
+        assert.ok(
+          isDeepStrictEqual(narrow.seen, [[]]),
+          'The scoped execution reads no row outside its unit.',
+        );
+        assert.ok(
+          isDeepStrictEqual(narrow.arrays, {
+            success: [],
+            failure: [{ [ids[0]]: skippedEntry }],
+          }),
+          'The step marks the outside user skipped.',
+        );
+        const wide = await stepRows(runtime, wideExecution, ids);
+        assert.ok(
+          isDeepStrictEqual(
+            wide.arrays.success.map((entry) => Object.keys(entry)[0]),
+            ids,
+          ),
+          'The whole-domain execution reads the same user.',
+        );
+      },
+    );
+
+    await check(
+      'S5-B5 worker read an unknown ID alone gives one skipped entry and no error',
+      async () => {
+        const id = user('read-unknown');
+        const { arrays } = await stepRows(runtime, wideExecution, [id]);
+        assert.ok(
+          isDeepStrictEqual(arrays, {
+            success: [],
+            failure: [{ [id]: skippedEntry }],
+          }),
+          'The step answers one skipped entry.',
+        );
+      },
+    );
+
+    await check('S5-B5 worker read a removed user stays out', async () => {
+      const removed = user('read-removed');
+      const inside = user('read-in');
+      const { arrays, seen } = await stepRows(runtime, wideExecution, [
+        removed,
+        inside,
+      ]);
+      assert.ok(
+        isDeepStrictEqual(seen[0], [await expectedRow(inside)]),
+        'The removed user has no row.',
+      );
+      assert.ok(
+        isDeepStrictEqual(arrays.failure, [{ [removed]: skippedEntry }]),
+        'The removed user is skipped.',
+      );
+    });
+
+    await check(
+      'S5-B5 worker read the second customer row is not counted',
+      async () => {
+        // cc.users refuses this row by its foreign key, so a replica session inserts it in a
+        // transaction that rolls back. The session then runs the statement as the runtime role.
+        const other = `C0ux${tag}`;
+        const session = await connect('postgres', 'cc-app');
+        try {
+          await session.query('BEGIN');
+          await session.query('SET LOCAL session_replication_role=replica');
+          await session.query(
+            `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,full_name,
+               suspended,archived,two_step_enrolled,is_admin,is_delegated_admin,aliases,
+               last_entity_sync,last_login_time,creation_time,department,title,custom_schemas)
+             VALUES($1,$2,'other@example.org',$3,'Other Customer',false,false,false,false,false,
+               '[]',clock_timestamp(),$4,$4,'Other','Other','{}'::jsonb)`,
+            [other, user('read-in'), R, stamp],
+          );
+          await session.query('SET LOCAL session_replication_role=origin');
+          await session.query('SET LOCAL ROLE "cc-app"');
+          const id = user('read-in');
+          const { arrays, seen } = await stepRows(session, oneExecution, [id]);
+          assert.ok(
+            isDeepStrictEqual(seen[0], [await expectedRow(id)]),
+            'The statement answers one row of its own customer.',
+          );
+          assert.ok(
+            isDeepStrictEqual(
+              arrays.success.map((entry) => Object.keys(entry)[0]),
+              [id],
+            ),
+            'The step keeps one entry for the user.',
+          );
+          assert.ok(
+            isDeepStrictEqual(arrays.success[0][id].cells, [
+              'Read Inside',
+              'Active',
+              'Not an admin',
+              'Science',
+              'Student',
+            ]),
+            'The cells are those of its own customer.',
+          );
+        } finally {
+          await session.query('ROLLBACK').catch(() => undefined);
+          await close(session);
+        }
+      },
+    );
   } finally {
     await setActive(active);
     for (const { name, last } of numbers)
@@ -1183,6 +1506,7 @@ export async function qualifyUserExportJobs({
         'SELECT setval($1::regclass,COALESCE($2::bigint,1),$2::bigint IS NOT NULL)',
         [name, last],
       );
+    await clearJobs(admin, 'j.job_id=ANY($1::uuid[])', [madeJobs]);
     await admin('DELETE FROM cc.users WHERE user_id LIKE $1', [`${user('')}%`]);
     await clearAccessRows(admin, made);
     await admin('DELETE FROM cc.org_units WHERE org_unit_id=ANY($1)', [

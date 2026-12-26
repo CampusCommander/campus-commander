@@ -106,14 +106,16 @@ const deviceRead = /^\/api\/devices\/[A-Za-z0-9_-]{1,128}$/;
 // actions of one user. The two preview words, the picker word, and the reset word are never a
 // user ID.
 const userRead =
-  /^\/api\/users\/(?:sync|org-units|account-org-units|attribute-categories|attribute-categories\/plans\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|(?:attribute|account)-previews\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:\/targets)?|(?!(?:attribute-previews|account-previews|account-org-units|password-resets)(?:\/|$))[A-Za-z0-9_-]{1,128}(?:\/account-actions)?)$/;
+  /^\/api\/users\/(?:sync|org-units|account-org-units|attribute-categories|attribute-categories\/plans\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|(?:attribute|account)-previews\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:\/targets)?|(?!(?:attribute-previews|account-previews|account-org-units|password-resets|exports)(?:\/|$))[A-Za-z0-9_-]{1,128}(?:\/account-actions)?)$/;
 // Users S4-R2: the password reset of one user, and the outcome of one reset by its request ID. The
 // POST stays outside userWrite, whose bodies get 98,304 bytes. It keeps the default 4,096-byte cap.
 const passwordResetWrite = '/api/users/password-resets';
 const passwordResetRead =
   /^\/api\/users\/password-resets\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+// Users S5-B5: the user export routes. `exports` is never a user ID, and the export body caps at
+// 98,304 bytes, as the body of a report with 100 attribute keys takes about 41 KB.
 const userWrite =
-  /^\/api\/users\/(?:sync|query|by-ids|freshness|selection(?:\/(?:ops|refresh|resolve))?|domain\/refresh|attribute-categories\/refresh|attribute-categories\/plans(?:\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/confirm)?|(?:attribute|account)-previews(?:\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/confirm)?)$/;
+  /^\/api\/users\/(?:sync|query|by-ids|freshness|selection(?:\/(?:ops|refresh|resolve))?|domain\/refresh|attribute-categories\/refresh|attribute-categories\/plans(?:\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/confirm)?|(?:attribute|account)-previews(?:\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/confirm)?|exports)$/;
 // A selection preview carries up to 100 changes, and an edit list carries up to 2,500 edits on 500
 // users (E17), each with a requested list and a baseline list (B section 3). The preview POST
 // alone takes its own cap. The API computes the same bound in user-attribute-previews.ts.
@@ -138,6 +140,9 @@ const exportDisplayIdPath = 'EXP-\\d{3,}';
 const importDisplayIdPath = 'IMP-\\d{3,}';
 const deviceExportFile = new RegExp(
   `^/api/devices/exports/${exportDisplayIdPath}/file$`,
+);
+const userExportFile = new RegExp(
+  `^/api/users/exports/${exportDisplayIdPath}/file$`,
 );
 const deviceExportWrite = /^\/api\/devices\/exports$/;
 const deviceImportReport = new RegExp(
@@ -282,6 +287,7 @@ export async function proxyApplication(
         scheduleRead.test(pathname) ||
         deviceUpdateRead.test(pathname) ||
         deviceActionRead.test(pathname) ||
+        userExportFile.test(pathname) ||
         deviceExportFile.test(pathname) ||
         deviceImportReport.test(pathname) ||
         deviceImportRejected.test(pathname)));
@@ -413,6 +419,7 @@ export async function proxyApplication(
           incoming,
           api,
           deviceExportFile.test(pathname) ||
+            userExportFile.test(pathname) ||
             deviceImportRejected.test(pathname) ||
             auditReportFile.test(pathname),
         ),
