@@ -37,8 +37,12 @@ registerHooks({
 });
 
 const require = createRequire(import.meta.url);
-const { Module, ConflictException, ForbiddenException, ServiceUnavailableException } =
-  require('@nestjs/common');
+const {
+  Module,
+  ConflictException,
+  ForbiddenException,
+  ServiceUnavailableException,
+} = require('@nestjs/common');
 const { Test } = require('@nestjs/testing');
 
 const actor = '11111111-1111-4111-8111-111111111111';
@@ -274,7 +278,11 @@ before(async () => {
       world.launched.push({ creation, input });
       world.order.push('launch');
       if (world.launchThrows) throw world.launchThrows;
-      return { jobId: creation.jobId, displayId: creation.displayId, kestraExecutionId: 'exec-1' };
+      return {
+        jobId: creation.jobId,
+        displayId: creation.displayId,
+        kestraExecutionId: 'exec-1',
+      };
     },
   };
   service = new UserExports(database, cache, files, launch, users, 12);
@@ -320,7 +328,9 @@ before(async () => {
     world.logs.push(String(line));
     if (process.env.DEBUG_RT) console.error(String(line));
   };
-  app.useGlobalFilters(new ApplicationExceptionFilter({ error: log, warn: log }));
+  app.useGlobalFilters(
+    new ApplicationExceptionFilter({ error: log, warn: log }),
+  );
   await app.listen(0, '127.0.0.1');
   origin = `http://127.0.0.1:${app.getHttpServer().address().port}`;
 });
@@ -417,7 +427,10 @@ async function call(method, path, { body } = {}) {
 const post = (body) => call('POST', '/api/users/exports', { body });
 const download = (displayId, query = '') =>
   call('GET', `/api/users/exports/${displayId}/file${query}`);
-const selectionOf = (additions = [userOf(1)], changedAt = new Date().toISOString()) =>
+const selectionOf = (
+  additions = [userOf(1)],
+  changedAt = new Date().toISOString(),
+) =>
   JSON.stringify({
     terms: [],
     additions,
@@ -430,11 +443,7 @@ function assertNothingStarted() {
   assert.equal(world.createCalls.length, 0, 'No export row is created.');
   assert.equal(world.tx.begin, 0, 'No transaction opens.');
   assert.equal(world.launched.length, 0, 'No job starts.');
-  assert.equal(
-    world.fileCalls.length,
-    0,
-    'No job file is written or read.',
-  );
+  assert.equal(world.fileCalls.length, 0, 'No job file is written or read.');
 }
 
 // ---------------------------------------------------------------------------
@@ -477,7 +486,10 @@ test('S5-B5 coverage the create route checks the three actions alone and in orde
     assert.ok(
       isDeepStrictEqual(
         world.coverageChecks,
-        ['users:read', 'users:bulk-actions', 'users:export'].slice(0, index + 1),
+        ['users:read', 'users:bulk-actions', 'users:export'].slice(
+          0,
+          index + 1,
+        ),
       ),
       `The checks stop at ${refused}.`,
     );
@@ -546,7 +558,11 @@ test('S5-B5 coverage the file route checks users:read', async () => {
     isDeepStrictEqual(unknown.json, refused.json),
     'The refusal is equal for a real and an unknown ID.',
   );
-  assert.equal(world.fileReads.length, 0, 'No file statement runs for an unknown ID.');
+  assert.equal(
+    world.fileReads.length,
+    0,
+    'No file statement runs for an unknown ID.',
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -589,7 +605,10 @@ test('S5-B5 refusals start nothing a missing connection answers connection-requi
   const answer = await post(requestOf());
   assert.equal(answer.status, 409, answer.text);
   assert.equal(answer.json['reason'], 'connection-required');
-  assert.ok(isDeepStrictEqual(world.coverageChecks, []), 'No coverage check runs.');
+  assert.ok(
+    isDeepStrictEqual(world.coverageChecks, []),
+    'No coverage check runs.',
+  );
   assertNothingStarted();
 
   world.sync = {
@@ -612,9 +631,13 @@ test('S5-B5 refusals start nothing a missing connection answers connection-requi
 });
 
 test('S5-B5 refusals start nothing an expired selection answers selection-expired with expiredAt', async () => {
-  const changedAt = new Date(Date.now() - (SELECTION_MS + 60_000)).toISOString();
+  const changedAt = new Date(
+    Date.now() - (SELECTION_MS + 60_000),
+  ).toISOString();
   world.selection = selectionOf([userOf(1)], changedAt);
-  const expiredAt = new Date(Date.parse(changedAt) + SELECTION_MS).toISOString();
+  const expiredAt = new Date(
+    Date.parse(changedAt) + SELECTION_MS,
+  ).toISOString();
   const answer = await post(requestOf());
   assert.equal(answer.status, 409, answer.text);
   assert.ok(
@@ -679,7 +702,11 @@ test('S5-B5 refusals start nothing a report column without an attribute answers 
   const answer = await post(reportRequest());
   assert.equal(answer.status, 409, answer.text);
   assert.equal(answer.json['reason'], 'category-changed');
-  assert.equal(world.categoriesReads, 1, 'The categories read runs before the options.');
+  assert.equal(
+    world.categoriesReads,
+    1,
+    'The categories read runs before the options.',
+  );
   assertNothingStarted();
 });
 
@@ -707,7 +734,11 @@ test('S5-B5 refusals start nothing zero exported rows roll back the transaction'
   assert.equal(none.json['reason'], 'nothing-to-export');
   assert.equal(world.tx.begin, 1);
   assert.equal(world.tx.rollback, 1, 'The transaction rolls back at 0 rows.');
-  assert.equal(world.tx.commit, 0, 'The transaction does not commit at 0 rows.');
+  assert.equal(
+    world.tx.commit,
+    0,
+    'The transaction does not commit at 0 rows.',
+  );
   assert.equal(world.launched.length, 0, 'No job starts.');
   assert.equal(world.fileCalls.length, 0, 'No job file is written.');
 
@@ -733,7 +764,11 @@ test('S5-B5 refusals start nothing zero exported rows roll back the transaction'
   assert.equal(empty.status, 422, empty.text);
   assert.equal(empty.json['reason'], 'nothing-selected');
   assert.equal(world.tx.rollback, 1, 'The transaction rolls back at 0 rows.');
-  assert.equal(world.tx.commit, 0, 'The transaction does not commit at 0 rows.');
+  assert.equal(
+    world.tx.commit,
+    0,
+    'The transaction does not commit at 0 rows.',
+  );
   assert.equal(world.launched.length, 0, 'No job starts.');
   assert.equal(world.fileCalls.length, 0, 'No job file is written.');
 });
@@ -754,7 +789,10 @@ test('S5-B5 create the categories read runs before the transaction', async () =>
   );
   const categoriesAt = world.order.indexOf('categories');
   const beginAt = world.order.indexOf('begin');
-  assert.ok(categoriesAt >= 0 && beginAt > categoriesAt, 'Categories run before BEGIN.');
+  assert.ok(
+    categoriesAt >= 0 && beginAt > categoriesAt,
+    'Categories run before BEGIN.',
+  );
   assert.ok(
     isDeepStrictEqual(world.order, [
       'sync',
@@ -781,7 +819,9 @@ test('S5-B5 create passes the installer value and the options to the job', async
     [userOf(3)]: { orgUnitPath: '/Schools/A' },
     [userOf(1)]: { orgUnitPath: '/Schools/A' },
   };
-  const body = reportRequest({ sort: { field: 'primaryEmail', direction: 'desc' } });
+  const body = reportRequest({
+    sort: { field: 'primaryEmail', direction: 'desc' },
+  });
   const answer = await post(body);
   assert.equal(answer.status, 201, answer.text);
   const receipt = {
@@ -805,8 +845,16 @@ test('S5-B5 create passes the installer value and the options to the job', async
     JSON.stringify(world.ids),
     'The function receives the ordered IDs of the selection statement.',
   );
-  assert.equal(values[5], correlationId, 'The correlation is the request correlation.');
-  assert.equal(values[6], 12, 'The installer value is the configuration value.');
+  assert.equal(
+    values[5],
+    correlationId,
+    'The correlation is the request correlation.',
+  );
+  assert.equal(
+    values[6],
+    12,
+    'The installer value is the configuration value.',
+  );
   assert.notEqual(values[6], null, 'The installer value is not NULL.');
   assert.equal(
     world.createCalls[0].text,
@@ -887,7 +935,12 @@ test('S5-B5 create the function refusals map to their answers', async () => {
       409,
       { reason: 'connection-changed' },
     ],
-    ['unknown fault', new Error('boom'), 503, { reason: 'job-store-unavailable' }],
+    [
+      'unknown fault',
+      new Error('boom'),
+      503,
+      { reason: 'job-store-unavailable' },
+    ],
     [
       'malformed receipt',
       { outcome: 'created', receipt: { jobId: 'nope' } },
@@ -932,7 +985,11 @@ test('S5-B5 create the function refusals map to their answers', async () => {
     assert.equal(world.launched.length, 0, `${label}: no job starts.`);
     assert.equal(world.tx.begin, 1, `${label}: one transaction runs.`);
     assert.equal(world.tx.rollback, 1, `${label}: the transaction rolls back.`);
-    assert.equal(world.tx.commit, 0, `${label}: the transaction does not commit.`);
+    assert.equal(
+      world.tx.commit,
+      0,
+      `${label}: the transaction does not commit.`,
+    );
   }
 });
 
@@ -955,19 +1012,29 @@ test('S5-B5 create cc.abandon_job runs after a definite refusal alone', async ()
     isDeepStrictEqual(definite.json, { reason: 'orchestration-unavailable' }),
     'The definite refusal answers orchestration-unavailable.',
   );
-  assert.equal(world.abandons.length, 1, 'A definite refusal abandons the job once.');
+  assert.equal(
+    world.abandons.length,
+    1,
+    'A definite refusal abandons the job once.',
+  );
   const jobId = world.createCalls[0].values[3];
   assert.ok(
     isDeepStrictEqual(world.abandons[0].values, [actor, 1, customer, jobId]),
     'The abandon names the created job.',
   );
-  assert.equal(world.tx.commit, 1, 'The create transaction committed before the start.');
+  assert.equal(
+    world.tx.commit,
+    1,
+    'The create transaction committed before the start.',
+  );
 
   // A refused workflow type also keeps the job.
   world.abandons = [];
   world.tx = { begin: 0, commit: 0, rollback: 0 };
   world.createCalls = [];
-  world.launchThrows = new ConflictException({ reason: 'job-type-unavailable' });
+  world.launchThrows = new ConflictException({
+    reason: 'job-type-unavailable',
+  });
   const noFlow = await post(requestOf());
   assert.equal(noFlow.status, 409, noFlow.text);
   assert.equal(world.abandons.length, 0, 'A missing flow keeps the job.');
@@ -1036,12 +1103,20 @@ test('S5-B5 file the execution query takes only a positive number', async () => 
       isDeepStrictEqual(world.coverageChecks, []),
       `${query}: the query check runs before the connection read.`,
     );
-    assert.equal(world.fileReads.length, 0, `${query}: no file statement runs.`);
+    assert.equal(
+      world.fileReads.length,
+      0,
+      `${query}: no file statement runs.`,
+    );
   }
   const answer = await download('EXP-001', '?execution=2');
   assert.equal(answer.status, 200, answer.text);
   assert.equal(world.fileReads.length, 1);
-  assert.equal(world.fileReads[0].values[4], 2, 'The execution number reaches the statement.');
+  assert.equal(
+    world.fileReads[0].values[4],
+    2,
+    'The execution number reaches the statement.',
+  );
   assert.ok(
     isDeepStrictEqual(world.fileReads[0].values.slice(0, 4), [
       actor,
@@ -1089,7 +1164,10 @@ test('S5-B5 file the rule and the execution read run in one statement', async ()
   const ok = await download('EXP-001');
   assert.equal(ok.status, 200, ok.text);
   const { text } = world.fileReads[0];
-  assert.match(text, /cc\.read_user_export_execution\(\$1::uuid,\$2::integer,\$3::text,\$4::text,\$5::integer\)/);
+  assert.match(
+    text,
+    /cc\.read_user_export_execution\(\$1::uuid,\$2::integer,\$3::text,\$4::text,\$5::integer\)/,
+  );
   assert.match(text, /cc\.job_file_visible\(/);
   assert.match(text, /answer\.result#>>'\{execution,executionId\}'\)::uuid/);
   assert.equal(world.fileCalls[0][0], 'readJson');
@@ -1130,7 +1208,11 @@ test('S5-B5 file the answers hide an invisible job and a missing file', async ()
     isDeepStrictEqual(hidden.json, missing.json),
     'A hidden job answers the same as an unknown ID.',
   );
-  assert.equal(world.fileCalls.length, 0, 'No file is read for an invisible job.');
+  assert.equal(
+    world.fileCalls.length,
+    0,
+    'No file is read for an invisible job.',
+  );
 
   world.fileAnswer = {
     jobId: '33333333-3333-4333-8333-333333333333',
@@ -1141,7 +1223,11 @@ test('S5-B5 file the answers hide an invisible job and a missing file', async ()
   const notReady = await download('EXP-001');
   assert.equal(notReady.status, 409, notReady.text);
   assert.equal(notReady.json['reason'], 'export-not-ready');
-  assert.equal(world.fileCalls.length, 0, 'No file is read without an execution.');
+  assert.equal(
+    world.fileCalls.length,
+    0,
+    'No file is read without an execution.',
+  );
 
   world.fileAnswer = {
     jobId: '33333333-3333-4333-8333-333333333333',
@@ -1163,7 +1249,11 @@ test('S5-B5 file the answers hide an invisible job and a missing file', async ()
 
   // A repeated execution reads its own file and keeps its name.
   world.fileExists = true;
-  world.fileAnswer.execution = { number: 2, executionId: executionTwo, status: 'completed' };
+  world.fileAnswer.execution = {
+    number: 2,
+    executionId: executionTwo,
+    status: 'completed',
+  };
   const second = await download('EXP-001', '?execution=2');
   assert.equal(second.status, 200, second.text);
   const open = world.fileCalls.filter(([name]) => name === 'exists');

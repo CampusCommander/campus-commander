@@ -3925,7 +3925,9 @@ test('S5-B5 source check a planted caller of the read function without jobFileVi
           continue;
         const text = await readFile(full, 'utf8');
         if (
-          /cc\.(read_export_execution|read_user_export_execution)\b/.test(text) &&
+          /cc\.(read_export_execution|read_user_export_execution)\b/.test(
+            text,
+          ) &&
           !text.includes('jobFileVisibleSql')
         )
           offenders.push(full);

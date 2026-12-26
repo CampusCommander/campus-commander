@@ -255,7 +255,9 @@ export class UserExports {
     if (!options.success)
       throw new ConflictException({ reason: 'category-changed' });
     if (typeof this.database.transaction !== 'function')
-      throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
     const transaction = this.database.transaction.bind(this.database);
     const optionsValue: Record<string, unknown> = options.data;
     let created:
@@ -335,7 +337,9 @@ export class UserExports {
       translateCreate(error);
     }
     if (!created)
-      throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
     // A definite start refusal removes the accepted row, so a refused submit creates no job
     // (owner answer 3). An uncertain start keeps the row, because the flow may have begun, and
     // the job page can still name it.

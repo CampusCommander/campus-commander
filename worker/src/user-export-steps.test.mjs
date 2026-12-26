@@ -1845,8 +1845,7 @@ test('S5-B5 batch limit a batch one byte below the limit passes and one byte abo
   const kept = await run.stepFile('buildExport');
   const bytes = kept.success.reduce(
     (total, item) =>
-      total +
-      Buffer.byteLength(JSON.stringify(Object.values(item)[0].cells)),
+      total + Buffer.byteLength(JSON.stringify(Object.values(item)[0].cells)),
     0,
   );
   assert.equal(bytes, USER_EXPORT_BATCH_MAX_BYTES - 1);

@@ -1265,12 +1265,7 @@ export async function qualifyUserExportJobs({
     };
     const skippedEntry = { error: 'skipped', reason: 'permission-changed' };
     /** Run the step `buildExport` on one session and hold the rows of its read statement. */
-    const stepRows = async (
-      session,
-      executionId,
-      ids,
-      options = report,
-    ) => {
+    const stepRows = async (session, executionId, ids, options = report) => {
       const seen = [];
       const query = async (text, values = []) => {
         const answer = await session.query(text, values);
@@ -1297,9 +1292,13 @@ export async function qualifyUserExportJobs({
       'S5-B5 worker read the statement answers the rows of its own customer in the asked order',
       async () => {
         // The asked order is not the ID order, so only the ordinal gives it.
-        const asked = ['read-susp', 'read-deleg', 'read-arch', 'read-in', 'read-admin'].map(
-          user,
-        );
+        const asked = [
+          'read-susp',
+          'read-deleg',
+          'read-arch',
+          'read-in',
+          'read-admin',
+        ].map(user);
         const { arrays, seen } = await stepRows(runtime, oneExecution, asked);
         assert.equal(seen.length, 1, 'one read statement');
         const expected = [];
@@ -1419,25 +1418,22 @@ export async function qualifyUserExportJobs({
       },
     );
 
-    await check(
-      'S5-B5 worker read a removed user stays out',
-      async () => {
-        const removed = user('read-removed');
-        const inside = user('read-in');
-        const { arrays, seen } = await stepRows(runtime, wideExecution, [
-          removed,
-          inside,
-        ]);
-        assert.ok(
-          isDeepStrictEqual(seen[0], [await expectedRow(inside)]),
-          'The removed user has no row.',
-        );
-        assert.ok(
-          isDeepStrictEqual(arrays.failure, [{ [removed]: skippedEntry }]),
-          'The removed user is skipped.',
-        );
-      },
-    );
+    await check('S5-B5 worker read a removed user stays out', async () => {
+      const removed = user('read-removed');
+      const inside = user('read-in');
+      const { arrays, seen } = await stepRows(runtime, wideExecution, [
+        removed,
+        inside,
+      ]);
+      assert.ok(
+        isDeepStrictEqual(seen[0], [await expectedRow(inside)]),
+        'The removed user has no row.',
+      );
+      assert.ok(
+        isDeepStrictEqual(arrays.failure, [{ [removed]: skippedEntry }]),
+        'The removed user is skipped.',
+      );
+    });
 
     await check(
       'S5-B5 worker read the second customer row is not counted',
@@ -1466,7 +1462,10 @@ export async function qualifyUserExportJobs({
             'The statement answers one row of its own customer.',
           );
           assert.ok(
-            isDeepStrictEqual(arrays.success.map((entry) => Object.keys(entry)[0]), [id]),
+            isDeepStrictEqual(
+              arrays.success.map((entry) => Object.keys(entry)[0]),
+              [id],
+            ),
             'The step keeps one entry for the user.',
           );
           assert.ok(

@@ -1710,7 +1710,8 @@ async function withUserExportEdge(run) {
 
 /** The report body of 100 attribute keys, each key at its longest (about 41 KB). */
 function userReportBody() {
-  const long = (letter, index) => `${letter.repeat(196)}${String(index).padStart(4, '0')}`;
+  const long = (letter, index) =>
+    `${letter.repeat(196)}${String(index).padStart(4, '0')}`;
   const columns = Array.from(
     { length: 100 },
     (_, index) => `attr:${long('S', index)}.${long('F', index)}`,
@@ -1823,15 +1824,28 @@ test('S5-B5 user export routes exports is no user ID', async () => {
   await withUserExportEdge(async ({ origin, reached }) => {
     for (const [method, path, status, text] of [
       ['GET', '/api/users/exports', 405, 'Method unavailable.\n'],
-      ['GET', '/api/users/exports/account-actions', 404, 'Route unavailable.\n'],
-      ['POST', '/api/users/exports/account-actions', 404, 'Route unavailable.\n'],
+      [
+        'GET',
+        '/api/users/exports/account-actions',
+        404,
+        'Route unavailable.\n',
+      ],
+      [
+        'POST',
+        '/api/users/exports/account-actions',
+        404,
+        'Route unavailable.\n',
+      ],
       ['GET', '/api/users/exports/exports', 404, 'Route unavailable.\n'],
     ]) {
       const response = await fetch(`${origin}${path}`, { method });
       assert.equal(response.status, status, `${method} ${path}`);
       assert.equal(await response.text(), text, `${method} ${path}`);
     }
-    assert.ok(isDeepStrictEqual(reached, []), 'No export word reaches the API.');
+    assert.ok(
+      isDeepStrictEqual(reached, []),
+      'No export word reaches the API.',
+    );
   });
 });
 
