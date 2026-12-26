@@ -179,8 +179,9 @@
   color: var(--cc-text-disabled);
 }
 
-/* A zoomed or low window scrolls the dialog body before the table loses its rows. */
-@media (min-width: 600px) and (max-height: 640px) {
+/* The panel keeps its tabs, a usable row viewport, and the pager at every desktop height.
+   A low window, both warning lines, and wrapped path lines scroll the dialog body instead. */
+@media (min-width: 600px) {
   .report-panel {
     min-height: 240px;
   }
