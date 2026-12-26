@@ -24,6 +24,7 @@ const identity = {
 const layouts = [];
 let bundleDirectory;
 let serviceBundle;
+let jobServiceBundle;
 
 async function packagedLayout() {
   const dockerfile = await readFile(
@@ -220,6 +221,19 @@ before(async () => {
     platform: 'node',
     format: 'esm',
     outfile: serviceBundle,
+    packages: 'external',
+    tsconfigRaw: {
+      compilerOptions: { experimentalDecorators: true, target: 'es2022' },
+    },
+    logLevel: 'silent',
+  });
+  jobServiceBundle = join(bundleDirectory, 'job-service.mjs');
+  await esbuild.build({
+    entryPoints: [join(repo, 'api/src/app/jobs/job-service.ts')],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    outfile: jobServiceBundle,
     packages: 'external',
     tsconfigRaw: {
       compilerOptions: { experimentalDecorators: true, target: 'es2022' },
@@ -768,6 +782,11 @@ test('stuck-jobs: a 404 of a young row or of a wrong address ends nothing', asyn
       response.end(healthy ? '{"results":[]}' : '{}');
       return;
     }
+    if (entry.url.startsWith('/api/v1/main/executions/search?')) {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ total: 0, results: [] }));
+      return;
+    }
     response.writeHead(404, { 'content-type': 'application/json' });
     response.end('{}');
   });
@@ -775,6 +794,10 @@ test('stuck-jobs: a 404 of a young row or of a wrong address ends nothing', asyn
     stub.requests.filter(
       (request) => request.url === '/api/v1/main/flows/search?size=1',
     ).length;
+  const searches = () =>
+    stub.requests.filter((request) =>
+      request.url.startsWith('/api/v1/main/executions/search?'),
+    );
   try {
     const orchestration = await starter(stub);
     assert.equal(
@@ -782,13 +805,168 @@ test('stuck-jobs: a 404 of a young row or of a wrong address ends nothing', asyn
       false,
     );
     assert.equal(healthCalls(), 0, 'a young row asks no health question');
+    assert.equal(searches().length, 0, 'a young row asks no child search');
     healthy = false;
     assert.equal(await orchestration.jobFlowEnded('kestra-old', true), false);
     assert.equal(healthCalls(), 1, 'a wrong address fails the health check');
+    assert.equal(searches().length, 0, 'a failed health asks no child search');
     healthy = true;
     assert.equal(await orchestration.jobFlowEnded('kestra-old', true), true);
     assert.equal(healthCalls(), 2, 'an old row of a healthy Kestra ends');
+    assert.equal(
+      searches().length,
+      1,
+      'an old row of a healthy Kestra asks for living batch flows',
+    );
+    const query = new URL(searches()[0].url, 'http://kestra.example');
+    assert.equal(query.searchParams.get('triggerExecutionId'), 'kestra-old');
+    assert.equal(query.searchParams.get('size'), '1');
+    assert.deepEqual(query.searchParams.getAll('state'), LIVING_STATES);
   } finally {
+    await stub.close();
+  }
+});
+
+test('stuck-jobs: an old 404 with a living child takes no try and one start after it ends', async () => {
+  const { JobService } = await import(jobServiceBundle);
+  const layout = await packagedLayout();
+  const original = process.cwd();
+  let children = [{ state: 'QUEUED' }];
+  let searchFault;
+  const stub = await scriptedKestra((entry, response) => {
+    if (entry.url === '/api/v1/main/executions/kestra-old') {
+      response.writeHead(404, { 'content-type': 'application/json' });
+      response.end('{}');
+      return;
+    }
+    if (entry.url === '/api/v1/main/flows/search?size=1') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{"results":[]}');
+      return;
+    }
+    if (entry.url.startsWith('/api/v1/main/executions/search?')) {
+      if (searchFault === 500) {
+        response.writeHead(500, { 'content-type': 'application/json' });
+        response.end('{}');
+        return;
+      }
+      if (searchFault === 'unreadable') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end('{"total":"zero"}');
+        return;
+      }
+      const query = new URL(entry.url, 'http://kestra.example');
+      const states = query.searchParams.getAll('state');
+      const living =
+        query.searchParams.get('triggerExecutionId') === 'kestra-old'
+          ? children.filter((child) => states.includes(child.state))
+          : [{}];
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(
+        JSON.stringify({ total: living.length, results: living.slice(0, 1) }),
+      );
+      return;
+    }
+    if (
+      entry.method === 'GET' &&
+      entry.url === '/api/v1/main/flows/campus.application/job_finalize'
+    ) {
+      response.writeHead(404, { 'content-type': 'application/json' });
+      response.end('{}');
+      return;
+    }
+    if (entry.method === 'POST' && entry.url === '/api/v1/main/flows') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{}');
+      return;
+    }
+    if (
+      entry.method === 'POST' &&
+      entry.url === '/api/v1/main/executions/campus.application/job_finalize'
+    ) {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{"id":"finalize-1"}');
+      return;
+    }
+    response.writeHead(404, { 'content-type': 'application/json' });
+    response.end('{}');
+  });
+  const row = {
+    customerId: identity.customerId,
+    jobId: identity.jobId,
+    correlationId: identity.correlationId,
+    executionId: '44444444-4444-4444-8444-444444444444',
+    kestraExecutionId: 'kestra-old',
+    tries: 0,
+    old: true,
+  };
+  const recorded = [];
+  const database = {
+    connection: {
+      query: async (text, values = []) => {
+        if (text.includes('cc.claim_open_executions'))
+          return { rows: [{ result: [{ ...row }] }] };
+        if (text.includes('cc.record_end_try')) {
+          recorded.push(values);
+          return { rows: [{ result: true }] };
+        }
+        throw new Error(`Unexpected statement: ${text}`);
+      },
+    },
+  };
+  try {
+    process.chdir(layout);
+    const orchestration = await starter(stub);
+    const service = new JobService({
+      database,
+      cache: { publish: async () => 1, increment: async () => 1 },
+      orchestration,
+      logger: { log: () => undefined },
+    });
+    const starts = () =>
+      stub.requests.filter(
+        (request) =>
+          request.method === 'POST' &&
+          request.url ===
+            '/api/v1/main/executions/campus.application/job_finalize',
+      ).length;
+    for (const state of ['QUEUED', 'RUNNING']) {
+      children = [{ state }];
+      assert.equal(await service.finishEndedJobs(), true, state);
+      assert.deepEqual(recorded, [], `${state}: no try while a child lives`);
+      assert.equal(starts(), 0, `${state}: no start while a child lives`);
+    }
+    const search = new URL(
+      stub.requests.find((request) =>
+        request.url.startsWith('/api/v1/main/executions/search?'),
+      ).url,
+      'http://kestra.example',
+    );
+    assert.equal(search.searchParams.get('triggerExecutionId'), 'kestra-old');
+    assert.equal(search.searchParams.get('size'), '1');
+    assert.deepEqual(search.searchParams.getAll('state'), LIVING_STATES);
+    children = [];
+    for (const fault of [500, 'unreadable']) {
+      searchFault = fault;
+      assert.equal(await service.finishEndedJobs(), true, String(fault));
+      assert.deepEqual(recorded, [], `${fault}: a failed search takes no try`);
+      assert.equal(starts(), 0, `${fault}: a failed search starts nothing`);
+    }
+    searchFault = undefined;
+    assert.equal(await service.finishEndedJobs(), true);
+    assert.deepEqual(recorded, [[row.executionId, row.tries]]);
+    assert.equal(starts(), 1, 'one start after the child ended');
+    assert.equal(
+      stub.requests.some((request) =>
+        /restart|replay/i.test(
+          new URL(request.url, 'http://kestra.example').pathname,
+        ),
+      ),
+      false,
+      'the start never uses a Kestra restart or replay',
+    );
+  } finally {
+    process.chdir(original);
     await stub.close();
   }
 });

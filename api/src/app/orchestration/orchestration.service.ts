@@ -379,9 +379,11 @@ export class OrchestrationService {
   /**
    * Answer true only when the Kestra execution ended and no batch flow of it lives. The eight
    * ended states of Kestra 1.3.37 are `State.Type.isTerminated`; every other word is living or
-   * unknown and answers false. A 404 counts as ended only for an old row and only when Kestra
-   * answers healthy after the 404: a wrong address answers 404 for each job. Every other fault
-   * throws or answers false, so it ends nothing.
+   * unknown and answers false. A 404 replaces only the state rule: it counts as ended only for an
+   * old row and only when Kestra answers healthy after the 404, because a wrong address answers
+   * 404 for each job. Both an ended state and a qualified 404 need the same search for a living
+   * batch flow, with the original parent ID, the nine living states, and `size=1`; only a numeric
+   * `total` of 0 answers true. Every other fault throws or answers false, so it ends nothing.
    */
   async jobFlowEnded(
     kestraExecutionId: string,
@@ -391,7 +393,7 @@ export class OrchestrationService {
       throw new Error('The Kestra execution ID is invalid.');
     if (typeof old !== 'boolean')
       throw new Error('The age of the row is required.');
-    let state: string;
+    let ended: boolean;
     try {
       const answer = await this.request(
         `/api/v1/main/executions/${kestraExecutionId}`,
@@ -400,24 +402,25 @@ export class OrchestrationService {
         undefined,
         EXECUTION_READ_LIMIT,
       );
-      state = z
+      const state = z
         .object({ state: z.object({ current: z.string() }) })
         .parse(JSON.parse(answer)).state.current;
+      ended = ENDED_STATES.has(state);
     } catch (error) {
-      if (error instanceof ServiceResponseError && error.status === 404) {
-        if (!old) return false;
-        try {
-          await this.healthy();
-          return true;
-        } catch {
-          return false;
-        }
+      if (!(error instanceof ServiceResponseError) || error.status !== 404)
+        throw error;
+      if (!old) return false;
+      try {
+        await this.healthy();
+      } catch {
+        return false;
       }
-      throw error;
+      ended = true;
     }
-    if (!ENDED_STATES.has(state)) return false;
+    if (!ended) return false;
     // A batch flow outlives its failed parent. The search counts a living child of this
-    // execution, and it ignores an ended child and the children of another job.
+    // execution, and it ignores an ended child and the children of another job. It runs after
+    // an ended state and after a qualified 404: a 404 replaces only the state rule.
     const query = new URLSearchParams();
     query.set('triggerExecutionId', kestraExecutionId);
     for (const living of LIVING_STATES) query.append('state', living);
