@@ -89,6 +89,7 @@ test('the read map names the result step of every family', () => {
     'userAccountAction',
     'userAttributeUpdate',
     'userChangeReport',
+    'userExport',
     'userSync',
   ]);
   // Users S4-B3: both user write types read back with verifyApiData.
@@ -563,6 +564,54 @@ test('only an export or validation action carries a phase', () => {
     ),
     null,
   );
+});
+
+test('S5-B3 phases and options', async (t) => {
+  const phaseOf = (action, state) =>
+    executionPhase({
+      type: 'userExport',
+      action,
+      status: 'running',
+      currentStep: state.step_name,
+      steps: [step({ status: 'running', ...state })],
+    });
+  const build = { step_name: 'buildExport' };
+  assert.deepEqual(phaseOf('export-users', build), {
+    name: 'write-rows',
+    done: 8,
+    total: 10,
+  });
+  // The join runs as one batch of one item, so its phase counts no total.
+  assert.deepEqual(
+    phaseOf('export-users', {
+      step_name: 'aggregateDataset',
+      batch_count: 1,
+      item_total: 1,
+      items_finished: 0,
+    }),
+    { name: 'prepare-download', done: 0, total: null },
+  );
+  assert.equal(phaseOf('suspend-users', build), null);
+  const store = await jobRoot(t);
+  for (const [index, [type, options, expected]] of [
+    ['userExport', { purpose: 'edit' }, { purpose: 'edit', format: 'csv' }],
+    ['userExport', { purpose: 'report' }, { purpose: 'report', format: 'csv' }],
+    ['userExport', {}, null],
+    ['deviceExport', { purpose: 'edit' }, null],
+    [
+      'deviceExport',
+      { purpose: 'edit', format: 'sheet' },
+      { purpose: 'edit', format: 'sheet' },
+    ],
+  ].entries()) {
+    const jobId = `${index + 1}${JOB.slice(1)}`;
+    await store.writeJson(jobConfigPath(jobId), { options }, 1024);
+    assert.deepEqual(
+      await readExecutionExportOptions(store, jobId, type),
+      expected,
+      `${type} ${JSON.stringify(options)}`,
+    );
+  }
 });
 
 /** A fresh job root for the export reader, with its store. */

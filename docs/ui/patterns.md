@@ -80,6 +80,7 @@ Do not copy historical package versions from a design document.
 - A horizontal stepper shows the steps of a multi-step action. A one-step action shows no stepper.
 - Bottom actions sit in a bar at the sheet bottom, aligned left, primary first.
 - Below 600 px, the sheet fills the window as a modal sheet with the shared scrim.
+- The Users account actions use the centered dialog of Set attributes in place of this sheet (owner, 2026-12-23). The [design record](designs/2026-12-23-user-account-actions-notes.md) holds the approved states.
 - Source: `docs/ui/designs/2026-10-20-bulk-action-sheet.html`, approved by the owner on 2026-10-20.
 
 ## Selection

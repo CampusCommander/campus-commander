@@ -87,6 +87,12 @@ export function isTerminalJobStatus(status: string): boolean {
   return TERMINAL_STATUSES.has(status);
 }
 
+/**
+ * The reads that follow one user write job, one each second: 10 minutes. The job reads each
+ * change back from Google, which takes 40 to 90 seconds more (S4-W4, S4-W5).
+ */
+export const USER_JOB_FOLLOW_READS = 600;
+
 /** The outcome of one terminal job status. */
 export function attributeJobOutcome(status: string): AttributeSaveOutcome {
   if (status === 'completed') return 'saved';
@@ -342,7 +348,7 @@ export class UserAttributeEditFlow {
    */
   async waitForJob(
     displayId: string,
-    attempts = 120,
+    attempts = USER_JOB_FOLLOW_READS,
     delayMs = 1000,
     isCancelled?: () => boolean,
     surface: AttributeTextSurface = 'card',

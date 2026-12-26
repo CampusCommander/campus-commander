@@ -456,6 +456,7 @@ describe('DeviceExportImportDialog', () => {
           columns: 10,
           expiresAt: null,
           sheetUrl,
+          canDownload: true,
         },
       }),
     );
@@ -589,6 +590,7 @@ describe('DeviceExportImportDialog', () => {
         columns: 10,
         expiresAt: futureExpiry(),
         sheetUrl: null,
+        canDownload: true,
       },
     });
     let detailReads = 0;
@@ -646,6 +648,7 @@ describe('DeviceExportImportDialog', () => {
       columns: 10,
       expiresAt: null,
       sheetUrl: 'https://docs.google.com/spreadsheets/d/1Abc_def-ghi/edit',
+      canDownload: true,
     };
     const ready = exportDetail({
       revision: 9,
@@ -889,6 +892,7 @@ describe('DeviceExportImportDialog', () => {
           columns: 10,
           expiresAt,
           sheetUrl: null,
+          canDownload: true,
         },
       }),
     );
@@ -922,6 +926,7 @@ describe('DeviceExportImportDialog', () => {
           columns: 10,
           expiresAt: new Date(Date.now() - 86_400_000).toISOString(),
           sheetUrl: null,
+          canDownload: true,
         },
       }),
     );
@@ -950,6 +955,7 @@ describe('DeviceExportImportDialog', () => {
           columns: 10,
           expiresAt: null,
           sheetUrl: 'https://docs.google.com/spreadsheets/d/1Abc_def-ghi/edit',
+          canDownload: true,
         },
       }),
     );
@@ -980,6 +986,7 @@ describe('DeviceExportImportDialog', () => {
           columns: 10,
           expiresAt: new Date(Date.now() + 300).toISOString(),
           sheetUrl: null,
+          canDownload: true,
         },
       }),
     );
@@ -1021,6 +1028,7 @@ describe('DeviceExportImportDialog', () => {
           columns: 10,
           expiresAt: new Date(deadline).toISOString(),
           sheetUrl: null,
+          canDownload: true,
         },
       }),
     );

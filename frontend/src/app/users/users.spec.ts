@@ -25,6 +25,12 @@ import { AccessMeStore } from '../access-scope/access-me.store';
 import { UsersPage } from './users';
 import { UsersStore } from './users.store';
 import { UserGrid } from './user-grid';
+import { UserAccountBulkDialog } from './user-account-bulk-dialog';
+import {
+  ACCOUNT_CONFIRMATION_PREFIX,
+  UserAccountConfirmationStore,
+} from './user-account-confirmation.store';
+import type { AccountBulkAction } from './user-account-messages';
 import { UserAttributeBulkDialog } from './user-attribute-bulk-dialog';
 import {
   USER_ATTRIBUTE_CONFIRMATION_PREFIX,
@@ -54,6 +60,18 @@ class BulkDialogStub {
   readonly accepted = output<string>();
   readonly scopeChanged = output<string>();
   readonly categoriesRetry = output<void>();
+}
+
+@Component({
+  selector: 'app-user-account-bulk-dialog',
+  template: '<p class="account-dialog-stub">{{ action() }}</p>',
+})
+class AccountDialogStub {
+  readonly action = input<AccountBulkAction>();
+  readonly selection = input<unknown>();
+  readonly selected = input(0);
+  readonly closed = output<void>();
+  readonly accepted = output<string>();
 }
 
 @Component({
@@ -206,7 +224,7 @@ function setup(options: {
     refreshPending: signal(false),
     scoped: signal(options.scoped ?? false),
     fullSync: signal(options.fullSync ?? true),
-    selectedCount: computed(() => options.selectedCount ?? 0),
+    selectedCount: signal(options.selectedCount ?? 0),
     init: vi.fn().mockResolvedValue(undefined),
     leave: vi.fn(),
     rowRefresh: {
@@ -254,13 +272,14 @@ function setup(options: {
           can: (action: string) => grants.has(action),
           request: options.request ?? vi.fn(),
           interrupted: () => false,
+          interruptedPrincipalId: () => null,
         },
       },
     ],
   });
   TestBed.overrideComponent(UsersPage, {
-    remove: { imports: [UserAttributeBulkDialog] },
-    add: { imports: [BulkDialogStub] },
+    remove: { imports: [UserAccountBulkDialog, UserAttributeBulkDialog] },
+    add: { imports: [AccountDialogStub, BulkDialogStub] },
   });
   return store;
 }
@@ -873,6 +892,242 @@ function jobSettles(status = 'completed') {
     .spyOn(flow, 'waitForJob')
     .mockResolvedValue({ ok: true, value: { status } as never });
 }
+
+describe('the account actions of Bulk Actions (S4 state 01)', () => {
+  const principal = 'local-test-principal';
+  const storageKey = `${ACCOUNT_CONFIRMATION_PREFIX}${principal}`;
+  const operator = {
+    sync: ready(),
+    page: { matching: 25, total: 25, observedAt: null },
+    actions: ['users:read', 'users:write', 'users:bulk-actions'],
+    selectedCount: 25,
+  };
+  /** The record that an account confirm leaves in the tab. */
+  const record = (displayId: string | null) =>
+    JSON.stringify({
+      preview: {
+        previewId,
+        source: 'selection',
+        action: 'suspend',
+        destination: null,
+        preparedAt: '2026-11-16T12:00:00.000Z',
+        expiresAt: '2026-11-16T12:15:00.000Z',
+        digest: manifestDigest,
+        selected: 25,
+        proposed: 20,
+        excluded: 5,
+        outside: 2,
+        googleAdministrators: 1,
+      },
+      typedPhrase: 'SUSPEND',
+      displayId,
+    });
+  const dialog = (fixture: ReturnType<typeof render>) =>
+    fixture.debugElement.query(By.directive(AccountDialogStub))
+      ?.componentInstance as AccountDialogStub | undefined;
+  const items = () =>
+    [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        '.mat-mdc-menu-panel [mat-menu-item]',
+      ),
+    ].map((item) => ({ item, label: item.textContent?.trim() }));
+  /** Open Bulk Actions and choose one entry. */
+  const choose = async (fixture: ReturnType<typeof render>, label: string) => {
+    button(fixture, 'Bulk Actions')!.click();
+    fixture.detectChanges();
+    items()
+      .find((entry) => entry.label === label)!
+      .item.click();
+    await settle(fixture);
+  };
+
+  beforeEach(() => sessionStorage.clear());
+  afterEach(() => {
+    vi.restoreAllMocks();
+    sessionStorage.clear();
+  });
+
+  it('holds the five entries in the approved order', () => {
+    setup(operator);
+    const fixture = render();
+    button(fixture, 'Bulk Actions')!.click();
+    fixture.detectChanges();
+    expect(items().map(({ label }) => label)).toEqual([
+      'Set attributes',
+      'Suspend',
+      'Reactivate',
+      'Sign out',
+      'Require password change',
+    ]);
+  });
+
+  it.each([
+    ['Suspend', 'suspend'],
+    ['Reactivate', 'reactivate'],
+    ['Sign out', 'sign-out'],
+    ['Require password change', 'require-password-change'],
+  ])('opens the dialog of %s for the selection', async (label, action) => {
+    const store = setup(operator);
+    const fixture = render();
+    expect(dialog(fixture)).toBeUndefined();
+    await choose(fixture, label);
+    expect(dialog(fixture)?.action()).toBe(action);
+    expect(dialog(fixture)?.selection()).toEqual({
+      gridId: 'users',
+      tabId: store.selectionTab,
+    });
+    expect(dialog(fixture)?.selected()).toBe(25);
+
+    dialog(fixture)!.closed.emit();
+    await settle(fixture);
+    expect(dialog(fixture)).toBeUndefined();
+    expect(document.activeElement).toBe(button(fixture, 'Bulk Actions'));
+  });
+
+  it('opens no menu for an empty selection', () => {
+    setup({ ...operator, selectedCount: 0 });
+    const fixture = render();
+    const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
+    expect(bulk.disabled).toBe(true);
+    bulk.click();
+    fixture.detectChanges();
+    expect(items()).toEqual([]);
+  });
+
+  it.each(['users:write', 'users:bulk-actions'])(
+    'offers no account action without %s',
+    (missing) => {
+      setup({
+        ...operator,
+        actions: operator.actions.filter((action) => action !== missing),
+      });
+      const fixture = render();
+      expect(button(fixture, 'Bulk Actions')).toBeUndefined();
+      expect(items()).toEqual([]);
+    },
+  );
+
+  it('reads the rows on screen after the job, also after Close', async () => {
+    const store = setup(operator);
+    const fixture = render();
+    let end: () => void = () => undefined;
+    const follow = vi
+      .spyOn(TestBed.inject(UserAttributeEditFlow), 'waitForJob')
+      .mockReturnValue(
+        new Promise((resolve) => {
+          end = () =>
+            resolve({ ok: true, value: { status: 'needs-review' } as never });
+        }),
+      );
+    await choose(fixture, 'Suspend');
+    dialog(fixture)!.accepted.emit('UAC-001');
+    dialog(fixture)!.closed.emit();
+    await settle(fixture);
+    expect(follow).toHaveBeenCalledOnce();
+    expect(follow.mock.calls[0].slice(0, 3)).toEqual(['UAC-001', 600, 1000]);
+    expect(store.refreshHeldRowsOnScreen).not.toHaveBeenCalled();
+
+    end();
+    await settle(fixture);
+    expect(store.refreshHeldRowsOnScreen).toHaveBeenCalledOnce();
+    // The selection stays.
+    expect(store.selection.applyOps).not.toHaveBeenCalled();
+    expect(button(fixture, 'Bulk Actions')?.disabled).toBe(false);
+  });
+
+  it('follows a job that a reload left behind, then releases its record', async () => {
+    sessionStorage.setItem(storageKey, record('UAC-001'));
+    const store = setup(operator);
+    const follow = jobSettles();
+    const fixture = render();
+    await settle(fixture);
+    expect(follow).toHaveBeenCalledOnce();
+    expect(follow.mock.calls[0][0]).toBe('UAC-001');
+    expect(store.refreshHeldRowsOnScreen).toHaveBeenCalledOnce();
+    expect(sessionStorage.getItem(storageKey)).toBeNull();
+  });
+
+  it('follows the job for its own person alone', async () => {
+    sessionStorage.setItem(storageKey, record('UAC-001'));
+    const store = setup(operator);
+    let end: () => void = () => undefined;
+    const follow = vi
+      .spyOn(TestBed.inject(UserAttributeEditFlow), 'waitForJob')
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            end = () =>
+              resolve({ ok: true, value: { status: 'completed' } as never });
+          }),
+      );
+    const fixture = render();
+    await settle(fixture);
+    expect(follow).toHaveBeenCalledOnce();
+    const cancelled = follow.mock.calls[0][3]!;
+    const { identity } = store.session()!;
+    // The same person with a new access still follows the job.
+    store.session.set({ identity: { ...identity, permissionVersion: 2 } });
+    expect(cancelled()).toBe(false);
+
+    store.session.set({ identity: { ...identity, id: 'other-principal' } });
+    expect(cancelled()).toBe(true);
+    end();
+    await settle(fixture);
+    expect(store.refreshHeldRowsOnScreen).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(storageKey)).not.toBeNull();
+
+    store.session.set({ identity });
+    await settle(fixture);
+    expect(follow).toHaveBeenCalledTimes(2);
+    end();
+    await settle(fixture);
+    expect(store.refreshHeldRowsOnScreen).toHaveBeenCalledOnce();
+    expect(sessionStorage.getItem(storageKey)).toBeNull();
+  });
+
+  it.each([
+    // The store starts again for another person, so the toolbar is gone.
+    [
+      'gone',
+      ({ sync, syncLoaded }: ReturnType<typeof setup>) => {
+        sync.set(null);
+        syncLoaded.set(false);
+      },
+    ],
+    // The selection of the person ended while the dialog was open.
+    [
+      'disabled',
+      ({ selectedCount }: ReturnType<typeof setup>) => selectedCount.set(0),
+    ],
+  ])(
+    'focuses the page heading when Bulk Actions is %s after Close',
+    async (_, change) => {
+      const store = setup(operator);
+      const fixture = render();
+      await choose(fixture, 'Suspend');
+      change(store);
+      dialog(fixture)!.closed.emit();
+      await settle(fixture);
+      expect(button(fixture, 'Bulk Actions')?.disabled ?? true).toBe(true);
+      expect(document.activeElement?.tagName).toBe('H1');
+      expect(document.activeElement?.textContent).toBe('Users');
+    },
+  );
+
+  it('leaves an unclear confirm to the next account action', async () => {
+    sessionStorage.setItem(storageKey, record(null));
+    const request = vi.fn();
+    setup({ ...operator, request });
+    const follow = jobSettles();
+    const fixture = render();
+    await settle(fixture);
+    expect(follow).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    expect(TestBed.inject(UserAccountConfirmationStore).pending()?.phase).toBe(
+      'unclear',
+    );
+  });
+});
 
 /** Flush pending promises without touching a fixture that navigation destroyed. */
 async function flush(): Promise<void> {

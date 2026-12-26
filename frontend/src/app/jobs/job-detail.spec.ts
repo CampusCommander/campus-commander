@@ -1492,6 +1492,7 @@ it('flips an open export file to Expired at its deadline', async () => {
       columns: 10,
       expiresAt: new Date(Date.now() + 300).toISOString(),
       sheetUrl: null,
+      canDownload: true,
     },
     changes: null,
     finishedAt: new Date().toISOString(),
@@ -1530,6 +1531,7 @@ it('shows a Sheet export file without a byte size or an expiry line', () => {
       columns: 10,
       expiresAt: null,
       sheetUrl: 'https://docs.google.com/spreadsheets/d/1Abc_def-ghi/edit',
+      canDownload: true,
     },
     changes: null,
     finishedAt: new Date().toISOString(),
@@ -1577,6 +1579,7 @@ it('expires a 30-day file at its deadline on the job page', async () => {
       columns: 10,
       expiresAt: new Date(start + retention).toISOString(),
       sheetUrl: null,
+      canDownload: true,
     },
     changes: null,
     finishedAt: new Date().toISOString(),
@@ -3162,4 +3165,67 @@ it('shows no report download on another job', () => {
   const { element } = setup();
   expect(element.querySelector('#job-file-title')).toBeNull();
   expect(element.textContent).not.toContain('Download report');
+});
+
+it('S5-B3 hides Download', () => {
+  const controls = (shown: JobDetail) => {
+    const { element } = setup({ job: shown, operations: [] });
+    const card = element.querySelector<HTMLElement>('.file-card');
+    return {
+      card: card ? text(card) : '',
+      names: [...(card?.querySelectorAll('a, button') ?? [])].map((control) =>
+        control.textContent?.trim(),
+      ),
+    };
+  };
+  const fileJob = (file: Partial<NonNullable<JobDetail['exportFile']>>) =>
+    job({
+      displayId: 'EXP-001',
+      action: 'export-devices',
+      status: 'completed',
+      scope: { kind: 'rows', deviceCount: 6 },
+      phase: null,
+      exportSummary: { purpose: 'edit' },
+      exportFile: {
+        name: 'devices-for-editing-EXP-001.csv',
+        format: 'csv',
+        sizeBytes: 7987,
+        rows: 6,
+        columns: 10,
+        expiresAt: null,
+        sheetUrl: null,
+        canDownload: false,
+        ...file,
+      },
+      changes: null,
+      finishedAt: new Date().toISOString(),
+    });
+  const past = new Date(Date.now() - 60_000).toISOString();
+  for (const [expiresAt, chip] of [
+    [null, 'Ready'],
+    [past, 'Expired'],
+  ] as const) {
+    // The name, the chip, and the facts stay without the right to the file.
+    const refused = controls(fileJob({ expiresAt }));
+    expect(refused.names).toEqual([]);
+    for (const part of ['devices-for-editing-EXP-001.csv', chip, '6 rows'])
+      expect(refused.card).toContain(part);
+    expect(controls(fileJob({ expiresAt, canDownload: true })).names).toEqual([
+      'Download CSV',
+    ]);
+  }
+  // Google Drive decides who opens a Sheet, so its links stay.
+  expect(
+    controls(
+      fileJob({
+        name: 'devices-for-editing-EXP-003',
+        format: 'sheet',
+        sizeBytes: null,
+        sheetUrl: 'https://docs.google.com/spreadsheets/d/1Abc_def-ghi/edit',
+      }),
+    ).names,
+  ).toEqual(['devices-for-editing-EXP-003', 'Open in Google Sheets']);
+  // The report of a change report job has its own rule.
+  for (const status of ['completed', 'running'] as const)
+    expect(controls(reportJob({ status })).names).toEqual(['Download report']);
 });

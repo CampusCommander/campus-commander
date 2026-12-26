@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import 'reflect-metadata';
+import { exportPath } from '@campus/job-files';
 import { DeviceExports } from '../../api/src/app/devices/device-exports.ts';
 import { DevicesService } from '../../api/src/app/devices/devices.service.ts';
 import { Jobs } from '../../api/src/app/jobs/jobs.ts';
@@ -9,6 +10,7 @@ import { JobExecutionCancel } from '../../api/src/app/jobs/job-execution-cancel.
 import { JobRouteSwitch } from '../../api/src/app/jobs/job-route-switch.ts';
 import { JobScheduleReads } from '../../api/src/app/jobs/job-schedule-reads.ts';
 import { JobSchedulesService } from '../../api/src/app/jobs/job-schedules.ts';
+import { jobFileVisibleSql } from '../../api/src/app/jobs/job-visibility.ts';
 import { clearAccessRows } from './access-cleanup.mjs';
 import { clearJobs } from './job-cleanup.mjs';
 
@@ -1742,6 +1744,353 @@ export async function qualifyJobVisibility({
         }
         const leadFile = await fileOf(leadDiaz.id, 1, exportJob.displayId);
         assert.ok(leadFile.name.includes(exportJob.displayId));
+      },
+    );
+
+    // S5-B3 (rulings R32 and R37 (a)): who gets the file of one run. The store answers the path that it
+    // opens, so each check names the run whose file the route gives.
+    const smithStudents = '/Schools/Smith/Students';
+    const jonesStudents = '/Schools/Jones/Students';
+    const runFiles = {
+      ...filesStub,
+      readJson: async () => ({
+        options: { purpose: 'edit', format: 'csv' },
+        outputs: {
+          exportPath: 'export.csv',
+          sizeBytes: 5,
+          rows: 1,
+          columns: 2,
+          sheetUrl: null,
+        },
+      }),
+      openRead: async (path) => [Buffer.from(path)],
+    };
+    const runFilesApi = new DeviceExports(
+      { connection: runtime },
+      {},
+      runFiles,
+      {},
+      {},
+    );
+    const runPages = new Jobs(
+      { connection: runtime },
+      { location: '/s5b3', store: async () => runFiles },
+    );
+    const notFound = [404, { reason: 'job-not-found' }];
+    /** The path of the file that the route gives, or its refusal. */
+    const opened = async (person, displayId, number) => {
+      try {
+        const { stream } = await runFilesApi.file(
+          sessionOfReader(person),
+          { customerId },
+          displayId,
+          number,
+        );
+        return String(stream[0]);
+      } catch (error) {
+        return [error.getStatus(), error.getResponse()];
+      }
+    };
+    /** `canDownload` of the job page. Each person who sees the job sees the name of its file. */
+    const offered = async (person, displayId, entity = 'device') => {
+      const { exportFile } = await runPages.detail(
+        sessionOfReader(person),
+        customerId,
+        displayId,
+      );
+      assert.equal(exportFile.name, `${entity}s-for-editing-${displayId}.csv`);
+      return exportFile.canDownload;
+    };
+    const recompute = (person) =>
+      admin('SELECT cc.recompute_access_scope($1::uuid[])', [[person]]);
+    const reassign = (assignmentId, role, collection) =>
+      admin(
+        'UPDATE cc.access_assignments SET role_id=$2,collection_id=$3 WHERE assignment_id=$1',
+        [assignmentId, role, collection],
+      );
+
+    await check(
+      'S5-B3 run of another person: the requester gets its file with the read action for each target OU only',
+      async () => {
+        // The export action includes the read action.
+        const maker = await addRole('S5B3 maker', ['devices:export']);
+        const reads = await addRole('S5B3 read', ['devices:read']);
+        const owner = await assignee('s5b3.owner', maker, smith);
+        const planner = await principal('s5b3.planner', {
+          platform: [
+            'jobs:manage',
+            'devices:read',
+            'devices:bulk-actions',
+            'devices:export',
+          ],
+        });
+        const { jobId, displayId } = await createJob(
+          owner.id,
+          1,
+          'deviceExport',
+          [smithStudents],
+          { targetCount: 1 },
+        );
+        const rule = async (executionId) =>
+          (
+            await runtimeRow(
+              `SELECT ${jobFileVisibleSql({ actor: '$1', version: '$2', execution: '$4::uuid' })} AS result
+                 FROM cc.jobs j WHERE j.job_id=$3`,
+              [owner.id, 1, jobId, executionId],
+            )
+          ).result;
+        /** One run through the functions of the worker. Its one batch adds the paths to the job. */
+        const run = async (trigger, paths) => {
+          const { executionId } = await value(
+            "SELECT cc.create_job_execution($1,$2,$3,$4,ARRAY['buildExport']) AS result",
+            [customerId, jobId, trigger, `s5b3-${randomUUID()}`],
+          );
+          await admin(
+            "UPDATE cc.job_executions SET status='running',started_at=clock_timestamp() WHERE execution_id=$1",
+            [executionId],
+          );
+          await admin(
+            "UPDATE cc.job_execution_steps SET status='running',batch_count=1,batches_done=0 WHERE execution_id=$1",
+            [executionId],
+          );
+          await admin(
+            `INSERT INTO cc.job_execution_batches(execution_id,step_name,batch,status,attempt,item_count)
+             VALUES($1,'buildExport',0,'running',1,1)`,
+            [executionId],
+          );
+          await value(
+            "SELECT cc.finish_job_execution_batch($1,$2,'buildExport',0,1,'succeeded',1,0,0,$3) AS result",
+            [customerId, executionId, paths],
+          );
+          await admin(
+            "UPDATE cc.job_execution_steps SET status='succeeded' WHERE execution_id=$1",
+            [executionId],
+          );
+          await value(
+            "SELECT cc.finalize_job_execution($1,$2,'completed',1,0,NULL) AS result",
+            [customerId, executionId],
+          );
+          return executionId;
+        };
+
+        const setPaths = (paths) =>
+          admin('UPDATE cc.jobs SET target_org_unit_paths=$2 WHERE job_id=$1', [
+            jobId,
+            paths,
+          ]);
+
+        // Without a run, no OU matters for the requester, and the route has no file yet.
+        await setPaths([smithStudents, jonesStudents]);
+        assert.equal(await rule(null), true);
+        assert.deepEqual(await opened(owner.id, displayId), [
+          409,
+          { reason: 'export-not-ready' },
+        ]);
+        await setPaths([smithStudents]);
+        const runs = [await run('start', null)];
+        assert.equal(
+          await opened(owner.id, displayId),
+          exportPath(jobId, runs[0]),
+        );
+        assert.equal(await offered(owner.id, displayId), true);
+
+        await value(
+          `SELECT cc.create_job_schedule($1,1,$2,$3,$4,'daily',NULL,NULL,NULL,NULL,NULL,'09:30',
+             'America/New_York',CURRENT_DATE,NULL) AS result`,
+          [planner, customerId, displayId, randomUUID()],
+        );
+        runs.push(await run('schedule', [jonesStudents]));
+        assert.deepEqual(
+          await adminRow(
+            `SELECT e.run_subject,j.target_org_unit_paths FROM cc.job_executions e
+               JOIN cc.jobs j ON j.job_id=e.job_id WHERE e.execution_id=$1`,
+            [runs[1]],
+          ),
+          {
+            run_subject: planner,
+            target_org_unit_paths: [smithStudents, jonesStudents],
+          },
+        );
+        assert.deepEqual(await opened(owner.id, displayId), notFound);
+        assert.equal(await offered(owner.id, displayId), false);
+        assert.equal(
+          await opened(planner, displayId),
+          exportPath(jobId, runs[1]),
+        );
+        assert.equal(await offered(planner, displayId), true);
+
+        // Run 3 comes from a system schedule without a subject. Run 4 is a run of the requester, so the
+        // latest run is not the run that `?execution=2` names.
+        for (const [index, runSubject, own] of [
+          [3, null, false],
+          [4, owner.id, true],
+        ]) {
+          runs.push(
+            await insertExecution(jobId, {
+              number: index,
+              status: 'completed',
+              finished: true,
+              trigger: 'schedule',
+              runSubject,
+            }),
+          );
+          assert.equal(await offered(owner.id, displayId), own);
+        }
+        // A refusal equals the answer for an unknown ID.
+        assert.deepEqual(await opened(owner.id, 'EXP-9999999'), notFound);
+        /** The numbers of the runs whose file the requester gets. The rule gives the same answer. */
+        const got = async () => {
+          const numbers = [];
+          for (const [index, executionId] of runs.entries()) {
+            const answer = await opened(owner.id, displayId, index + 1);
+            const given = answer === exportPath(jobId, executionId);
+            assert.equal(await rule(executionId), given, `run ${index + 1}`);
+            if (given) numbers.push(index + 1);
+            else assert.deepEqual(answer, notFound);
+          }
+          return numbers;
+        };
+        const setOwner = (change) =>
+          admin(`UPDATE cc.application_principals SET ${change} WHERE id=$1`, [
+            owner.id,
+          ]);
+        const everyRun = [1, 2, 3, 4];
+        for (const [label, change, expected] of [
+          ['one of two OUs', async () => undefined, [1, 4]],
+          [
+            'two assignments with one OU each',
+            () => addAssignment(owner.id, reads, jones),
+            everyRun,
+          ],
+          ['NULL target OUs', () => setPaths(null), [1, 4]],
+          ['no target OU', () => setPaths([]), [1, 4]],
+          [
+            'the whole domain',
+            () => reassign(owner.assignmentId, maker, rootCollection),
+            everyRun,
+          ],
+          // Full coverage holds no path row, so this path is in no OU of the requester.
+          [
+            'a platform grant',
+            async () => {
+              await admin(
+                `INSERT INTO cc.application_grants(principal_id,action,scope)
+                 VALUES($1,'devices:read','{"kind":"platform"}')`,
+                [owner.id],
+              );
+              await setPaths(['/Closed School']);
+            },
+            everyRun,
+          ],
+          ['an old version', () => setOwner('permission_version=2'), []],
+          [
+            'a disabled person',
+            () => setOwner('permission_version=1,enabled=false'),
+            [],
+          ],
+        ]) {
+          await change();
+          await recompute(owner.id);
+          assert.deepEqual(await got(), expected, label);
+        }
+      },
+    );
+
+    await check(
+      'S5-B3 canDownload: the job page gives the answer of the file rule for a device and a user export',
+      async () => {
+        const bothSchools = await addCollection('S5B3 both schools', [
+          ['03ph8a2z1smith', true],
+          ['03ph8a2z1jones', true],
+        ]);
+        for (const [entity, other] of [
+          ['device', 'user'],
+          ['user', 'device'],
+        ]) {
+          const role = (name, ...actions) =>
+            addRole(`S5B3 ${entity} ${name}`, actions);
+          const maker = await role('maker', `${entity}s:export`);
+          const reads = await role('read', `${entity}s:read`);
+          const seesJobs = await role('jobs', 'jobs:read');
+          const person = async (name, ...assignments) => {
+            const id = await principal(`s5b3.${entity}.${name}`);
+            const ids = [];
+            for (const [roleId, collectionId] of assignments)
+              ids.push(await addAssignment(id, roleId, collectionId));
+            await recompute(id);
+            return { id, assignmentId: ids[0] };
+          };
+          // The read action of the other entity gives A nothing.
+          const a = await person(
+            'a',
+            [maker, bothSchools],
+            [await role('other', `${other}s:read`), bothSchools],
+          );
+          const b = await person(
+            'b',
+            [reads, bothSchools],
+            [seesJobs, bothSchools],
+          );
+          const c = await person('c', [reads, smith], [seesJobs, bothSchools]);
+          const { jobId, displayId } = await createJob(
+            a.id,
+            1,
+            `${entity}Export`,
+            [smithStudents, jonesStudents],
+            { targetCount: 1 },
+          );
+          let number = 0;
+          let latest;
+          const finish = async (runSubject) => {
+            number += 1;
+            latest = await insertExecution(jobId, {
+              number,
+              status: 'completed',
+              finished: true,
+              trigger: 'schedule',
+              runSubject,
+            });
+          };
+          const narrowed = () => reassign(a.assignmentId, maker, smith);
+          for (const [label, change, answerOfA] of [
+            ['the own run', () => finish(a.id), true],
+            ['the own run, narrowed access', narrowed, true],
+            ['the run of B, narrowed access', () => finish(b.id), false],
+            [
+              'the run of B, the read action in both OUs',
+              () => reassign(a.assignmentId, maker, bothSchools),
+              true,
+            ],
+            // Each other action of the entity includes the read action, so A keeps none of them.
+            [
+              'the own run, no read action',
+              async () => {
+                await finish(a.id);
+                await reassign(a.assignmentId, seesJobs, bothSchools);
+              },
+              false,
+            ],
+          ]) {
+            await change();
+            await recompute(a.id);
+            for (const [name, id, expected] of [
+              ['A', a.id, answerOfA],
+              ['B', b.id, true],
+              ['C', c.id, false],
+              ['D', auditor, false],
+            ]) {
+              const at = `${entity}, ${label}, ${name}`;
+              assert.equal(await offered(id, displayId, entity), expected, at);
+              // The file route of devices gives the same answer. The one of users comes with S5-B5.
+              if (entity === 'device')
+                assert.deepEqual(
+                  await opened(id, displayId),
+                  expected ? exportPath(jobId, latest) : notFound,
+                  at,
+                );
+            }
+          }
+        }
       },
     );
 

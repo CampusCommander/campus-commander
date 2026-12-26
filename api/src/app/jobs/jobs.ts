@@ -61,6 +61,7 @@ import { wireValue } from '../users/user-attribute-previews';
 import { createJobFileStore, type JobFileStore } from '@campus/job-files';
 import {
   jobCanCancelSql,
+  jobFileVisibleSql,
   jobInViewSql,
   jobVisibleSql,
   jobViewerCteSql,
@@ -73,6 +74,7 @@ import {
   TERMINAL_EXECUTION_STATUSES,
   executionPhase,
   executionProgressCounts,
+  isExportType,
   readExecutionDeprovisionReason,
   readExecutionExportFile,
   readExecutionExportOptions,
@@ -275,6 +277,10 @@ const actionKinds: Readonly<Record<JobAction, string>> = {
   'sign-out-users': 'user-account-action',
   'require-password-change': 'user-account-action',
   'reset-password': 'user-password-reset',
+  // The three file jobs of Google users (user export design section 4).
+  'export-users': 'user-export',
+  'validate-user-import': 'user-import',
+  'apply-user-import': 'user-import-apply',
 };
 
 /** The job action of each stored account action. All five share the `user-account-action` kind. */
@@ -376,6 +382,9 @@ export function actionOf(row: Record<string, unknown>): JobAction {
   if (kind === 'device-import') return 'validate-device-import';
   // The one import job stores `import-changes` in its detail row (IMP-2 addendum E1).
   if (kind === 'device-import-apply') return 'apply-device-import';
+  if (kind === 'user-export') return 'export-users';
+  if (kind === 'user-import') return 'validate-user-import';
+  if (kind === 'user-import-apply') return 'apply-user-import';
   if (kind === 'user-attribute-update') return 'set-attributes';
   if (kind === 'change-report') return 'report-changes';
   if (kind === 'user-schema-change') {
@@ -1880,7 +1889,8 @@ export class Jobs {
         `SELECT j.*, x.*, p.display_name AS requested_by_name,
           cb.display_name AS cancel_requested_by_name,
           xcb.display_name AS execution_cancel_requested_by_name,
-          ${jobCanCancelSql('$1', '$2')} AS can_cancel
+          ${jobCanCancelSql('$1', '$2')} AS can_cancel,
+          ${jobFileVisibleSql({ actor: '$1', version: '$2', execution: 'x.execution_id' })} AS file_visible
         FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
@@ -2077,26 +2087,30 @@ export class Jobs {
    * The export file of one new-model job (ruling 6). Only the detail reads `results.json`, and only
    * for a terminal execution whose type entry sets `exportOutputs`. The list, the header, and the
    * activity panel read `jobConfig.json` alone for the purpose (review R6), and no count comes from
-   * a file. A failed store or read answers 503 `job-store-unavailable`.
+   * a file. A failed store or read answers 503 `job-store-unavailable`. `canDownload` is the answer
+   * of the header for this execution, and the file route applies the same rule.
    */
   private async executionExportFile(
     job: Record<string, unknown>,
-  ): Promise<ExecutionExportFile | null> {
-    if (this.reads[String(job['type'])]?.exportOutputs !== true) return null;
+  ): Promise<(ExecutionExportFile & { canDownload: boolean }) | null> {
+    const type = String(job['type']);
+    if (this.reads[type]?.exportOutputs !== true) return null;
     const status = String(job['execution_status'] ?? 'accepted');
     if (!TERMINAL_EXECUTION_STATUSES.has(status)) return null;
     try {
       const store = await this.store(this.location);
       const jobId = String(job['job_id']);
-      const options = await readExecutionExportOptions(store, jobId);
-      return await readExecutionExportFile(
+      const options = await readExecutionExportOptions(store, jobId, type);
+      const file = await readExecutionExportFile(
         store,
         jobId,
         String(job['execution_id']),
         status,
         options,
         String(job['display_id']),
+        type,
       );
+      return file && { ...file, canDownload: job['file_visible'] === true };
     } catch (error) {
       if (error instanceof ServiceUnavailableException) throw error;
       throw new ServiceUnavailableException(
@@ -2112,7 +2126,7 @@ export class Jobs {
    * summary null, because each answer still opens and no file fact comes from it.
    */
   async attachExportPurposes(rows: Record<string, unknown>[]): Promise<void> {
-    if (!rows.some((row) => row['type'] === 'deviceExport')) return;
+    if (!rows.some((row) => isExportType(row['type']))) return;
     try {
       await loadExecutionExportPurposes(await this.store(this.location), rows);
     } catch {
