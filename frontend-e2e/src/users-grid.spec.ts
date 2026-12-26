@@ -2315,7 +2315,8 @@ for (const width of [1440, 320])
     await page.screenshot({
       path: `${scratch}/set-attributes-double-click-${width}.png`,
     });
-    // The focus stays in the dialog, so Escape still closes it.
+    // The focus stays in the dialog, so Escape still closes it. A press on plain text keeps it
+    // there too, as the last lines check.
     expect(
       await dialog.evaluate((element) =>
         element.contains(document.activeElement),
@@ -2326,6 +2327,9 @@ for (const width of [1440, 320])
       dialog.getByText('Job UAT-014 · Completed with errors'),
     ).toBeVisible();
     expect(confirms).toHaveLength(1);
+    await dialog.getByText('Finished', { exact: false }).click();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
   });
 
 test('clears a reopened confirmation after a definite refusal (R2-A)', async ({

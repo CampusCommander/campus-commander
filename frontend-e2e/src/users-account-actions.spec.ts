@@ -1336,6 +1336,9 @@ test.describe('one job', () => {
     await expect(statusCell(page, 'Adam Novak')).toHaveText('Suspended');
     await expect(step(dialog, 'Saving to Google…')).toBeVisible();
     await button(dialog, 'Close').last().click();
+    // After a reload the page follows the job of the last confirm.
+    await loadUsers(page);
+    await expect(statusCell(page, 'Adam Novak')).toHaveText('Suspended');
     campus.ended.add('UAC-002');
     await expect(statusCell(page, 'Adam Novak')).toHaveText('Active');
     await expect(statusCell(page, 'Aaliyah Brooks')).toHaveText('Suspended');
