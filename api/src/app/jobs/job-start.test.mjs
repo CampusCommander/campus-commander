@@ -4,6 +4,7 @@ import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { after, before, test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import esbuild from 'esbuild';
@@ -182,6 +183,7 @@ test('the production registry holds the sync, export, value, directory sync, and
       ['userSchemaChange', 'job_execution'],
       ['userAttributeUpdate', 'job_execution_poll'],
       ['userAccountAction', 'job_execution_poll'],
+      ['userExport', 'job_execution'],
       ['deviceUpdate', 'job_execution'],
       ['deviceStatus', 'job_execution'],
       ['deviceCommand', 'job_execution_poll'],
@@ -191,6 +193,20 @@ test('the production registry holds the sync, export, value, directory sync, and
       ['userFullSync', 'job_execution'],
     ],
   );
+});
+
+test('S5-B5 workflow the user export workflow is job_execution', async () => {
+  const { userExportWorkflows } = await import(
+    '../users/user-export-workflows.ts'
+  );
+  assert.ok(
+    isDeepStrictEqual(
+      [...userExportWorkflows],
+      [['userExport', 'job_execution']],
+    ),
+    'The user export workflow module holds one workflow.',
+  );
+  assert.equal(registry.JOB_WORKFLOWS.get('userExport'), 'job_execution');
 });
 
 test('A8: JobStart.create uses a chosen job ID and otherwise generates one', async () => {
@@ -234,7 +250,8 @@ test('G17: the entity refresh, the Access follow-up, and the report start call J
   // one job of each full sync type. Audit card 14 starts the two report types through the launch
   // of the audit report service. Every other holder names the class for injection only. The
   // device write confirmation runs `create` inside its own transaction and `launch` after the
-  // commit (slice 6a), so it does not call the start composition.
+  // commit (slice 6a), so it does not call the start composition. The user export create runs
+  // `create` in its transaction and `launch` after the commit (S5-B5), as the device export does.
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const files = [];
   const walk = async (folder) => {
@@ -298,6 +315,7 @@ test('G17: the entity refresh, the Access follow-up, and the report start call J
     'app/jobs/job-start.module.ts',
     'app/jobs/jobs.module.ts',
     'app/users/user-account-previews.ts',
+    'app/users/user-exports.ts',
     'app/users/users.module.ts',
     'app/users/users.service.ts',
   ]);

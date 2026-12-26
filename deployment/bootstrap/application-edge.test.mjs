@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   importUploadLimit,
   proxyApplication,
@@ -205,6 +206,9 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['GET', `/api/users/account-previews/${id}/targets?view=all`, 'api'],
       ['POST', `/api/users/account-previews/${id}/confirm`, 'api'],
       ['GET', '/api/users/synthetic-user-1/account-actions', 'api'],
+      // Users S5-B5: the user export start and its file download.
+      ['POST', '/api/users/exports', 'api'],
+      ['GET', '/api/users/exports/EXP-001/file', 'api'],
       // A single device segment still reads as a device route, and only a POST to it streams.
       ['GET', '/api/devices/imports', 'api'],
       ['GET', '/devices', 'frontend'],
@@ -436,6 +440,14 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['GET', '/api/users/account-previews/account-actions', 404],
       ['GET', '/api/users/attribute-previews/account-actions', 404],
       ['GET', '/api/users/account-org-units/account-actions', 404],
+      // Users S5-B5: the export routes keep one method each and the EXP form.
+      ['GET', '/api/users/exports', 405],
+      ['GET', '/api/users/exports/account-actions', 404],
+      ['POST', '/api/users/exports/EXP-001/file', 405],
+      ['GET', '/api/users/exports/UPD-001/file', 404],
+      ['GET', '/api/users/exports/EXP-1/file', 404],
+      ['GET', '/api/users/exports/EXP-001', 404],
+      ['GET', '/api/users/exports/EXP-001/file/extra', 404],
       ['POST', '/api/devices/selection/other', 404],
       ['POST', '/api/devices/by-ids/extra', 404],
       ['GET', '/api/devices/selection/ops', 405],
@@ -1648,4 +1660,225 @@ test('the largest scheduled confirm body of each start route stays under the 4,0
         await new Promise((resolve) => server.close(resolve));
       }
   }
+});
+
+/** One edge in front of an API stub that records each request that reaches it. */
+async function withUserExportEdge(run) {
+  const listen = (server) =>
+    new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = (server) => `http://127.0.0.1:${server.address().port}`;
+  const reached = [];
+  const api = http.createServer((request, response) => {
+    reached.push(`${request.method} ${request.url}`);
+    request.resume();
+    response.writeHead(200, {
+      'content-type': 'text/csv',
+      'content-disposition':
+        'attachment; filename="users-for-editing-EXP-001.csv"',
+    });
+    response.end('api');
+  });
+  const frontend = http.createServer((request, response) =>
+    response.end('frontend'),
+  );
+  let edge;
+  try {
+    await listen(api);
+    await listen(frontend);
+    edge = http.createServer((request, response) =>
+      proxyApplication(
+        request,
+        response,
+        {
+          frontend: { url: new URL(origin(frontend)) },
+          api: { url: new URL(origin(api)) },
+        },
+        origin(edge),
+        3,
+      ),
+    );
+    await listen(edge);
+    await run({ origin: origin(edge), reached });
+  } finally {
+    for (const server of [edge, api, frontend])
+      if (server) {
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+      }
+  }
+}
+
+/** The report body of 100 attribute keys, each key at its longest (about 41 KB). */
+function userReportBody() {
+  const long = (letter, index) =>
+    `${letter.repeat(196)}${String(index).padStart(4, '0')}`;
+  const columns = Array.from(
+    { length: 100 },
+    (_, index) => `attr:${long('S', index)}.${long('F', index)}`,
+  );
+  return JSON.stringify({
+    gridId: 'users',
+    tabId: '33333333-3333-4333-8333-333333333333',
+    purpose: 'report',
+    sort: { field: 'fullName', direction: 'asc' },
+    columns,
+  });
+}
+
+test('S5-B5 user export routes the write route takes POST and only POST', async () => {
+  await withUserExportEdge(async ({ origin, reached }) => {
+    const post = await fetch(`${origin}/api/users/exports`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(post.status, 200);
+    assert.ok(
+      reached.includes('POST /api/users/exports'),
+      'The POST reaches the API.',
+    );
+    for (const [method, path, status, text] of [
+      ['GET', '/api/users/exports', 405, 'Method unavailable.\n'],
+      ['HEAD', '/api/users/exports', 405, 'Method unavailable.\n'],
+      ['POST', '/api/users/exports/extra', 404, 'Route unavailable.\n'],
+      ['POST', '/api/users/selection/exports', 404, 'Route unavailable.\n'],
+    ]) {
+      const response = await fetch(`${origin}${path}`, { method });
+      assert.equal(response.status, status, `${method} ${path}`);
+      // A HEAD answer carries no body.
+      if (method !== 'HEAD')
+        assert.equal(await response.text(), text, `${method} ${path}`);
+      else await response.arrayBuffer();
+    }
+    assert.ok(
+      isDeepStrictEqual(reached, ['POST /api/users/exports']),
+      'Only the export start reaches the API.',
+    );
+  });
+});
+
+test('S5-B5 user export routes the file route opens an EXP ID alone', async () => {
+  await withUserExportEdge(async ({ origin, reached }) => {
+    for (const path of [
+      '/api/users/exports/EXP-001/file',
+      '/api/users/exports/EXP-1234/file',
+    ]) {
+      const response = await fetch(`${origin}${path}`);
+      assert.equal(response.status, 200, path);
+      await response.arrayBuffer();
+    }
+    for (const [method, path, status] of [
+      ['GET', '/api/users/exports/DEV-001/file', 404],
+      ['GET', '/api/users/exports/UPD-001/file', 404],
+      ['GET', '/api/users/exports/EXP-1/file', 404],
+      ['GET', '/api/users/exports/EXP-01/file', 404],
+      ['GET', '/api/users/exports/exp-001/file', 404],
+      ['GET', '/api/users/exports/EXP-001', 404],
+      ['GET', '/api/users/exports/EXP-001/file/extra', 404],
+      ['GET', '/api/users/exports/EXP-001/FILE', 404],
+      ['POST', '/api/users/exports/EXP-001/file', 405],
+      ['GET', '/api/users/exports', 405],
+    ]) {
+      const response = await fetch(`${origin}${path}`, { method });
+      assert.equal(response.status, status, `${method} ${path}`);
+      await response.arrayBuffer();
+    }
+    assert.ok(
+      isDeepStrictEqual(reached, [
+        'GET /api/users/exports/EXP-001/file',
+        'GET /api/users/exports/EXP-1234/file',
+      ]),
+      'No other form reaches the API.',
+    );
+  });
+});
+
+test('S5-B5 user export routes the cap takes a real report body up to 98,304 bytes', async () => {
+  await withUserExportEdge(async ({ origin, reached }) => {
+    const base = userReportBody();
+    const bytes = Buffer.byteLength(base);
+    assert.ok(bytes > 4096, 'The report body is above the default cap.');
+    assert.ok(bytes < 98304, 'The report body is below the export cap.');
+    for (const [size, status] of [
+      [bytes, 200],
+      [98304, 200],
+      [98305, 413],
+    ]) {
+      const body = size === bytes ? base : base + ' '.repeat(size - bytes);
+      assert.equal(Buffer.byteLength(body), size);
+      const before = reached.length;
+      const response = await fetch(`${origin}/api/users/exports`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+      });
+      assert.equal(response.status, status, `report body of ${size} bytes`);
+      await response.arrayBuffer();
+      if (status === 200) assert.equal(reached.length, before + 1);
+      else assert.equal(reached.length, before);
+    }
+  });
+});
+
+test('S5-B5 user export routes exports is no user ID', async () => {
+  await withUserExportEdge(async ({ origin, reached }) => {
+    for (const [method, path, status, text] of [
+      ['GET', '/api/users/exports', 405, 'Method unavailable.\n'],
+      [
+        'GET',
+        '/api/users/exports/account-actions',
+        404,
+        'Route unavailable.\n',
+      ],
+      [
+        'POST',
+        '/api/users/exports/account-actions',
+        404,
+        'Route unavailable.\n',
+      ],
+      ['GET', '/api/users/exports/exports', 404, 'Route unavailable.\n'],
+    ]) {
+      const response = await fetch(`${origin}${path}`, { method });
+      assert.equal(response.status, status, `${method} ${path}`);
+      assert.equal(await response.text(), text, `${method} ${path}`);
+    }
+    assert.ok(
+      isDeepStrictEqual(reached, []),
+      'No export word reaches the API.',
+    );
+  });
+});
+
+test('S5-B5 user export routes the file route passes its attachment header', async () => {
+  await withUserExportEdge(async ({ origin }) => {
+    const attachment = 'attachment; filename="users-for-editing-EXP-001.csv"';
+    for (const path of [
+      '/api/users/exports/EXP-001/file',
+      '/api/users/exports/EXP-1234/file',
+    ]) {
+      const response = await fetch(`${origin}${path}`);
+      assert.equal(response.status, 200, path);
+      assert.equal(
+        response.headers.get('content-disposition'),
+        attachment,
+        path,
+      );
+      await response.arrayBuffer();
+    }
+    for (const [method, path] of [
+      ['POST', '/api/users/exports'],
+      ['GET', '/api/users/exports/EXP-001'],
+      ['GET', '/api/users/exports/EXP-001/file/extra'],
+      ['POST', '/api/users/exports/EXP-001/file'],
+      ['GET', '/api/users/exports/DEV-001/file'],
+    ]) {
+      const response = await fetch(`${origin}${path}`, { method });
+      assert.equal(
+        response.headers.get('content-disposition'),
+        null,
+        `${method} ${path}`,
+      );
+      await response.arrayBuffer();
+    }
+  });
 });

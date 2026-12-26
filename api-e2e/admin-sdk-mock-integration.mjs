@@ -11,6 +11,7 @@ import { qualifyDeviceWritesOnMock } from './device-write-mock.mjs';
 import { qualifyDeviceWriteScopeOnMock } from './device-write-scope-mock.mjs';
 import { qualifyUserAccountsOnMock } from './user-account-mock.mjs';
 import { qualifyPasswordSearchOnMock } from './user-password-search-mock.mjs';
+import { qualifyUserExportOnMock } from './user-export-mock.mjs';
 import {
   DEVICE_WRITE_ACCESS_DENIED_MESSAGE,
   deviceOrgUnitTreeMessage,
@@ -2210,6 +2211,14 @@ async function runAdminSdkMockIntegration({
     apiLog,
     readRedis,
   });
+  const exportResults = await qualifyUserExportOnMock({
+    migrator,
+    customer,
+    call,
+    headers,
+    session,
+    groupRoleUserIds,
+  });
 
   const quota = await mock.quota();
   const record = {
@@ -2345,6 +2354,7 @@ async function runAdminSdkMockIntegration({
     ...refreshResults,
     ...accountResults,
     ...resetResults,
+    ...exportResults,
     ...writeResults,
   ];
 }

@@ -382,6 +382,13 @@ export class ExportFileJoinStep implements JobBatchSingleStep {
         const file = await files.result(BUILD_EXPORT, batch);
         if (file === null)
           throw new Error('The export batch result file is missing.');
+        // A batch above its file limit gives each of its users `export-too-large`. One such
+        // entry ends the whole export with the same reason, and the store drops the staging file,
+        // so no published file misses users (user export design section 12, card S5-B5).
+        if (file.failure.some(tooLargeEntry)) {
+          tooLarge = true;
+          throw new Error('The export batch exceeds its file limit.');
+        }
         for (const item of file.success) {
           const cells = cellsOf(item);
           if (cells === null) continue;
@@ -620,6 +627,17 @@ function firstFailureCode(arrays: JobStepArrays): string | null {
       return typeof value.error === 'string' ? value.error : 'interrupted';
   }
   return null;
+}
+
+/** Whether one failure entry of a batch result carries the `export-too-large` reason. */
+function tooLargeEntry(item: JobItem): boolean {
+  return Object.values(item).some(
+    (value) =>
+      typeof value === 'object' &&
+      value !== null &&
+      'error' in value &&
+      (value as { error?: unknown }).error === 'export-too-large',
+  );
 }
 
 /** One failure answer of a single step, keyed by its step name, with the reason code. */
