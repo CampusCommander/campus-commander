@@ -24,6 +24,7 @@ import {
   batchResultsRoundPath,
   createJobFileStore,
   exportPath,
+  importUsersPath,
   jobConfigPath,
   parseJobFilePath,
   resultsPath,
@@ -47,6 +48,19 @@ async function withRoot(run) {
     await rm(location, { recursive: true, force: true });
   }
 }
+
+test('S5-B6 the import users file path is one accepted two-segment job file', () => {
+  const jobId = randomUUID();
+  assert.equal(importUsersPath(jobId), `${jobId}/importUsers.json`);
+  assert.deepEqual(parseJobFilePath(importUsersPath(jobId)), {
+    kind: 'import-users',
+    jobId,
+  });
+  assert.throws(
+    () => parseJobFilePath(`${jobId}/importUsers.json/extra`),
+    JobFilePathError,
+  );
+});
 
 test('the step names are the names of design section 7.1 and the audit read step', () => {
   assert.deepEqual([...JOB_STEP_NAMES].sort(), [

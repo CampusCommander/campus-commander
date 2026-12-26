@@ -212,6 +212,7 @@ test('the report item and row admit both account action types and their UAC disp
     'userAttributeUpdate',
     'userAccountAction',
     'userPasswordReset',
+    'userImportApply',
   ]);
   for (const type of ['userAccountAction', 'userPasswordReset']) {
     const item = reportItem({

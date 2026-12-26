@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +16,7 @@ import {
   batchPath,
   batchResultsPath,
   createJobFileStore,
+  importUsersPath,
   jobConfigPath,
   resultsPath,
   stepIndexPath,
@@ -5844,4 +5846,513 @@ test('a validation detail of an executed plan reads its CHG job and outcome coun
     pending: 0,
     notRun: 1,
   });
+});
+
+const userValidationOutputs = {
+  counts: {
+    rows: 3,
+    unchanged: 1,
+    noChangeNeeded: 0,
+    proposed: 2,
+    rejected: 0,
+  },
+  refresh: {
+    staleUsersRead: 2,
+    oldestObservedAt: '2026-12-01T12:00:00.000Z',
+  },
+  summary: {
+    changes: 2,
+    attributeChanges: 1,
+    attributeUsers: 1,
+    moves: 1,
+    reactivations: 0,
+    suspensions: 0,
+    googleAdministrators: 0,
+    suspendedAdministrators: 0,
+    suspendedNames: [],
+  },
+  warnings: 0,
+  refusal: null,
+  source: { name: 'users.csv', sizeBytes: 1024, mode: 'sync-changes' },
+};
+
+const userValidationPlan = (state, expiresAt) => ({
+  planId: '55555555-5555-4555-8555-555555555555',
+  revision: 1,
+  state,
+  expiresAt,
+  changedBy: null,
+  changedByDisplayName: null,
+  changedAt: null,
+});
+
+/** Write the files of one user validation job. */
+async function writeUserValidation(location, jobId, executionId, outputs) {
+  const store = await createJobFileStore({ location });
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'userImportValidate',
+      options: {
+        mode: 'sync-changes',
+        source: {
+          type: 'csv',
+          name: 'users.csv',
+          path: `${jobId}/upload.csv`,
+          sizeBytes: 1024,
+        },
+        categories: [],
+      },
+      data: { users: [] },
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    resultsPath(jobId, executionId),
+    { outputs },
+    1024 * 1024,
+  );
+  return store;
+}
+
+test('S5-B6 the validation page reads open, cancelled, and expired plans of a user import', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-user-validation-plans-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const now = Date.now();
+  const variants = [
+    {
+      state: 'open',
+      plan: userValidationPlan(
+        'open',
+        new Date(now + 30 * 60 * 1000).toISOString(),
+      ),
+      finishedAt: new Date(now - 30 * 60 * 1000),
+      expected: 'open',
+    },
+    {
+      state: 'cancelled',
+      plan: userValidationPlan(
+        'cancelled',
+        new Date(now + 30 * 60 * 1000).toISOString(),
+      ),
+      finishedAt: new Date(now - 30 * 60 * 1000),
+      expected: 'cancelled',
+    },
+    {
+      state: 'expired',
+      plan: userValidationPlan(
+        'open',
+        new Date(now - 30 * 60 * 1000).toISOString(),
+      ),
+      finishedAt: new Date(now - 2 * 60 * 60 * 1000),
+      expected: 'expired',
+    },
+  ];
+  for (const variant of variants) {
+    const jobId = randomUUID();
+    const executionId = randomUUID();
+    await writeUserValidation(
+      location,
+      jobId,
+      executionId,
+      userValidationOutputs,
+    );
+    const stored = validationJobRow({
+      job_id: jobId,
+      execution_id: executionId,
+      kind: 'user-import',
+      type: 'userImportValidate',
+      execution_current_step: null,
+      execution_finished_at: variant.finishedAt,
+    });
+    const db = database([
+      [
+        'SELECT cc.read_import_job',
+        [{ result: { plan: variant.plan, applyJob: null } }],
+      ],
+      ['FROM cc.job_execution_steps s', []],
+      [
+        'p.display_name AS requested_by_name',
+        (values, text) => [headerRow(text, stored)],
+      ],
+    ]);
+    const jobs = new Jobs(db, { location, store: factory });
+    const detail = await jobs.detail(session(), 'C0123456', 'IMP-500');
+    assert.equal(detail.action, 'validate-user-import');
+    assert.equal(detail.plan?.state, variant.expected, variant.state);
+    assert.equal(
+      detail.importSummary?.planState,
+      variant.expected,
+      variant.state,
+    );
+    assert.equal(detail.importSummary?.mode, 'sync-changes');
+    assert.equal(detail.importSummary?.proposed, 2);
+    assert.deepEqual(detail.importSource, {
+      name: 'users.csv',
+      sourceType: 'csv',
+      sizeBytes: 1024,
+      rowsRead: 3,
+      candidateRows: 2,
+      tabTitle: null,
+      refusalText: null,
+    });
+  }
+});
+
+test('S5-B6 a user validation page reads a refusal, a null count, and no proposed row', async (t) => {
+  const location = await mkdtemp(
+    join(tmpdir(), 'jobs-user-validation-states-'),
+  );
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const refusalText = deviceImportRefusalText('ragged-record');
+  const variants = [
+    {
+      name: 'refusal',
+      outputs: {
+        ...userValidationOutputs,
+        counts: {
+          rows: 0,
+          unchanged: 0,
+          noChangeNeeded: 0,
+          proposed: 0,
+          rejected: 0,
+        },
+        refusal: { code: 'ragged-record', text: refusalText },
+      },
+      check(detail) {
+        assert.equal(detail.importSummary?.refusal, 'ragged-record');
+        assert.equal(detail.importSource?.refusalText, refusalText);
+        assert.equal(detail.importSummary?.planState, null);
+        assert.equal(detail.plan, null);
+      },
+    },
+    {
+      name: 'null counts',
+      outputs: { ...userValidationOutputs, counts: null },
+      check(detail) {
+        assert.equal(detail.importSummary?.proposed, 0);
+        assert.equal(detail.importSummary?.rejected, 0);
+        assert.equal(detail.importSummary?.planState, null);
+        assert.equal(detail.importSource?.rowsRead, 0);
+        assert.equal(detail.importSource?.candidateRows, 0);
+        assert.equal(detail.plan, null);
+      },
+    },
+    {
+      name: 'no proposed row',
+      outputs: {
+        ...userValidationOutputs,
+        counts: {
+          rows: 2,
+          unchanged: 1,
+          noChangeNeeded: 0,
+          proposed: 0,
+          rejected: 1,
+        },
+      },
+      check(detail) {
+        assert.equal(detail.importSummary?.proposed, 0);
+        assert.equal(detail.importSummary?.rejected, 1);
+        assert.equal(detail.importSummary?.planState, null);
+        assert.equal(detail.plan, null);
+      },
+    },
+  ];
+  for (const variant of variants) {
+    const jobId = randomUUID();
+    const executionId = randomUUID();
+    await writeUserValidation(location, jobId, executionId, variant.outputs);
+    const stored = validationJobRow({
+      job_id: jobId,
+      execution_id: executionId,
+      kind: 'user-import',
+      type: 'userImportValidate',
+      execution_current_step: null,
+    });
+    const db = database([
+      [
+        'SELECT cc.read_import_job',
+        [
+          {
+            result: {
+              plan: userValidationPlan(
+                'open',
+                new Date(Date.now() + 600000).toISOString(),
+              ),
+              applyJob: null,
+            },
+          },
+        ],
+      ],
+      ['FROM cc.job_execution_steps s', []],
+      [
+        'p.display_name AS requested_by_name',
+        (values, text) => [headerRow(text, stored)],
+      ],
+    ]);
+    const jobs = new Jobs(db, { location, store: factory });
+    const detail = await jobs.detail(session(), 'C0123456', 'IMP-500');
+    assert.equal(detail.action, 'validate-user-import', variant.name);
+    variant.check(detail);
+  }
+});
+
+test('S5-B6 a user validation page reads the executed plan and its weighted counts', async (t) => {
+  const location = await mkdtemp(
+    join(tmpdir(), 'jobs-user-validation-executed-'),
+  );
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  const jobId = randomUUID();
+  const executionId = randomUUID();
+  const applyJobId = randomUUID();
+  const applyExecutionId = randomUUID();
+  await writeUserValidation(
+    location,
+    jobId,
+    executionId,
+    userValidationOutputs,
+  );
+  await store.writeJson(
+    importUsersPath(applyJobId),
+    {
+      version: 1,
+      notRun: 3,
+      users: [
+        { userId: 'u1', userName: 'Example One', changes: 1 },
+        { userId: 'u2', userName: null, changes: 2 },
+      ],
+    },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    resultsPath(applyJobId, applyExecutionId),
+    {
+      jobId: applyJobId,
+      executionId: applyExecutionId,
+      status: 'failed',
+      success: [{ u1: { outcome: 'succeeded' } }],
+      failure: [{ u2: { error: 'not-found' } }],
+    },
+    1024 * 1024,
+  );
+  const stored = validationJobRow({
+    job_id: jobId,
+    execution_id: executionId,
+    kind: 'user-import',
+    type: 'userImportValidate',
+    execution_current_step: null,
+    execution_finished_at: new Date(Date.now() - 30 * 60 * 1000),
+  });
+  const plan = userValidationPlan(
+    'executed',
+    new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+  );
+  const applyRow = executionJobRow({
+    job_id: applyJobId,
+    display_id: 'CHG-777',
+    kind: 'user-import-apply',
+    type: 'userImportApply',
+    action: 'apply-user-import',
+    target_count: 2,
+    execution_id: applyExecutionId,
+    execution_status: 'failed',
+    execution_current_step: null,
+    execution_success_count: 1,
+    execution_failure_count: 2,
+    execution_finished_at: new Date().toISOString(),
+  });
+  const db = database([
+    [
+      'SELECT cc.read_import_job',
+      [
+        {
+          result: {
+            jobId,
+            displayId: 'IMP-500',
+            type: 'userImportValidate',
+            plan,
+            applyJob: {
+              jobId: applyJobId,
+              displayId: 'CHG-777',
+              targetCount: 2,
+            },
+          },
+        },
+      ],
+    ],
+    ['FROM cc.job_execution_steps s', []],
+    ['j.job_id=$1 AND j.customer_id=$2', [applyRow]],
+    [
+      'SELECT execution_id,status FROM cc.job_executions WHERE job_id=$1',
+      [{ execution_id: applyExecutionId, status: 'failed' }],
+    ],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+  ]);
+  const jobs = new Jobs(db, { location, store: factory });
+  const detail = await jobs.detail(session(), 'C0123456', 'IMP-500');
+  assert.equal(detail.action, 'validate-user-import');
+  assert.equal(detail.plan?.state, 'executed');
+  assert.equal(detail.planJobs?.length, 1);
+  assert.equal(detail.planJobs?.[0]?.displayId, 'CHG-777');
+  assert.equal(detail.planJobs?.[0]?.action, 'apply-user-import');
+  assert.deepEqual(detail.executionCounts, {
+    succeeded: 1,
+    failed: 2,
+    unknown: 0,
+    skipped: 0,
+    expired: 0,
+    cancelled: 0,
+    pending: 0,
+    notRun: 3,
+  });
+});
+
+test('S5-B6 a validation page passes the type of its row to cc.read_import_job', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-user-validation-type-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  for (const variant of [
+    {
+      type: 'userImportValidate',
+      kind: 'user-import',
+      action: 'validate-user-import',
+      expected: 'userImportValidate',
+    },
+    {
+      type: 'deviceImportValidate',
+      kind: 'device-import',
+      action: 'validate-device-import',
+      expected: 'deviceImportValidate',
+    },
+  ]) {
+    const jobId = randomUUID();
+    const executionId = randomUUID();
+    if (variant.type === 'userImportValidate')
+      await writeUserValidation(
+        location,
+        jobId,
+        executionId,
+        userValidationOutputs,
+      );
+    else {
+      const store = await factory();
+      await store.writeJson(
+        jobConfigPath(jobId),
+        {
+          type: 'deviceImportValidate',
+          options: {
+            mode: 'sync-changes',
+            source: {
+              type: 'csv',
+              name: 'devices.csv',
+              path: `${jobId}/upload.csv`,
+              sizeBytes: 2048,
+            },
+          },
+          data: { devices: [] },
+        },
+        1024 * 1024,
+      );
+      await store.writeJson(
+        resultsPath(jobId, executionId),
+        { outputs: validationOutputs },
+        1024 * 1024,
+      );
+    }
+    const stored = validationJobRow({
+      job_id: jobId,
+      execution_id: executionId,
+      kind: variant.kind,
+      type: variant.type,
+      execution_current_step: null,
+      execution_finished_at: new Date(Date.now() - 30 * 60 * 1000),
+    });
+    const plan = userValidationPlan(
+      'open',
+      new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+    );
+    const seen = [];
+    const db = database([
+      [
+        'SELECT cc.read_import_job',
+        (values) => {
+          seen.push(values);
+          return [
+            {
+              result: {
+                plan:
+                  values.length === 5 &&
+                  values[3] === 'IMP-500' &&
+                  values[4] === variant.expected
+                    ? plan
+                    : null,
+              },
+            },
+          ];
+        },
+      ],
+      ['FROM cc.job_execution_steps s', []],
+      [
+        'p.display_name AS requested_by_name',
+        (values, text) => [headerRow(text, stored)],
+      ],
+    ]);
+    const jobs = new Jobs(db, { location, store: factory });
+    const detail = await jobs.detail(session(), 'C0123456', 'IMP-500');
+    assert.equal(detail.action, variant.action);
+    assert.equal(detail.plan?.state, 'open', variant.type);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].length, 5);
+    assert.equal(seen[0][4], variant.expected);
+    assert.ok(
+      db.calls.some(
+        ([text, values]) =>
+          text.includes('cc.read_import_job') && values[4] === variant.expected,
+      ),
+    );
+  }
+});
+
+test('S5-B6 a change job page links its validation job and holds no notRun field', async () => {
+  const applyJobId = randomUUID();
+  const applyExecutionId = randomUUID();
+  const stored = executionJobRow({
+    job_id: applyJobId,
+    display_id: 'CHG-777',
+    kind: 'user-import-apply',
+    type: 'userImportApply',
+    action: 'apply-user-import',
+    target_count: 2,
+    execution_id: applyExecutionId,
+    execution_status: 'completed',
+    execution_current_step: null,
+    execution_finished_at: new Date(),
+  });
+  const db = database([
+    ['SELECT v.display_id', [{ display_id: 'IMP-500' }]],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+    ['FROM cc.job_execution_steps s', []],
+  ]);
+  const jobs = new Jobs(db, {
+    location: '/tmp',
+    store: async () => undefined,
+  });
+  const detail = await jobs.detail(session(), 'C0123456', 'CHG-777');
+  assert.equal(detail.action, 'apply-user-import');
+  assert.equal(detail.importDisplayId, 'IMP-500');
+  assert.equal(detail.plan, null);
+  assert.equal(detail.planJobs, null);
+  assert.equal(detail.executionCounts, null);
+  assert.equal(detail.importSource, null);
+  assert.equal(JSON.stringify(detail).includes('notRun'), false);
 });
