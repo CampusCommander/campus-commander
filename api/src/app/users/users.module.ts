@@ -1,12 +1,18 @@
+import { createJobFileStore } from '@campus/job-files';
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { CacheModule } from '../cache/cache.module';
+import { CacheService } from '../cache/cache.service';
 import { ConfigurationModule } from '../configuration/configuration.module';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseModule } from '../database/database.module';
 import { DatabaseService } from '../database/database.service';
+import { exportFiles } from '../devices/device-exports';
 import { JobStartModule } from '../jobs/job-start.module';
+import { JobStart } from '../jobs/job-start';
 import { OrchestrationModule } from '../orchestration/orchestration.module';
+import { UserExportsController } from './user-exports.controller';
+import { UserExports } from './user-exports';
 import { UserPasswordResets } from './user-password-resets';
 import { UserPasswordResetsController } from './user-password-resets.controller';
 import { UserPreviewFiles } from './user-preview-files';
@@ -22,9 +28,45 @@ import { UsersService } from './users.service';
     JobStartModule,
     OrchestrationModule,
   ],
-  controllers: [UsersController, UserPasswordResetsController],
+  controllers: [
+    UsersController,
+    UserExportsController,
+    UserPasswordResetsController,
+  ],
   providers: [
     UsersService,
+    {
+      // The export start writes its jobConfig and starts its flow through the job start seam, and
+      // the file route reads the export file from the job folder. The factory only holds the
+      // location, so the store opens on the first file read or write and the built API starts with
+      // no deployment configuration (as on Devices).
+      provide: UserExports,
+      useFactory: (
+        database: DatabaseService,
+        cache: CacheService,
+        jobStart: JobStart,
+        users: UsersService,
+        configuration: ConfigurationService,
+      ) =>
+        new UserExports(
+          database,
+          cache,
+          exportFiles(
+            configuration.deployment?.artifacts.location ?? '',
+            (location) => createJobFileStore({ location }),
+          ),
+          jobStart,
+          users,
+          configuration.jobBatchConcurrency,
+        ),
+      inject: [
+        DatabaseService,
+        CacheService,
+        JobStart,
+        UsersService,
+        ConfigurationService,
+      ],
+    },
     {
       provide: UserPasswordResets,
       // The factory opens no key and no connection. The first reset reads the key.
