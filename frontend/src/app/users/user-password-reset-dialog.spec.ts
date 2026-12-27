@@ -799,6 +799,259 @@ describe('reset request outcomes', () => {
     ).toBe(false);
   });
 
+  it('keeps the repeat result when a delayed first POST 409 arrives after the repeat starts', async () => {
+    vi.useFakeTimers();
+    const firstPost = deferred<Response>();
+    const repeatPost = deferred<Response>();
+    let postCount = 0;
+    let readCount = 0;
+    active.setHandler((url) => {
+      if (url === '/api/users/password-resets') {
+        postCount += 1;
+        return postCount === 1 ? firstPost.promise : repeatPost.promise;
+      }
+      readCount += 1;
+      return readCount === 1
+        ? answer(404, { reason: 'password-reset-not-found' })
+        : reset('running');
+    });
+    const view = active.open();
+    await start(view);
+    await view.tick();
+    expect(active.posts().length).toBe(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
+    expect(active.posts().length).toBe(2);
+    expect(
+      JSON.stringify(active.posts()[1].body) ===
+        JSON.stringify(active.posts()[0].body),
+    ).toBe(true);
+    firstPost.resolve(answer(409, { reason: 'reset-running' }));
+    await view.tick();
+    expect(view.root.querySelector('.warn-block') === null).toBe(true);
+    expect(view.text('.wait')).toBe(RESET_PASSWORD_SAVING_TEXT);
+    repeatPost.resolve(reset('done'));
+    await view.tick();
+    expect(view.text('.result-line')).toBe(RESET_PASSWORD_DONE_LINE);
+    expect(active.posts().length).toBe(2);
+    view.fixture.destroy();
+  });
+
+  it('keeps the repeat done when the delayed first POST 409 arrives after that done', async () => {
+    vi.useFakeTimers();
+    const firstPost = deferred<Response>();
+    let postCount = 0;
+    let readCount = 0;
+    active.setHandler((url) => {
+      if (url === '/api/users/password-resets') {
+        postCount += 1;
+        return postCount === 1 ? firstPost.promise : reset('done');
+      }
+      readCount += 1;
+      return readCount === 1
+        ? answer(404, { reason: 'password-reset-not-found' })
+        : reset('running');
+    });
+    const view = active.open();
+    await start(view);
+    await view.tick();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
+    expect(active.posts().length).toBe(2);
+    expect(view.text('.result-line')).toBe(RESET_PASSWORD_DONE_LINE);
+    firstPost.resolve(answer(409, { reason: 'reset-running' }));
+    await view.tick();
+    expect(view.text('.result-line')).toBe(RESET_PASSWORD_DONE_LINE);
+    expect(view.root.querySelector('.warn-block .lead') === null).toBe(true);
+    expect(active.posts().length).toBe(2);
+    view.fixture.destroy();
+  });
+
+  it('keeps the immediate 409 Failed result when no repeat starts', async () => {
+    vi.useFakeTimers();
+    active.setHandler((url, _body, index) =>
+      index === 0 ? answer(409, { reason: 'reset-running' }) : reset('running'),
+    );
+    const view = active.open();
+    await start(view);
+    await view.tick();
+    expect(view.text('.warn-block .lead')).toBe(RESET_PASSWORD_FAILED_LEAD);
+    expect(view.texts('.warn-block p')[1]).toBe(
+      RESET_PASSWORD_REQUEST_TEXT.resetRunning,
+    );
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
+    expect(active.posts().length).toBe(1);
+    expect(active.reads().length).toBe(0);
+    view.fixture.destroy();
+  });
+
+  it('does not fail when a delayed first 409 meets a refused repeat and reads never confirm', async () => {
+    vi.useFakeTimers();
+    const firstPost = deferred<Response>();
+    let postCount = 0;
+    let readCount = 0;
+    active.setHandler((url) => {
+      if (url === '/api/users/password-resets') {
+        postCount += 1;
+        return postCount === 1
+          ? firstPost.promise
+          : answer(403, { reason: 'forbidden' });
+      }
+      readCount += 1;
+      return readCount === 1
+        ? answer(404, { reason: 'password-reset-not-found' })
+        : reset('running');
+    });
+    const view = active.open();
+    await start(view);
+    await view.tick();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
+    expect(active.posts().length).toBe(2);
+    expect(view.root.querySelector('.warn-block') === null).toBe(true);
+    firstPost.resolve(answer(409, { reason: 'reset-running' }));
+    await view.tick();
+    expect(view.root.querySelector('.warn-block') === null).toBe(true);
+    await vi.advanceTimersByTimeAsync(43_000);
+    await view.tick();
+    expect(view.text('.warn-block .lead')).toBe(RESET_PASSWORD_UNKNOWN_LEAD);
+    expect(view.texts('.warn-block p')[1]).toBe(RESET_PASSWORD_UNKNOWN_TIMEOUT);
+    expect(view.secret() === '').toBe(true);
+    view.fixture.destroy();
+  });
+
+  it('keeps reading while the repeat POST stays pending and shows a ready done', async () => {
+    vi.useFakeTimers();
+    const repeatHeld = deferred<Response>();
+    let postCount = 0;
+    let readCount = 0;
+    active.setHandler((url) => {
+      if (url === '/api/users/password-resets') {
+        postCount += 1;
+        return postCount === 1
+          ? answer(503, { reason: 'user-store-unavailable' })
+          : repeatHeld.promise;
+      }
+      readCount += 1;
+      return readCount === 1
+        ? answer(404, { reason: 'password-reset-not-found' })
+        : reset('done');
+    });
+    const view = active.open();
+    await start(view);
+    await view.tick();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
+    expect(active.posts().length).toBe(2);
+    expect(view.text('.result-line') === '').toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
+    expect(readCount).toBe(2);
+    expect(view.text('.result-line')).toBe(RESET_PASSWORD_DONE_LINE);
+    repeatHeld.resolve(answer(403, { reason: 'forbidden' }));
+    await view.tick();
+    expect(view.text('.result-line')).toBe(RESET_PASSWORD_DONE_LINE);
+    expect(view.root.querySelector('.warn-block .lead') === null).toBe(true);
+    expect(active.posts().length).toBe(2);
+    view.fixture.destroy();
+  });
+
+  it('shows Unknown after 45 seconds when the repeat stays pending and no read confirms', async () => {
+    vi.useFakeTimers();
+    const repeatHeld = deferred<Response>();
+    let postCount = 0;
+    let readCount = 0;
+    active.setHandler((url) => {
+      if (url === '/api/users/password-resets') {
+        postCount += 1;
+        return postCount === 1
+          ? answer(503, { reason: 'user-store-unavailable' })
+          : repeatHeld.promise;
+      }
+      readCount += 1;
+      return readCount === 1
+        ? answer(404, { reason: 'password-reset-not-found' })
+        : reset('running');
+    });
+    const view = active.open();
+    await start(view);
+    await view.tick();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
+    expect(active.posts().length).toBe(2);
+    await vi.advanceTimersByTimeAsync(43_000);
+    await view.tick();
+    expect(view.text('.warn-block .lead')).toBe(RESET_PASSWORD_UNKNOWN_LEAD);
+    expect(view.texts('.warn-block p')[1]).toBe(RESET_PASSWORD_UNKNOWN_TIMEOUT);
+    const readsAtTimeout = active.reads().length;
+    await vi.advanceTimersByTimeAsync(5_000);
+    await view.tick();
+    expect(active.reads().length).toBe(readsAtTimeout);
+    repeatHeld.resolve(reset('done'));
+    await view.tick();
+    expect(view.text('.warn-block .lead')).toBe(RESET_PASSWORD_UNKNOWN_LEAD);
+    expect(view.root.querySelector('.secret') === null).toBe(true);
+    expect(view.secret() === '').toBe(true);
+    view.fixture.destroy();
+  });
+
+  it('keeps reading while a status read stays pending and accepts a later ready done', async () => {
+    vi.useFakeTimers();
+    const firstRead = deferred<Response>();
+    let readCount = 0;
+    active.setHandler((url) => {
+      if (url === '/api/users/password-resets') return reset('running');
+      readCount += 1;
+      if (readCount === 1) return firstRead.promise;
+      return reset('done');
+    });
+    const view = active.open();
+    await start(view);
+    await view.tick();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
+    expect(readCount).toBe(1);
+    expect(view.text('.result-line') === '').toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
+    expect(readCount).toBe(2);
+    expect(view.text('.result-line')).toBe(RESET_PASSWORD_DONE_LINE);
+    firstRead.resolve(reset('unknown', 'network-failure'));
+    await view.tick();
+    expect(view.text('.result-line')).toBe(RESET_PASSWORD_DONE_LINE);
+    expect(view.root.querySelector('.warn-block .lead') === null).toBe(true);
+    view.fixture.destroy();
+  });
+
+  it('shows Unknown after 45 seconds while the first read stays pending and ignores a late done', async () => {
+    vi.useFakeTimers();
+    const firstRead = deferred<Response>();
+    let readCount = 0;
+    active.setHandler((url) => {
+      if (url === '/api/users/password-resets') return reset('running');
+      readCount += 1;
+      return readCount === 1 ? firstRead.promise : reset('running');
+    });
+    const view = active.open();
+    await start(view);
+    await view.tick();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
+    expect(readCount).toBe(1);
+    await vi.advanceTimersByTimeAsync(43_000);
+    await view.tick();
+    expect(view.text('.warn-block .lead')).toBe(RESET_PASSWORD_UNKNOWN_LEAD);
+    expect(view.texts('.warn-block p')[1]).toBe(RESET_PASSWORD_UNKNOWN_TIMEOUT);
+    expect(readCount).toBeGreaterThan(1);
+    firstRead.resolve(reset('done'));
+    await view.tick();
+    expect(view.text('.warn-block .lead')).toBe(RESET_PASSWORD_UNKNOWN_LEAD);
+    expect(view.root.querySelector('.secret') === null).toBe(true);
+    expect(view.secret() === '').toBe(true);
+    view.fixture.destroy();
+  });
+
   it('does not repeat a second 404 password-reset-not-found read', async () => {
     vi.useFakeTimers();
     active.setHandler((url) => {
@@ -1183,6 +1436,7 @@ describe('identity guards and closing', () => {
     await vi.advanceTimersByTimeAsync(43_000);
     await view.tick();
     expect(view.text('.warn-block .lead')).toBe(RESET_PASSWORD_UNKNOWN_LEAD);
+    const readsBeforeRetry = readCount;
 
     view.click('Reset again');
     await start(view);
@@ -1190,7 +1444,7 @@ describe('identity guards and closing', () => {
     expect(postCount).toBe(2);
     await vi.advanceTimersByTimeAsync(2_000);
     await view.tick();
-    expect(readCount).toBe(2);
+    expect(readCount).toBeGreaterThan(readsBeforeRetry);
     oldRead.resolve(reset('done'));
     await view.tick();
     expect(view.root.querySelector('.secret') === null).toBe(true);
