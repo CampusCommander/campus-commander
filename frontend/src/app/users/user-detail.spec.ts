@@ -3252,4 +3252,199 @@ describe('the Account actions menu and card (S4-F3)', () => {
     expect(api.rowsCalls).toHaveLength(1);
     expect(element.querySelector('.account .saved-line')).toBeNull();
   });
+
+  it('clears the former person record and Actions while the new person detail is held, then shows the missing answer', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = accountActionLabels();
+    const { fixture, element, store, session } = await setup({
+      api: api.request,
+      detail: user({ isAdmin: true }),
+    });
+    // An open prompt of the former person also closes at the change of person.
+    await pickMenu(fixture, element, 'Suspend');
+    await waitDialog(fixture, element);
+    expect(element.textContent).toContain('Super admin');
+    expect(element.textContent).toContain('204518');
+    // The new person's detail read is held, and the new Actions answer is a 404.
+    const detail = held<UserRead>();
+    store.user.mockImplementationOnce(() => detail.promise);
+    api.onceActions['110000000000000000001'] = [
+      () => Response.json({ reason: 'user-not-found' }, { status: 404 }),
+    ];
+    session.set({
+      identity: { id: 'kim-ode', grants: [], assetCoverage: [] },
+      expiresAt: '2026-11-20T12:00:00.000Z',
+      csrfToken: 'a'.repeat(64),
+    });
+    fixture.detectChanges();
+    await vi.waitFor(() => expect(api.actionsCalls).toHaveLength(2));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    fixture.detectChanges();
+    // Sync is ready, and the detail read is still pending: no prior record or menu renders.
+    expect(store.sync()).not.toBeNull();
+    expect(store.syncLoaded()).toBe(true);
+    expect(cleanText(element.querySelector('h1'))).toBe('');
+    expect(element.textContent).toContain('Loading user details');
+    expect(element.textContent).not.toContain('Amara Okafor');
+    expect(element.textContent).not.toContain('amara.okafor@example.org');
+    expect(element.textContent).not.toContain('Super admin');
+    expect(element.textContent).not.toContain('204518');
+    expect(element.textContent).not.toContain('Suspend user');
+    expect(element.querySelector('.account')).toBeNull();
+    expect(element.querySelector('.actions-menu')).toBeNull();
+    expect(element.querySelector('app-user-account-user-dialog')).toBeNull();
+    // The new person's detail read answers 404.
+    detail.release({ kind: 'missing' });
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(cleanText(element.querySelector('h1'))).toBe('User not found');
+    });
+    expect(element.textContent).not.toContain('Amara Okafor');
+    expect(element.textContent).not.toContain('Super admin');
+    expect(element.querySelector('.account')).toBeNull();
+    expect(element.querySelector('.actions-menu')).toBeNull();
+    expect(element.querySelector('app-user-account-user-dialog')).toBeNull();
+    expect(store.user).toHaveBeenCalledTimes(2);
+    expect(api.actionsCalls).toHaveLength(2);
+  });
+
+  it('shows no prior record or Actions while both the new detail and Actions reads are held', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = accountActionLabels();
+    const { fixture, element, store, session } = await setup({
+      api: api.request,
+      detail: user({ isAdmin: true }),
+    });
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(element.querySelector('.actions-menu button')).not.toBeNull();
+    });
+    const detail = held<UserRead>();
+    store.user.mockImplementationOnce(() => detail.promise);
+    const actions = held<undefined>();
+    api.heldActions['110000000000000000001'] = actions.promise;
+    api.onceActions['110000000000000000001'] = [
+      () => Response.json({ reason: 'user-not-found' }, { status: 404 }),
+    ];
+    session.set({
+      identity: { id: 'kim-ode', grants: [], assetCoverage: [] },
+      expiresAt: '2026-11-20T12:00:00.000Z',
+      csrfToken: 'a'.repeat(64),
+    });
+    fixture.detectChanges();
+    await vi.waitFor(() => expect(api.actionsCalls).toHaveLength(2));
+    fixture.detectChanges();
+    expect(element.textContent).toContain('Loading user details');
+    expect(element.textContent).not.toContain('Amara Okafor');
+    expect(element.textContent).not.toContain('Super admin');
+    expect(element.textContent).not.toContain('204518');
+    expect(element.querySelector('.account')).toBeNull();
+    expect(element.querySelector('.actions-menu')).toBeNull();
+    // The new Actions answer arrives first and still leaves no menu while the detail is held.
+    actions.release(undefined);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    fixture.detectChanges();
+    expect(element.textContent).toContain('Loading user details');
+    expect(element.querySelector('.actions-menu')).toBeNull();
+    expect(element.textContent).not.toContain(
+      'The account actions did not load.',
+    );
+    detail.release({ kind: 'missing' });
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(cleanText(element.querySelector('h1'))).toBe('User not found');
+    });
+    expect(element.querySelector('.actions-menu')).toBeNull();
+    expect(element.querySelector('.account')).toBeNull();
+    expect(store.user).toHaveBeenCalledTimes(2);
+    expect(api.actionsCalls).toHaveLength(2);
+  });
+
+  it.each([
+    {
+      name: 'an empty list',
+      status: 200,
+      body: { actions: [] },
+      failed: false,
+    },
+    {
+      name: '403',
+      status: 403,
+      body: { reason: 'forbidden' },
+      failed: false,
+    },
+    {
+      name: 'a 503',
+      status: 503,
+      body: { reason: 'unavailable' },
+      failed: true,
+    },
+  ])(
+    'shows the fresh detail without the former Actions while the new person Actions list is held, then shows $name',
+    async (variant) => {
+      const api = new AccountApi();
+      api.entries['110000000000000000001'] = accountActionLabels();
+      const { fixture, element, store, session, fact } = await setup({
+        api: api.request,
+        detail: user({ isAdmin: true }),
+      });
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(element.querySelector('.actions-menu button')).not.toBeNull();
+      });
+      // The replacement detail is ready, and the replacement Actions list is held.
+      store.user.mockResolvedValueOnce({
+        kind: 'user',
+        user: user({ suspended: true, suspensionReason: 'ADMIN' }),
+      });
+      const actions = held<undefined>();
+      api.heldActions['110000000000000000001'] = actions.promise;
+      api.onceActions['110000000000000000001'] = [
+        () => Response.json(variant.body, { status: variant.status }),
+      ];
+      session.set({
+        identity: { id: 'kim-ode', grants: [], assetCoverage: [] },
+        expiresAt: '2026-11-20T12:00:00.000Z',
+        csrfToken: 'a'.repeat(64),
+      });
+      fixture.detectChanges();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(fact('Status')).toBe('Suspended');
+      });
+      // The new record is on screen while its Actions list is pending: no former menu.
+      expect(element.textContent).not.toContain('Super admin');
+      expect(element.querySelector('.actions-menu')).toBeNull();
+      expect(element.textContent).not.toContain(
+        'The account actions did not load.',
+      );
+      expect(element.querySelector('app-user-account-user-dialog')).toBeNull();
+      expect(api.actionsCalls).toHaveLength(2);
+      actions.release(undefined);
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(
+          element.textContent?.includes('The account actions did not load.'),
+        ).toBe(variant.failed);
+      });
+      expect(element.querySelector('.actions-menu')).toBeNull();
+      expect(fact('Status')).toBe('Suspended');
+      expect(element.querySelector('app-user-account-user-dialog')).toBeNull();
+      if (variant.failed) {
+        expect(
+          [...element.querySelectorAll('button')].some(
+            (candidate) => cleanText(candidate) === 'Retry',
+          ),
+        ).toBe(true);
+      } else {
+        expect(
+          [...element.querySelectorAll('button')].some(
+            (candidate) => cleanText(candidate) === 'Retry',
+          ),
+        ).toBe(false);
+      }
+      expect(store.user).toHaveBeenCalledTimes(2);
+      expect(api.actionsCalls).toHaveLength(2);
+    },
+  );
 });
