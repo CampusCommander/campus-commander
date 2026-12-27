@@ -424,7 +424,7 @@ describe('password reset first step', () => {
     ]) {
       view.type(valid);
       expect(passwordResetProblem(valid)).toBeNull();
-      expect(view.secret()).toBe(valid);
+      expect(view.secret() === valid).toBe(true);
       expect(view.button('Reset password').disabled).toBe(false);
     }
     for (const invalid of [
@@ -466,16 +466,16 @@ describe('password reset first step', () => {
     await start(view);
     view.click('Reset again');
     await view.tick();
-    expect(view.secret()).toBe(typed);
-    expect(view.input()?.value).toBe(typed);
+    expect(view.secret() === typed).toBe(true);
+    expect(view.input()?.value === typed).toBe(true);
     await start(view);
 
     const posts = active.posts();
     expect(posts).toHaveLength(2);
     const first = userPasswordResetRequestSchema.parse(posts[0].body);
     const second = userPasswordResetRequestSchema.parse(posts[1].body);
-    expect(first.password).toBe(typed);
-    expect(second.password).toBe(typed);
+    expect(first.password === typed).toBe(true);
+    expect(second.password === typed).toBe(true);
     expect(first.requestId).not.toBe(second.requestId);
     expect(first.userId).toBe(USER_ID);
     expect(first.changeAtNextSignIn).toBe(true);
@@ -539,7 +539,7 @@ describe('created password', () => {
       target[0] = 229;
     };
     const generated = createResetPassword(source);
-    expect(generated).toBe('A'.repeat(16));
+    expect(generated === 'A'.repeat(16)).toBe(true);
     expect(RESET_PASSWORD_ALPHABET[229 % 57]).toBe('B');
 
     const allDiscarded = (target: Uint8Array<ArrayBuffer>) => {
@@ -559,7 +559,7 @@ describe('reset request outcomes', () => {
     const body = userPasswordResetRequestSchema.parse(active.posts()[0].body);
     expect(view.text('.result-line')).toBe(RESET_PASSWORD_DONE_LINE);
     expect(view.text('.secret dt')).toBe('New password');
-    expect(view.text('.secret dd')).toBe(body.password);
+    expect(view.text('.secret dd') === body.password).toBe(true);
     expect(view.text('.warn-block')).toBe(
       'Copy this password now. Campus Commander cannot show it again.',
     );
@@ -572,10 +572,10 @@ describe('reset request outcomes', () => {
     expect(view.root.innerHTML).not.toContain('data-password');
     for (const attribute of view.root.querySelectorAll('*')) {
       for (const name of attribute.getAttributeNames()) {
-        expect(attribute.getAttribute(name)).not.toBe(body.password);
+        expect(attribute.getAttribute(name) === body.password).toBe(false);
       }
     }
-    expect(view.secret()).toBe(body.password);
+    expect(view.secret() === body.password).toBe(true);
   });
 
   it('keeps the Done password selectable and copies it exactly, then shows Password copied.', async () => {
@@ -587,10 +587,10 @@ describe('reset request outcomes', () => {
     copy.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
     await view.tick();
     expect(clipboardWrite).toHaveBeenCalledTimes(1);
-    expect(clipboardWrite?.mock.calls[0][0]).toBe(shown);
+    expect(clipboardWrite?.mock.calls[0][0] === shown).toBe(true);
     expect(view.text('.export-state')).toBe(RESET_PASSWORD_COPIED_TEXT);
-    expect(view.text('.secret dd')).toBe(shown);
-    expect(view.secret()).toBe(shown);
+    expect(view.text('.secret dd') === shown).toBe(true);
+    expect(view.secret() === shown).toBe(true);
   });
 
   it('shows the copy refused text and keeps the value selectable when the clipboard fails', async () => {
@@ -602,9 +602,9 @@ describe('reset request outcomes', () => {
     view.click('Copy password');
     await view.tick();
     expect(view.text('.export-state')).toBe(RESET_PASSWORD_COPY_FAILED_TEXT);
-    expect(view.text('.secret dd')).toBe(shown);
+    expect(view.text('.secret dd') === shown).toBe(true);
     const dd = view.root.querySelector('.secret dd')!;
-    expect(dd.textContent).toBe(shown);
+    expect(dd.textContent === shown).toBe(true);
     expect(
       view.root.querySelector('.secret dd')?.getAttribute('style'),
     ).toBeNull();
@@ -983,7 +983,7 @@ describe('reset request outcomes', () => {
       active.posts()[1].body,
     );
     expect(secondBody.password).toHaveLength(16);
-    expect(secondBody.password).not.toBe(firstBody.password);
+    expect(secondBody.password === firstBody.password).toBe(false);
     expect(
       userPasswordResetRequestSchema.parse(active.posts()[0].body).requestId,
     ).not.toBe(
@@ -998,8 +998,8 @@ describe('reset request outcomes', () => {
     await start(typedView);
     typedView.click('Reset again');
     await typedView.tick();
-    expect(typedView.secret()).toBe('Abcd 1234');
-    expect(typedView.input()?.value).toBe('Abcd 1234');
+    expect(typedView.secret() === 'Abcd 1234').toBe(true);
+    expect(typedView.input()?.value === 'Abcd 1234').toBe(true);
     expect(typedView.button('Reset password').disabled).toBe(false);
   });
 });
@@ -1102,7 +1102,7 @@ describe('identity guards and closing', () => {
       const before = view.secret();
       view.scrim();
       expect(view.closed).not.toHaveBeenCalled();
-      expect(view.secret()).toBe(before);
+      expect(view.secret() === before).toBe(true);
       if (how === 'escape') view.escape();
       else if (how === 'X') view.clickCloseX();
       else view.click(how);
@@ -1124,7 +1124,7 @@ describe('identity guards and closing', () => {
     view.scrim();
     view.click('Done', 2);
     expect(view.closed).not.toHaveBeenCalled();
-    expect(view.text('.secret dd')).toBe(shown);
+    expect(view.text('.secret dd') === shown).toBe(true);
     view.click('Done');
     expect(view.closed).toHaveBeenCalledTimes(1);
     expect(view.secret()).toBe('');
