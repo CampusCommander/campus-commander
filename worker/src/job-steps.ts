@@ -766,7 +766,7 @@ export class JobStepFrame implements JobStepRunner {
     // An at-least-once call can arrive after finalize: it writes nothing and answers the record.
     if (terminalStatuses.has(view.status))
       return await this.endedBatch(request, view.status === 'cancelled');
-    const config = await this.jobConfig(job, async (full) =>
+    const config = await this.jobConfig(job, (full) =>
       this.batchStepConfig(full, request),
     );
     const definition = this.definition(config.type);
@@ -4257,15 +4257,16 @@ export class JobStepFrame implements JobStepRunner {
   }
 
   /**
-   * The jobConfig that one batch call keeps (card t_b3b7e9d9). A batch call with its input file
-   * drops the item list and keeps the options, the batch size, and the recorded path of each of
-   * its own items. A single step has no input file, and a call without an input file keeps the
-   * items it reads from the jobConfig.
+   * The jobConfig that one batch call keeps (card t_b3b7e9d9). A batch call whose handler reads
+   * its items from an input file drops the item list and keeps the options, the batch size, and
+   * the recorded path of each of its own items. The frame does not consult the store here: the
+   * active call keeps its one input check, and a completed retry answers its recorded claim alone.
+   * A single step and a call without an input file keep the items they read from the jobConfig.
    */
-  private async batchStepConfig(
+  private batchStepConfig(
     full: JobConfig,
     request: JobStepBatchRequest,
-  ): Promise<JobConfig> {
+  ): JobConfig {
     const definition = this.definition(full.type);
     const single = [
       ...beforeSteps(definition),
@@ -4280,25 +4281,16 @@ export class JobStepFrame implements JobStepRunner {
       !('apply' in handler)
     )
       return full;
-    const inputPath = await this.batchInputPath(request, definition, handler);
-    if (inputPath === null) return full;
-    let present: boolean;
-    try {
-      present = await this.options.store.exists(inputPath);
-    } catch {
-      // The call reads its own input, or answers from its recorded claim. A failed check
-      // only skips the projection, so a faulty input still answers as without the projection.
-      return full;
-    }
-    return present ? batchJobConfig(full, definition, request.batch) : full;
+    if (this.batchInputPath(request, definition, handler) === null) return full;
+    return batchJobConfig(full, definition, request.batch);
   }
 
   /** The input file of one batch call, or null when the frame knows it only at run time. */
-  private async batchInputPath(
+  private batchInputPath(
     request: JobStepBatchRequest,
     definition: JobTypeDefinition,
     handler: JobExternalStep | JobCacheStep | JobVerifyStep,
-  ): Promise<string | null> {
+  ): string | null {
     if ('rounds' in handler) {
       if (handler.input !== undefined)
         return batchResultsPath(
