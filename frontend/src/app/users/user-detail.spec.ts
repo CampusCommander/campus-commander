@@ -23,6 +23,7 @@ import {
   userAccountPreviewConfirmRequestSchema,
   userAccountPreviewRequestSchema,
   userAccountPreviewSchema,
+  userPasswordResetRequestSchema,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { UserDetailPage, readAge } from './user-detail';
@@ -371,6 +372,7 @@ async function setup(options: {
         useValue: {
           session,
           interruptedPrincipalId,
+          interrupted: signal(false),
           metadata: signal({ phase: 3 }),
           can: vi.fn((action: string) => {
             if (action === 'audit:read') return options.audit ?? false;
@@ -1474,6 +1476,15 @@ class AccountApi {
   > = {};
   readonly onceConfirm: (() => Response | Promise<Response>)[] = [];
   readonly actionsCalls: string[] = [];
+  readonly resetPosts: { path: string; body: unknown }[] = [];
+  readonly resetReads: string[] = [];
+  resetHandler:
+    | ((
+        method: 'POST' | 'GET',
+        path: string,
+        body?: unknown,
+      ) => Response | Promise<Response>)
+    | undefined;
   readonly prepareCalls: { path: string; body: unknown }[] = [];
   readonly confirmCalls: { path: string; body: unknown }[] = [];
   readonly jobCalls: string[] = [];
@@ -1590,6 +1601,16 @@ class AccountApi {
       if (this.heldRows && this.rowsCalls.length >= this.holdRowsFrom)
         await this.heldRows;
       return Response.json(this.rows(displayId));
+    }
+    if (pathname === '/api/users/password-resets') {
+      this.resetPosts.push({ path: pathname, body });
+      if (this.resetHandler) return this.resetHandler('POST', pathname, body);
+      return Response.json({ outcome: 'done', reason: null, refusal: null });
+    }
+    if (/^\/api\/users\/password-resets\/[^/]+$/.test(pathname)) {
+      this.resetReads.push(pathname);
+      if (this.resetHandler) return this.resetHandler('GET', pathname);
+      return Response.json({ outcome: 'running', reason: null, refusal: null });
     }
     if (/^\/api\/jobs\/[^/]+$/.test(pathname)) {
       this.jobCalls.push(pathname);
@@ -1881,22 +1902,47 @@ describe('the Account actions menu and card (S4-F3)', () => {
   beforeEach(() => sessionStorage.clear());
   afterEach(() => sessionStorage.clear());
 
-  it('shows the entries in the order of the answer, with reset-password hidden', async () => {
+  it('shows the entries in the order of the answer, with Reset password last', async () => {
     const api = new AccountApi();
     api.entries['110000000000000000001'] = accountActionLabels();
     const { fixture, element, store } = await setup({ api: api.request });
     expect(store.user).toHaveBeenCalled();
     expect(api.actionsCalls).toEqual(['110000000000000000001']);
     const items = await openPageMenu(fixture, element);
+    expect(items).toHaveLength(5);
+    expect(
+      items.map((item) =>
+        item.querySelector('.refresh-menu-label')?.textContent?.trim(),
+      ),
+    ).toEqual([
+      'Suspend',
+      'Move to OU',
+      'Sign out',
+      'Require password change',
+      'Reset password',
+    ]);
+    expect(
+      items[3].querySelector('.refresh-menu-support')?.textContent?.trim(),
+    ).toBe('Keeps the password until the next sign-in');
+    expect(
+      items[4].querySelector('.refresh-menu-support')?.textContent?.trim(),
+    ).toBe('Replaces the password now');
+    for (const item of items) expect(item.disabled).toBe(false);
+  });
+
+  it('shows no Reset password entry when the answer does not hold it', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = accountActionLabels().filter(
+      (entry) => entry.action !== 'reset-password',
+    );
+    const { fixture, element } = await setup({ api: api.request });
+    const items = await openPageMenu(fixture, element);
+    expect(items).toHaveLength(4);
     expect(
       items.map((item) =>
         item.querySelector('.refresh-menu-label')?.textContent?.trim(),
       ),
     ).toEqual(['Suspend', 'Move to OU', 'Sign out', 'Require password change']);
-    expect(
-      items[3].querySelector('.refresh-menu-support')?.textContent?.trim(),
-    ).toBe('Keeps the password until the next sign-in');
-    for (const item of items) expect(item.disabled).toBe(false);
   });
 
   it('shows Reactivate for a suspended user from the answer alone', async () => {
@@ -1910,11 +1956,16 @@ describe('the Account actions menu and card (S4-F3)', () => {
       api: api.request,
     });
     const items = await openPageMenu(fixture, element);
+    expect(items).toHaveLength(2);
     expect(
       items.map((item) =>
         item.querySelector('.refresh-menu-label')?.textContent?.trim(),
       ),
-    ).toEqual(['Reactivate']);
+    ).toEqual(['Reactivate', 'Reset password']);
+    expect(
+      items[1].querySelector('.refresh-menu-support')?.textContent?.trim(),
+    ).toBe('Replaces the password now');
+    for (const item of items) expect(item.disabled).toBe(false);
   });
 
   it('renders an unavailable connection account entry disabled with its reason, from the answer alone', async () => {
@@ -1928,7 +1979,7 @@ describe('the Account actions menu and card (S4-F3)', () => {
     ];
     const { fixture, element } = await setup({ api: api.request });
     const items = await openPageMenu(fixture, element);
-    expect(items).toHaveLength(4);
+    expect(items).toHaveLength(5);
     for (const item of items) {
       expect(item.disabled).toBe(true);
       expect(
@@ -1936,6 +1987,33 @@ describe('the Account actions menu and card (S4-F3)', () => {
       ).toBe('Used for the Google connection');
     }
   });
+
+  it.each([
+    ['google-administrator', 'Not available for Google administrators'],
+    ['campus-commander-account', 'Only for full platform administrators'],
+  ] as const)(
+    'renders the Reset password entry disabled with the %s reason',
+    async (refusal, reason) => {
+      const api = new AccountApi();
+      api.entries['110000000000000000001'] = accountActionLabels().map(
+        (entry) =>
+          entry.action === 'reset-password'
+            ? { action: 'reset-password' as const, refusal }
+            : entry,
+      );
+      const { fixture, element } = await setup({ api: api.request });
+      const items = await openPageMenu(fixture, element);
+      expect(items).toHaveLength(5);
+      expect(items[4].disabled).toBe(true);
+      expect(
+        items[4].querySelector('.refresh-menu-label')?.textContent?.trim(),
+      ).toBe('Reset password');
+      expect(
+        items[4].querySelector('.refresh-menu-support')?.textContent?.trim(),
+      ).toBe(reason);
+      for (const item of items.slice(0, 4)) expect(item.disabled).toBe(false);
+    },
+  );
 
   it('holds no permission or protection rule of its own', async () => {
     const api = new AccountApi();
@@ -1945,7 +2023,7 @@ describe('the Account actions menu and card (S4-F3)', () => {
       api: api.request,
     });
     const items = await openPageMenu(fixture, element);
-    expect(items).toHaveLength(4);
+    expect(items).toHaveLength(5);
     for (const item of items) expect(item.disabled).toBe(false);
   });
 
@@ -3447,4 +3525,265 @@ describe('the Account actions menu and card (S4-F3)', () => {
       expect(api.actionsCalls).toHaveLength(2);
     },
   );
+});
+
+describe('the Reset password dialog of one user (S4-F4)', () => {
+  beforeEach(() => sessionStorage.clear());
+  afterEach(() => sessionStorage.clear());
+
+  const resetDialogOf = (element: HTMLElement) =>
+    element.querySelector<HTMLElement>('app-user-password-reset-dialog');
+  const resetControl = (element: HTMLElement, name: string) => {
+    const dialog = resetDialogOf(element);
+    if (!dialog) throw new Error('No reset dialog');
+    return [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(
+      (candidate) =>
+        (candidate.getAttribute('aria-label') ?? cleanText(candidate)) === name,
+    );
+  };
+  const chooseTyped = (
+    fixture: { detectChanges(): void },
+    element: HTMLElement,
+  ) => {
+    const dialog = resetDialogOf(element)!;
+    const radio = [...dialog.querySelectorAll('mat-radio-button')]
+      .find((candidate) => cleanText(candidate) === 'Enter a password')!
+      .querySelector<HTMLInputElement>('input[type="radio"]')!;
+    radio.click();
+    fixture.detectChanges();
+  };
+  const passwordInput = (element: HTMLElement) =>
+    resetDialogOf(element)?.querySelector<HTMLInputElement>(
+      'input[matinput]',
+    ) ?? null;
+  const fillSecret = (
+    fixture: { detectChanges(): void },
+    element: HTMLElement,
+    value: string,
+  ) => {
+    const input = passwordInput(element)!;
+    input.value = value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    fixture.detectChanges();
+  };
+
+  it('opens Reset password last in the Actions menu and closes it back to Actions', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = accountActionLabels();
+    const { fixture, element } = await setup({ api: api.request });
+    await pickMenu(fixture, element, 'Reset password');
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(resetDialogOf(element)).not.toBeNull();
+    });
+    const dialog = resetDialogOf(element)!;
+    expect(cleanText(dialog.querySelector('h2'))).toBe('Reset password');
+    expect(cleanText(dialog.querySelector('.export-sub'))).toBe(
+      'Amara Okafor · amara.okafor@example.org',
+    );
+    expect(dialog.querySelector('a')).toBeNull();
+    expect(api.resetPosts).toHaveLength(0);
+    resetControl(element, 'Cancel')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(resetDialogOf(element)).toBeNull();
+    });
+    expect(api.resetPosts).toHaveLength(0);
+    await vi.waitFor(() =>
+      expect(document.activeElement).toBe(
+        element.querySelector('.actions-menu button'),
+      ),
+    );
+    expect(api.actionsCalls).toHaveLength(2);
+  });
+
+  it('sends the typed password and shows Done in the page dialog', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = accountActionLabels();
+    const { fixture, element } = await setup({ api: api.request });
+    await pickMenu(fixture, element, 'Reset password');
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(resetDialogOf(element)).not.toBeNull();
+    });
+    chooseTyped(fixture, element);
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(passwordInput(element)).not.toBeNull();
+    });
+    const typed = 'Abcd 1234';
+    fillSecret(fixture, element, typed);
+    resetControl(element, 'Reset password')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        cleanText(resetDialogOf(element)?.querySelector('.secret dd')),
+      ).toBe(typed);
+    });
+    expect(api.resetPosts).toHaveLength(1);
+    const body = userPasswordResetRequestSchema.parse(api.resetPosts[0].body);
+    expect(body.userId).toBe('110000000000000000001');
+    expect(body.password).toBe(typed);
+    expect(body.changeAtNextSignIn).toBe(true);
+    const dialog = resetDialogOf(element)!;
+    expect(dialog.querySelector('a')).toBeNull();
+    expect(dialog.innerHTML).not.toContain('UAC-002');
+    resetControl(element, 'Done')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(resetDialogOf(element)).toBeNull();
+    });
+    expect(element.innerHTML).not.toContain(typed);
+    expect(sessionStorage.length).toBe(0);
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('ignores a late done for a closed attempt after reopening the dialog', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = accountActionLabels();
+    const postHeld = held<Response>();
+    api.resetHandler = (method) =>
+      method === 'POST'
+        ? postHeld.promise
+        : Response.json({ outcome: 'running', reason: null, refusal: null });
+    const { fixture, element } = await setup({ api: api.request });
+    await pickMenu(fixture, element, 'Reset password');
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(resetDialogOf(element)).not.toBeNull();
+    });
+    resetControl(element, 'Reset password')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => expect(api.resetPosts).toHaveLength(1));
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(cleanText(resetDialogOf(element)?.querySelector('.wait'))).toBe(
+        'Saving to Google…',
+      );
+    });
+    resetControl(element, 'Close')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(resetDialogOf(element)).toBeNull();
+    });
+    await pickMenu(fixture, element, 'Reset password');
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(resetDialogOf(element)).not.toBeNull();
+    });
+    postHeld.release(
+      Response.json({ outcome: 'done', reason: null, refusal: null }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    fixture.detectChanges();
+    const reopened = resetDialogOf(element)!;
+    expect(reopened.querySelector('.secret')).toBeNull();
+    expect(reopened.querySelector('.result-line')).toBeNull();
+    expect(cleanText(reopened.querySelector('h2'))).toBe('Reset password');
+    expect(sessionStorage.length).toBe(0);
+    expect(api.resetPosts).toHaveLength(1);
+  });
+
+  it('closes and clears the reset dialog on a route change during the request', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = accountActionLabels();
+    api.entries['110000000000000000002'] = [
+      { action: 'suspend', refusal: null },
+    ];
+    const postHeld = held<Response>();
+    api.resetHandler = (method) =>
+      method === 'POST'
+        ? postHeld.promise
+        : Response.json({ outcome: 'running', reason: null, refusal: null });
+    const { fixture, element, store } = await setup({ api: api.request });
+    await pickMenu(fixture, element, 'Reset password');
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(resetDialogOf(element)).not.toBeNull();
+    });
+    chooseTyped(fixture, element);
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(passwordInput(element)).not.toBeNull();
+    });
+    const typed = 'Route Change 42';
+    fillSecret(fixture, element, typed);
+    resetControl(element, 'Reset password')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => expect(api.resetPosts).toHaveLength(1));
+    store.user.mockResolvedValue({ kind: 'user', user: nextPageUser });
+    fixture.componentRef.setInput('userId', nextPageUser.userId);
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(element.textContent).toContain('Ania Reyes');
+    });
+    expect(resetDialogOf(element)).toBeNull();
+    expect(element.innerHTML).not.toContain(typed);
+    expect(sessionStorage.length).toBe(0);
+    postHeld.release(
+      Response.json({ outcome: 'done', reason: null, refusal: null }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    fixture.detectChanges();
+    expect(element.textContent).not.toContain(
+      'Google accepted the new password.',
+    );
+    expect(element.innerHTML).not.toContain(typed);
+    expect(resetDialogOf(element)).toBeNull();
+  });
+
+  it('clears the former person record, Actions, and reset dialog before held reads on a person takeover', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = accountActionLabels();
+    const { fixture, element, store, session } = await setup({
+      api: api.request,
+      detail: user({ isAdmin: true }),
+    });
+    await pickMenu(fixture, element, 'Reset password');
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(resetDialogOf(element)).not.toBeNull();
+    });
+    chooseTyped(fixture, element);
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(passwordInput(element)).not.toBeNull();
+    });
+    const typed = 'Takeover Hold 9';
+    fillSecret(fixture, element, typed);
+    const detail = held<UserRead>();
+    store.user.mockImplementationOnce(() => detail.promise);
+    const actions = held<undefined>();
+    api.heldActions['110000000000000000001'] = actions.promise;
+    session.set({
+      identity: { id: 'kim-ode', grants: [], assetCoverage: [] },
+      expiresAt: '2026-11-20T12:00:00.000Z',
+      csrfToken: 'a'.repeat(64),
+    });
+    fixture.detectChanges();
+    await vi.waitFor(() => expect(api.actionsCalls).toHaveLength(2));
+    fixture.detectChanges();
+    expect(element.textContent).toContain('Loading user details');
+    expect(element.textContent).not.toContain('Amara Okafor');
+    expect(element.textContent).not.toContain('Super admin');
+    expect(element.textContent).not.toContain('204518');
+    expect(element.querySelector('.account')).toBeNull();
+    expect(element.querySelector('.actions-menu')).toBeNull();
+    expect(resetDialogOf(element)).toBeNull();
+    expect(element.innerHTML).not.toContain(typed);
+    expect(sessionStorage.length).toBe(0);
+    actions.release(undefined);
+    detail.release({ kind: 'missing' });
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(cleanText(element.querySelector('h1'))).toBe('User not found');
+    });
+    expect(element.innerHTML).not.toContain(typed);
+    expect(resetDialogOf(element)).toBeNull();
+  });
 });

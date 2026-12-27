@@ -1062,6 +1062,7 @@ const menuLabels = [
   'Sign out',
   'Require password change',
 ];
+const menuLabelsWithReset = [...menuLabels, 'Reset password'];
 
 test('states 02, 10, 11, and 17 in both themes at 1440 and 320 pixels', async ({
   page,
@@ -1073,9 +1074,13 @@ test('states 02, 10, 11, and 17 in both themes at 1440 and 320 pixels', async ({
       await openDetails(page, width, theme);
       expect(state.answeredActions).toContain('reset-password');
       const menu = await openMenu(page);
-      await expect(menu.locator('.refresh-menu-label')).toHaveText(menuLabels);
-      await expect(menu.getByRole('menuitem')).toHaveCount(4);
-      await expect(menu).not.toContainText('Reset password');
+      await expect(menu.locator('.refresh-menu-label')).toHaveText(
+        menuLabelsWithReset,
+      );
+      await expect(menu.getByRole('menuitem')).toHaveCount(5);
+      await expect(
+        menu.locator('[mat-menu-item]', { hasText: 'Reset password' }),
+      ).toContainText('Replaces the password now');
       await screenshot(page, `state-02-actions-menu-${theme}-${width}`);
       await page.keyboard.press('Escape');
       await expect(menu).toBeHidden();
@@ -1391,8 +1396,8 @@ test('a connection account entry is disabled and shows its reason with 4.5:1 con
       await openDetails(page, width, theme);
       const menu = await openMenu(page);
       const items = menu.locator('[mat-menu-item]');
-      await expect(items).toHaveCount(4);
-      for (let index = 0; index < 4; index += 1) {
+      await expect(items).toHaveCount(5);
+      for (let index = 0; index < 5; index += 1) {
         const item = items.nth(index);
         await expect(item).toBeDisabled();
         const support = item.locator('.refresh-menu-support');
@@ -1662,18 +1667,19 @@ test('R9, R10, and R19 geometry and typography at 1440 and 320 pixels', async ({
     );
     expect(Math.abs(menu.below - 4)).toBeLessThanOrEqual(0.6);
     expect(Math.abs(menu.rightDelta)).toBeLessThanOrEqual(0.6);
-    expect(menu.items).toHaveLength(4);
+    expect(menu.items).toHaveLength(5);
     for (const [index, item] of menu.items.entries()) {
-      expect(item.height).toBeCloseTo(index === 3 ? 64 : 48, 0);
-      expect(item.paddingTop).toBe(index === 3 ? '8px' : item.paddingTop);
-      expect(item.paddingBottom).toBe(index === 3 ? '8px' : item.paddingBottom);
+      const hasSupport = index >= 3;
+      expect(item.height).toBeCloseTo(hasSupport ? 64 : 48, 0);
+      expect(item.paddingTop).toBe(hasSupport ? '8px' : item.paddingTop);
+      expect(item.paddingBottom).toBe(hasSupport ? '8px' : item.paddingBottom);
       expect(item.labelLeftOffset).toBeCloseTo(12, 0);
       expect(item.labelFont).toContain('Roboto');
       expect(item.labelWeight).toBe('500');
       expect(item.labelSize).toBe('12.25px');
       expect(item.labelLineHeight).toBe('17.5px');
       expect(item.labelLines).toBe(1);
-      if (index === 3) {
+      if (hasSupport) {
         expect(item.supportSize).toBe('12px');
         expect(item.supportLineHeight).toBe('16px');
         expect(item.supportLines).toBe(1);
@@ -1812,7 +1818,7 @@ test('R9, R10, and R19 geometry and typography at 1440 and 320 pixels', async ({
     expect(narrow.below).toBeCloseTo(4, 0);
     expect(Math.abs(narrow.rightDelta)).toBeLessThanOrEqual(1);
     expect(narrow.overflow).toBe(0);
-    await expect(narrowMenu.getByRole('menuitem')).toHaveCount(4);
+    await expect(narrowMenu.getByRole('menuitem')).toHaveCount(5);
   }
 });
 
@@ -2576,6 +2582,7 @@ test('an older record answer does not replace a newer card while the Actions ans
     'Move to OU',
     'Sign out',
     'Require password change',
+    'Reset password',
   ]);
   await page.keyboard.press('Escape');
   await expect(menu).toBeHidden();
@@ -2686,6 +2693,7 @@ test('Close keeps one reader for each job while another action runs and results 
     'Move to OU',
     'Sign out',
     'Require password change',
+    'Reset password',
   ]);
   await page.keyboard.press('Escape');
 });

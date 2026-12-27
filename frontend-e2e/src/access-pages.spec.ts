@@ -1098,11 +1098,14 @@ test('B4: states 01, 02, 06, and 12 keep the approved geometry', async ({
   ).toEqual([
     'User Read',
     'User Write',
+    'User Password Reset',
     'User Bulk Actions',
     'User Schema Manage',
-    'User Password Reset',
     'User Export',
   ]);
+  await expect(
+    page.locator('.perm', { hasText: 'User Password Reset' }).locator('.why'),
+  ).toHaveText('Reset password · Includes User Read');
   approx((await boxOf(page, '.name-row')).y, 172, 'name row y');
   approx((await boxOf(page, '.perm-groups')).y, 282, 'panels y');
   approx((await boxOf(page, '.dlg-actions')).y, 811, 'actions y');
