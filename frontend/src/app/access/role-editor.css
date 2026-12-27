@@ -7,6 +7,9 @@
    above 599 px. Below that, the three permission groups stack inside the 304 px dialog and
    the footer wraps so no label is cut and every control stays reachable. */
 @media (max-width: 599px) {
+  .picker-wrap {
+    padding: var(--cc-space-sm);
+  }
   .dlg-head {
     gap: var(--cc-space-sm);
     padding: var(--cc-space-sm) var(--cc-space-md);
