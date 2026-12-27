@@ -165,7 +165,7 @@ export const importUploadLimit = 1073741824;
  */
 export const requestDeadlines = { request: 10000, importUpload: 1800000 };
 const jobRead = new RegExp(
-  `^/api/jobs(?:/(?:activity|requesters|${jobDisplayIdPath}(?:/operations|/attribute-rows|/account-rows|/schedule|/executions|/targets)?))?$`,
+  `^/api/jobs(?:/(?:activity|requesters|${jobDisplayIdPath}(?:/operations|/attribute-rows|/account-rows|/user-import-rows|/schedule|/executions|/targets)?))?$`,
 );
 // The schedule list and the read by schedule ID of slice 11c1 (Ruling 6 and Ruling 2).
 const scheduleRead = /^\/api\/job-schedules(?:\/SCH-\d{3,})?$/;

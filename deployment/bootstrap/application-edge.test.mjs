@@ -1725,6 +1725,16 @@ function userReportBody() {
   });
 }
 
+test('S5-B6 the edge admits the user import rows read', async () => {
+  await withUserExportEdge(async ({ origin, reached }) => {
+    const path = '/api/jobs/CHG-001/user-import-rows?view=failed&page=1';
+    const response = await fetch(`${origin}${path}`);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), 'api');
+    assert.deepEqual(reached, [`GET ${path}`]);
+  });
+});
+
 test('S5-B5 user export routes the write route takes POST and only POST', async () => {
   await withUserExportEdge(async ({ origin, reached }) => {
     const post = await fetch(`${origin}/api/users/exports`, {

@@ -8,6 +8,7 @@ export {
   batchResultsRoundPath,
   createJobFileStore,
   exportPath,
+  importUsersPath,
   jobConfigPath,
   parseJobFilePath,
   reportPath,

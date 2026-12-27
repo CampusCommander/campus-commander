@@ -52,6 +52,7 @@ const prefixes = {
   userAttributeUpdate: 'UAT',
   userAccountAction: 'UAC',
   userPasswordReset: 'UAC',
+  userImportApply: 'CHG',
 };
 let ordinal = 0;
 
@@ -968,6 +969,92 @@ test('an account row without its job file breaks no report and invents no value'
           }
         : { before: {}, after: {} },
       entry.action,
+    );
+  }
+});
+
+test('S5-B6 a change report of one user import shows three before and after pairs for each outcome', async () => {
+  const value = (nested) => ({ state: 'value', value: nested });
+  const unavailable = { state: 'unavailable' };
+  const before = {
+    suspended: value(false),
+    orgUnitPath: value('/Schools/A'),
+    'attr:School.Year': value('2025'),
+  };
+  const after = {
+    suspended: value(true),
+    orgUnitPath: value('/Schools/B'),
+    'attr:School.Year': value('2026'),
+  };
+  const item = {
+    row: 2,
+    primaryEmail: 'u1@example.org',
+    changes: [
+      { type: 'status', currentValue: 'active', newValue: 'suspended' },
+      { type: 'org-unit', currentValue: '/Schools/A', newValue: '/Schools/B' },
+      {
+        type: 'attribute',
+        attribute: 'attr:School.Year',
+        label: 'Year',
+        currentValue: '2025',
+        newValue: '2026',
+      },
+    ],
+  };
+  for (const outcome of [
+    'succeeded',
+    'failed',
+    'unknown',
+    'skipped',
+    'cancelled',
+    'expired',
+  ]) {
+    const jobId = randomUUID();
+    const executionId = randomUUID();
+    await writeConfig(jobId, 'userImportApply', 'users', [{ u1: item }]);
+    const entry =
+      outcome === 'succeeded'
+        ? { u1: { outcome: 'succeeded' } }
+        : {
+            u1: {
+              error:
+                outcome === 'unknown'
+                  ? 'unknown'
+                  : outcome === 'skipped'
+                    ? 'skipped'
+                    : outcome === 'cancelled'
+                      ? 'cancelled'
+                      : outcome === 'expired'
+                        ? 'expired'
+                        : 'not-found',
+              outcome: outcome === 'cancelled' ? 'failed' : outcome,
+              // A failed or unknown user never shows an applied value as saved.
+              applied: { orgUnitPath: '/Schools/B' },
+            },
+          };
+    await writeResults(jobId, executionId, {
+      success: outcome === 'succeeded' ? [entry] : [],
+      failure: outcome === 'succeeded' ? [] : [entry],
+    });
+    const row = indexRow({
+      jobId,
+      executionId,
+      type: 'userImportApply',
+      itemKey: 'u1',
+      outcome,
+    });
+    const report = await readOne(row);
+    assert.deepEqual(report.before.values, before, outcome);
+    assert.deepEqual(
+      report.after,
+      outcome === 'succeeded'
+        ? after
+        : {
+            suspended: unavailable,
+            orgUnitPath: unavailable,
+            'attr:School.Year': unavailable,
+          },
+      outcome,
     );
   }
 });

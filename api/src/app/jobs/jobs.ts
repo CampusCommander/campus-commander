@@ -22,6 +22,7 @@ import {
   jobTargetsPageSchema,
   userAttributeKey,
   userAttributeFailureText,
+  userImportChangeRowsPageSchema,
   type EntityType,
   type DeprovisionReason,
   type JobAccountRow,
@@ -54,6 +55,9 @@ import {
   type JobTargetsPage,
   type JobUnknownActivityOperation,
   type SessionResponse,
+  type UserImportChangeRowsPage,
+  type UserImportChangeRowsQuery,
+  type UserImportOutputs,
 } from '@campus/application-contracts';
 import type { ReconcileCheck } from '../devices/device-updates-actions';
 import { importApplyExecutionCounts } from '../devices/device-imports';
@@ -92,12 +96,17 @@ import {
   readUserAttributeJobConfig,
   readUserAttributeJobOutcomes,
   readUserCategoryJobConfig,
+  readUserImportChangeRows,
   userAttributeOutcome,
+  userImportApplyExecutionCounts,
+  userImportBatchRows,
+  USER_IMPORT_BATCH_ROWS_SQL,
   userPasswordResetJobRow,
   type UserAttributeFileRow,
   type UserAttributeJobConfig,
   type UserAttributeJobOutcomes,
   type UserAttributeOutcome,
+  type UserImportChangeExecution,
 } from './user-write-job-reads';
 
 /** One query result, as the API uses it. */
@@ -831,13 +840,18 @@ const importPlanReadSchema = z.object({
 function executionImportSourceOf(
   row: Record<string, unknown>,
 ): JobDetail['importSource'] {
-  if (row['type'] !== 'deviceImportValidate') return null;
+  if (
+    row['type'] !== 'deviceImportValidate' &&
+    row['type'] !== 'userImportValidate'
+  )
+    return null;
   const source = row['import_source'] as
     | ExecutionImportSource
     | null
     | undefined;
   const outputs = row['import_outputs'] as
     | ExecutionImportOutputs
+    | UserImportOutputs
     | null
     | undefined;
   const name = source?.name ?? outputs?.source.name ?? null;
@@ -888,16 +902,11 @@ function executionImportPlanOf(
 ): JobDetail['plan'] {
   const parsed = importPlanReadSchema.safeParse(row['import_plan']);
   if (!parsed.success) return null;
-  const outputs = row['import_outputs'] as
-    | ExecutionImportOutputs
-    | null
-    | undefined;
-  if (
-    outputs === null ||
-    outputs === undefined ||
-    outputs.counts.proposed === 0
-  )
-    return null;
+  const outputs =
+    row['import_outputs'] == null
+      ? null
+      : (row['import_outputs'] as ExecutionImportOutputs | UserImportOutputs);
+  if ((outputs?.counts?.proposed ?? 0) === 0) return null;
   const plan = parsed.data;
   const expiresAt = measuredAt(plan.expiresAt);
   const state: 'open' | 'expired' | 'cancelled' | 'executed' =
@@ -932,14 +941,18 @@ function executionImportSummaryOf(
   status: JobStatus,
   now: number,
 ): JobImportSummary | null {
-  if (row['type'] !== 'deviceImportValidate') return null;
+  if (
+    row['type'] !== 'deviceImportValidate' &&
+    row['type'] !== 'userImportValidate'
+  )
+    return null;
   const outputs =
     row['import_outputs'] == null
       ? null
-      : (row['import_outputs'] as ExecutionImportOutputs);
+      : (row['import_outputs'] as ExecutionImportOutputs | UserImportOutputs);
   const finished = status === 'completed' || status === 'completed-with-errors';
   let planState: JobImportSummary['planState'] = null;
-  const proposed = outputs?.counts.proposed ?? 0;
+  const proposed = outputs?.counts?.proposed ?? 0;
   if (finished && proposed > 0) {
     const stored = row['import_plan_state'];
     if (
@@ -960,7 +973,7 @@ function executionImportSummaryOf(
     mode: deviceImportModeSchema.parse(row['action']),
     planState,
     proposed,
-    rejected: outputs?.counts.rejected ?? 0,
+    rejected: outputs?.counts?.rejected ?? 0,
     refusal: outputs?.refusal?.code ?? null,
   };
 }
@@ -1916,9 +1929,13 @@ export class Jobs {
     applyJobId: unknown,
     customerId: string,
     actor: [string, number],
-    newModel = false,
+    applyType: string | null = null,
   ): Promise<Record<string, unknown>[]> {
-    if (!newModel || typeof applyJobId !== 'string') return [];
+    if (
+      typeof applyJobId !== 'string' ||
+      (applyType !== 'deviceImportApply' && applyType !== 'userImportApply')
+    )
+      return [];
     return this.rows(
       `SELECT j.*, x.*, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
@@ -1928,7 +1945,7 @@ export class Jobs {
       JOIN cc.application_principals p ON p.id=j.requested_by
       LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
       LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
-      WHERE j.job_id=$1 AND j.customer_id=$2 AND j.type='deviceImportApply'
+      WHERE j.job_id=$1 AND j.customer_id=$2 AND j.type='${applyType}'
         AND j.deleted_at IS NULL
         AND ${jobVisibleSql({ actor: '$3', version: '$4', customer: '$2' })}`,
       [applyJobId, customerId, actor[0], actor[1]],
@@ -1946,18 +1963,23 @@ export class Jobs {
     const jobId = String(job['job_id']);
     const executionId = job['execution_id'];
     if (executionId == null || applyJob === null) return undefined;
+    const userImport = job['type'] === 'userImportValidate';
     try {
-      const counts = await importApplyExecutionCounts(
-        {
-          query: async (text, values) => ({
-            rows: await this.rows(text, values ?? []),
-          }),
-        },
-        await this.store(this.location),
-        jobId,
-        String(executionId),
-        applyJob,
-      );
+      const source = {
+        query: async (text: string, values?: unknown[]) => ({
+          rows: await this.rows(text, values ?? []),
+        }),
+      };
+      const store = await this.store(this.location);
+      const counts = userImport
+        ? await userImportApplyExecutionCounts(source, store, applyJob)
+        : await importApplyExecutionCounts(
+            source,
+            store,
+            jobId,
+            String(executionId),
+            applyJob,
+          );
       return {
         succeeded: counts.succeeded,
         failed: counts.failed,
@@ -1989,7 +2011,13 @@ export class Jobs {
     const executionJob = job['type'] !== null && job['type'] !== undefined;
     // The command and status detail fields read the same stored action as the label (review R1).
     const storedAction = storedActionOf(job);
-    const newImport = job['type'] === 'deviceImportValidate';
+    const userValidation = job['type'] === 'userImportValidate';
+    const newImport = job['type'] === 'deviceImportValidate' || userValidation;
+    const applyType = userValidation
+      ? 'userImportApply'
+      : job['type'] === 'deviceImportValidate'
+        ? 'deviceImportApply'
+        : null;
     // Only an executed plan holds jobs and results. An open, cancelled, or expired plan holds none.
     // A new-model plan reads its state from `cc.import_plans`, not the old job detail columns.
     const executed = newImport && job['import_plan_state'] === 'executed';
@@ -2000,7 +2028,7 @@ export class Jobs {
             applyJob?.jobId,
             customerId,
             this.actor(session),
-            newImport,
+            applyType,
           )
         : Promise.resolve(null),
       executed ? this.newImportCounts(job, applyJob) : Promise.resolve(null),
@@ -2059,7 +2087,15 @@ export class Jobs {
       // and the outputs (review R4). A typeless row holds no source.
       importSource: executionImportSourceOf(job),
       plan: executionImportPlanOf(job, now),
-      importDisplayId: job['import_display_id'] ?? null,
+      importDisplayId:
+        job['type'] === 'userImportApply'
+          ? await this.userImportValidationDisplayId(
+              String(job['job_id']),
+              customerId,
+              this.actor(session),
+              String(job['requested_by']),
+            )
+          : (job['import_display_id'] ?? null),
       planJobs:
         planJobs === null ? null : planJobs.map((row) => jobSummary(row, now)),
       executionCounts:
@@ -2145,7 +2181,9 @@ export class Jobs {
     customerId?: string,
   ): Promise<void> {
     const imports = rows.filter(
-      (row) => row['type'] === 'deviceImportValidate',
+      (row) =>
+        row['type'] === 'deviceImportValidate' ||
+        row['type'] === 'userImportValidate',
     );
     if (imports.length === 0) return;
     try {
@@ -2157,17 +2195,17 @@ export class Jobs {
     for (const row of imports) {
       const displayId = row['display_id'];
       if (typeof displayId !== 'string') continue;
+      const type = String(row['type']);
       try {
         const result = (
-          await this.rows('SELECT cc.read_import_job($1,$2,$3,$4) AS result', [
-            actor[0],
-            actor[1],
-            customerId,
-            displayId,
-          ])
+          await this.rows(
+            'SELECT cc.read_import_job($1,$2,$3,$4,$5) AS result',
+            [actor[0], actor[1], customerId, displayId, type],
+          )
         )[0]?.['result'] as { plan?: unknown } | null | undefined;
         const outputs = row['import_outputs'] as
           | ExecutionImportOutputs
+          | UserImportOutputs
           | null
           | undefined;
         const plan = result?.plan;
@@ -2182,14 +2220,17 @@ export class Jobs {
           planState !== null &&
           outputs !== null &&
           outputs !== undefined &&
-          outputs.counts.proposed > 0
+          (outputs.counts?.proposed ?? 0) > 0
         ) {
           row['import_plan_state'] = planState;
           if (row['type'] === 'deviceImportValidate') {
             row['import_plan'] = plan;
-            const applyJob = importApplyJobOf(result);
-            if (applyJob !== null) row['import_apply_job'] = applyJob;
           }
+          if (row['type'] === 'userImportValidate') {
+            row['import_plan'] = plan;
+          }
+          const applyJob = importApplyJobOf(result);
+          if (applyJob !== null) row['import_apply_job'] = applyJob;
         }
       } catch {
         // A row without a plan state keeps the plan absent in this answer.
@@ -2531,6 +2572,91 @@ export class Jobs {
     } catch (error) {
       return translate(error);
     }
+  }
+
+  /**
+   * The change rows of one user import change job, by change with the totals of the job on each
+   * page (S5-B6 scope item 1). The header read comes first and applies the job visibility, so a
+   * caller outside it gets 404 and opens no file. A job of another type answers the empty page.
+   */
+  async userImportRows(
+    session: SessionResponse,
+    customerId: string,
+    displayId: string,
+    query: UserImportChangeRowsQuery,
+  ): Promise<UserImportChangeRowsPage> {
+    const job = await this.header(session, customerId, displayId);
+    if (!job) throw new NotFoundException({ reason: 'job-not-found' });
+    try {
+      if (job['type'] !== 'userImportApply') {
+        const zero = {
+          all: 0,
+          succeeded: 0,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          cancelled: 0,
+          pending: 0,
+        };
+        return userImportChangeRowsPageSchema.parse({
+          view: query.view,
+          page: 0,
+          pageCount: 1,
+          total: 0,
+          rows: [],
+          totals: { users: zero, changes: zero },
+        });
+      }
+      let execution: UserImportChangeExecution | null = null;
+      const executionId = job['execution_id'];
+      if (executionId !== null && executionId !== undefined) {
+        const id = String(executionId);
+        const batches = userImportBatchRows(
+          await this.rows(USER_IMPORT_BATCH_ROWS_SQL, [id]),
+        );
+        execution = {
+          id,
+          terminal: TERMINAL_EXECUTION_STATUSES.has(
+            String(job['execution_status'] ?? 'accepted'),
+          ),
+          batches,
+        };
+      }
+      const page = await readUserImportChangeRows(
+        await this.store(this.location),
+        {
+          jobId: String(job['job_id']),
+          execution,
+          view: query.view,
+          page: query.page,
+        },
+      );
+      return userImportChangeRowsPageSchema.parse(page);
+    } catch (error) {
+      return translate(error);
+    }
+  }
+
+  /** The validation job of one user import change job, when the caller can see it. */
+  private async userImportValidationDisplayId(
+    applyJobId: string,
+    customerId: string,
+    actor: [string, number],
+    requestedBy: string,
+  ): Promise<string | null> {
+    const row = (
+      await this.rows(
+        `SELECT j.display_id
+         FROM cc.jobs j
+         WHERE j.customer_id=$1 AND j.requested_by=$2
+           AND j.type='userImportValidate' AND j.deleted_at IS NULL
+           AND cc.read_import_job($3,$4,$1,j.display_id,'userImportValidate')
+             ->'applyJob'->>'jobId'=$5
+         ORDER BY j.created_at DESC LIMIT 1`,
+        [customerId, requestedBy, actor[0], actor[1], applyJobId],
+      )
+    )[0];
+    return typeof row?.['display_id'] === 'string' ? row['display_id'] : null;
   }
 
   /**

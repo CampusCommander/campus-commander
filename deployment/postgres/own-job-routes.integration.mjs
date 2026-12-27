@@ -637,6 +637,7 @@ export async function qualifyOwnJobRoutes({
           deviceStatus: 'disable',
           deviceCommand: 'reboot',
           deviceImportValidate: 'sync-changes',
+          userImportValidate: 'sync-changes',
           userAccountAction: 'suspend',
           userPasswordReset: 'reset-password',
         };

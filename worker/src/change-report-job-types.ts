@@ -73,6 +73,7 @@ const SOURCE_LAYOUTS: Readonly<Record<AuditReportType, SourceLayout>> = {
   userAttributeUpdate: { dataKey: 'users', resultStep: 'verifyApiData' },
   userAccountAction: { dataKey: 'users', resultStep: 'verifyApiData' },
   userPasswordReset: { dataKey: 'users', resultStep: 'verifyApiData' },
+  userImportApply: { dataKey: 'users', resultStep: 'verifyApiData' },
 };
 
 /** One source entry read from a batchResults file or from `results.json`. */
@@ -281,7 +282,62 @@ function valuesOf(
       return accountValues(beforeItem, entry);
     case 'userPasswordReset':
       return notApplicableValues('password');
+    case 'userImportApply':
+      return userImportValues(beforeItem, entry);
   }
+}
+
+/**
+ * The user import change report row: status under `suspended`, the unit under `orgUnitPath`, and
+ * each attribute under its `attr:schema.field` key, the field names that the account and attribute
+ * jobs use. A success shows the job item values; a Failed or an Unknown user shows no after value.
+ */
+function userImportValues(
+  beforeItem: unknown,
+  entry: SourceEntry | undefined,
+): RowValues {
+  const before: Record<string, AuditReportValue> = {};
+  const after: Record<string, AuditReportValue> = {};
+  const changes =
+    isRecord(beforeItem) && Array.isArray(beforeItem['changes'])
+      ? beforeItem['changes']
+      : [];
+  const applied = entry !== undefined && entry.outcome === 'succeeded';
+  for (const change of changes) {
+    if (!isRecord(change)) continue;
+    if (change['type'] === 'status') {
+      before['suspended'] =
+        typeof change['currentValue'] === 'string'
+          ? present(change['currentValue'] === 'suspended')
+          : UNAVAILABLE;
+      after['suspended'] =
+        applied && typeof change['newValue'] === 'string'
+          ? present(change['newValue'] === 'suspended')
+          : UNAVAILABLE;
+    } else if (change['type'] === 'org-unit') {
+      before['orgUnitPath'] =
+        typeof change['currentValue'] === 'string'
+          ? present(change['currentValue'])
+          : UNAVAILABLE;
+      after['orgUnitPath'] =
+        applied && typeof change['newValue'] === 'string'
+          ? present(change['newValue'])
+          : UNAVAILABLE;
+    } else if (
+      change['type'] === 'attribute' &&
+      typeof change['attribute'] === 'string'
+    ) {
+      const key = change['attribute'];
+      before[key] = Object.hasOwn(change, 'currentValue')
+        ? present(change['currentValue'])
+        : UNAVAILABLE;
+      after[key] =
+        applied && Object.hasOwn(change, 'newValue')
+          ? present(change['newValue'])
+          : UNAVAILABLE;
+    }
+  }
+  return { before, after };
 }
 
 /**

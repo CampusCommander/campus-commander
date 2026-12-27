@@ -31,6 +31,7 @@ export const HELD_TYPE_MAP: HeldTypeMap = Object.freeze({
       'userSync',
       'userAttributeUpdate',
       'userAccountAction',
+      'userImportApply',
     ]),
     dataKey: 'users',
     step: 'updateEntityCache',

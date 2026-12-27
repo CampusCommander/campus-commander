@@ -19,6 +19,7 @@ import {
   jobEventSchema,
   jobEventsChannel,
   jobStatusSchema,
+  userImportChangeRowsQuerySchema,
   type JobEvent,
 } from '@campus/application-contracts';
 import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
@@ -297,6 +298,19 @@ export class JobsController {
       after,
       input.limit,
     );
+  }
+
+  /** The change rows of one user import change job (S5-B6 scope item 1). */
+  @Get(':displayId/user-import-rows')
+  async userImportRows(
+    @Req() request: AuthenticatedRequest,
+    @Param('displayId') displayId: string,
+    @Query() query: unknown,
+  ) {
+    const input = userImportChangeRowsQuerySchema.parse(query);
+    const id = jobDisplayIdSchema.parse(displayId);
+    const customerId = await this.jobs.readCustomer(request.session);
+    return this.jobs.userImportRows(request.session, customerId, id, input);
   }
 
   /** Request the cancel of one job (design section 5). The SQL function decides every refusal. */
