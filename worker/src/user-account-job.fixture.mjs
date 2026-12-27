@@ -377,14 +377,21 @@ function jobDatabase({ jobId, customerId, batchSize, type, state }) {
       }
       const name = /cc\.([a-z_]+)\(/.exec(text)[1];
       calls.push({ name, values });
-      if (name === 'screen_job_batch_scope')
+      if (name === 'screen_job_batch_scope') {
+        const items = JSON.parse(values[2]);
         return {
-          rows: JSON.parse(values[2]).map(({ id }) => ({
-            itemId: id,
-            currentPath: state.paths.get(id) ?? `/Schools/${id}`,
-            outside: state.outside.has(id),
-          })),
+          rows: items.map((item) =>
+            state.screen === undefined
+              ? {
+                  itemId: item.id,
+                  currentPath:
+                    state.paths.get(item.id) ?? `/Schools/${item.id}`,
+                  outside: state.outside.has(item.id),
+                }
+              : state.screen(item),
+          ),
         };
+      }
       if (name === 'user_protection')
         return {
           rows: await state.protection(
@@ -565,6 +572,8 @@ export async function startAccountRun(
   const state = {
     outside: new Set(),
     paths: new Map(),
+    // An optional test screen over one item; the default answers from `outside` and `paths`.
+    screen: undefined,
     protection: (ids) => ids.map((userId) => protectionRow(userId)),
     cacheAnswer: (ids) => ({ applied: ids.length, changed: ids }),
     connection: () => ({
