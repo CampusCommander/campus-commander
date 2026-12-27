@@ -3593,13 +3593,13 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
     expect(cleanText(dialog.querySelector('.export-sub'))).toBe(
       'Amara Okafor · amara.okafor@example.org',
     );
-    expect(dialog.querySelector('a')).toBeNull();
+    expect(dialog.querySelector('a') === null).toBe(true);
     expect(api.resetPosts.length).toBe(0);
     resetControl(element, 'Cancel')!.click();
     fixture.detectChanges();
     await vi.waitFor(() => {
       fixture.detectChanges();
-      expect(resetDialogOf(element)).toBeNull();
+      expect(resetDialogOf(element) === null).toBe(true);
     });
     expect(api.resetPosts.length).toBe(0);
     await vi.waitFor(() =>
@@ -3681,7 +3681,7 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
     fixture.detectChanges();
     await vi.waitFor(() => {
       fixture.detectChanges();
-      expect(resetDialogOf(element)).toBeNull();
+      expect(resetDialogOf(element) === null).toBe(true);
     });
     await pickMenu(fixture, element, 'Reset password');
     await vi.waitFor(() => {
@@ -3694,8 +3694,8 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     fixture.detectChanges();
     const reopened = resetDialogOf(element)!;
-    expect(reopened.querySelector('.secret')).toBeNull();
-    expect(reopened.querySelector('.result-line')).toBeNull();
+    expect(reopened.querySelector('.secret') === null).toBe(true);
+    expect(reopened.querySelector('.result-line') === null).toBe(true);
     expect(cleanText(reopened.querySelector('h2'))).toBe('Reset password');
     expect(sessionStorage.length).toBe(0);
     expect(api.resetPosts.length).toBe(1);
@@ -3739,7 +3739,7 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
       fixture.detectChanges();
       expect((element.textContent ?? '').includes('Ania Reyes')).toBe(true);
     });
-    expect(resetDialogOf(element)).toBeNull();
+    expect(resetDialogOf(element) === null).toBe(true);
     expect(oldDialog !== null && oldDialog.secret() === '').toBe(true);
     expect(element.innerHTML.includes(typed)).toBe(false);
     expect(sessionStorage.length).toBe(0);
@@ -3753,7 +3753,7 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
     ).toBe(false);
     expect(element.innerHTML.includes(typed)).toBe(false);
     expect(oldDialog !== null && oldDialog.secret() === '').toBe(true);
-    expect(resetDialogOf(element)).toBeNull();
+    expect(resetDialogOf(element) === null).toBe(true);
   });
 
   it('clears the former person record, Actions, and reset dialog before held reads on a person takeover', async () => {
@@ -3797,7 +3797,7 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
     expect((element.textContent ?? '').includes('204518')).toBe(false);
     expect(element.querySelector('.account') === null).toBe(true);
     expect(element.querySelector('.actions-menu') === null).toBe(true);
-    expect(resetDialogOf(element)).toBeNull();
+    expect(resetDialogOf(element) === null).toBe(true);
     expect(oldDialog !== null && oldDialog.secret() === '').toBe(true);
     expect(element.innerHTML.includes(typed)).toBe(false);
     expect(sessionStorage.length).toBe(0);
@@ -3809,6 +3809,6 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
     });
     expect(element.innerHTML.includes(typed)).toBe(false);
     expect(oldDialog !== null && oldDialog.secret() === '').toBe(true);
-    expect(resetDialogOf(element)).toBeNull();
+    expect(resetDialogOf(element) === null).toBe(true);
   });
 });

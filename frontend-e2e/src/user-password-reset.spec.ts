@@ -497,19 +497,19 @@ async function openDetails(
     height: height ?? (width === 320 ? 800 : 900),
   });
   await page.goto(`/users/${USER_ID}`);
-  await expect(
+  await expectVisible(
     page.getByRole('heading', { name: fixture.fullName, exact: true }),
-  ).toBeVisible();
+  );
   await page.evaluate(() => document.fonts.ready);
   await settle(page);
 }
 
 async function openMenu(page: Page): Promise<Locator> {
   const trigger = page.locator('.actions-menu button');
-  await expect(trigger).toBeVisible();
+  await expectVisible(trigger);
   await trigger.click();
   const menu = page.locator('.mat-mdc-menu-panel');
-  await expect(menu).toBeVisible();
+  await expectVisible(menu);
   await settleMenu(menu);
   return menu;
 }
@@ -517,12 +517,12 @@ async function openMenu(page: Page): Promise<Locator> {
 async function resetDialog(page: Page): Promise<Locator> {
   const menu = await openMenu(page);
   await menu.locator('[mat-menu-item]', { hasText: 'Reset password' }).click();
-  await expect(menu).toBeHidden();
+  await expectHidden(menu);
   const dialog = page.getByRole('dialog');
-  await expect(dialog).toBeVisible();
-  await expect(
+  await expectVisible(dialog);
+  await expectVisible(
     dialog.getByRole('heading', { name: 'Reset password', exact: true }),
-  ).toBeVisible();
+  );
   return dialog;
 }
 
@@ -530,12 +530,101 @@ async function chooseTyped(dialog: Locator): Promise<void> {
   await dialog
     .locator('mat-radio-button', { hasText: 'Enter a password' })
     .click();
-  await expect(dialog.locator('input[matinput]')).toBeVisible();
+  await expectVisible(dialog.locator('input[matinput]'));
 }
 
+type CdpSession = Awaited<
+  ReturnType<ReturnType<Page['context']>['newCDPSession']>
+>;
+const cdpSessions = new WeakMap<Page, CdpSession>();
+
+async function cdpFor(page: Page): Promise<CdpSession> {
+  let session = cdpSessions.get(page);
+  if (!session) {
+    session = await page.context().newCDPSession(page);
+    cdpSessions.set(page, session);
+  }
+  return session;
+}
+
+const punctuationKeys: Record<string, { code: string; keyCode: number }> = {
+  ' ': { code: 'Space', keyCode: 32 },
+  '-': { code: 'Minus', keyCode: 189 },
+  _: { code: 'Minus', keyCode: 189 },
+  '=': { code: 'Equal', keyCode: 187 },
+  '+': { code: 'Equal', keyCode: 187 },
+  '.': { code: 'Period', keyCode: 190 },
+  ',': { code: 'Comma', keyCode: 188 },
+  '/': { code: 'Slash', keyCode: 191 },
+  ';': { code: 'Semicolon', keyCode: 186 },
+  ':': { code: 'Semicolon', keyCode: 186 },
+  "'": { code: 'Quote', keyCode: 222 },
+  '"': { code: 'Quote', keyCode: 222 },
+  '[': { code: 'BracketLeft', keyCode: 219 },
+  ']': { code: 'BracketRight', keyCode: 221 },
+  '\\': { code: 'Backslash', keyCode: 220 },
+  '|': { code: 'Backslash', keyCode: 220 },
+  '`': { code: 'Backquote', keyCode: 192 },
+  '~': { code: 'Backquote', keyCode: 192 },
+  '!': { code: 'Digit1', keyCode: 49 },
+  '@': { code: 'Digit2', keyCode: 50 },
+  '#': { code: 'Digit3', keyCode: 51 },
+  $: { code: 'Digit4', keyCode: 52 },
+  '%': { code: 'Digit5', keyCode: 53 },
+  '^': { code: 'Digit6', keyCode: 54 },
+  '&': { code: 'Digit7', keyCode: 55 },
+  '*': { code: 'Digit8', keyCode: 56 },
+  '(': { code: 'Digit9', keyCode: 57 },
+  ')': { code: 'Digit0', keyCode: 48 },
+  '<': { code: 'Comma', keyCode: 188 },
+  '>': { code: 'Period', keyCode: 190 },
+  '?': { code: 'Slash', keyCode: 191 },
+};
+
+function keyDescription(char: string): { code: string; keyCode: number } {
+  if (/[a-zA-Z]/.test(char))
+    return {
+      code: `Key${char.toUpperCase()}`,
+      keyCode: char.toUpperCase().charCodeAt(0),
+    };
+  if (/[0-9]/.test(char))
+    return { code: `Digit${char}`, keyCode: char.charCodeAt(0) };
+  const known = punctuationKeys[char];
+  if (known) return known;
+  throw new Error('unsupported key for keyboard typing');
+}
+
+/** Send key events through CDP so no Playwright action title holds a character. */
+async function typeWithKeyEvents(page: Page, text: string): Promise<void> {
+  const session = await cdpFor(page);
+  for (const char of text) {
+    const key = keyDescription(char);
+    await session.send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: char,
+      code: key.code,
+      text: char,
+      unmodifiedText: char,
+      windowsVirtualKeyCode: key.keyCode,
+    });
+    await session.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: char,
+      code: key.code,
+      windowsVirtualKeyCode: key.keyCode,
+    });
+  }
+}
+
+/** Insert the value through CDP, because a Playwright fill or type records its argument. */
 async function typePassword(dialog: Locator, value: string): Promise<void> {
   const input = dialog.locator('input[matinput]');
-  await input.fill(value);
+  await input.fill('');
+  const session = await cdpFor(dialog.page());
+  await session.send('Input.insertText', { text: value });
+  await expect
+    .poll(async () => (await input.inputValue()).length, 'password length')
+    .toBe(value.length);
 }
 
 async function submitReset(dialog: Locator): Promise<void> {
@@ -550,10 +639,87 @@ async function expectText(
   expected: string,
   label = 'text matches',
 ): Promise<void> {
-  const actual = ((await locator.textContent()) ?? '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  expect(actual === expected, label).toBe(true);
+  await expect
+    .poll(
+      async () => {
+        const texts = await locator.allTextContents();
+        const actual = (texts[0] ?? '').replace(/\s+/g, ' ').trim();
+        return actual === expected;
+      },
+      { message: label },
+    )
+    .toBe(true);
+}
+
+async function expectContains(
+  locator: Locator,
+  expected: string,
+  label = 'text contains',
+): Promise<void> {
+  await expect
+    .poll(
+      async () => {
+        const texts = await locator.allTextContents();
+        const actual = (texts[0] ?? '').replace(/\s+/g, ' ').trim();
+        return actual.includes(expected);
+      },
+      { message: label },
+    )
+    .toBe(true);
+}
+
+/** Wait with a boolean so a failure never writes a page snapshot of the dialog. */
+async function expectVisible(
+  locator: Locator,
+  label = 'element visible',
+  timeout = 5_000,
+): Promise<void> {
+  await expect
+    .poll(() => locator.isVisible(), { message: label, timeout })
+    .toBe(true);
+}
+
+async function expectHidden(
+  locator: Locator,
+  label = 'element hidden',
+  timeout = 5_000,
+): Promise<void> {
+  await expect
+    .poll(() => locator.isVisible(), { message: label, timeout })
+    .toBe(false);
+}
+
+async function expectDisabled(
+  locator: Locator,
+  label = 'element disabled',
+): Promise<void> {
+  await expect.poll(() => locator.isDisabled(), label).toBe(true);
+}
+
+async function expectChecked(
+  locator: Locator,
+  expected: boolean,
+  label = 'checkbox state',
+): Promise<void> {
+  await expect.poll(() => locator.isChecked(), label).toBe(expected);
+}
+
+async function expectCount(
+  locator: Locator,
+  expected: number,
+  label = 'element count',
+): Promise<void> {
+  await expect.poll(() => locator.count(), label).toBe(expected);
+}
+
+async function expectFieldValue(
+  locator: Locator,
+  expected: string,
+  label = 'field value',
+): Promise<void> {
+  await expect
+    .poll(async () => (await locator.inputValue()) === expected, label)
+    .toBe(true);
 }
 
 async function focusInsideDialog(page: Page): Promise<boolean> {
@@ -672,7 +838,7 @@ async function collision(page: Page, state: string): Promise<void> {
 }
 
 async function contrastAt(locator: Locator, label: string): Promise<void> {
-  await expect(locator).toBeVisible();
+  await expectVisible(locator, `${label} visible`);
   expect(
     await textContrast(locator),
     `${label} contrast`,
@@ -1050,7 +1216,7 @@ async function measureDone(dialog: Locator, width: number): Promise<void> {
       ddWidth: dd?.getBoundingClientRect().width ?? 0,
       ddScrollWidth: dd?.scrollWidth ?? 0,
       ddClientWidth: dd?.clientWidth ?? 0,
-      ddText: dd?.textContent ?? '',
+
       ddBottom: dd?.getBoundingClientRect().bottom ?? 0,
       iconText: (() => {
         const icon = section.querySelector<HTMLElement>(
@@ -1437,18 +1603,25 @@ test.describe('approved states and display captures', () => {
         const fixture = newFixture();
         await openDetails(page, fixture, width, theme);
         const menu = await openMenu(page);
-        await expect(menu.locator('.refresh-menu-label')).toHaveText([
-          'Suspend',
-          'Move to OU',
-          'Sign out',
-          'Require password change',
-          'Reset password',
-        ]);
-        await expect(menu.getByRole('menuitem')).toHaveCount(5);
+        const menuLabels = (
+          await menu.locator('.refresh-menu-label').allTextContents()
+        ).map((text) => text.trim());
+        expect(
+          JSON.stringify(menuLabels) ===
+            JSON.stringify([
+              'Suspend',
+              'Move to OU',
+              'Sign out',
+              'Require password change',
+              'Reset password',
+            ]),
+          'state 02 menu labels',
+        ).toBe(true);
+        await expectCount(menu.getByRole('menuitem'), 5);
         const resetItem = menu.locator('[mat-menu-item]', {
           hasText: 'Reset password',
         });
-        await expect(resetItem).toContainText('Replaces the password now');
+        await expectContains(resetItem, 'Replaces the password now');
         if (theme === 'light' && width === 1440)
           expect(
             await menuTextContrast(resetItem.locator('.refresh-menu-support')),
@@ -1456,7 +1629,7 @@ test.describe('approved states and display captures', () => {
         await shot(page, `state-02-actions-${theme}-${width}`);
         await collision(page, `02-${theme}-${width}`);
         await page.keyboard.press('Escape');
-        await expect(menu).toBeHidden();
+        await expectHidden(menu);
 
         let dialog = await resetDialog(page);
         await shot(page, `state-12-reset-password-${theme}-${width}`);
@@ -1482,8 +1655,10 @@ test.describe('approved states and display captures', () => {
         expect(labelColor.label).toBe(labelColor.sub);
         await typePassword(dialog, 'Example');
         await dialog.locator('input[matinput]').press('Tab');
-        await expect(dialog.locator('.field-error')).toHaveText(
+        await expectText(
+          dialog.locator('.field-error'),
           'Enter 8 to 100 characters.',
+          'length error',
         );
         // The display capture matches the approved state: leave the field with no
         // keyboard focus ring on the next control.
@@ -1496,8 +1671,12 @@ test.describe('approved states and display captures', () => {
         await typePassword(dialog, EXAMPLE);
         fixture.postAnswer = () => done();
         await submitReset(dialog);
-        await expect(dialog.locator('.result-line')).toBeVisible();
-        await expect(dialog.locator('.secret dd')).toHaveText(EXAMPLE);
+        await expectVisible(dialog.locator('.result-line'));
+        await expectText(
+          dialog.locator('.secret dd'),
+          EXAMPLE,
+          'done password',
+        );
         await shot(page, `state-14-reset-done-${theme}-${width}`);
         if (theme === 'dark' && width === 320)
           await shot(page, `state-19-reset-done-dark-320`);
@@ -1536,8 +1715,10 @@ test.describe('approved states and display captures', () => {
         expect(Math.abs(copyBox.gap - 8)).toBeLessThanOrEqual(1);
         expect(copyBox.center).toBeLessThanOrEqual(1);
         await copyButton.click();
-        await expect(dialog.locator('.export-state')).toHaveText(
+        await expectText(
+          dialog.locator('.export-state'),
           'Password copied.',
+          'copied state text',
         );
         expect(
           (await page.evaluate(() => navigator.clipboard.readText())) ===
@@ -1547,15 +1728,17 @@ test.describe('approved states and display captures', () => {
         await shot(page, `x-reset-copied-${theme}-${width}`);
         await contrastAt(dialog.locator('.export-state'), 'copied state');
         await dialog.getByRole('button', { name: 'Done', exact: true }).click();
-        await expect(dialog).toBeHidden();
+        await expectHidden(dialog);
 
         dialog = await resetDialog(page);
         await chooseTyped(dialog);
         await typePassword(dialog, EXAMPLE);
         fixture.postAnswer = () => unknown('network-failure');
         await submitReset(dialog);
-        await expect(dialog.locator('.warn-block .lead')).toHaveText(
+        await expectText(
+          dialog.locator('.warn-block .lead'),
           'The new password is not confirmed',
+          'unknown lead',
         );
         await expectText(
           dialog.locator('.warn-block p').nth(1),
@@ -1577,7 +1760,7 @@ test.describe('approved states and display captures', () => {
           .locator('.export-actions')
           .getByRole('button', { name: 'Close', exact: true })
           .click();
-        await expect(dialog).toBeHidden();
+        await expectHidden(dialog);
 
         dialog = await resetDialog(page);
         await chooseTyped(dialog);
@@ -1587,8 +1770,10 @@ test.describe('approved states and display captures', () => {
           body: { reason: 'connection-changed' },
         });
         await submitReset(dialog);
-        await expect(dialog.locator('.warn-block .lead')).toHaveText(
+        await expectText(
+          dialog.locator('.warn-block .lead'),
           'The password did not change',
+          'failed lead',
         );
         await expectText(
           dialog.locator('.warn-block p').nth(1),
@@ -1602,7 +1787,7 @@ test.describe('approved states and display captures', () => {
           .locator('.export-actions')
           .getByRole('button', { name: 'Close', exact: true })
           .click();
-        await expect(dialog).toBeHidden();
+        await expectHidden(dialog);
 
         const heldPost = gate();
         fixture.holdPost = { promise: heldPost.promise };
@@ -1610,16 +1795,20 @@ test.describe('approved states and display captures', () => {
         await chooseTyped(dialog);
         await typePassword(dialog, EXAMPLE);
         await submitReset(dialog);
-        await expect(dialog.locator('.wait')).toHaveText('Saving to Google…');
+        await expectText(
+          dialog.locator('.wait'),
+          'Saving to Google…',
+          'progress text',
+        );
         await shot(page, `x-reset-progress-${theme}-${width}`);
         await collision(page, `progress-${theme}-${width}`);
         await contrastAt(dialog.locator('.wait'), 'progress text');
         heldPost.release();
         fixture.holdPost = null;
         fixture.postAnswer = () => done();
-        await expect(dialog.locator('.result-line')).toBeVisible();
+        await expectVisible(dialog.locator('.result-line'));
         await dialog.getByRole('button', { name: 'Done', exact: true }).click();
-        await expect(dialog).toBeHidden();
+        await expectHidden(dialog);
 
         const refused = newFixture({
           fullName: 'Aaron Whitfield',
@@ -1633,8 +1822,9 @@ test.describe('approved states and display captures', () => {
         const refusedReset = refusedMenu.locator('[mat-menu-item]', {
           hasText: 'Reset password',
         });
-        await expect(refusedReset).toBeDisabled();
-        await expect(refusedReset).toContainText(
+        await expectDisabled(refusedReset);
+        await expectContains(
+          refusedReset,
           'Not available for Google administrators',
         );
         await shot(page, `state-16-reset-refused-${theme}-${width}`);
@@ -1646,45 +1836,56 @@ test.describe('approved states and display captures', () => {
             ),
           ).toBeGreaterThanOrEqual(4.5);
         await page.keyboard.press('Escape');
-        await expect(refusedMenu).toBeHidden();
+        await expectHidden(refusedMenu);
 
         await page.goto('/access/roles');
-        await expect(
+        await expectVisible(
           page.getByRole('heading', { name: 'Roles', exact: true }),
-        ).toBeVisible();
+        );
         await page.evaluate(() => document.fonts.ready);
         await page
           .getByRole('button', { name: 'Open role Building Technician' })
           .click();
         const editor = page.getByRole('dialog');
-        await expect(editor).toBeVisible();
-        await expect(editor.getByLabel('Role name')).toHaveValue(
+        await expectVisible(editor);
+        await expectFieldValue(
+          editor.getByLabel('Role name'),
           'Building Technician',
         );
         const labels = await editor.locator('.perm .name').allTextContents();
-        expect(labels.slice(8, 14)).toEqual([
-          'User Read',
-          'User Write',
-          'User Password Reset',
-          'User Bulk Actions',
-          'User Schema Manage',
-          'User Export',
-        ]);
-        await expect(
+        expect(
+          JSON.stringify(labels.slice(8, 14)) ===
+            JSON.stringify([
+              'User Read',
+              'User Write',
+              'User Password Reset',
+              'User Bulk Actions',
+              'User Schema Manage',
+              'User Export',
+            ]),
+          'role permission labels',
+        ).toBe(true);
+        await expectText(
           editor
             .locator('.perm', { hasText: 'User Password Reset' })
             .locator('.why'),
-        ).toHaveText('Reset password · Includes User Read');
-        await expect(
+          'Reset password · Includes User Read',
+          'role note',
+        );
+        await expectChecked(
           editor
             .locator('.perm', { hasText: 'User Password Reset' })
             .locator('input[type="checkbox"]'),
-        ).not.toBeChecked();
-        await expect(
+          false,
+          'User Password Reset checkbox',
+        );
+        await expectChecked(
           editor
             .locator('.perm', { hasText: 'User Write' })
             .locator('input[type="checkbox"]'),
-        ).toBeChecked();
+          true,
+          'User Write checkbox',
+        );
         await shot(page, `state-18-role-editor-${theme}-${width}`);
         await collision(page, `18-${theme}-${width}`);
         await measureRoleEditor(editor, width);
@@ -1696,7 +1897,7 @@ test.describe('approved states and display captures', () => {
         );
         await contrastAt(editor.locator('.perm-head .count').first(), 'count');
         await page.keyboard.press('Escape');
-        await expect(editor).toBeHidden();
+        await expectHidden(editor);
       }
     }
     if (collisionCheck)
@@ -1715,7 +1916,7 @@ test.describe('approved states and display captures', () => {
     const resetItem = menu.locator('[mat-menu-item]', {
       hasText: 'Reset password',
     });
-    await expect(resetItem).toBeDisabled();
+    await expectDisabled(resetItem);
     await expectText(
       resetItem.locator('.refresh-menu-support'),
       'Only for full platform administrators',
@@ -1731,7 +1932,7 @@ test.describe('approved states and display captures', () => {
     expect(entries.length).toBe(5);
     expect(entries[4]!.startsWith('Reset password')).toBe(true);
     await page.keyboard.press('Escape');
-    await expect(menu).toBeHidden();
+    await expectHidden(menu);
   });
 });
 
@@ -1739,7 +1940,7 @@ const searchReport: Record<string, Record<string, boolean>> = {};
 
 async function closeByDone(dialog: Locator): Promise<void> {
   await dialog.getByRole('button', { name: 'Done', exact: true }).click();
-  await expect(dialog).toBeHidden();
+  await expectHidden(dialog);
 }
 
 async function closeByActionClose(dialog: Locator): Promise<void> {
@@ -1747,7 +1948,7 @@ async function closeByActionClose(dialog: Locator): Promise<void> {
     .locator('.export-actions')
     .getByRole('button', { name: 'Close', exact: true })
     .click();
-  await expect(dialog).toBeHidden();
+  await expectHidden(dialog);
 }
 
 async function tabTo(page: Page, target: Locator): Promise<void> {
@@ -1792,7 +1993,7 @@ test.describe('keyboard path', () => {
       await trigger.focus();
       await page.keyboard.press('Enter');
       const menu = page.locator('.mat-mdc-menu-panel');
-      await expect(menu).toBeVisible();
+      await expectVisible(menu);
       await settleMenu(menu);
       await expect
         .poll(() =>
@@ -1816,7 +2017,7 @@ test.describe('keyboard path', () => {
       expect(arrows).toBeLessThan(8);
       await page.keyboard.press('Enter');
       const dialog = page.getByRole('dialog');
-      await expect(dialog).toBeVisible();
+      await expectVisible(dialog);
       await expect
         .poll(() =>
           page.evaluate(() =>
@@ -1844,10 +2045,10 @@ test.describe('keyboard path', () => {
       const radios = dialog.locator('mat-radio-group');
       await tabTo(page, radios);
       await page.keyboard.press('ArrowDown');
-      await expect(dialog.locator('input[matinput]')).toBeVisible();
+      await expectVisible(dialog.locator('input[matinput]'));
       const field = dialog.locator('input[matinput]');
       await tabTo(page, field);
-      await page.keyboard.type(secret);
+      await typeWithKeyEvents(page, secret);
       expect(
         await field.evaluate(
           (input) => (input as HTMLInputElement).value.length,
@@ -1859,7 +2060,7 @@ test.describe('keyboard path', () => {
       });
       await tabTo(page, submit);
       await page.keyboard.press('Enter');
-      await expect(dialog.locator('.result-line')).toBeVisible();
+      await expectVisible(dialog.locator('.result-line'));
       expect(
         (await dialog.locator('.secret dd').textContent()) === secret,
         'done shows the typed password',
@@ -1870,8 +2071,10 @@ test.describe('keyboard path', () => {
       });
       await tabTo(page, copyButton);
       await page.keyboard.press('Enter');
-      await expect(dialog.locator('.export-state')).toHaveText(
+      await expectText(
+        dialog.locator('.export-state'),
         'Password copied.',
+        'copied state text',
       );
       expect(
         (await page.evaluate(() => navigator.clipboard.readText())) === secret,
@@ -1883,7 +2086,7 @@ test.describe('keyboard path', () => {
       });
       await tabTo(page, doneButton);
       await page.keyboard.press('Enter');
-      await expect(dialog).toBeHidden();
+      await expectHidden(dialog);
       await expect
         .poll(() =>
           trigger.evaluate((element) => element === document.activeElement),
@@ -1976,9 +2179,7 @@ test.describe('password exposure', () => {
     await openDetails(page, fixture);
     await page.goto('/users');
     await page.goto(`/users/${USER_ID}`);
-    await expect(
-      page.getByRole('heading', { name: NAME, exact: true }),
-    ).toBeVisible();
+    await expectVisible(page.getByRole('heading', { name: NAME, exact: true }));
     await page.evaluate(() => document.fonts.ready);
     await settle(page);
     const search = async (secret: string, where: string) => {
@@ -1993,7 +2194,7 @@ test.describe('password exposure', () => {
     await typePassword(dialog, first);
     fixture.postAnswer = () => done();
     await submitReset(dialog);
-    await expect(dialog.locator('.result-line')).toBeVisible();
+    await expectVisible(dialog.locator('.result-line'));
     expect(fixture.posts.length).toBe(1);
     expect(fixture.posts[0]!.body['userId'] === USER_ID).toBe(true);
     expect(fixture.posts[0]!.body['password'] === first).toBe(true);
@@ -2009,9 +2210,7 @@ test.describe('password exposure', () => {
     await expect(page).toHaveURL(/\/users$/);
     await search(first, 'after-browser-back');
     await page.goForward();
-    await expect(
-      page.getByRole('heading', { name: NAME, exact: true }),
-    ).toBeVisible();
+    await expectVisible(page.getByRole('heading', { name: NAME, exact: true }));
     await search(first, 'after-browser-forward');
 
     const second = runtimePassword();
@@ -2020,7 +2219,7 @@ test.describe('password exposure', () => {
     await chooseTyped(dialog);
     await typePassword(dialog, second);
     await submitReset(dialog);
-    await expect(dialog.locator('.wait')).toBeVisible();
+    await expectVisible(dialog.locator('.wait'));
     await closeByActionClose(dialog);
     await search(second, 'after-close');
 
@@ -2032,7 +2231,7 @@ test.describe('password exposure', () => {
       .getByRole('button', { name: 'Close', exact: true })
       .first()
       .click();
-    await expect(dialog).toBeHidden();
+    await expectHidden(dialog);
     await search(third, 'after-x-button');
 
     const fourth = runtimePassword();
@@ -2040,7 +2239,7 @@ test.describe('password exposure', () => {
     await chooseTyped(dialog);
     await typePassword(dialog, fourth);
     await page.keyboard.press('Escape');
-    await expect(dialog).toBeHidden();
+    await expectHidden(dialog);
     await search(fourth, 'after-escape');
 
     const fifth = runtimePassword();
@@ -2115,9 +2314,11 @@ test.describe('password exposure', () => {
       'This user is a Google administrator.',
       'account-protected refusal',
     );
-    await expect(
+    await expectCount(
       dialog.getByRole('button', { name: 'Reset again', exact: true }),
-    ).toHaveCount(0);
+      0,
+      'no Reset again on account-protected',
+    );
     await search(eighth, 'after-account-protected');
     await closeByActionClose(dialog);
     await search(eighth, 'after-account-protected-close');
@@ -2134,7 +2335,7 @@ test.describe('password exposure', () => {
     await chooseTyped(dialog);
     await typePassword(dialog, ninth);
     await submitReset(dialog);
-    await expect(dialog.locator('.result-line')).toBeVisible();
+    await expectVisible(dialog.locator('.result-line'));
     expect(fixture.reads.length).toBeGreaterThanOrEqual(1);
     expect(
       fixture.reads[0] ===
@@ -2155,14 +2356,14 @@ test.describe('password exposure', () => {
     await chooseTyped(dialog);
     await typePassword(dialog, tenth);
     await submitReset(dialog);
-    await expect(dialog.locator('.result-line')).toBeVisible();
+    await expectVisible(dialog.locator('.result-line'));
     const firstRequestId = String(fixture.posts.at(-1)!.body['requestId']);
     await closeByDone(dialog);
     dialog = await resetDialog(page);
     await chooseTyped(dialog);
     await typePassword(dialog, tenth);
     await submitReset(dialog);
-    await expect(dialog.locator('.result-line')).toBeVisible();
+    await expectVisible(dialog.locator('.result-line'));
     const secondRequestId = String(fixture.posts.at(-1)!.body['requestId']);
     expect(
       secondRequestId === firstRequestId,
@@ -2186,7 +2387,7 @@ test.describe('double clicks and held requests', () => {
       name: 'fast done',
       answer: () => done(),
       ready: async (dialog: Locator) => {
-        await expect(dialog.locator('.result-line')).toBeVisible();
+        await expectVisible(dialog.locator('.result-line'));
       },
       secondTarget: 'Done',
     },
@@ -2194,8 +2395,10 @@ test.describe('double clicks and held requests', () => {
       name: 'fast 409 reset-running',
       answer: () => ({ status: 409, body: { reason: 'reset-running' } }),
       ready: async (dialog: Locator) => {
-        await expect(dialog.locator('.warn-block .lead')).toHaveText(
+        await expectText(
+          dialog.locator('.warn-block .lead'),
           'The password did not change',
+          'failed lead',
         );
       },
       secondTarget: 'Reset again',
@@ -2207,7 +2410,7 @@ test.describe('double clicks and held requests', () => {
         body: { reason: 'user-store-unavailable' },
       }),
       ready: async (dialog: Locator) => {
-        await expect(dialog.locator('.wait')).toBeVisible();
+        await expectVisible(dialog.locator('.wait'));
       },
       secondTarget: 'Close',
     },
@@ -2271,7 +2474,7 @@ test.describe('double clicks and held requests', () => {
         exact: true,
       });
       await clickTwice(page, submit, () => scenario.ready(dialog));
-      await expect(dialog).toBeVisible();
+      await expectVisible(dialog);
       expect(fixture.posts.length).toBe(1);
       const clicks = await page.evaluate(
         () =>
@@ -2311,7 +2514,7 @@ test.describe('double clicks and held requests', () => {
         await detail2Click(
           dialog.getByRole('button', { name: 'Done', exact: true }),
         );
-        await expect(dialog).toBeVisible();
+        await expectVisible(dialog);
         expect(
           (await dialog.locator('.secret dd').textContent()) === shown,
           'done keeps the password on screen after a detail-2 click',
@@ -2339,7 +2542,7 @@ test.describe('double clicks and held requests', () => {
             .locator('.export-actions')
             .getByRole('button', { name: 'Close', exact: true }),
         );
-        await expect(dialog).toBeVisible();
+        await expectVisible(dialog);
         await expectText(
           dialog.locator('.warn-block p').nth(1),
           'This user is a Google administrator.',
@@ -2350,14 +2553,14 @@ test.describe('double clicks and held requests', () => {
         const readsBefore = fixture.reads.length;
         await page.waitForTimeout(2200);
         expect(fixture.reads.length).toBeGreaterThan(readsBefore);
-        await expect(dialog.locator('.wait')).toBeVisible();
+        await expectVisible(dialog.locator('.wait'));
         await detail2Click(
           dialog
             .locator('.export-actions')
             .getByRole('button', { name: 'Close', exact: true }),
         );
-        await expect(dialog).toBeVisible();
-        await expect(dialog.locator('.wait')).toBeVisible();
+        await expectVisible(dialog);
+        await expectVisible(dialog.locator('.wait'));
       }
       await expectDialogFocus(
         page,
@@ -2365,7 +2568,7 @@ test.describe('double clicks and held requests', () => {
       );
       expect(fixture.posts.length).toBe(1);
       await page.keyboard.press('Escape');
-      await expect(dialog).toBeHidden();
+      await expectHidden(dialog);
     });
   }
 
@@ -2385,9 +2588,7 @@ test.describe('double clicks and held requests', () => {
     await submitReset(dialog);
     await expect.poll(() => fixture.posts.length).toBe(1);
     expect(fixture.reads.length).toBe(0);
-    await expect(dialog.locator('.result-line')).toBeVisible({
-      timeout: 6_000,
-    });
+    await expectVisible(dialog.locator('.result-line'), 'result line', 6_000);
     expect(fixture.posts.length).toBe(1);
     expect(fixture.reads.length).toBeGreaterThanOrEqual(1);
     expect(
@@ -2405,6 +2606,216 @@ test.describe('double clicks and held requests', () => {
     await closeByDone(dialog);
   });
 
+  test('keeps the repeat done when the delayed first POST answers 409 after the repeat starts', async ({
+    page,
+  }) => {
+    const fixture = newFixture();
+    const secret = runtimePassword();
+    const firstPost = gate();
+    const repeatPost = gate();
+    fixture.postAnswer = async (_body, count) => {
+      if (count === 1) {
+        await firstPost.promise;
+        return { status: 409, body: { reason: 'reset-running' } };
+      }
+      if (count === 2) {
+        await repeatPost.promise;
+        return done();
+      }
+      return running();
+    };
+    let readCount = 0;
+    fixture.readAnswer = () => {
+      readCount += 1;
+      return readCount === 1
+        ? { status: 404, body: { reason: 'password-reset-not-found' } }
+        : running();
+    };
+    await openDetails(page, fixture);
+    const dialog = await resetDialog(page);
+    await chooseTyped(dialog);
+    await typePassword(dialog, secret);
+    await submitReset(dialog);
+    await expect.poll(() => fixture.posts.length).toBe(1);
+    await expect.poll(() => fixture.posts.length).toBe(2);
+    firstPost.release();
+    await page.waitForTimeout(250);
+    expect(await dialog.locator('.warn-block .lead').count()).toBe(0);
+    await expectVisible(dialog.locator('.wait'));
+    repeatPost.release();
+    await expectVisible(
+      dialog.locator('.result-line'),
+      'repeat done result line',
+      6_000,
+    );
+    expect(
+      (await dialog.locator('.secret dd').textContent()) === secret,
+      'the repeat done shows its password',
+    ).toBe(true);
+    expect(fixture.posts.length).toBe(2);
+    expect(
+      JSON.stringify(fixture.posts[1]!.body) ===
+        JSON.stringify(fixture.posts[0]!.body),
+      'the repeat uses the same body',
+    ).toBe(true);
+    await closeByDone(dialog);
+  });
+
+  test('keeps the repeat done when the first POST answers 409 after that done', async ({
+    page,
+  }) => {
+    const fixture = newFixture();
+    const secret = runtimePassword();
+    const firstPost = gate();
+    fixture.postAnswer = async (_body, count) => {
+      if (count === 1) {
+        await firstPost.promise;
+        return { status: 409, body: { reason: 'reset-running' } };
+      }
+      return done();
+    };
+    let readCount = 0;
+    fixture.readAnswer = () => {
+      readCount += 1;
+      return readCount === 1
+        ? { status: 404, body: { reason: 'password-reset-not-found' } }
+        : running();
+    };
+    await openDetails(page, fixture);
+    const dialog = await resetDialog(page);
+    await chooseTyped(dialog);
+    await typePassword(dialog, secret);
+    await submitReset(dialog);
+    await expect.poll(() => fixture.posts.length).toBe(2);
+    await expectVisible(dialog.locator('.result-line'), 'repeat result line');
+    expect(
+      (await dialog.locator('.secret dd').textContent()) === secret,
+      'the repeat done shows its password before the first answer',
+    ).toBe(true);
+    firstPost.release();
+    await page.waitForTimeout(250);
+    expect(await dialog.locator('.warn-block .lead').count()).toBe(0);
+    expect(
+      (await dialog.locator('.secret dd').textContent()) === secret,
+      'the delayed first 409 keeps the repeat password',
+    ).toBe(true);
+    expect(fixture.posts.length).toBe(2);
+    await closeByDone(dialog);
+  });
+
+  test('keeps the immediate 409 Failed result with no repeat or read', async ({
+    page,
+  }) => {
+    const fixture = newFixture();
+    fixture.postAnswer = () => ({
+      status: 409,
+      body: { reason: 'reset-running' },
+    });
+    await openDetails(page, fixture);
+    const dialog = await resetDialog(page);
+    await chooseTyped(dialog);
+    await typePassword(dialog, runtimePassword());
+    await submitReset(dialog);
+    await expectText(
+      dialog.locator('.warn-block .lead'),
+      'The password did not change',
+      'immediate 409 failed lead',
+    );
+    await page.waitForTimeout(2_300);
+    expect(fixture.posts.length).toBe(1);
+    expect(fixture.reads.length).toBe(0);
+    await closeByActionClose(dialog);
+  });
+
+  test('keeps reading while the repeat POST stays pending and recovers a ready done', async ({
+    page,
+  }) => {
+    const fixture = newFixture();
+    const secret = runtimePassword();
+    const repeatHeld = gate();
+    fixture.postAnswer = async (_body, count) => {
+      if (count === 1)
+        return { status: 503, body: { reason: 'user-store-unavailable' } };
+      await repeatHeld.promise;
+      return { status: 403, body: { reason: 'forbidden' } };
+    };
+    let readCount = 0;
+    fixture.readAnswer = () => {
+      readCount += 1;
+      return readCount === 1
+        ? { status: 404, body: { reason: 'password-reset-not-found' } }
+        : done();
+    };
+    await openDetails(page, fixture);
+    const dialog = await resetDialog(page);
+    await chooseTyped(dialog);
+    await typePassword(dialog, secret);
+    await submitReset(dialog);
+    await expect.poll(() => fixture.posts.length).toBe(2);
+    expect(await dialog.locator('.result-line').count()).toBe(0);
+    await expectVisible(
+      dialog.locator('.result-line'),
+      'later read done while repeat is pending',
+      6_000,
+    );
+    expect(fixture.reads.length).toBeGreaterThanOrEqual(2);
+    expect(
+      (await dialog.locator('.secret dd').textContent()) === secret,
+      'the later read shows the password while the repeat is pending',
+    ).toBe(true);
+    repeatHeld.release();
+    await page.waitForTimeout(250);
+    expect(await dialog.locator('.warn-block .lead').count()).toBe(0);
+    expect(
+      (await dialog.locator('.secret dd').textContent()) === secret,
+      'the late repeat answer keeps the done password',
+    ).toBe(true);
+    expect(fixture.posts.length).toBe(2);
+    await closeByDone(dialog);
+  });
+
+  test('keeps reading while a status GET stays pending and recovers a ready done', async ({
+    page,
+  }) => {
+    const fixture = newFixture();
+    const secret = runtimePassword();
+    const firstRead = gate();
+    fixture.postAnswer = () => running();
+    let readCount = 0;
+    fixture.readAnswer = async () => {
+      readCount += 1;
+      if (readCount === 1) {
+        await firstRead.promise;
+        return unknown();
+      }
+      return done();
+    };
+    await openDetails(page, fixture);
+    const dialog = await resetDialog(page);
+    await chooseTyped(dialog);
+    await typePassword(dialog, secret);
+    await submitReset(dialog);
+    await expect.poll(() => fixture.reads.length).toBe(1);
+    await expectVisible(
+      dialog.locator('.result-line'),
+      'later read done while first read is pending',
+      6_000,
+    );
+    expect(fixture.reads.length).toBeGreaterThanOrEqual(2);
+    expect(
+      (await dialog.locator('.secret dd').textContent()) === secret,
+      'the later read shows the password while the first read is pending',
+    ).toBe(true);
+    firstRead.release();
+    await page.waitForTimeout(250);
+    expect(await dialog.locator('.warn-block .lead').count()).toBe(0);
+    expect(
+      (await dialog.locator('.secret dd').textContent()) === secret,
+      'the late first read keeps the done password',
+    ).toBe(true);
+    await closeByDone(dialog);
+  });
+
   test('keeps focus inside and closes on Escape while a request runs, then ignores the late done', async ({
     page,
   }) => {
@@ -2417,7 +2828,7 @@ test.describe('double clicks and held requests', () => {
     await chooseTyped(dialog);
     await typePassword(dialog, secret);
     await submitReset(dialog);
-    await expect(dialog.locator('.wait')).toBeVisible();
+    await expectVisible(dialog.locator('.wait'));
     await expect
       .poll(() =>
         page.evaluate(() =>
@@ -2443,18 +2854,18 @@ test.describe('double clicks and held requests', () => {
       ).toBe(true);
     }
     await page.mouse.click(9, 350);
-    await expect(dialog).toBeVisible();
+    await expectVisible(dialog);
     await expectDialogFocus(
       page,
       'after a backdrop click during the held request',
     );
     expect(fixture.posts.length).toBe(1);
     await page.keyboard.press('Escape');
-    await expect(dialog).toBeHidden();
+    await expectHidden(dialog);
     fixture.holdPost = null;
     heldPost.release();
     await page.waitForTimeout(200);
-    await expect(dialog).toBeHidden();
+    await expectHidden(dialog);
     expectNoSecret(
       await secretPlaces(page, fixture, secret),
       'late done after Escape',
@@ -2472,9 +2883,9 @@ test.describe('double clicks and held requests', () => {
     await chooseTyped(dialog);
     await typePassword(dialog, secret);
     await submitReset(dialog);
-    await expect(dialog.locator('.result-line')).toBeVisible();
+    await expectVisible(dialog.locator('.result-line'));
     await page.mouse.click(9, 350);
-    await expect(dialog).toBeVisible();
+    await expectVisible(dialog);
     await expectDialogFocus(page, 'after a backdrop click in Done');
     expect(
       (await dialog.locator('.secret dd').textContent()) === secret,
@@ -2500,7 +2911,7 @@ test.describe('double clicks and held requests', () => {
     await chooseTyped(dialog);
     await typePassword(dialog, firstSecret);
     await submitReset(dialog);
-    await expect(dialog.locator('.wait')).toBeVisible();
+    await expectVisible(dialog.locator('.wait'));
     await closeByActionClose(dialog);
     fixture.holdPost = null;
     fixture.postAnswer = () => done();
@@ -2508,7 +2919,7 @@ test.describe('double clicks and held requests', () => {
     await chooseTyped(dialog);
     await typePassword(dialog, secondSecret);
     await submitReset(dialog);
-    await expect(dialog.locator('.result-line')).toBeVisible();
+    await expectVisible(dialog.locator('.result-line'));
     expect(fixture.posts.length).toBe(2);
     const firstId = String(fixture.posts[0]!.body['requestId']);
     const secondId = String(fixture.posts[1]!.body['requestId']);
@@ -2556,10 +2967,11 @@ test.describe('double clicks and held requests', () => {
       id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
       displayName: 'Second reviewer',
     });
-    await expect(
+    await expectVisible(
       page.locator('section[aria-label="Loading user details"]'),
-    ).toBeVisible();
-    await expect(dialog).toBeHidden();
+      'loading user details',
+    );
+    await expectHidden(dialog);
     const visible = await page.evaluate(() => ({
       text: document.body.textContent ?? '',
       menu: Boolean(document.querySelector('.mat-mdc-menu-panel')),
@@ -2580,10 +2992,8 @@ test.describe('double clicks and held requests', () => {
     fixture.holdActions = null;
     holdDetail.release();
     holdActions.release();
-    await expect(
-      page.getByRole('heading', { name: NAME, exact: true }),
-    ).toBeVisible();
-    await expect(page.locator('.actions-menu button')).toBeVisible();
+    await expectVisible(page.getByRole('heading', { name: NAME, exact: true }));
+    await expectVisible(page.locator('.actions-menu button'));
     expect(
       await page.locator('input[matinput]').count(),
       'no reset input after takeover',
@@ -2617,7 +3027,7 @@ test.describe('long labels and compact heights', () => {
       await openDetails(page, fixture, setup.width, setup.theme, setup.height);
       await noPageOverflow(page);
       let dialog = await resetDialog(page);
-      await expect(dialog).toBeVisible();
+      await expectVisible(dialog);
       const subBox = await dialog.locator('.export-sub').evaluate((element) => {
         const r = element.getBoundingClientRect();
         const p = element.closest('[role="dialog"]')!.getBoundingClientRect();
@@ -2636,7 +3046,7 @@ test.describe('long labels and compact heights', () => {
       await chooseTyped(dialog);
       await typePassword(dialog, secret);
       await submitReset(dialog);
-      await expect(dialog.locator('.result-line')).toBeVisible();
+      await expectVisible(dialog.locator('.result-line'));
       const boxes = await dialog.evaluate((section) => {
         const box = section.getBoundingClientRect();
         const dd = section.querySelector<HTMLElement>('.secret dd')!;
@@ -2686,7 +3096,7 @@ test.describe('long labels and compact heights', () => {
       await noPageOverflow(page);
       const done = dialog.getByRole('button', { name: 'Done', exact: true });
       await done.scrollIntoViewIfNeeded();
-      await expect(done).toBeVisible();
+      await expectVisible(done, 'Done button reachable');
       const doneBox = await done.boundingBox();
       expect(doneBox !== null).toBe(true);
       expect(doneBox!.x).toBeGreaterThanOrEqual(0);
@@ -2696,26 +3106,26 @@ test.describe('long labels and compact heights', () => {
         setup.height + 1,
       );
       await done.click();
-      await expect(dialog).toBeHidden();
+      await expectHidden(dialog);
       expectNoSecret(
         await secretPlaces(page, fixture, secret),
         `100-char value after close at ${setup.width}`,
       );
       await page.goto('/access/roles');
-      await expect(
+      await expectVisible(
         page.getByRole('heading', { name: 'Roles', exact: true }),
-      ).toBeVisible();
+      );
       await page.evaluate(() => document.fonts.ready);
       await page
         .getByRole('button', { name: 'Open role Building Technician' })
         .click();
       dialog = page.getByRole('dialog');
-      await expect(dialog).toBeVisible();
+      await expectVisible(dialog);
       const resetRow = dialog.locator('.perm', {
         hasText: 'User Password Reset',
       });
       await resetRow.scrollIntoViewIfNeeded();
-      await expect(resetRow).toBeVisible();
+      await expectVisible(resetRow, 'User Password Reset row reachable');
       await expectText(
         resetRow.locator('.why'),
         'Reset password · Includes User Read',
@@ -2727,7 +3137,7 @@ test.describe('long labels and compact heights', () => {
         exact: true,
       });
       await save.scrollIntoViewIfNeeded();
-      await expect(save).toBeVisible();
+      await expectVisible(save, 'Save role reachable');
       const saveBox = await save.boundingBox();
       expect(saveBox !== null).toBe(true);
       expect(saveBox!.x).toBeGreaterThanOrEqual(0);
