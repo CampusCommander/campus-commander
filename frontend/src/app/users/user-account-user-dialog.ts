@@ -494,12 +494,19 @@ export class UserAccountUserDialog implements OnInit, OnDestroy {
     }
     if (problem?.kind === 'targets-unavailable') {
       const preview = this.preview();
-      if (preview) void this.readZeroTargets(preview);
+      if (!preview) return;
+      // Disabling Retry would drop focus to the page. The title keeps it inside and Escape
+      // working while the read runs (UI-09).
+      this.dialogTitle()?.nativeElement.focus();
+      void this.readZeroTargets(preview);
       return;
     }
     if (problem?.kind === 'rows-unavailable') {
       const run = this.jobRun;
       if (!run || this.checking()) return;
+      // Disabling Retry would drop focus to the page. The title keeps it inside and Escape
+      // working while the read runs (UI-09).
+      this.dialogTitle()?.nativeElement.focus();
       this.checking.set(true);
       void run.retryRows().finally(() => {
         if (!this.done) this.checking.set(false);
@@ -520,7 +527,11 @@ export class UserAccountUserDialog implements OnInit, OnDestroy {
     } else if (kept.phase === 'unclear') {
       this.fail({ kind: 'unclear' });
     } else if (kept.phase === 'accepted') {
-      this.follow(kept.displayId, kept.preview.action);
+      this.follow(
+        kept.displayId,
+        kept.preview.action,
+        kept.preview.destination ?? null,
+      );
     } else {
       this.confirmations.dismissRefusal(this.userId());
       this.refuse(
@@ -532,11 +543,20 @@ export class UserAccountUserDialog implements OnInit, OnDestroy {
   }
 
   /** Start or reuse the one observation of this job. The page shares its reader. */
-  private follow(displayId: string, action: AccountBulkAction): void {
+  private follow(
+    displayId: string,
+    action: AccountBulkAction,
+    destination: string | null,
+  ): void {
     if (this.displayId() === displayId) return;
     this.displayId.set(displayId);
     if (this.step() !== 'progress') this.show('progress');
-    const run = this.flow.runAccountJob(this.userId(), displayId, action);
+    const run = this.flow.runAccountJob(
+      this.userId(),
+      displayId,
+      action,
+      action === 'move-org-unit' ? destination : null,
+    );
     this.jobRun = run;
     this.runUnsubscribe?.();
     this.runUnsubscribe = run.subscribe((state) => this.onRunState(run, state));
@@ -561,6 +581,7 @@ export class UserAccountUserDialog implements OnInit, OnDestroy {
     }
     const name = state.userName || userName(this.user());
     const destination =
+      run.destination ??
       this.preview()?.destination ??
       this.moveDestination() ??
       this.chosenPath();

@@ -275,6 +275,8 @@ export class UserDetailPage {
   /** The job whose dialog is open now. The dialog shows its own failures and Retry. */
   private dialogRun: AccountJobRun | null = null;
   private accountPerson: string | null = null;
+  /** Focus returns to Actions when the record comes back after a failed read hid the dialog. */
+  private readonly refocusActions = signal(false);
   /** Bumps per record read, so an older record answer never replaces a newer one. */
   private detailReads = 0;
   /** The Actions menu of the server answer, without the entry that S4-F4 adds. */
@@ -463,6 +465,19 @@ export class UserDetailPage {
         this.abandonAccountOwner(hadDialog);
       });
     });
+    // The dialog can no longer show over a record that left the screen. When the record returns,
+    // the focused Actions button carries the dialog's result (UI-09, S4-F3).
+    effect(() => {
+      const view = this.view();
+      const displayed = this.displayedUserId();
+      const userId = this.userId();
+      if (!this.refocusActions()) return;
+      if (view !== 'ready' || displayed !== userId) return;
+      untracked(() => {
+        this.refocusActions.set(false);
+        this.focusAccountActions();
+      });
+    });
     // A confirm that had no clear answer can become accepted after the dialog closed. The page
     // then names the running job and follows it, also for this user alone.
     effect(() => {
@@ -481,6 +496,14 @@ export class UserDetailPage {
           return;
         const seq = ++this.accountSequence;
         this.savedLineSeq = seq;
+        // The page took the accepted job over after Close. The card names the running job at
+        // once, then shows its outcome when the job ends (S4-F3).
+        this.accountSaved.set({
+          userId,
+          action: record.preview.action,
+          displayId: record.displayId,
+          outcome: 'running',
+        });
         this.watchAccountJob(
           userId,
           record.displayId,
@@ -490,6 +513,7 @@ export class UserDetailPage {
             userId,
             record.displayId,
             record.preview.action,
+            record.preview.destination ?? null,
           ),
         );
       });
@@ -544,27 +568,50 @@ export class UserDetailPage {
     // A failed read is not a missing record. Each answer keeps its own state (R5).
     this.user.set(null);
     this.status.set(answer.kind);
-    // A record that fails to read while its dialog is open closes the dialog: it no longer
-    // names the card on screen. A failed result read leaves the dialog there with its Retry.
-    this.closeAccountDialogForLostRecord(id, answer.kind);
+    // The dialog can no longer name the card on screen. Its target leaves, and the page keeps
+    // following any accepted job alone so the result returns with the record (S4-F3).
+    this.dismissAccountDialogForLostView(id);
   }
 
-  /** Close the dialog when the record of its user leaves the card after a result. */
-  private closeAccountDialogForLostRecord(
-    id: string,
-    kind: 'failed' | 'missing' | 'offline' | 'denied' | 'connection',
-  ): void {
+  /**
+   * The record of its user left the card after a read failed. The dialog target leaves with the
+   * card, while the page keeps the one reader of an unfinished job and names the running job. On
+   * return the card shows the running line or the outcome, never a fresh confirm (S4-F3).
+   */
+  private dismissAccountDialogForLostView(id: string): void {
     const target = this.accountDialog();
     if (!target || target.userId !== id || target.userId !== this.userId())
       return;
-    const record = this.dialogRun
-      ? (this.accountJobs.get(
-          this.jobKey(this.dialogRun.action, this.dialogRun.displayId),
-        ) ?? null)
-      : null;
-    if (record && !record.finished) return;
+    const run = this.dialogRun;
     this.accountDialog.set(null);
-    void this.loadActions(id);
+    this.dialogRun = null;
+    this.refocusActions.set(true);
+    const record = run
+      ? (this.accountJobs.get(this.jobKey(run.action, run.displayId)) ?? null)
+      : null;
+    if (!record || record.finished || !this.ownsAccountRecord(record)) return;
+    const state = record.run.current();
+    if (
+      state.phase === 'running' ||
+      (state.phase === 'rows-unavailable' && record.run.rowsPending)
+    ) {
+      if (record.seq >= this.savedLineSeq) {
+        this.savedLineSeq = record.seq;
+        this.accountSaved.set({
+          userId: record.userId,
+          action: record.action,
+          displayId: record.displayId,
+          outcome: 'running',
+        });
+      }
+      return;
+    }
+    if (state.phase === 'ended') {
+      this.finishAccountJob(record, state.outcome);
+      return;
+    }
+    this.accountConfirmations.settle(record.displayId, record.userId);
+    this.finishAccountJob(record, 'unknown');
   }
 
   protected retry(): void {
@@ -688,7 +735,10 @@ export class UserDetailPage {
       : null;
     if (record && !record.finished && this.ownsAccountRecord(record)) {
       const state = record.run.current();
-      if (state.phase === 'running') {
+      if (
+        state.phase === 'running' ||
+        (state.phase === 'rows-unavailable' && record.run.rowsPending)
+      ) {
         if (record.seq >= this.savedLineSeq) {
           this.savedLineSeq = record.seq;
           this.accountSaved.set({
@@ -727,7 +777,9 @@ export class UserDetailPage {
     this.stopAccountJobs();
     this.accountPerson = this.accountConfirmations.person();
     if (this.leaving) return;
-    void this.loadActions(this.userId());
+    // The new person reads the record, its Actions, and a status or categories that the
+    // directory store reset for the new person (S4-F3).
+    void this.load(this.userId());
     if (focus) this.focusAccountActions();
   }
 
@@ -736,8 +788,7 @@ export class UserDetailPage {
     return (
       !this.leaving &&
       record.epoch === this.accountEpoch &&
-      this.userId() === record.userId &&
-      this.displayedUserId() === record.userId
+      this.userId() === record.userId
     );
   }
 

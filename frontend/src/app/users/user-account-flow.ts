@@ -8,9 +8,11 @@ import {
   userAccountTargetsPageSchema,
   type JobAccountRowsPage,
   type JobAccountRowView,
+  type JobAction,
   type JobDetail,
   type UserAccountActionEntry,
   type UserAccountPreview,
+  type UserAccountValue,
   type UserAccountTargetsPage,
   type UserAccountTargetView,
   type UserSelectionKey,
@@ -80,10 +82,33 @@ export type AccountJobRunState =
 
 export type AccountJobRunListener = (state: AccountJobRunState) => void;
 
+/** The job action of each account action (`api/src/app/jobs/jobs.ts:287`). */
+const JOB_ACTION_OF: Readonly<Record<AccountBulkAction, JobAction>> = {
+  suspend: 'suspend-users',
+  reactivate: 'reactivate-users',
+  'move-org-unit': 'move-users',
+  'sign-out': 'sign-out-users',
+  'require-password-change': 'require-password-change',
+};
+
+/** Whether a successful row names the value that the requested action writes. */
+function confirmsChange(
+  action: AccountBulkAction,
+  destination: string | null,
+  newValue: UserAccountValue,
+): boolean {
+  if (action === 'suspend') return newValue === true;
+  if (action === 'reactivate') return newValue === false;
+  if (action === 'move-org-unit')
+    return typeof newValue === 'string' && newValue === destination;
+  return newValue === null;
+}
+
 /**
  * One observation of one accepted job. The dialog and the details page share one run, so each job
  * has one reader while the page owns its user. The run stops when its last listener leaves or the
- * page cancels it. A row of another user never answers this user's result (S4-F3).
+ * page cancels it. A row of another user never answers this user's result, and the job and its
+ * successful row must name the requested change (S4-F3).
  */
 export class AccountJobRun {
   private readonly listeners = new Set<AccountJobRunListener>();
@@ -91,14 +116,23 @@ export class AccountJobRun {
   private started = false;
   private stopped = false;
   private wake: (() => void) | null = null;
+  /** A manual read of the result rows that is still on the way. */
+  private rowsRead: Promise<void> | null = null;
 
   constructor(
     private readonly flow: UserAccountFlow,
     readonly userId: string,
     readonly displayId: string,
     readonly action: AccountBulkAction,
+    /** The chosen destination of Move to OU, so a row of another unit never passes. */
+    readonly destination: string | null = null,
     private readonly onStop: () => void = () => undefined,
   ) {}
+
+  /** Whether a manual read of the result rows is still on the way. */
+  get rowsPending(): boolean {
+    return this.rowsRead !== null;
+  }
 
   current(): AccountJobRunState {
     return this.state;
@@ -127,8 +161,19 @@ export class AccountJobRun {
 
   /** Read the row of the ended job again after a failed result read. */
   async retryRows(): Promise<void> {
-    if (this.state.phase !== 'rows-unavailable' || this.stopped) return;
-    await this.readRows(this.state.job);
+    if (
+      this.state.phase !== 'rows-unavailable' ||
+      this.stopped ||
+      this.rowsRead
+    )
+      return;
+    const pending = this.readRows(this.state.job);
+    this.rowsRead = pending;
+    try {
+      await pending;
+    } finally {
+      if (this.rowsRead === pending) this.rowsRead = null;
+    }
   }
 
   private publish(state: AccountJobRunState): void {
@@ -145,6 +190,11 @@ export class AccountJobRun {
         return;
       }
       if (answer !== 'retry' && isTerminalJobStatus(answer.job.status)) {
+        // A job of another action never declares this action's outcome.
+        if (answer.job.action !== JOB_ACTION_OF[this.action]) {
+          this.publish({ phase: 'job-unreadable' });
+          return;
+        }
         await this.readRows(answer.job);
         return;
       }
@@ -167,11 +217,16 @@ export class AccountJobRun {
         : row.outcome === 'unknown' || row.outcome === 'pending'
           ? 'unknown'
           : 'failed';
+    // A successful row must name the change that was requested. A row of another value or unit
+    // is not a confirmation, so it reads as unconfirmed and sends nothing (S4-F3).
+    const confirmed =
+      outcome !== 'succeeded' ||
+      confirmsChange(this.action, this.destination, row.newValue);
     this.publish({
       phase: 'ended',
       job,
-      outcome,
-      failureText: row.failureText,
+      outcome: confirmed ? outcome : 'unknown',
+      failureText: confirmed ? row.failureText : null,
       userName: row.userName || null,
     });
   }
@@ -411,13 +466,21 @@ export class UserAccountFlow {
     userId: string,
     displayId: string,
     action: AccountBulkAction,
+    destination: string | null = null,
   ): AccountJobRun {
-    const key = `${userId}:${action}:${displayId}`;
+    const key = `${userId}:${action}:${destination ?? ''}:${displayId}`;
     const existing = this.accountRuns.get(key);
     if (existing && existing.action === action) return existing;
-    const run = new AccountJobRun(this, userId, displayId, action, () => {
-      if (this.accountRuns.get(key) === run) this.accountRuns.delete(key);
-    });
+    const run = new AccountJobRun(
+      this,
+      userId,
+      displayId,
+      action,
+      destination,
+      () => {
+        if (this.accountRuns.get(key) === run) this.accountRuns.delete(key);
+      },
+    );
     this.accountRuns.set(key, run);
     return run;
   }
