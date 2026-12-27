@@ -770,6 +770,7 @@ export class UserDetailPage {
     this.accountDialog.set(null);
     this.accountContext.set(null);
     this.accountSaved.set(null);
+    this.accountActions.set(null);
     this.dialogRun = null;
     this.accountSequence++;
     this.savedLineSeq = 0;
@@ -777,6 +778,11 @@ export class UserDetailPage {
     this.stopAccountJobs();
     this.accountPerson = this.accountConfirmations.person();
     if (this.leaving) return;
+    // The former person's record and Actions leave the screen before the replacement reads
+    // render. While the new person's answers are pending, the page shows no prior record or
+    // menu. The load that follows supersedes any earlier detail and Actions read.
+    this.user.set(null);
+    this.status.set('loading');
     // The new person reads the record, its Actions, and a status or categories that the
     // directory store reset for the new person (S4-F3).
     void this.load(this.userId());
