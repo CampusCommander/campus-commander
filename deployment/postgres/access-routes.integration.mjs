@@ -2208,28 +2208,41 @@ export async function qualifyAccessRoutes({
             status: { action: 'disable' },
           },
         });
-        compare('userImportApply', {
-          's5b6-map-user': {
-            row: 2,
-            primaryEmail: 's5b6-map-user@example.org',
-            changes: [
-              { type: 'status', currentValue: 'active', newValue: 'suspended' },
-            ],
+        const userImportOptions = { roundSize: 250, fields: [] };
+        compare(
+          'userImportApply',
+          {
+            's5b6-map-user': {
+              row: 2,
+              primaryEmail: 's5b6-map-user@example.org',
+              changes: [
+                {
+                  type: 'status',
+                  currentValue: 'active',
+                  newValue: 'suspended',
+                },
+              ],
+            },
           },
-        });
-        compare('userImportApply', {
-          's5b6-map-user': {
-            row: 2,
-            primaryEmail: 's5b6-map-user@example.org',
-            changes: [
-              {
-                type: 'org-unit',
-                currentValue: '/S1B5/A',
-                newValue: '/S1B5/C',
-              },
-            ],
+          userImportOptions,
+        );
+        compare(
+          'userImportApply',
+          {
+            's5b6-map-user': {
+              row: 2,
+              primaryEmail: 's5b6-map-user@example.org',
+              changes: [
+                {
+                  type: 'org-unit',
+                  currentValue: '/S1B5/A',
+                  newValue: '/S1B5/C',
+                },
+              ],
+            },
           },
-        });
+          userImportOptions,
+        );
       },
     );
   } finally {

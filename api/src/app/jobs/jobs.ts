@@ -2093,6 +2093,7 @@ export class Jobs {
               String(job['job_id']),
               customerId,
               this.actor(session),
+              String(job['requested_by']),
             )
           : (job['import_display_id'] ?? null),
       planJobs:
@@ -2641,20 +2642,21 @@ export class Jobs {
     applyJobId: string,
     customerId: string,
     actor: [string, number],
+    requestedBy: string,
   ): Promise<string | null> {
     const row = (
       await this.rows(
-        `SELECT v.display_id
-         FROM cc.import_plans p
-         JOIN cc.jobs v ON v.job_id=p.job_id
-         WHERE p.apply_job_id=$1 AND p.deleted_at IS NULL
-           AND v.customer_id=$2 AND v.deleted_at IS NULL
-           AND ${jobVisibleSql({ actor: '$3', version: '$4', customer: '$2', alias: 'v' })}
-         LIMIT 1`,
-        [applyJobId, customerId, actor[0], actor[1]],
+        `SELECT j.display_id
+         FROM cc.jobs j
+         WHERE j.customer_id=$1 AND j.requested_by=$2
+           AND j.type='userImportValidate' AND j.deleted_at IS NULL
+           AND cc.read_import_job($3,$4,$1,j.display_id,'userImportValidate')
+             ->'applyJob'->>'jobId'=$5
+         ORDER BY j.created_at DESC LIMIT 1`,
+        [customerId, requestedBy, actor[0], actor[1], applyJobId],
       )
     )[0];
-    return row === undefined ? null : String(row['display_id']);
+    return typeof row?.['display_id'] === 'string' ? row['display_id'] : null;
   }
 
   /**

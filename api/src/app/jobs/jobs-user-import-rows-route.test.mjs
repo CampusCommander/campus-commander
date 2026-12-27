@@ -1025,3 +1025,46 @@ test('S5-B6 importUsers.json in another order than the job items answers 503', a
     opened.join(', '),
   );
 });
+
+test('S5-B6 a wrong count in importUsers.json answers 503', async () => {
+  const users = [userOf('u1', 1), userOf('u2', 1)];
+  const jobId = randomUUID();
+  const executionId = randomUUID();
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      type: 'userImportApply',
+      jobId,
+      customerId: CUSTOMER,
+      batchSize: 250,
+      correlationId: randomUUID(),
+      options: { roundSize: 250, fields: [] },
+      data: { users: users.map(itemOf) },
+    },
+    MAX_BYTES,
+  );
+  await store.writeJson(
+    importUsersPath(jobId),
+    {
+      version: 1,
+      notRun: 0,
+      users: [{ ...users[0], changes: 2 }, users[1]],
+    },
+    MAX_BYTES,
+  );
+  batchRows = [];
+  headerRows = [
+    {
+      job_id: jobId,
+      display_id: 'CHG-001',
+      type: 'userImportApply',
+      target_count: 2,
+      execution_id: null,
+      execution_status: null,
+      execution_finished_at: null,
+    },
+  ];
+  const answer = await get(ROUTE);
+  assert.equal(answer.status, 503);
+  assert.deepEqual(answer.body, { reason: 'job-store-unavailable' });
+});

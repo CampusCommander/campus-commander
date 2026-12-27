@@ -48,6 +48,7 @@ export async function qualifyUserImportRowsRoutes({
     { JobsController },
     { JobsService },
     { JobRouteSwitch },
+    { JobDetailReads },
   ] = await Promise.all([
     import(`${api}/auth/auth.guard.ts`),
     import(`${api}/auth/auth.service.ts`),
@@ -57,6 +58,7 @@ export async function qualifyUserImportRowsRoutes({
     import(`${api}/jobs/jobs.controller.ts`),
     import(`${api}/jobs/jobs.service.ts`),
     import(`${api}/jobs/job-route-switch.ts`),
+    import(`${api}/jobs/job-detail-reads.ts`),
   ]);
 
   const results = [];
@@ -229,7 +231,8 @@ export async function qualifyUserImportRowsRoutes({
   };
   const auth = new AuthService(configuration, database, cache);
   const jobs = new JobsService(database, files);
-  const routes = new JobRouteSwitch({ jobs });
+  const reads = new JobDetailReads({ database, ...files });
+  const routes = new JobRouteSwitch({ jobs, reads });
   class ConfigurationServiceToken {}
   Reflect.defineMetadata(
     'design:paramtypes',
@@ -477,6 +480,14 @@ export async function qualifyUserImportRowsRoutes({
        VALUES($1,'updateApiData',0,'succeeded',1,2,2,0,clock_timestamp())`,
       [changeExecution],
     );
+    await admin(
+      `INSERT INTO cc.import_plans(job_id,revision,state,changed_by,changed_at,apply_job_id)
+       VALUES($1,2,'executed',$2,clock_timestamp(),$3)
+       ON CONFLICT(job_id) DO UPDATE SET revision=2,state='executed',
+         changed_by=$2,changed_at=clock_timestamp(),apply_job_id=$3,
+         deleted_at=NULL,deleted_by=NULL`,
+      [validation.jobId, requester.id, change.jobId],
+    );
     await app.listen(0, '127.0.0.1');
     await new Promise((resolve) => edge.listen(0, '127.0.0.1', resolve));
     origin = `http://127.0.0.1:${edge.address().port}`;
@@ -487,6 +498,7 @@ export async function qualifyUserImportRowsRoutes({
       async () => {
         const detail = await get(jobReadBoth, `/${change.displayId}`);
         assert.equal(detail.status, 200, detail.text);
+        assert.equal(detail.body.importDisplayId, null);
         const rows = await get(
           jobReadBoth,
           `/${change.displayId}/user-import-rows?view=all`,
@@ -579,6 +591,8 @@ export async function qualifyUserImportRowsRoutes({
         for (const job of [change, validation]) {
           const detail = await get(audit, `/${job.displayId}`);
           assert.equal(detail.status, 200, detail.text);
+          if (job === change)
+            assert.equal(detail.body.importDisplayId, validation.displayId);
           const rows = await get(
             audit,
             `/${job.displayId}/user-import-rows?view=all`,
@@ -588,11 +602,17 @@ export async function qualifyUserImportRowsRoutes({
       },
     );
 
-    await check('S5-B6 the requester reads both jobs', async () => {
-      for (const job of [change, validation]) {
-        assert.equal((await get(requester, `/${job.displayId}`)).status, 200);
-      }
-    });
+    await check(
+      'S5-B6 the requester reads both jobs and the validation link',
+      async () => {
+        for (const job of [change, validation]) {
+          assert.equal((await get(requester, `/${job.displayId}`)).status, 200);
+        }
+        const detail = await get(requester, `/${change.displayId}`);
+        assert.equal(detail.status, 200, detail.text);
+        assert.equal(detail.body.importDisplayId, validation.displayId);
+      },
+    );
   } finally {
     edge.closeAllConnections();
     await new Promise((resolve) => edge.close(resolve));

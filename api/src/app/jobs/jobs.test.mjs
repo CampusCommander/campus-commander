@@ -6336,7 +6336,10 @@ test('S5-B6 a change job page links its validation job and holds no notRun field
     execution_finished_at: new Date(),
   });
   const db = database([
-    ['SELECT v.display_id', [{ display_id: 'IMP-500' }]],
+    [
+      'cc.read_import_job',
+      [{ display_id: 'IMP-500' }],
+    ],
     [
       'p.display_name AS requested_by_name',
       (values, text) => [headerRow(text, stored)],

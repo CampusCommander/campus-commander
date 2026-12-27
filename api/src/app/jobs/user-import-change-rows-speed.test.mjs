@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   batchPath,
+  batchResultsPath,
   createJobFileStore,
   importUsersPath,
   jobConfigPath,
@@ -96,7 +97,8 @@ async function writeJob(location) {
     ...extra,
   });
   const terminalBatches = [];
-  const runningBatches = [];
+  const updateBatches = [];
+  const verifyBatches = [];
   for (let batch = 0; batch < batchCount; batch += 1) {
     terminalBatches.push(
       batchRow('updateApiData', batch, 'failed', {
@@ -104,9 +106,47 @@ async function writeJob(location) {
         failure_count: batch === batchCount - 1 ? 5 : 0,
       }),
     );
-    runningBatches.push(batchRow('updateApiData', batch, 'pending'));
+    updateBatches.push(
+      batchRow('updateApiData', batch, 'failed', {
+        success_count: 0,
+        failure_count: BATCH,
+        unknown_count: BATCH,
+      }),
+    );
+    verifyBatches.push(
+      batch === batchCount - 1
+        ? batchRow('verifyApiData', batch, 'failed', {
+            success_count: BATCH - 5,
+            failure_count: 5,
+            unknown_count: 5,
+          })
+        : batchRow('verifyApiData', batch, 'succeeded', {
+            success_count: BATCH,
+            failure_count: 0,
+          }),
+    );
   }
-  return { jobId, executionId, terminalBatches, runningBatches };
+  // A running job whose read-back ended clean for batches 0..198 and failed for batch 199. A clean
+  // batch has no result file; batch 199 reads its `verifyApiData` result file.
+  const runningVerify = { success: [], failure: [] };
+  for (let offset = 0; offset < BATCH; offset += 1) {
+    const id = userId((batchCount - 1) * BATCH + offset);
+    const entry = outcomeText(offset < BATCH - 5 ? 'succeeded' : 'unknown');
+    (offset < BATCH - 5 ? runningVerify.success : runningVerify.failure).push({
+      [id]: entry,
+    });
+  }
+  await store.writeJson(
+    batchResultsPath(jobId, executionId, 'verifyApiData', batchCount - 1),
+    runningVerify,
+    MAX_BYTES,
+  );
+  return {
+    jobId,
+    executionId,
+    terminalBatches,
+    runningBatches: [...updateBatches, ...verifyBatches],
+  };
 }
 
 test('S5-B6 50,000 users with two changes record time, files, and memory on first and last pages', async (t) => {
@@ -125,11 +165,28 @@ test('S5-B6 50,000 users with two changes record time, files, and memory on firs
       },
       exists: async (path) => storeForRead.exists(path),
     };
+    let peakRss = process.memoryUsage().rss;
+    let peakHeap = process.memoryUsage().heapUsed;
+    const sample = setInterval(() => {
+      const used = process.memoryUsage();
+      if (used.rss > peakRss) peakRss = used.rss;
+      if (used.heapUsed > peakHeap) peakHeap = used.heapUsed;
+    }, 1);
+    sample.unref?.();
     const before = process.memoryUsage();
+    const maxRssBefore = process.resourceUsage().maxRSS * 1024;
     const started = performance.now();
-    const page = await readUserImportChangeRows(tracked, input);
+    let page;
+    try {
+      page = await readUserImportChangeRows(tracked, input);
+    } finally {
+      clearInterval(sample);
+    }
     const ms = performance.now() - started;
     const after = process.memoryUsage();
+    const maxRssAfter = process.resourceUsage().maxRSS * 1024;
+    peakRss = Math.max(peakRss, before.rss, after.rss);
+    peakHeap = Math.max(peakHeap, before.heapUsed, after.heapUsed);
     const entry = {
       label,
       ms: Math.round(ms * 100) / 100,
@@ -140,8 +197,12 @@ test('S5-B6 50,000 users with two changes record time, files, and memory on firs
       rssAfter: after.rss,
       heapUsedBefore: before.heapUsed,
       heapUsedAfter: after.heapUsed,
-      peakRssSampled: Math.max(before.rss, after.rss),
-      peakHeapUsedSampled: Math.max(before.heapUsed, after.heapUsed),
+      peakRssSampled: peakRss,
+      peakHeapUsedSampled: peakHeap,
+      peakRssDelta: peakRss - before.rss,
+      peakHeapUsedDelta: peakHeap - before.heapUsed,
+      maxRssBeforeBytes: maxRssBefore,
+      maxRssAfterBytes: maxRssAfter,
     };
     measurements.push(entry);
     console.log(`S5-B6 SPEED ${JSON.stringify(entry)}`);
@@ -209,14 +270,14 @@ test('S5-B6 50,000 users with two changes record time, files, and memory on firs
     view: 'failed',
     page: 0,
   });
-  assert.equal(firstRunningFailed.total, 0);
+  assert.equal(firstRunningFailed.total, 10);
   const lastRunningFailed = await measure('running failed last', store, {
     jobId,
     execution: running,
     view: 'failed',
     page: firstRunningFailed.pageCount - 1,
   });
-  assert.equal(lastRunningFailed.total, 0);
+  assert.equal(lastRunningFailed.rows.length, 5);
   // The jobConfig is never needed, and only the batch of the page opens.
   for (const entry of measurements) {
     assert.equal(entry.jobConfigOpened, false, entry.label);
@@ -225,17 +286,51 @@ test('S5-B6 50,000 users with two changes record time, files, and memory on firs
       entry.label,
     );
   }
-  assert.ok(
+  const opened = (prefix) =>
     measurements
-      .filter((entry) => entry.label.startsWith('ended all'))
-      .every((entry) => entry.openedFiles.length === 3),
-    'ended all page opens importUsers, results, and one batch file',
+      .filter((entry) => entry.label.startsWith(prefix))
+      .map((entry) => [entry.label, entry.openedFiles.length]);
+  // The ended pages read importUsers.json, results.json, and the one batch input of the page.
+  for (const prefix of ['ended all', 'ended failed'])
+    assert.ok(
+      opened(prefix).every(([, count]) => count === 3),
+      `${prefix}: ${JSON.stringify(opened(prefix))}`,
+    );
+  // Each running all page reads importUsers.json, the failed read-back file of batch 199 (the
+  // totals need it), and its own batch input. The clean batches read no result file.
+  const runningAll = measurements.filter((entry) =>
+    entry.label.startsWith('running all'),
+  );
+  assert.deepEqual(
+    runningAll.map((entry) => [entry.label, entry.openedFiles.length]),
+    [
+      ['running all first', 3],
+      ['running all last', 3],
+    ],
   );
   assert.ok(
-    measurements
-      .filter((entry) => entry.label.startsWith('running all'))
-      .every((entry) => entry.openedFiles.length === 2),
-    'running all page opens importUsers and one batch file',
+    runningAll.every((entry) =>
+      entry.openedFiles.some((path) =>
+        path.endsWith('verifyApiData/batchResults199.json'),
+      ),
+    ),
+    JSON.stringify(runningAll.map((entry) => entry.openedFiles)),
+  );
+  assert.ok(
+    runningAll[0].openedFiles.some((path) =>
+      path.endsWith('updateApiData/batch0.json'),
+    ),
+    JSON.stringify(runningAll[0].openedFiles),
+  );
+  assert.ok(
+    runningAll[1].openedFiles.some((path) =>
+      path.endsWith('updateApiData/batch199.json'),
+    ),
+    JSON.stringify(runningAll[1].openedFiles),
+  );
+  assert.ok(
+    opened('running failed').every(([, count]) => count === 3),
+    JSON.stringify(opened('running failed')),
   );
   // The path is only checked through file opens; jobConfig.json is never written.
   const result = await store.exists(jobConfigPath(jobId));

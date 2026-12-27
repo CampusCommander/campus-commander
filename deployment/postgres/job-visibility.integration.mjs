@@ -3991,7 +3991,7 @@ export async function qualifyJobVisibility({
           applyJob.jobId,
           customerId,
           [smithViewer.id, 1],
-          true,
+          'deviceImportApply',
         );
         assert.equal(smithPlan.length, 1);
         assert.equal(smithPlan[0].job_id, applyJob.jobId);
@@ -4000,7 +4000,7 @@ export async function qualifyJobVisibility({
             applyJob.jobId,
             customerId,
             [jonesViewer.id, 1],
-            true,
+            'deviceImportApply',
           ),
           [],
         );
@@ -4009,7 +4009,7 @@ export async function qualifyJobVisibility({
             applyJob.jobId,
             customerId,
             [unknownViewer, 1],
-            true,
+            'deviceImportApply',
           ),
           [],
         );
@@ -4437,7 +4437,8 @@ export async function qualifyJobVisibility({
                   ? 1
                   : null,
                 action:
-                  type === 'deviceImportValidate'
+                  type === 'deviceImportValidate' ||
+                  type === 'userImportValidate'
                     ? 'sync-changes'
                     : type === 'deviceCommand'
                       ? 'reboot'

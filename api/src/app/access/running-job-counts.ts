@@ -2,6 +2,7 @@ import type { Logger } from '@nestjs/common';
 import {
   DEVICE_ACTION_PERMISSIONS,
   jobDisplayIdSchema,
+  userImportApplyJobOptionsSchema,
   userImportJobItemSchema,
   type EntityType,
 } from '@campus/application-contracts';
@@ -256,11 +257,27 @@ function importApplyItemActions(
 /** The item actions of `userImportApply`, equal to `importItemActions` of the worker. */
 function userImportApplyItemActions(
   item: Readonly<Record<string, unknown>>,
+  options: Readonly<Record<string, unknown>>,
 ): RunningJobItemScope {
+  const parsedOptions = userImportApplyJobOptionsSchema.safeParse(options);
+  if (!parsedOptions.success)
+    throw new Error('The import job options are invalid.');
   const parsed = userImportJobItemSchema.safeParse(item);
-  if (!parsed.success)
-    throw new Error('The user import apply item is invalid.');
+  if (!parsed.success) throw new Error('The import job item is invalid.');
   const entry = Object.values(parsed.data)[0]!;
+  for (const change of entry.changes) {
+    if (change.type !== 'attribute') continue;
+    const key = change.attribute.slice('attr:'.length);
+    const dot = key.indexOf('.');
+    const schemaName = key.slice(0, dot);
+    const fieldName = key.slice(dot + 1);
+    const found = parsedOptions.data.fields.some(
+      (field) =>
+        field.schemaName === schemaName && field.fieldName === fieldName,
+    );
+    if (!found)
+      throw new Error('The import job attribute change has no field.');
+  }
   const unit = entry.changes.find((change) => change.type === 'org-unit');
   return {
     entity: 'user',
