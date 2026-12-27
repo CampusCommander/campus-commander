@@ -1534,7 +1534,7 @@ class AccountApi {
             writable: true,
           },
         ],
-        observedAt: '2026-11-01T12:50:00.000Z',
+        observedAt: new Date(Date.now() - 60_000).toISOString(),
         stale: false,
         refreshJobId: null,
       });
