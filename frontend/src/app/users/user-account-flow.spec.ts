@@ -199,6 +199,148 @@ describe('the preview request', () => {
       refusal: 'unavailable',
     });
   });
+
+  it('sends one user ID with no grid key for one user', async () => {
+    const one = {
+      ...preview,
+      source: 'one-user' as const,
+      selected: 1,
+      proposed: 1,
+      excluded: 0,
+      outside: 0,
+      googleAdministrators: 0,
+    };
+    const { flow, request } = setup(() => answer(201, one));
+    const target = {
+      userId: '110000000000000000001',
+      gridId: 'users',
+      tabId: selection.tabId,
+    };
+    expect(await flow.prepare(target, 'suspend')).toEqual({
+      ok: true,
+      value: one,
+    });
+    const body = request.mock.calls[0][1];
+    expect(body).toEqual({
+      userId: '110000000000000000001',
+      action: 'suspend',
+      destination: null,
+    });
+    expect(userAccountPreviewRequestSchema.safeParse(body).success).toBe(true);
+  });
+
+  it('sends the destination of a one-user move, and no destination for another action', async () => {
+    const move: AccountPreview = {
+      ...preview,
+      source: 'one-user',
+      action: 'move-org-unit',
+      destination: '/Students/High School',
+      selected: 1,
+      proposed: 1,
+      excluded: 0,
+      outside: 0,
+      googleAdministrators: 0,
+    };
+    const { flow, request } = setup(() => answer(201, move));
+    const target = { userId: '110000000000000000001' };
+    expect(
+      await flow.prepare(target, 'move-org-unit', '/Students/High School'),
+    ).toEqual({ ok: true, value: move });
+    expect(request.mock.calls[0][1]).toEqual({
+      userId: '110000000000000000001',
+      action: 'move-org-unit',
+      destination: '/Students/High School',
+    });
+    request.mockResolvedValueOnce(
+      answer(201, { ...move, action: 'sign-out', destination: null }),
+    );
+    await flow.prepare(target, 'sign-out', '/Students/High School');
+    expect(request.mock.calls[1][1]).toEqual({
+      userId: '110000000000000000001',
+      action: 'sign-out',
+      destination: null,
+    });
+  });
+
+  it('refuses a selection preview for a one-user request, and a one-user preview for a selection', async () => {
+    const { flow } = setup(() => answer(201, preview));
+    expect(
+      await flow.prepare({ userId: '110000000000000000001' }, 'suspend'),
+    ).toEqual({ ok: false, refusal: 'unavailable' });
+  });
+
+  it('refuses a one-user move preview that answers another destination', async () => {
+    const move: AccountPreview = {
+      ...preview,
+      source: 'one-user',
+      action: 'move-org-unit',
+      destination: '/Students/Middle School',
+      selected: 1,
+      proposed: 1,
+      excluded: 0,
+      outside: 0,
+      googleAdministrators: 0,
+    };
+    const { flow } = setup(() => answer(201, move));
+    expect(
+      await flow.prepare(
+        { userId: '110000000000000000001' },
+        'move-org-unit',
+        '/Students/High School',
+      ),
+    ).toEqual({ ok: false, refusal: 'unavailable' });
+  });
+});
+
+describe('the actions of one user', () => {
+  const entries = [
+    { action: 'suspend' as const, refusal: null },
+    {
+      action: 'move-org-unit' as const,
+      refusal: 'connection-account' as const,
+    },
+    { action: 'reset-password' as const, refusal: null },
+  ];
+
+  it('reads the entries in the order of the answer', async () => {
+    const { flow, request } = setup(() => answer(200, { actions: entries }));
+    expect(await flow.actions('110000000000000000001')).toEqual({
+      state: 'entries',
+      actions: entries,
+    });
+    expect(request.mock.calls[0][0]).toBe(
+      '/api/users/110000000000000000001/account-actions',
+    );
+  });
+
+  it.each([
+    [200, { actions: [] }],
+    [403, { reason: 'forbidden' }],
+    [404, { reason: 'user-not-found' }],
+  ])('shows no button for %i %o', async (status, body) => {
+    const { flow } = setup(() => answer(status, body));
+    expect(await flow.actions('110000000000000000001')).toEqual({
+      state: 'none',
+    });
+  });
+
+  it.each([
+    [503, { reason: 'users-unavailable' }],
+    [200, { actions: [{ action: 'suspend' }, { action: 'suspend' }] }],
+    [200, null],
+  ])('shows the failed answer for %i %o', async (status, body) => {
+    const { flow } = setup(() => answer(status, body));
+    expect(await flow.actions('110000000000000000001')).toEqual({
+      state: 'failed',
+    });
+  });
+
+  it('reads a lost connection as a failed answer', async () => {
+    const { flow } = setup(() => Promise.reject(new TypeError('offline')));
+    expect(await flow.actions('110000000000000000001')).toEqual({
+      state: 'failed',
+    });
+  });
 });
 
 describe('the rows of a preview', () => {
@@ -374,10 +516,139 @@ describe('the job', () => {
   });
 });
 
-it('knows the previews of a bulk action', () => {
+it('knows the previews of an account action of a selection or one user', () => {
   const of = (extra: Partial<UserAccountPreview>) =>
     isAccountPreview({ ...preview, ...extra });
   expect(of({})).toBe(true);
-  expect(of({ source: 'one-user' })).toBe(false);
+  expect(of({ source: 'one-user' })).toBe(true);
   expect(of({ action: 'move-org-unit', destination: '/Staff' })).toBe(true);
+});
+
+describe('one shared observation of an accepted job', () => {
+  const job = {
+    jobId: '8f2b4b19-4c6a-47fd-8d0a-0f3ce4b0f2a1',
+    displayId: 'UAC-001',
+    revision: 2,
+    action: 'suspend-users',
+    status: 'completed',
+    entityType: 'user',
+    scope: { kind: 'devices', deviceCount: 1 },
+    requestedBy: {
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      displayName: 'Lee Tran',
+    },
+    confirmedBy: {
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      displayName: 'Lee Tran',
+    },
+    createdAt: '2026-11-01T13:11:00.000Z',
+    startedAt: '2026-11-01T13:11:00.000Z',
+    finishedAt: '2026-11-01T13:12:00.000Z',
+    progress: {
+      total: 1,
+      succeeded: 1,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 0,
+    },
+    phase: null,
+    exportSummary: null,
+    importSummary: null,
+    failure: null,
+    cancelRequest: null,
+    previewDisplayId: null,
+    changes: null,
+    commandType: null,
+    statusAction: null,
+    deprovisionReason: null,
+    targetOrgUnitPaths: null,
+    canCancel: false,
+    correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    latestActivity: {
+      at: '2026-11-01T13:12:00.000Z',
+      failed: { count: 0, operations: [] },
+      unknown: { count: 0, operations: [] },
+    },
+    exportFile: null,
+    importSource: null,
+    plan: null,
+    importDisplayId: null,
+    planJobs: null,
+    executionCounts: null,
+  };
+
+  it('serves the dialog and the page with one instance and one set of reads', async () => {
+    const userId = '110000000000000000001';
+    const page = {
+      rows: [
+        {
+          operation: 1,
+          userId,
+          userName: 'Amara Okafor',
+          primaryEmail: 'amara.okafor@example.org',
+          currentValue: false,
+          newValue: true,
+          outcome: 'succeeded',
+          failureText: null,
+        },
+      ],
+      totals: {
+        all: 1,
+        succeeded: 1,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        cancelled: 0,
+        pending: 0,
+      },
+      nextCursor: null,
+    };
+    const { flow, request } = setup(() =>
+      answer(
+        200,
+        (request.mock.calls.at(-1)?.[0] as string).endsWith(
+          'account-rows?view=all&limit=10',
+        )
+          ? page
+          : job,
+      ),
+    );
+    const one = flow.runAccountJob(userId, 'UAC-001', 'suspend');
+    expect(flow.runAccountJob(userId, 'UAC-001', 'suspend')).toBe(one);
+    expect(flow.runAccountJob(userId, 'UAC-001', 'sign-out')).not.toBe(one);
+    const states: string[] = [];
+    one.subscribe((state) => states.push(state.phase));
+    one.subscribe((state) => states.push(`page:${state.phase}`));
+    one.start();
+    await vi.waitFor(() => expect(states).toContain('page:ended'));
+    expect(states.filter((s) => s === 'page:ended')).toHaveLength(1);
+    expect(
+      request.mock.calls.filter(([path]) => path === '/api/jobs/UAC-001'),
+    ).toHaveLength(1);
+    expect(
+      request.mock.calls.filter(([path]) =>
+        String(path).startsWith('/api/jobs/UAC-001/account-rows'),
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('stops the reads when every listener leaves', async () => {
+    const userId = '110000000000000000001';
+    const { flow, request } = setup(() => answer(503, null));
+    const run = flow.runAccountJob(userId, 'UAC-001', 'suspend');
+    const leave = run.subscribe(() => undefined);
+    run.start();
+    await vi.waitFor(() => expect(request).toHaveBeenCalled());
+    const calls = request.mock.calls.length;
+    leave();
+    run.start();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(request.mock.calls).toHaveLength(calls);
+    expect(
+      request.mock.calls.filter(([path]) => path === '/api/jobs/UAC-001'),
+    ).toHaveLength(1);
+  });
 });

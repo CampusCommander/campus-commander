@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { userPageSchema } from '@campus/application-contracts';
 import { installLiveStreams } from './live-streams';
+import { settleMenu } from './menu-settling';
 
 // A rendered date and time reads in one zone on this machine and in another in CI.
 test.use({ timezoneId: 'America/New_York' });
@@ -30,6 +31,15 @@ let jobReads = 0;
 /** The edit list that the mocked preview route received. */
 let lastPreviewBody: unknown = null;
 
+/** S4-F3: the users that the account action fixture suspended, and its reads. */
+const accountSuspended = new Set<string>();
+let accountDetailReads = 0;
+let accountActionsReads = 0;
+let accountJobReads = 0;
+let accountPreviewBody: unknown = null;
+let accountConfirmBody: unknown = null;
+let accountApplied = false;
+
 test.afterEach(() => {
   longProgram = null;
   savedGrade = null;
@@ -43,6 +53,13 @@ test.afterEach(() => {
   heldConfirm?.release();
   heldConfirm = null;
   previewPosts = 0;
+  accountSuspended.clear();
+  accountDetailReads = 0;
+  accountActionsReads = 0;
+  accountJobReads = 0;
+  accountPreviewBody = null;
+  accountConfirmBody = null;
+  accountApplied = false;
 });
 
 /** One time as the page renders it, in the zone that the spec pins. */
@@ -213,6 +230,9 @@ function detailOf(person: FixtureUser) {
     user: {
       ...withSavedGrade(withLongProgram(row), person.userId),
       removedAt: person.removedAt ?? null,
+      ...(accountSuspended.has(person.userId)
+        ? { suspended: true, suspensionReason: 'ADMIN' }
+        : {}),
     },
   };
 }
@@ -757,12 +777,114 @@ async function signIn(page: Page) {
       jobReads += 1;
       return route.fulfill({ json: { ...valueJob, status: jobStatus } });
     }
+    // The account actions of S4-F3: the one-user preview, its confirm, and its job.
+    const actionsMatch = /^\/api\/users\/([^/]+)\/account-actions$/.exec(path);
+    if (actionsMatch) {
+      accountActionsReads += 1;
+      const userId = decodeURIComponent(actionsMatch[1]);
+      const list = accountSuspended.has(userId)
+        ? [
+            'reactivate',
+            'move-org-unit',
+            'sign-out',
+            'require-password-change',
+            'reset-password',
+          ]
+        : [
+            'suspend',
+            'move-org-unit',
+            'sign-out',
+            'require-password-change',
+            'reset-password',
+          ];
+      return route.fulfill({
+        json: { actions: list.map((action) => ({ action, refusal: null })) },
+      });
+    }
+    if (path === '/api/users/account-previews' && request.method() === 'POST') {
+      accountPreviewBody = request.postDataJSON();
+      const body = accountPreviewBody as {
+        action: string;
+        destination: string | null;
+        userId: string;
+      };
+      return route.fulfill({
+        json: {
+          previewId: '2f1c6a0e-6d3b-4a1f-9f0e-3c4ce0b6a920',
+          source: 'one-user',
+          action: body.action,
+          destination: body.destination,
+          preparedAt: new Date(now).toISOString(),
+          expiresAt: new Date(now + 600_000).toISOString(),
+          digest: 'b'.repeat(64),
+          selected: 1,
+          proposed: 1,
+          excluded: 0,
+          outside: 0,
+          googleAdministrators: 0,
+        },
+      });
+    }
+    if (/^\/api\/users\/account-previews\/[^/]+\/confirm$/.test(path)) {
+      accountConfirmBody = request.postDataJSON();
+      return route.fulfill({
+        json: {
+          jobId: '8f2b4b19-4c6a-47fd-8d0a-0f3ce4b0f2b1',
+          displayId: 'UAC-002',
+        },
+      });
+    }
+    if (path === '/api/jobs/UAC-002') {
+      accountJobReads += 1;
+      if (!accountApplied) {
+        accountApplied = true;
+        for (const id of [people[0].userId]) accountSuspended.add(id);
+      }
+      return route.fulfill({
+        json: {
+          ...valueJob,
+          jobId: '8f2b4b19-4c6a-47fd-8d0a-0f3ce4b0f2b1',
+          displayId: 'UAC-002',
+          action: 'suspend-users',
+          status: 'completed',
+        },
+      });
+    }
+    if (path === '/api/jobs/UAC-002/account-rows') {
+      return route.fulfill({
+        json: {
+          rows: [
+            {
+              operation: 1,
+              userId: people[0].userId,
+              userName: people[0].name,
+              primaryEmail: `${people[0].local}@example.org`,
+              currentValue: false,
+              newValue: true,
+              outcome: 'succeeded',
+              failureText: null,
+            },
+          ],
+          totals: {
+            all: 1,
+            succeeded: 1,
+            failed: 0,
+            unknown: 0,
+            skipped: 0,
+            cancelled: 0,
+            pending: 0,
+          },
+          nextCursor: null,
+        },
+      });
+    }
     // One user, read by the details page. Any other path stays a 404.
     const single = /^\/api\/users\/([^/]+)$/.exec(path);
     if (single) {
       const userId = decodeURIComponent(single[1]);
       // The held-read test opens the next card only after its record arrives (R2-A).
       if (heldDetails?.userId === userId) await heldDetails.gate;
+      if (userId === people[0].userId) accountDetailReads += 1;
       const person = directoryPeople().find(
         (candidate) => candidate.userId === userId,
       );
@@ -996,6 +1118,228 @@ test('reproduces UM state 04: the user details page', async ({ page }) => {
     path: `${scratch}/um-04-user-details.png`,
     fullPage: false,
   });
+});
+
+test('reproduces S4-F3: the Actions menu, the single-user suspend dialog, and the saved line', async ({
+  page,
+}) => {
+  await openUsers(page);
+  await detailsControl(page, 'Amara Okafor').click();
+  await expect(
+    page.getByRole('heading', { name: 'Amara Okafor', exact: true }),
+  ).toBeVisible();
+  const actionsButton = page.locator('.actions-menu button');
+  await expect(actionsButton).toHaveAccessibleName(/Actions/);
+  const row = measured(await page.locator('.actions').boundingBox());
+  const buttonBox = measured(await actionsButton.boundingBox());
+  expect(
+    Math.abs(buttonBox.x + buttonBox.width - (row.x + row.width)),
+  ).toBeLessThanOrEqual(2);
+
+  await actionsButton.click();
+  const menu = page.locator('.mat-mdc-menu-panel');
+  await expect(menu).toBeVisible();
+  await settleMenu(menu);
+  await expect(menu.locator('.refresh-menu-label')).toHaveText([
+    'Suspend',
+    'Move to OU',
+    'Sign out',
+    'Require password change',
+  ]);
+  await expect(menu.getByRole('menuitem')).toHaveCount(4);
+  await expect(
+    menu.locator('[mat-menu-item]', { hasText: 'Require password change' }),
+  ).toContainText('Keeps the password until the next sign-in');
+  await page.screenshot({
+    path: `${scratch}/um-s4-f3-actions-menu-light-1440.png`,
+  });
+
+  await menu.locator('[mat-menu-item]', { hasText: 'Suspend' }).click();
+  await expect(menu).toBeHidden();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await expect(
+    dialog.getByRole('heading', { name: 'Suspend user', exact: true }),
+  ).toBeVisible();
+  await expect(dialog.locator('#account-sub')).toHaveText(
+    'Amara Okafor · amara.okafor@example.org',
+  );
+  await dialog
+    .getByRole('button', { name: 'Help for account actions' })
+    .click();
+  await expect(dialog.locator('#account-help')).toBeVisible();
+  await expect(dialog.locator('#account-help h3')).toHaveText(
+    'Account actions',
+  );
+  await expect(dialog.locator('#account-help li')).toHaveCount(6);
+  await page.screenshot({
+    path: `${scratch}/um-s4-f3-suspend-help-light-1440.png`,
+  });
+  await dialog
+    .getByRole('button', { name: 'Help for account actions' })
+    .click();
+  await expect(dialog.locator('#account-help')).toHaveCount(0);
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(actionsButton).toBeFocused();
+
+  await actionsButton.click();
+  await expect(menu).toBeVisible();
+  await settleMenu(menu);
+  await menu.locator('[mat-menu-item]', { hasText: 'Suspend' }).click();
+  await expect(menu).toBeHidden();
+  const suspendButton = dialog.getByRole('button', {
+    name: 'Suspend user',
+    exact: true,
+  });
+  await expect(suspendButton).toHaveClass(/destructive/);
+  await page.screenshot({
+    path: `${scratch}/um-s4-f3-suspend-confirm-light-1440.png`,
+  });
+  const beforeDetail = accountDetailReads;
+  await suspendButton.click();
+  await expect(dialog.locator('.result-line')).toContainText(
+    'Amara Okafor is suspended.',
+  );
+  await page.screenshot({
+    path: `${scratch}/um-s4-f3-suspend-done-light-1440.png`,
+  });
+  await dialog.getByRole('button', { name: 'Done', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(actionsButton).toBeFocused();
+  const account = page.locator('section.account');
+  await expect(account.locator('.saved-line')).toContainText(
+    'Status saved to Google',
+  );
+  await expect(account.locator('.saved-line a')).toHaveText('UAC-002');
+  await expect(account.locator('.saved-line a')).toHaveAttribute(
+    'href',
+    '/jobs/UAC-002',
+  );
+  await expect(
+    account.locator('.facts-list > div', { hasText: 'Status' }),
+  ).toContainText('Suspended');
+  await expect(
+    account.locator('.facts-list > div', { hasText: 'Suspension reason' }),
+  ).toContainText('Suspended by an administrator');
+  expect(accountDetailReads).toBe(beforeDetail + 1);
+  expect(accountPreviewBody).toEqual({
+    userId: people[0].userId,
+    action: 'suspend',
+    destination: null,
+  });
+  expect(accountConfirmBody).toEqual({
+    digest: 'b'.repeat(64),
+    typedPhrase: null,
+  });
+  expect(accountActionsReads).toBe(4);
+  await page.screenshot({
+    path: `${scratch}/um-s4-f3-saved-line-light-1440.png`,
+  });
+
+  await actionsButton.click();
+  await expect(menu).toBeVisible();
+  await expect(menu.locator('.refresh-menu-label')).toHaveText([
+    'Reactivate',
+    'Move to OU',
+    'Sign out',
+    'Require password change',
+  ]);
+});
+
+test('closes the S4-F3 dialog on browser Back to the earlier user', async ({
+  page,
+}) => {
+  await openUsers(page);
+  await detailsControl(page, 'Amara Okafor').click();
+  await expect(
+    page.getByRole('heading', { name: 'Amara Okafor', exact: true }),
+  ).toBeVisible();
+  await page.getByRole('button', { name: 'Next user', exact: true }).click();
+  await expect(
+    page.getByRole('heading', { name: 'Ania Reyes', exact: true }),
+  ).toBeVisible();
+  const actionsButton = page.locator('.actions-menu button');
+  await expect(actionsButton).toBeVisible();
+  await actionsButton.click();
+  const menu = page.locator('.mat-mdc-menu-panel');
+  await expect(menu).toBeVisible();
+  await settleMenu(menu);
+  await menu.locator('[mat-menu-item]', { hasText: 'Suspend' }).click();
+  await expect(menu).toBeHidden();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('#account-sub')).toContainText('Ania Reyes');
+
+  await page.goBack();
+  await expect(
+    page.getByRole('heading', { name: 'Amara Okafor', exact: true }),
+  ).toBeVisible();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.locator('section.account .saved-line')).toHaveCount(0);
+});
+
+test('captures S4-F3 states in both themes at 1440 and 320', async ({
+  page,
+}) => {
+  for (const theme of ['light', 'dark'] as const) {
+    for (const width of [1440, 320] as const) {
+      accountSuspended.clear();
+      accountApplied = false;
+      accountDetailReads = 0;
+      accountActionsReads = 0;
+      accountJobReads = 0;
+      await openUsers(page);
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto('/users/110000000000000000001');
+      await expect(
+        page.getByRole('heading', { name: 'Amara Okafor', exact: true }),
+      ).toBeVisible();
+      await page.evaluate(() => document.fonts.ready);
+      await setTheme(page, theme);
+      const actionsButton = page.locator('.actions-menu button');
+      await expect(actionsButton).toBeVisible();
+      await actionsButton.click();
+      const menu = page.locator('.mat-mdc-menu-panel');
+      await expect(menu).toBeVisible();
+      await settleMenu(menu);
+      await expect(menu.locator('.refresh-menu-label')).toHaveText([
+        'Suspend',
+        'Move to OU',
+        'Sign out',
+        'Require password change',
+      ]);
+      await page.screenshot({
+        path: `${scratch}/um-s4-f3-actions-menu-${theme}-${width}.png`,
+      });
+      await menu.locator('[mat-menu-item]', { hasText: 'Suspend' }).click();
+      await expect(menu).toBeHidden();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog).toBeVisible();
+      await page.screenshot({
+        path: `${scratch}/um-s4-f3-suspend-confirm-${theme}-${width}.png`,
+      });
+      const box = measured(await dialog.boundingBox());
+      expect(box.x).toBeGreaterThanOrEqual(-1);
+      expect(box.x + box.width).toBeLessThanOrEqual(width + 1);
+      await dialog
+        .getByRole('button', { name: 'Suspend user', exact: true })
+        .click();
+      await expect(dialog.locator('.result-line')).toContainText(
+        'Amara Okafor is suspended.',
+      );
+      await page.screenshot({
+        path: `${scratch}/um-s4-f3-suspend-done-${theme}-${width}.png`,
+      });
+      await dialog.getByRole('button', { name: 'Done', exact: true }).click();
+      await expect(dialog).toHaveCount(0);
+      const saved = page.locator('section.account .saved-line');
+      await expect(saved).toContainText('Status saved to Google');
+      await page.screenshot({
+        path: `${scratch}/um-s4-f3-saved-line-${theme}-${width}.png`,
+      });
+    }
+  }
 });
 
 test('shows the removal time of a removed user (A section 11)', async ({

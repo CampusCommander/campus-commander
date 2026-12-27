@@ -13,6 +13,7 @@ import {
   orgUnitOptions,
   statusValue,
   suggestions,
+  suspensionReasonText,
   syncFailureText,
   unitCheck,
   withUnit,
@@ -109,6 +110,15 @@ describe('the static user columns', () => {
     expect(adminRoleValue(row({ isAdmin: true, isDelegatedAdmin: true }))).toBe(
       'super',
     );
+  });
+
+  it('names the suspension reason without the raw Google value (UX-7)', () => {
+    expect(suspensionReasonText('ADMIN')).toBe('Suspended by an administrator');
+    expect(suspensionReasonText('USER_REQUEST')).toBe('Suspended by Google');
+    expect(suspensionReasonText('something-else')).toBe('Suspended by Google');
+    expect(suspensionReasonText('')).toBeNull();
+    expect(suspensionReasonText('  ')).toBeNull();
+    expect(suspensionReasonText(null)).toBeNull();
   });
 });
 
