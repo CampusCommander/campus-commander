@@ -90,8 +90,17 @@ test('the read map names the result step of every family', () => {
     'userAttributeUpdate',
     'userChangeReport',
     'userExport',
+    'userImportApply',
+    'userImportValidate',
     'userSync',
   ]);
+  // Users S5-B6: the user import types read like their device counterparts.
+  assert.equal(JOB_TYPE_READS.userImportApply.resultStep, 'verifyApiData');
+  assert.equal(JOB_TYPE_READS.userImportValidate.resultStep, 'validateRows');
+  assert.deepEqual(
+    JOB_TYPE_READS.userImportValidate.phases,
+    JOB_TYPE_READS.deviceImportValidate.phases,
+  );
   // Users S4-B3: both user write types read back with verifyApiData.
   assert.equal(JOB_TYPE_READS.userAccountAction.resultStep, 'verifyApiData');
   assert.equal(JOB_TYPE_READS.userAttributeUpdate.resultStep, 'verifyApiData');
