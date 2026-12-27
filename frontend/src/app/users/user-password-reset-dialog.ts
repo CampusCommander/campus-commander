@@ -85,6 +85,7 @@ interface ResetAttempt {
   readonly dialog: number;
   readonly changeAtNextSignIn: boolean;
   readonly option: ResetOption;
+  repeatStarted: boolean;
 }
 
 interface RawAnswer {
@@ -177,8 +178,7 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
   private mounted = false;
   private closing = false;
   private destroyed = false;
-  private waitTimer: ReturnType<typeof setTimeout> | null = null;
-  private waitExpired: (() => void) | null = null;
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private deadlineTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** The signed-in person. A change ends this dialog before it draws new data. */
@@ -308,6 +308,7 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
       dialog: this.dialogInstance,
       changeAtNextSignIn: this.changeAtNextSignIn(),
       option: this.option(),
+      repeatStarted: false,
     };
     this.activeAttempt = attempt;
     this.copyState.set(null);
@@ -449,7 +450,7 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
   private async runAttempt(attempt: ResetAttempt): Promise<void> {
     // The status reads run beside the POST. A POST that never answers must not hide a
     // result that is already available, and the 45 second deadline covers both.
-    void this.poll(attempt);
+    this.poll(attempt);
     const answer = await this.post(attempt);
     if (!this.isCurrent(attempt)) return;
     if (answer.status === 200) {
@@ -464,6 +465,9 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
       return;
     }
     if (answer.status >= 400 && answer.status < 500) {
+      // The first refusal does not establish the result of a repeat already in
+      // flight. Once both sends exist, let the repeat and the reads settle it.
+      if (attempt.repeatStarted) return;
       this.applyFailure(attempt, answer);
     }
   }
@@ -510,44 +514,55 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
     return parsed.success ? parsed.data : null;
   }
 
-  private async poll(attempt: ResetAttempt): Promise<void> {
-    let repeated = false;
-    while (this.isCurrent(attempt)) {
-      const waited = await this.pause(attempt, RESET_POLL_INTERVAL_MS);
-      if (!waited || !this.isCurrent(attempt)) return;
-      const answer = await this.read(attempt);
+  /** Schedule one status read each 2 seconds. A read that stays pending must not stop
+   * the next read, and neither must a pending repeat. */
+  private poll(attempt: ResetAttempt): void {
+    if (!this.isCurrent(attempt)) return;
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = null;
       if (!this.isCurrent(attempt)) return;
-      if (answer.status === 401) {
-        this.end();
-        return;
+      void this.statusRead(attempt);
+      this.poll(attempt);
+    }, RESET_POLL_INTERVAL_MS);
+  }
+
+  private async statusRead(attempt: ResetAttempt): Promise<void> {
+    const answer = await this.read(attempt);
+    if (!this.isCurrent(attempt)) return;
+    if (answer.status === 401) {
+      this.end();
+      return;
+    }
+    if (answer.status === 200) {
+      const outcome = this.readOutcome(answer.body);
+      if (outcome !== null && outcome.outcome !== 'running') {
+        this.applyOutcome(attempt, outcome);
       }
-      if (answer.status === 200) {
-        const outcome = this.readOutcome(answer.body);
-        if (outcome !== null && outcome.outcome !== 'running') {
-          this.applyOutcome(attempt, outcome);
-          return;
-        }
-        continue;
-      }
-      if (
-        answer.status === 404 &&
-        this.reasonOf(answer.body) === 'password-reset-not-found' &&
-        !repeated
-      ) {
-        repeated = true;
-        const again = await this.post(attempt);
-        if (!this.isCurrent(attempt)) return;
-        if (again.status === 401) {
-          this.end();
-          return;
-        }
-        if (again.status === 200) {
-          const outcome = this.readOutcome(again.body);
-          if (outcome !== null && outcome.outcome !== 'running') {
-            this.applyOutcome(attempt, outcome);
-            return;
-          }
-        }
+      return;
+    }
+    if (
+      answer.status === 404 &&
+      this.reasonOf(answer.body) === 'password-reset-not-found' &&
+      !attempt.repeatStarted
+    ) {
+      attempt.repeatStarted = true;
+      void this.repeat(attempt);
+    }
+  }
+
+  /** Repeat the same POST once. Another answer to the repeat does not end the
+   * reads, because the first request can still run. */
+  private async repeat(attempt: ResetAttempt): Promise<void> {
+    const again = await this.post(attempt);
+    if (!this.isCurrent(attempt)) return;
+    if (again.status === 401) {
+      this.end();
+      return;
+    }
+    if (again.status === 200) {
+      const outcome = this.readOutcome(again.body);
+      if (outcome !== null && outcome.outcome !== 'running') {
+        this.applyOutcome(attempt, outcome);
       }
     }
   }
@@ -662,39 +677,15 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
     }, RESET_POLL_LIMIT_MS);
   }
 
-  private pause(attempt: ResetAttempt, ms: number): Promise<boolean> {
-    return new Promise((resolve) => {
-      if (!this.isCurrent(attempt)) {
-        resolve(false);
-        return;
-      }
-      const timer = setTimeout(() => {
-        this.waitTimer = null;
-        this.waitExpired = null;
-        resolve(true);
-      }, ms);
-      this.waitTimer = timer;
-      this.waitExpired = () => {
-        clearTimeout(timer);
-        this.waitTimer = null;
-        this.waitExpired = null;
-        resolve(false);
-      };
-    });
-  }
-
   private cancelTimers(): void {
     if (this.deadlineTimer !== null) {
       clearTimeout(this.deadlineTimer);
       this.deadlineTimer = null;
     }
-    if (this.waitTimer !== null) {
-      clearTimeout(this.waitTimer);
-      this.waitTimer = null;
+    if (this.pollTimer !== null) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
     }
-    const wake = this.waitExpired;
-    this.waitExpired = null;
-    wake?.();
   }
 
   private show(step: ResetStep): void {
