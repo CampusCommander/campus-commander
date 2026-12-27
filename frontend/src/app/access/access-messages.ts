@@ -77,6 +77,7 @@ export const SPLIT_ACTIONS: Readonly<Partial<Record<AssetAction, string>>> = {
   'devices:wipe': 'Wipe user data, Powerwash',
   'devices:status': 'Disable, Re-enable',
   'devices:export': 'Export, Reports',
+  'users:reset-password': 'Reset password',
   'jobs:manage': 'Cancel',
 };
 

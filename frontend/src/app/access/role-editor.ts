@@ -86,6 +86,7 @@ const DISPLAY_ORDER: Readonly<Record<string, readonly AssetAction[]>> = {
   users: [
     'users:read',
     'users:write',
+    'users:reset-password',
     'users:bulk-actions',
     'users:schema-manage',
   ],
