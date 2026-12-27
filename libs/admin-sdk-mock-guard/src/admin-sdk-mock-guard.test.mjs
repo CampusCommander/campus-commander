@@ -23,16 +23,21 @@ const DOUBLE_FILES = [BATCH_FAKE, TRANSPORT_FAKE];
 const isTestFile = (name) => name.endsWith('.test.mjs');
 /** The worker source root, whose test helpers alone may name a double. */
 const WORKER_ROOT = join('worker', 'src');
-/** True when a worker source file name ends as a test helper: a fixture or a case. */
-const isHelperName = (name) => /\.(?:fixture|case)\.mjs$/.test(name);
+/** True when a path is under worker/src. */
+const isWorkerPath = (path) => path.startsWith(WORKER_ROOT + sep);
+/** True when a worker source file name ends as a helper module: a fixture or a case. */
+const isHelperSourceName = (name) => /\.(?:fixture|case)\.mjs$/.test(name);
+/** True when a worker source file name ends as a test helper: a helper module or a fixture. */
+const isHelperName = (name) =>
+  isHelperSourceName(name) || /\.fixture\.ts$/.test(name);
 /** True when a source path is a test helper of worker/src. */
 const isWorkerTestHelper = (path) =>
-  path.startsWith(WORKER_ROOT + sep) && isHelperName(basename(path));
+  isWorkerPath(path) && isHelperName(basename(path));
 
-/** True when a source path may name a double: a test file, a worker helper, or a double itself. */
+/** True when a source path may name a double: a test file, a worker helper module, or a double itself. */
 const mayNameDouble = (path) =>
   isTestFile(path) ||
-  isWorkerTestHelper(path) ||
+  (isWorkerPath(path) && isHelperSourceName(basename(path))) ||
   DOUBLE_FILES.includes(basename(path));
 
 /** The doubles that the text names. */
@@ -124,6 +129,18 @@ test('the guard exempts only worker test helpers, not dotted production names', 
         'libs/google-connection/src/lib/batch-fake.mjs',
         "import './transport-fake.mjs';",
       ),
+      file(
+        'worker/src/job-step-echo.fixture.ts',
+        "export const ECHO_TYPE = 'deviceUpdate';",
+      ),
+      file(
+        'worker/src/prod-review.ts',
+        "import { echoItem } from './job-step-echo.fixture';",
+      ),
+      file(
+        'api/src/app/jobs/jobs.ts',
+        "export { ECHO_TYPE as reviewEchoType } from '../../worker/src/job-step-echo.fixture.ts';",
+      ),
     ]),
     [
       'api/src/app/users/name.case.service.ts',
@@ -131,6 +148,8 @@ test('the guard exempts only worker test helpers, not dotted production names', 
       'frontend/src/app/title.case.pipe.ts',
       'libs/job-files/src/lib/file.fixture.ts',
       'api/src/app/users/indirect.ts',
+      'worker/src/prod-review.ts',
+      'api/src/app/jobs/jobs.ts',
     ],
   );
 });
