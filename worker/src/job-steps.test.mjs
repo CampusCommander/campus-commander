@@ -1266,6 +1266,55 @@ test('G2: an active batch call still validates its batch input', async () => {
   }
 });
 
+test('G2: an active batch call refuses when only the first input lookup faults', async () => {
+  // Review round 3 F2 follow-up: three items in two batches of two and one. An active
+  // updateApiData call of batch 0 without a result loses its first store.exists on the batch input
+  // to EIO; every later call reads the real store. The base check refuses 503 with no send and no
+  // result file, and the same attempt recovers once the store answers again.
+  const run = await scenario({ batchSize: 2 });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const input = batchPath(run.jobId, executionId, 'updateApiData', 0);
+  const exists = run.store.exists.bind(run.store);
+  let faults = 0;
+  run.store.exists = async (path) => {
+    if (path === input) {
+      faults += 1;
+      if (faults === 1)
+        throw Object.assign(new Error('synthetic read fault'), { code: 'EIO' });
+    }
+    return await exists(path);
+  };
+  assert.deepEqual(
+    await refusal(batchCall(run, executionId, 'updateApiData', 0, 0)),
+    { statusCode: 503, code: 'job-step-unavailable' },
+  );
+  assert.equal(faults, 1, 'the active call looked up its batch input once');
+  assert.deepEqual(run.spy.sent, []);
+  const finalPath = batchResultsPath(run.jobId, executionId, 'updateApiData', 0);
+  const roundPath = batchResultsRoundPath(
+    run.jobId,
+    executionId,
+    'updateApiData',
+    0,
+    1,
+  );
+  assert.equal(await run.store.exists(finalPath), false);
+  assert.equal(await run.store.exists(roundPath), false);
+  assert.equal(
+    run.database.batchOf(executionId, 'updateApiData', 0).status,
+    'running',
+    'the failed owner keeps the running row',
+  );
+  assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 0), {
+    outcome: 'succeeded',
+    successCount: 2,
+    failureCount: 0,
+  });
+  assert.deepEqual(run.spy.sent, [run.ids[0], run.ids[1]]);
+  assert.equal(await run.store.exists(finalPath), true);
+});
+
 test('G3: a batch with a final file finishes from it under a higher attempt', async () => {
   const run = await scenario({ batchSize: 2 });
   const { executionId } = await beginRun(run);
