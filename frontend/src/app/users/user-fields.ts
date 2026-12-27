@@ -114,6 +114,17 @@ export function twoStepValue(row: UserRow): UserTwoStepValue {
   return row.twoStepEnrolled ? 'enrolled' : 'not-enrolled';
 }
 
+/**
+ * The user-facing suspension reason (UX-7). The raw Google value stays in the
+ * record, the stored cache, and the Google reader. An empty value has no row.
+ */
+export function suspensionReasonText(reason: string | null): string | null {
+  if (!reason || !reason.trim()) return null;
+  return reason === 'ADMIN'
+    ? 'Suspended by an administrator'
+    : 'Suspended by Google';
+}
+
 /** A user with both flags reads Super admin (V3-3 A, Decision 5). */
 export function adminRoleValue(row: UserRow): UserAdminRoleValue {
   if (row.isAdmin) return 'super';

@@ -1,10 +1,12 @@
 import {
   USER_ACCOUNT_CONFIRM_PHRASES,
+  userAccountFailureText,
   type JobAccountRow,
   type JobAccountRowsPage,
   type UserAccountExclusionReason,
   type UserAccountPreview,
   type UserAccountPreviewAction,
+  type UserAccountRefusal,
   type UserAccountTarget,
   type UserAccountTargetView,
   type UserAccountValue,
@@ -24,7 +26,9 @@ import { bulkPagerText } from './user-attribute-bulk-messages';
 import {
   ATTRIBUTE_CONFIRM_UNCERTAIN_HINT,
   ATTRIBUTE_EXCLUDED_LINE,
+  ATTRIBUTE_REVIEW_TEXT,
   ATTRIBUTE_SCOPE_CHANGED_TEXT,
+  ATTRIBUTE_UNSETTLED_TEXT,
   attributeExcludedCountText,
 } from './user-attribute-edit-messages';
 import { countText } from './user-attribute-messages';
@@ -180,6 +184,113 @@ export const ACCOUNT_HELP_LINES: readonly string[] = [
 export const ACCOUNT_CONTINUE_LABEL = 'Continue to confirmation';
 export const ACCOUNT_TRY_AGAIN_LABEL = 'Try again';
 export const ACCOUNT_NOTHING_PROPOSED_TEXT = 'No user needs this change.';
+export const ACCOUNT_ACTIONS_LABEL = 'Actions';
+export const ACCOUNT_ACTIONS_FAILED_TEXT = 'The account actions did not load.';
+export const ACCOUNT_CONNECTION_REASON = 'Used for the Google connection';
+export const ACCOUNT_GOOGLE_ADMIN_WARNING =
+  'This user is a Google administrator.';
+export const ACCOUNT_SAVE_FAILED_TEXT = 'The change did not save.';
+export const ACCOUNT_RESULT_UNCONFIRMED_TEXT = 'The result is not confirmed.';
+
+/** The texts of one action on the user details page (S4-F3). */
+export interface AccountUserActionText {
+  readonly title: string;
+  /** The final button of the confirm, or the Move user button. */
+  readonly submit: string;
+  /** The confirm body paragraphs. Move to OU shows its change line instead. */
+  readonly body: readonly string[];
+  /** The success line of the dialog. Move to OU names the destination. */
+  readonly success: (name: string, destination: string | null) => string;
+  /** The saved line of the Account card. */
+  readonly saved: string;
+  readonly destructive: boolean;
+  /** The support line of the menu entry, when it has one. */
+  readonly support: string | null;
+}
+
+export const ACCOUNT_USER_ACTIONS: Readonly<
+  Record<AccountBulkAction, AccountUserActionText>
+> = {
+  suspend: {
+    title: 'Suspend user',
+    submit: 'Suspend user',
+    body: [
+      'This user cannot sign in to Google, and new email does not reach the user. Google does not delete the data.',
+      'Reactivate restores access.',
+    ],
+    success: (name) => `${name} is suspended.`,
+    saved: 'Status saved to Google',
+    destructive: true,
+    support: null,
+  },
+  reactivate: {
+    title: 'Reactivate user',
+    submit: 'Reactivate user',
+    body: ['This user can sign in to Google again.'],
+    success: (name) => `${name} is active.`,
+    saved: 'Status saved to Google',
+    destructive: false,
+    support: null,
+  },
+  'move-org-unit': {
+    title: 'Move to OU',
+    submit: 'Move user',
+    body: [],
+    success: (name, destination) => `${name} is in ${destination}.`,
+    saved: 'Organization unit saved to Google',
+    destructive: false,
+    support: null,
+  },
+  'sign-out': {
+    title: 'Sign out user',
+    submit: 'Sign out user',
+    body: [
+      'Google signs this user out in every browser and on every device.',
+      'The password stays the same. The user signs in again with it.',
+    ],
+    success: (name) => `Google signed ${name} out.`,
+    saved: 'Signed out of Google',
+    destructive: false,
+    support: null,
+  },
+  'require-password-change': {
+    title: 'Require password change',
+    submit: 'Require password change',
+    body: [
+      'The present password works until the next sign-in. Then Google asks for a new password.',
+      'Reset password is different. It replaces the password now, for one user.',
+    ],
+    success: (name) =>
+      `Google asks ${name} for a new password at the next sign-in.`,
+    saved: 'Password change required',
+    destructive: false,
+    support: 'Keeps the password until the next sign-in',
+  },
+};
+
+/** The change line of Move to OU for one user. */
+export function accountMoveUserLine(path: string): string {
+  return `This user gets the Google settings of ${path}.`;
+}
+
+/** The reason under a menu entry that the API refuses. */
+export function accountEntryReason(refusal: UserAccountRefusal): string {
+  return refusal === 'connection-account'
+    ? ACCOUNT_CONNECTION_REASON
+    : (userAccountFailureText('account-protected') ??
+        'This account is protected.');
+}
+
+/** The saved line of the Account card for one outcome. */
+export function accountSavedText(
+  action: AccountBulkAction,
+  outcome: 'succeeded' | 'failed' | 'unknown' | 'running',
+): string {
+  if (outcome === 'running') return ATTRIBUTE_UNSETTLED_TEXT;
+  if (outcome === 'unknown') return ATTRIBUTE_REVIEW_TEXT;
+  if (outcome === 'failed') return ACCOUNT_SAVE_FAILED_TEXT;
+  return ACCOUNT_USER_ACTIONS[action].saved;
+}
 
 /** "1 selected user", or "25,000 selected users". `bulkSelectedUsersText` writes no separator. */
 export function accountSelectedText(selected: number): string {
@@ -275,6 +386,14 @@ const EXCLUSION_TEXT: Readonly<
   'already-in-org-unit': 'Excluded · Already in this organization unit',
 };
 
+/** The reason of a row that stays out of a one-user job. */
+export function accountExclusionText(
+  reason: UserAccountExclusionReason | null,
+): string | null {
+  if (!reason) return null;
+  return EXCLUSION_TEXT[reason] ?? userAccountFailureText(reason) ?? 'Excluded';
+}
+
 /** One rendered row of the review or of the results. */
 export interface AccountTableRow {
   readonly userId: string;
@@ -310,7 +429,7 @@ export function accountReviewRow(
     email: target.primaryEmail,
     current,
     next: reason ? null : next,
-    excluded: reason && (EXCLUSION_TEXT[reason] ?? 'Excluded'),
+    excluded: accountExclusionText(reason),
     role: !reason && googleRole ? ADMIN_ROLE_LABELS[googleRole] : null,
     outcome: null,
   };

@@ -553,6 +553,34 @@ beforeEach(() => sessionStorage.clear());
 afterEach(() => expect(api.faults).toEqual([]));
 
 describe('the review', () => {
+  it('opens no one-user record of the same person', async () => {
+    const { api, open } = setup();
+    const one = userAccountPreviewSchema.parse({
+      ...api.currentPreview(),
+      previewId: '2f1c6a0e-6d3b-4a1f-9f0e-3c4ce0b6a9f1',
+      source: 'one-user',
+      selected: 1,
+      proposed: 1,
+      excluded: 0,
+      outside: 0,
+      googleAdministrators: 0,
+    });
+    sessionStorage.setItem(
+      `${ACCOUNT_CONFIRMATION_PREFIX}${person.id}.user.${encodeURIComponent('110000000000000000001')}`,
+      JSON.stringify({
+        userId: '110000000000000000001',
+        preview: one,
+        typedPhrase: null,
+        displayId: null,
+      }),
+    );
+    const view = open('suspend', 25);
+    await view.review();
+    expect(view.text('h2')).toBe('Suspend users');
+    expect(view.root.querySelector('.action-note')).toBeNull();
+    expect(api.of('confirm')).toEqual([]);
+  });
+
   it('prepares the preview of the selection, then shows its counts and rows', async () => {
     const { api, open } = setup();
     const view = open('suspend', 24);

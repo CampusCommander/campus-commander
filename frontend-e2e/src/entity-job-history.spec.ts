@@ -653,6 +653,8 @@ async function signIn(
       return route.fulfill({ json: state.userCategories });
     if (pathname === `/api/users/${userA}`)
       return route.fulfill({ json: { user: state.userDetail } });
+    if (pathname === `/api/users/${userA}/account-actions`)
+      return route.fulfill({ json: { actions: [] } });
     if (pathname === '/api/jobs/RPT-001')
       return route.fulfill({ json: reportJobDetail });
     if (pathname === '/api/jobs/RPT-001/operations')

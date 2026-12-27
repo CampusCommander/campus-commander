@@ -1,0 +1,279 @@
+<div class="picker-scrim" aria-hidden="true" (click)="close($event)"></div>
+<div class="picker-wrap">
+  <section
+    class="export-dialog"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="account-title"
+    aria-describedby="account-sub"
+    tabindex="-1"
+    cdkTrapFocus
+    [cdkTrapFocusAutoCapture]="true"
+    (keydown.escape)="close()"
+  >
+    <header class="export-head">
+      <div class="export-titles">
+        <h2 id="account-title" #dialogTitle tabindex="-1" cdkFocusInitial>
+          {{ title() }}
+        </h2>
+        <p id="account-sub" class="export-sub" role="group" tabindex="0">
+          @if (displayId(); as id) { {{ BULK_JOB_PREFIX }}<a
+            [routerLink]="['/jobs', id]"
+            >{{ id }}</a
+          >
+          @if (jobStatus(); as status) { · {{ status }} } } @else { {{
+          userSubtitle() }} }
+        </p>
+      </div>
+      <div class="export-tools">
+        <button
+          mat-icon-button
+          type="button"
+          [attr.aria-label]="ACCOUNT_HELP_LABEL"
+          aria-controls="account-help"
+          [attr.aria-expanded]="helpOpen()"
+          [class.is-on]="helpOpen()"
+          (click)="helpOpen.set(!helpOpen())"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true">info</span>
+        </button>
+        <button
+          mat-icon-button
+          type="button"
+          aria-label="Close"
+          (click)="close($event)"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true"
+            >close</span
+          >
+        </button>
+      </div>
+    </header>
+
+    <div class="export-main">
+      <div class="export-body">
+        @if (helpOpen()) {
+        <aside
+          id="account-help"
+          class="attribute-help"
+          aria-labelledby="account-help-title"
+        >
+          <h3 id="account-help-title">{{ ACCOUNT_HELP_TITLE }}</h3>
+          <ul>
+            @for (line of ACCOUNT_HELP_LINES; track line) {
+            <li>{{ line }}</li>
+            }
+          </ul>
+        </aside>
+        } @switch (step()) { @case ('destination') {
+        <div class="step move-step">
+          @if (destinationAlert(); as alert) {
+          <div class="action-note error" role="alert">
+            <p>{{ alert }}</p>
+          </div>
+          }
+          <mat-form-field
+            appearance="outline"
+            subscriptSizing="dynamic"
+            class="bulk-field"
+          >
+            <mat-label>{{ ACCOUNT_FIND_UNIT_LABEL }}</mat-label>
+            <input
+              matInput
+              type="search"
+              autocomplete="off"
+              [value]="query()"
+              (input)="query.set($any($event.target).value)"
+            />
+          </mat-form-field>
+          @if (treeNote(); as note) {
+          <div class="action-note error" role="alert">
+            <p>{{ note.text }}</p>
+            <button
+              mat-stroked-button
+              type="button"
+              (click)="reloadTree($event)"
+            >
+              {{ ATTRIBUTE_RETRY_ROWS_LABEL }}
+            </button>
+          </div>
+          } @else if (units(); as treeUnits) {
+          <app-ou-reference-picker
+            [units]="treeUnits"
+            [selectedId]="chosen()?.id ?? null"
+            [query]="query()"
+            [cannotChoose]="cannotChoose()"
+            [revealSelected]="true"
+            [screenReaderOnlyHelp]="true"
+            (selected)="chooseUnit($event)"
+          />
+          @if (chosen(); as unit) {
+          <p class="selected-path">{{ accountSelectedPathText(unit.path) }}</p>
+          @if (moveLine(); as line) {
+          <p class="change-line" role="group" tabindex="0">{{ line }}</p>
+          } } } @else {
+          <p class="units-loading" role="status">
+            {{ ACCOUNT_UNITS_LOADING_TEXT }}
+          </p>
+          } @if (administratorWarning()) {
+          <p class="meta-line stale warn">
+            <span class="material-symbols-outlined" aria-hidden="true"
+              >warning</span
+            >
+            <span>{{ ACCOUNT_GOOGLE_ADMIN_WARNING }}</span>
+          </p>
+          }
+        </div>
+        } @case ('progress') {
+        <div class="step">
+          <h3 #stepHeading class="wait" tabindex="-1" aria-live="polite">
+            {{ waitText() }}
+          </h3>
+          <mat-progress-bar
+            mode="indeterminate"
+            [attr.aria-label]="waitText()"
+          ></mat-progress-bar>
+        </div>
+        } @case ('result') {
+        <div class="step result-step" #stepHeading tabindex="-1">
+          @if (outcome(); as result) {
+          <div
+            class="result-block"
+            [class.is-error]="result.kind === 'failed'"
+            [class.is-warning]="result.kind === 'unknown'"
+            role="status"
+          >
+            <p class="result-line">
+              <span class="material-symbols-outlined" aria-hidden="true"
+                >{{ result.kind === 'succeeded' ? 'check_circle' : result.kind
+                === 'unknown' ? 'info' : 'error' }}</span
+              >
+              <span>{{ result.line }}</span>
+            </p>
+            @if (result.note; as note) {
+            <p class="result-note">{{ note }}</p>
+            }
+          </div>
+          }
+        </div>
+        } @case ('error') {
+        <div class="step">
+          @if (problemKind() === 'nothing-proposed') {
+          <div class="action-note" role="status">
+            <p>{{ ACCOUNT_NOTHING_PROPOSED_TEXT }}</p>
+            @if (nothingReason(); as reason) {
+            <p>{{ reason }}</p>
+            }
+          </div>
+          } @else {
+          <div class="action-note error" role="alert">
+            <p>{{ problemText() }}</p>
+          </div>
+          }
+        </div>
+        } @default {
+        <div class="step">
+          <section class="confirm-text">
+            @for (line of text().body; track line) {
+            <p>{{ line }}</p>
+            } @if (administratorWarning()) {
+            <p class="meta-line stale warn">
+              <span class="material-symbols-outlined" aria-hidden="true"
+                >warning</span
+              >
+              <span>{{ ACCOUNT_GOOGLE_ADMIN_WARNING }}</span>
+            </p>
+            }
+          </section>
+        </div>
+        } }
+      </div>
+    </div>
+
+    <div class="export-actions">
+      <span class="export-state" role="status"></span>
+      @switch (step()) { @case ('destination') {
+      <button mat-button type="button" (click)="close($event)">
+        {{ BULK_CANCEL_LABEL }}
+      </button>
+      <button
+        mat-flat-button
+        type="button"
+        [disabled]="!moveReady()"
+        (click)="submit($event)"
+      >
+        {{ text().submit }}
+      </button>
+      } @case ('progress') {
+      <button mat-button type="button" (click)="close($event)">Close</button>
+      } @case ('result') {
+      <button mat-flat-button type="button" (click)="close($event)">
+        {{ BULK_DONE_LABEL }}
+      </button>
+      } @case ('error') { @switch (problemKind()) { @case ('unclear') {
+      <button mat-button type="button" (click)="close($event)">Close</button>
+      <button
+        mat-flat-button
+        type="button"
+        [disabled]="checking()"
+        (click)="retry($event)"
+      >
+        {{ ATTRIBUTE_RETRY_ROWS_LABEL }}
+      </button>
+      } @case ('targets-unavailable') {
+      <button mat-button type="button" (click)="close($event)">Close</button>
+      <button
+        mat-flat-button
+        type="button"
+        [disabled]="checking()"
+        (click)="retry($event)"
+      >
+        {{ ATTRIBUTE_RETRY_ROWS_LABEL }}
+      </button>
+      } @case ('rows-unavailable') {
+      <button mat-button type="button" (click)="close($event)">Close</button>
+      <button
+        mat-flat-button
+        type="button"
+        [disabled]="checking()"
+        (click)="retry($event)"
+      >
+        {{ ATTRIBUTE_RETRY_ROWS_LABEL }}
+      </button>
+      } @case ('job-unreadable') {
+      <a mat-stroked-button [routerLink]="['/jobs', displayId()]">View job</a>
+      <button mat-flat-button type="button" (click)="close($event)">
+        {{ BULK_DONE_LABEL }}
+      </button>
+      } @case ('still-running') {
+      <a mat-stroked-button [routerLink]="['/jobs', displayId()]">View job</a>
+      <button mat-flat-button type="button" (click)="close($event)">
+        {{ BULK_DONE_LABEL }}
+      </button>
+      } @case ('nothing-proposed') {
+      <button mat-button type="button" (click)="close($event)">Close</button>
+      } @default {
+      <button mat-button type="button" (click)="close($event)">
+        {{ BULK_CANCEL_LABEL }}
+      </button>
+      @if (canTryAgain()) {
+      <button mat-flat-button type="button" (click)="tryAgain($event)">
+        {{ ACCOUNT_TRY_AGAIN_LABEL }}
+      </button>
+      } } } } @default {
+      <button mat-button type="button" (click)="close($event)">
+        {{ BULK_CANCEL_LABEL }}
+      </button>
+      <button
+        mat-flat-button
+        type="button"
+        [class.destructive]="destructive()"
+        [disabled]="busy()"
+        (click)="submit($event)"
+      >
+        {{ text().submit }}
+      </button>
+      } }
+    </div>
+  </section>
+</div>
