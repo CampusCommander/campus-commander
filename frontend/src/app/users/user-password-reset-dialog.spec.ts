@@ -474,8 +474,8 @@ describe('password reset first step', () => {
     expect(posts).toHaveLength(2);
     const first = userPasswordResetRequestSchema.parse(posts[0].body);
     const second = userPasswordResetRequestSchema.parse(posts[1].body);
-    expect(first.password === typed).toBe(true);
-    expect(second.password === typed).toBe(true);
+    expect(first['password'] === typed).toBe(true);
+    expect(second['password'] === typed).toBe(true);
     expect(first.requestId).not.toBe(second.requestId);
     expect(first.userId).toBe(USER_ID);
     expect(first.changeAtNextSignIn).toBe(true);
@@ -983,7 +983,7 @@ describe('reset request outcomes', () => {
       active.posts()[1].body,
     );
     expect(secondBody.password).toHaveLength(16);
-    expect(secondBody.password === firstBody.password).toBe(false);
+    expect(secondBody['password'] === firstBody['password']).toBe(false);
     expect(
       userPasswordResetRequestSchema.parse(active.posts()[0].body).requestId,
     ).not.toBe(
