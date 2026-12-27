@@ -359,7 +359,7 @@ function itemOf(item: JobItem): ValueJobItem {
 }
 
 /** Define one own data property. An accepted attribute name can be `constructor` or `__proto__`. */
-function setOwn(
+export function setOwn(
   target: Record<string, unknown>,
   key: string,
   value: unknown,
@@ -373,7 +373,7 @@ function setOwn(
 }
 
 /** Read one own data property of a dictionary. Inherited names never answer (review round 1, R1). */
-function ownValue(
+export function ownValue(
   source: Readonly<Record<string, unknown>>,
   key: string,
 ): unknown {
@@ -381,7 +381,7 @@ function ownValue(
 }
 
 /** Exact JSON equality, used to prove that a requested value survived parsing. */
-function sameJson(left: unknown, right: unknown): boolean {
+export function sameJson(left: unknown, right: unknown): boolean {
   if (left === right) return true;
   if (
     left === null ||
@@ -408,29 +408,54 @@ function sameJson(left: unknown, right: unknown): boolean {
   );
 }
 
-/** The requested values of one item as a Google customSchemas body. */
-function workUserOf(item: ValueJobItem, ordinal: number): WorkUser {
+/** One requested attribute of a Google customSchemas body. */
+export interface CustomSchemaValue {
+  readonly schemaName: string;
+  readonly fieldName: string;
+  readonly value: unknown;
+}
+
+/**
+ * Build the Google customSchemas form of one item's requested attributes. The shared builder of the
+ * value family and the user import keeps names such as `__proto__` and certifies that each
+ * requested value survived parsing.
+ */
+export function customSchemasOf(
+  rows: readonly CustomSchemaValue[],
+): UserCustomSchemas {
   const requested: Record<string, unknown> = {};
-  for (const row of item.rows) {
+  for (const row of rows) {
     let schema = ownValue(requested, row.schemaName);
     if (schema === undefined) {
       schema = {};
       setOwn(requested, row.schemaName, schema);
     }
-    setOwn(schema as Record<string, unknown>, row.fieldName, row.requested);
+    setOwn(schema as Record<string, unknown>, row.fieldName, row.value);
   }
   const customSchemas = userCustomSchemasSchema.parse(requested);
   // The accepted names include `constructor` and `__proto__`. Never certify a value that the
   // construction or the parser dropped: every requested row must remain an own value.
-  for (const row of item.rows) {
+  for (const row of rows) {
     const schema = ownValue(customSchemas, row.schemaName);
     const value =
       schema !== null && typeof schema === 'object' && !Array.isArray(schema)
         ? ownValue(schema as Record<string, unknown>, row.fieldName)
         : undefined;
-    if (value === undefined || !sameJson(value, row.requested))
+    if (value === undefined || !sameJson(value, row.value))
       throw new Error('The value job requested value did not survive parsing.');
   }
+  return customSchemas;
+}
+
+/** The requested values of one item as a Google customSchemas body. */
+function workUserOf(item: ValueJobItem, ordinal: number): WorkUser {
+  const customSchemas = customSchemasOf(
+    item.rows.map((row) => ({
+      schemaName: row.schemaName,
+      fieldName: row.fieldName,
+      value: row.requested,
+    })),
+  );
   return {
     ordinal,
     userId: item.userId,
@@ -527,6 +552,147 @@ function entries(value: unknown): (string | number | boolean)[] | null {
   if (typeof value === 'object' && Object.hasOwn(value, 'value'))
     return [(value as { value: string | number | boolean }).value ?? ''];
   return [value as string | number | boolean];
+}
+
+/**
+ * True when a read proves every requested attribute value of a user import (review round 1,
+ * R1). Both the requested value and the read value must be readable in the info type of the
+ * field, and so must every list entry. Equal canonical forms prove the change; an unreadable or
+ * wrongly typed value proves nothing. A clear matches only no value.
+ */
+export function provenValues(
+  requested: UserCustomSchemas,
+  observed: UserCustomSchemas,
+  fields: readonly WorkField[],
+): boolean {
+  const types = new Map(
+    fields.map((field) => [
+      `${field.schemaName}\u0000${field.fieldName}`,
+      field,
+    ]),
+  );
+  for (const [schemaName, attributes] of Object.entries(requested)) {
+    for (const [fieldName, wanted] of Object.entries(attributes ?? {})) {
+      const field = types.get(`${schemaName}\u0000${fieldName}`);
+      if (field === undefined) return false;
+      const observedSchema = ownValue(observed, schemaName);
+      const seen =
+        observedSchema !== null &&
+        typeof observedSchema === 'object' &&
+        !Array.isArray(observedSchema)
+          ? ownValue(observedSchema as Record<string, unknown>, fieldName)
+          : undefined;
+      if (!provesImportValue(wanted, seen, field)) return false;
+    }
+  }
+  return true;
+}
+
+/** One attribute value that its info type can read, in canonical form. */
+type ReadableValue = string | number | boolean;
+
+/** The canonical form of one scalar value, or undefined when its info type cannot read it. */
+function readableValue(
+  value: unknown,
+  fieldType: string | null,
+): ReadableValue | undefined {
+  if (fieldType === 'BOOL') {
+    if (value === true || value === 'true') return true;
+    if (value === false || value === 'false') return false;
+    return undefined;
+  }
+  if (fieldType === 'INT64') {
+    if (typeof value !== 'number' && typeof value !== 'string')
+      return undefined;
+    if (typeof value === 'string' && !/^-?(?:0|[1-9][0-9]*)$/.test(value))
+      return undefined;
+    const number = Number(value);
+    return Number.isSafeInteger(number) ? number : undefined;
+  }
+  if (fieldType === 'DOUBLE') {
+    if (typeof value !== 'number' && typeof value !== 'string')
+      return undefined;
+    if (
+      typeof value === 'string' &&
+      !/^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/.test(value)
+    )
+      return undefined;
+    const number = Number(value);
+    return Number.isFinite(number) ? number : undefined;
+  }
+  if (
+    fieldType === 'STRING' ||
+    fieldType === 'DATE' ||
+    fieldType === 'EMAIL' ||
+    fieldType === 'PHONE'
+  )
+    return typeof value === 'string' ? value : undefined;
+  return undefined;
+}
+
+/** One list entry as a readable value. An object entry reads its own `value` alone. */
+function readableEntry(
+  entry: unknown,
+  fieldType: string | null,
+): ReadableValue | undefined {
+  let scalar = entry;
+  if (entry !== null && typeof entry === 'object') {
+    if (Array.isArray(entry) || !Object.hasOwn(entry, 'value'))
+      return undefined;
+    scalar = (entry as { value?: unknown }).value;
+  }
+  return readableValue(scalar, fieldType);
+}
+
+/** The readable entries of one value, or null when the value or one entry is unreadable. */
+function readableEntries(
+  value: unknown,
+  field: WorkField,
+): ReadableValue[] | null {
+  if (value === null || value === undefined) return [];
+  const raw = Array.isArray(value) ? value : [value];
+  if (!field.multiValued && raw.length > 1) return null;
+  const values: ReadableValue[] = [];
+  for (const entry of raw) {
+    const scalar = readableEntry(entry, field.fieldType);
+    if (scalar === undefined) return null;
+    values.push(scalar);
+  }
+  return values;
+}
+
+/** Whether two readable values are equal in the canonical form of the field type. */
+function sameReadableValue(
+  wanted: ReadableValue,
+  seen: ReadableValue,
+  fieldType: string | null,
+): boolean {
+  if (
+    fieldType === 'EMAIL' &&
+    typeof wanted === 'string' &&
+    typeof seen === 'string'
+  )
+    return wanted.toLowerCase() === seen.toLowerCase();
+  return wanted === seen;
+}
+
+/** Whether one read value proves one requested value. A clear matches no value alone. */
+function provesImportValue(
+  wanted: unknown,
+  seen: unknown,
+  field: WorkField,
+): boolean {
+  if (wanted === null) {
+    if (seen === null || seen === undefined) return true;
+    return Array.isArray(seen) && seen.length === 0;
+  }
+  const left = readableEntries(wanted, field);
+  const right = readableEntries(seen, field);
+  if (left === null || right === null || left.length === 0) return false;
+  if (left.length !== right.length) return false;
+  return left.every((value, index) =>
+    sameReadableValue(value, right[index]!, field.fieldType),
+  );
 }
 
 /** Compare two scalar values in the canonical form of their field type. */

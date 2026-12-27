@@ -24,12 +24,22 @@ import {
   validateServiceAccount,
 } from '@campus/google-connection';
 import { userFleetOrgUnits } from '../../api/src/app/users/user-fleet-status.ts';
+import { readRequest } from './user-account-live.mjs';
+import { sentRequest } from './user-signout-live.mjs';
 
 export const usage =
   'Usage: node --import ./libs/application-contracts/test-register.mjs deployment/google-proof/fleet-status-users-live.mjs <key-file> <subject> <client-id> <customer-id>';
 
 /** The one call of this check (design section 6). A different URL or method never leaves. */
 const listUrl = 'https://admin.googleapis.com/admin/directory/v1/users';
+/** The query names that `GoogleUserReader.userPages` sends (`users.ts` userLoader). */
+const listQueryNames = new Set([
+  'customer',
+  'projection',
+  'maxResults',
+  'fields',
+  'pageToken',
+]);
 /** The recorded answers bound the whole run, as gap 5 holds. */
 const runLimitMilliseconds = 10 * 60_000;
 
@@ -71,19 +81,29 @@ function requestUrl(options) {
 }
 
 function requestMethod(options) {
-  return typeof options?.method === 'string'
-    ? options.method.toUpperCase()
-    : 'GET';
+  if (options?.method === undefined) return 'GET';
+  return options.method === 'GET' ? 'GET' : '';
 }
 
-/** True only for a GET of the one list URL. A token call uses the transporter, so it stays out. */
+function queryNamesOf(url, params) {
+  const names = [...url.searchParams.keys()];
+  if (params === undefined) return names;
+  if (params === null || typeof params !== 'object' || Array.isArray(params))
+    return null;
+  return [...names, ...Object.keys(params)];
+}
+
+/** True only for a GET of the one list URL with the list query names alone. */
 export function listRequestAllowed(options) {
   try {
     const url = new URL(requestUrl(options));
+    const names = queryNamesOf(url, options?.params);
     return (
       requestMethod(options) === 'GET' &&
       url.origin === 'https://admin.googleapis.com' &&
-      url.pathname === '/admin/directory/v1/users'
+      url.pathname === '/admin/directory/v1/users' &&
+      names !== null &&
+      names.every((name) => listQueryNames.has(name))
     );
   } catch {
     return false;
@@ -110,14 +130,25 @@ export function observeReaderRequests() {
   const answers = [];
   const original = OAuth2Client.prototype.request;
   OAuth2Client.prototype.request = async function (options) {
-    if (!listRequestAllowed(options)) throw new RequestRefused();
+    let read;
+    try {
+      read = readRequest(options);
+    } catch {
+      throw new RequestRefused();
+    }
+    // The outer request must be the direct list GET itself, and the model must read it so.
+    if (!listRequestAllowed(read) || !listRequestAllowed(sentRequest(read)))
+      throw new RequestRefused();
+    // The client writes its headers into the options, so it gets an open object of its own. Each
+    // value in it is the frozen one that the guard read.
+    const sent = { ...read };
     const record = {
       status: null,
-      params: listParameters(options?.params),
+      params: listParameters(sent.params),
     };
     records.push(record);
     try {
-      const response = await original.call(this, options);
+      const response = await original.call(this, sent);
       record.status = Number.isInteger(response?.status)
         ? response.status
         : null;
