@@ -79,6 +79,25 @@ const limitations = [
 const ONE_PART =
   /^--(batch_[0-9a-f-]{36})\r\nContent-Type: application\/http\r\nContent-ID: <cc-1>\r\n\r\n([A-Z]+) (\/[!-~]+)\r\n(?:Content-Type: application\/json; charset=UTF-8\r\n\r\n([^\r\n]+))?\r\n--\1--\r\n$/;
 
+/** The user IDs of the role assignments that Google returned. A group role names a group. */
+function roleAssigneeIds(answers) {
+  const ids = new Set();
+  for (const answer of answers) {
+    const items = answer?.body?.items;
+    if (!Array.isArray(items)) continue;
+    for (const item of items)
+      if (
+        typeof item?.assignedTo === 'string' &&
+        item.assignedTo.length > 0 &&
+        item.assignedTo === item.assignedTo.trim() &&
+        typeof item.assigneeType === 'string' &&
+        item.assigneeType.toLowerCase() === 'user'
+      )
+        ids.add(item.assignedTo);
+  }
+  return [...ids];
+}
+
 /**
  * The request of options that were read once. A batch gives the request of its one part, and only
  * when its options are exactly the options that `batch.ts` sends. gaxios also reads a header, `data`
@@ -390,10 +409,11 @@ async function runSignOutSteps(tools) {
       ),
     );
     const answerKeys = Object.keys(result.answers.at(-1)?.body ?? {}).sort();
-    return record(step, result, {
+    const entry = record(step, result, {
       holdsRole: result.value ?? null,
       answerKeys,
     });
+    return { ...entry, answers: result.answers };
   };
 
   await tools.openUnits();
@@ -413,7 +433,15 @@ async function runSignOutSteps(tools) {
   record('health-checks', health, { results: health.value?.results ?? null });
   const own = await readRole('role-read-test-user', first.id);
   if (own.holdsRole !== false) throw halt('test-user-role-not-excluded');
-  await readRole('role-read-subject', target.subject);
+  const subjectRole = await readRole('role-read-subject', target.subject);
+  if (typeof subjectRole.holdsRole !== 'boolean')
+    throw halt('subject-id-unknown');
+  // Only the answer that ended the validated read names the subject. A rejected earlier attempt
+  // carries an error body, and its items never count.
+  const subjectIds = roleAssigneeIds([subjectRole.answers.at(-1)]);
+  if (subjectIds.length !== 1) throw halt('subject-id-unknown');
+  if (first.id.toLowerCase() === subjectIds[0].toLowerCase())
+    throw halt('user-is-delegated-subject');
 
   const before = await readAccount('read-before-sign-out');
   await act('sign-out-active', 'sign-out');

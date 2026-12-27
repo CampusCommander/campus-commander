@@ -318,10 +318,46 @@ export async function qualifyCustomerSettings({
   assert.ok(cookie);
   const sessionKey = `cc:auth:session:${createHash('sha256').update(cookie.value).digest('hex')}`;
   assert.equal(await redis.del(sessionKey), 1);
-  await page.getByRole('button', { name: 'Refresh saved settings' }).click();
-  await expect(
-    page.getByRole('button', { name: 'Recheck access' }),
-  ).toBeVisible();
+  const recheck = page.getByRole('button', { name: 'Recheck access' });
+  const refresh = page.getByRole('button', {
+    name: 'Refresh saved settings',
+  });
+  const settingsHeading = page.getByRole('heading', {
+    name: 'Customer settings',
+    exact: true,
+  });
+  const missing =
+    'After the session delete, the Customer settings view did not show Recheck access with its single visible disabled Refresh control.';
+  // Another request of the page can see the session end first. The Customer
+  // settings view stays in place then: its heading remains, its Refresh control
+  // is unique, visible and disabled, and the shell shows Recheck access. Another
+  // page, such as Job settings, also has a Refresh saved settings control.
+  const pageShowsSessionEnd = async () =>
+    (await recheck.isVisible()) &&
+    (await settingsHeading.isVisible()) &&
+    (await refresh.count()) === 1 &&
+    (await refresh.isVisible()) &&
+    (await refresh.isDisabled());
+  // Only the timeout of a click that waited for the disabled Refresh control
+  // accepts the page-first order. Any other click failure stays an error.
+  const isDisabledRefreshTimeout = (error) =>
+    error?.name === 'TimeoutError' &&
+    error.message.includes('element is not enabled');
+  if (await recheck.isVisible()) {
+    if (!(await pageShowsSessionEnd())) throw new Error(missing);
+  } else {
+    try {
+      await refresh.click();
+    } catch (error) {
+      // The click cannot land when a request of the page ended the session
+      // while the click waited for the disabled refresh control.
+      if (!isDisabledRefreshTimeout(error)) throw error;
+      if (!(await pageShowsSessionEnd())) {
+        throw new Error(missing, { cause: error });
+      }
+    }
+  }
+  await expect(recheck, missing).toBeVisible();
   const loginPage = await page.context().newPage();
   await qualificationSignIn(
     loginPage,

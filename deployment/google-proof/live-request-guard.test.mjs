@@ -389,6 +389,34 @@ test('a change in a function of the app does not reach Google', async (t) => {
   assert.equal(answers[0].httpStatus, 204);
 });
 
+test('live-guard-rest: a read whose params change after the send keeps the old values', async (t) => {
+  const plain = await startGoogle(t);
+  const byScript = {
+    method: 'GET',
+    url: byAddress,
+    params: { projection: 'full' },
+  };
+  const first = send(plain.client, byScript, account, 1000);
+  byScript.params.projection = 'minimal';
+  byScript.params.$httpMethod = 'DELETE';
+  await first;
+  assert.deepEqual(plain.received, [READ]);
+
+  const { callApp, client, received } = await startGuarded(t);
+  const appRead = {
+    method: 'GET',
+    url: byAddress,
+    params: { projection: 'full' },
+  };
+  await callApp(async () => {
+    const sending = client.request(appRead);
+    appRead.params.projection = 'minimal';
+    appRead.params.$httpMethod = 'DELETE';
+    await sending;
+  });
+  assert.deepEqual(received, [READ]);
+});
+
 /** A request that notes each read of its options. */
 function noting(options) {
   const reads = [];
