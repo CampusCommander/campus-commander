@@ -66,6 +66,26 @@ export type JobBatchedStepName = Exclude<JobStepName, 'split' | 'finalize'>;
 const maximumJobConfigBytes = JOB_BATCH_INPUT_MAX_BYTES;
 
 /**
+ * One jobConfig read at a time in the worker process (card t_b3b7e9d9). A large jobConfig of
+ * 50,000 users holds hundreds of MB while it parses, so a second read waits until the first call
+ * dropped its item list. The read and the projection of its caller run under the same turn.
+ */
+let jobConfigReadQueue: Promise<void> = Promise.resolve();
+async function serializedJobConfigRead<T>(work: () => Promise<T>): Promise<T> {
+  const previous = jobConfigReadQueue;
+  let release: () => void = () => undefined;
+  jobConfigReadQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+  }
+}
+
+/**
  * The name-based UUID of one follow-up job (slice 7c1 Ruling 7): RFC 4122 version 5 over the
  * execution ID and the type. A repeated `finalize` derives the same ID and finds the existing row.
  */
@@ -746,7 +766,9 @@ export class JobStepFrame implements JobStepRunner {
     // An at-least-once call can arrive after finalize: it writes nothing and answers the record.
     if (terminalStatuses.has(view.status))
       return await this.endedBatch(request, view.status === 'cancelled');
-    const config = await this.jobConfig(job);
+    const config = await this.jobConfig(job, (full) =>
+      this.batchStepConfig(full, request),
+    );
     const definition = this.definition(config.type);
     const single = [
       ...beforeSteps(definition),
@@ -4189,40 +4211,113 @@ export class JobStepFrame implements JobStepRunner {
     };
   }
 
-  private async jobConfig(job: JobRow): Promise<JobConfig> {
+  private async jobConfig(
+    job: JobRow,
+    project?: (config: JobConfig) => Promise<JobConfig> | JobConfig,
+  ): Promise<JobConfig> {
     if (job.type === null || job.configPath === null || job.batchSize === null)
       throw new JobStepError(409, 'job-type-unavailable');
-    let value: unknown;
-    try {
-      value = await this.options.store.readJson(
-        jobConfigPath(job.jobId),
-        maximumJobConfigBytes,
-      );
-    } catch (error) {
-      if (error instanceof JobFileNotFoundError)
-        throw new JobStepError(409, 'step-input-missing');
-      throw error;
-    }
-    if (!isRecord(value)) throw new JobStepError(409, 'job-config-mismatch');
+    const { type, jobId, customerId } = job;
+    const { batchSize } = job;
+    return await serializedJobConfigRead(async () => {
+      let value: unknown;
+      try {
+        value = await this.options.store.readJson(
+          jobConfigPath(jobId),
+          maximumJobConfigBytes,
+        );
+      } catch (error) {
+        if (error instanceof JobFileNotFoundError)
+          throw new JobStepError(409, 'step-input-missing');
+        throw error;
+      }
+      if (!isRecord(value)) throw new JobStepError(409, 'job-config-mismatch');
+      if (
+        value['jobId'] !== jobId ||
+        value['customerId'] !== customerId ||
+        value['type'] !== type ||
+        value['batchSize'] !== batchSize
+      )
+        throw new JobStepError(409, 'job-config-mismatch');
+      const data = value['data'];
+      if (!isRecord(data)) throw new JobStepError(409, 'job-config-mismatch');
+      const options = value['options'] ?? {};
+      if (!isRecord(options))
+        throw new JobStepError(409, 'job-config-mismatch');
+      const config: JobConfig = {
+        type,
+        jobId,
+        customerId,
+        batchSize,
+        options,
+        data,
+      };
+      return project === undefined ? config : await project(config);
+    });
+  }
+
+  /**
+   * The jobConfig that one batch call keeps (card t_b3b7e9d9). A batch call whose handler reads
+   * its items from an input file drops the item list and keeps the options, the batch size, and
+   * the recorded path of each of its own items. The frame does not consult the store here: the
+   * active call keeps its one input check, and a completed retry answers its recorded claim alone.
+   * A single step and a call without an input file keep the items they read from the jobConfig.
+   */
+  private batchStepConfig(
+    full: JobConfig,
+    request: JobStepBatchRequest,
+  ): JobConfig {
+    const definition = this.definition(full.type);
+    const single = [
+      ...beforeSteps(definition),
+      ...afterSteps(definition, full.options),
+    ];
+    if (single.includes(request.step)) return full;
+    const handler = definition.handlers[request.step];
+    if (!handler) return full;
     if (
-      value['jobId'] !== job.jobId ||
-      value['customerId'] !== job.customerId ||
-      value['type'] !== job.type ||
-      value['batchSize'] !== job.batchSize
+      !('rounds' in handler) &&
+      !('verify' in handler) &&
+      !('apply' in handler)
     )
-      throw new JobStepError(409, 'job-config-mismatch');
-    const data = value['data'];
-    if (!isRecord(data)) throw new JobStepError(409, 'job-config-mismatch');
-    const options = value['options'] ?? {};
-    if (!isRecord(options)) throw new JobStepError(409, 'job-config-mismatch');
-    return {
-      type: job.type,
-      jobId: job.jobId,
-      customerId: job.customerId,
-      batchSize: job.batchSize,
-      options,
-      data,
-    };
+      return full;
+    if (this.batchInputPath(request, definition, handler) === null) return full;
+    return batchJobConfig(full, definition, request.batch);
+  }
+
+  /** The input file of one batch call, or null when the frame knows it only at run time. */
+  private batchInputPath(
+    request: JobStepBatchRequest,
+    definition: JobTypeDefinition,
+    handler: JobExternalStep | JobCacheStep | JobVerifyStep,
+  ): string | null {
+    if ('rounds' in handler) {
+      if (handler.input !== undefined)
+        return batchResultsPath(
+          request.jobId,
+          request.executionId,
+          handler.input,
+          request.batch,
+        );
+      const dataStep = definition.steps[0];
+      if (definition.dataKey === undefined || dataStep === undefined)
+        return null;
+      return batchPath(
+        request.jobId,
+        request.executionId,
+        dataStep,
+        request.batch,
+      );
+    }
+    if ('apply' in handler && handler.inputPath !== undefined) return null;
+    if ('verify' in handler || 'apply' in handler)
+      return batchResultsPath(
+        request.jobId,
+        request.executionId,
+        handler.input,
+        request.batch,
+      );
+    return null;
   }
 
   private definition(type: string): JobTypeDefinition {
@@ -4843,6 +4938,43 @@ function validateScope(scope: unknown): asserts scope is JobItemScope {
       typeof scope['destination'] !== 'string')
   )
     throw new JobStepError(409, 'step-output-mismatch');
+}
+
+/**
+ * The jobConfig of one batch call with its item list dropped (card t_b3b7e9d9). `recorded` keeps
+ * the entry of each item of this batch alone, because only `recordedPath` reads it. A file-planned
+ * type and a jobConfig without the item array change nothing.
+ */
+function batchJobConfig(
+  config: JobConfig,
+  definition: JobTypeDefinition,
+  batch: number,
+): JobConfig {
+  const dataKey = definition.dataKey;
+  const items = dataKey === undefined ? undefined : config.data[dataKey];
+  if (!Array.isArray(items)) return config;
+  const start = Math.max(0, batch * config.batchSize);
+  const end = Math.min(items.length, start + config.batchSize);
+  const ids = new Set<string>();
+  for (let index = start; index < end; index += 1) {
+    const item = items[index];
+    if (!isRecord(item)) continue;
+    for (const id of Object.keys(item)) ids.add(id);
+  }
+  const recorded = config.data['recorded'];
+  // A null-prototype dictionary keeps an own `__proto__` key, which assignment to `{}` loses.
+  const kept = Object.create(null) as Record<string, unknown>;
+  if (isRecord(recorded))
+    for (const id of ids)
+      if (Object.hasOwn(recorded, id)) kept[id] = recorded[id];
+  return {
+    type: config.type,
+    jobId: config.jobId,
+    customerId: config.customerId,
+    batchSize: config.batchSize,
+    options: config.options,
+    data: isRecord(recorded) ? { recorded: kept } : {},
+  };
 }
 
 /** The recorded OrgUnit path of one item of the job input, when `data.recorded` holds it. */

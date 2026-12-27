@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import {
+  batchPath,
+  batchResultsPath,
+  batchResultsRoundPath,
+} from '@campus/job-files';
 import * as batchDouble from '../../libs/google-connection/src/lib/batch-fake.mjs';
 import {
   accountDirectory,
@@ -1357,4 +1363,213 @@ test('S5-W3: a provider echo of a submitted value stays out of every result', as
           assert.equal(recorded.googleStatus, status, label);
           assert.equal(Object.hasOwn(recorded, 'googleReason'), false, label);
         }
+});
+
+test('import-apply-memory: a user who moved after the start keeps its recorded path for the scope check', async () => {
+  const run = await startImport({
+    items: [importRow('u1', [change.unit('/Schools/A', '/Schools/B')])],
+    recorded: { u1: '/Schools/North' },
+  });
+  run.state.paths.set('u1', '/Schools/Moved');
+  assert.deepEqual(await run.complete(), {
+    status: 'completed',
+    successCount: 1,
+    failureCount: 0,
+  });
+  const screens = run.database
+    .valuesOf('screen_job_batch_scope')
+    .map((values) => JSON.parse(values[2]));
+  assert.deepEqual(screens[0], [
+    {
+      id: 'u1',
+      entity: 'user',
+      actions: ['users:write', 'users:bulk-actions'],
+      path: '/Schools/North',
+      destination: '/Schools/B',
+    },
+  ]);
+  assert.equal(run.directory.writes().length, 1);
+});
+
+test('import-apply-memory: a poll call without an input file reads its items from the job file', async () => {
+  const run = await startImport({
+    items: [importRow('u1', [change.status()])],
+  });
+  assert.deepEqual(await run.step('updateApiData'), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  const round = await run.round(0);
+  assert.equal(round.done, false);
+  assert.equal(round.waitSeconds, 40);
+});
+
+test('import-apply-memory: a moved user with an own __proto__ ID keeps its recorded path and writes once', async () => {
+  const ids = ['u1', 'u2', 'u3', '__proto__', 'constructor', 'u-out'];
+  const items = ids.map((id, index) =>
+    importRow(
+      id,
+      [
+        change.unit(
+          '/Units/One',
+          id === 'u-out' ? '/Units/Denied' : '/Units/Two',
+        ),
+      ],
+      { row: index + 2 },
+    ),
+  );
+  const run = await startImport({
+    items,
+    recorded: ownRecord(ids.map((id) => [id, '/Units/One'])),
+    job: { jobId: randomUUID(), customerId: 'C0123456', batchSize: 3 },
+  });
+  const granted = new Set(['/Units/One', '/Units/Two']);
+  const current = new Map(
+    ids.map((id) => [id, id === 'u-out' ? '/Units/Denied' : '/Units/Two']),
+  );
+  for (const [id, path] of current) run.state.paths.set(id, path);
+  run.state.screen = (item) => {
+    const currentPath = current.get(item.id) ?? '/Units/One';
+    return {
+      itemId: item.id,
+      currentPath,
+      outside: !(
+        typeof item.path === 'string' &&
+        granted.has(item.path) &&
+        (item.destination === undefined || granted.has(item.destination)) &&
+        granted.has(currentPath)
+      ),
+    };
+  };
+  await run.step('updateApiData', { batch: 0 });
+  await run.step('updateApiData', { batch: 1 });
+  await run.readBack();
+  assert.deepEqual(await run.finalize(), {
+    status: 'completed-with-errors',
+    successCount: 5,
+    failureCount: 1,
+  });
+  const actions = ['users:write', 'users:bulk-actions'];
+  const screens = run.database
+    .valuesOf('screen_job_batch_scope')
+    .map((values) => JSON.parse(values[2]));
+  assert.deepEqual(
+    screens.find((items) => items.some((item) => item.id === 'u-out')),
+    [
+      {
+        id: '__proto__',
+        entity: 'user',
+        actions,
+        path: '/Units/One',
+        destination: '/Units/Two',
+      },
+      {
+        id: 'constructor',
+        entity: 'user',
+        actions,
+        path: '/Units/One',
+        destination: '/Units/Two',
+      },
+      {
+        id: 'u-out',
+        entity: 'user',
+        actions,
+        path: '/Units/One',
+        destination: '/Units/Denied',
+      },
+    ],
+  );
+  const moved = screens
+    .flat()
+    .filter((item) => ['__proto__', 'constructor'].includes(item.id));
+  assert.ok(moved.length >= 4);
+  for (const item of moved)
+    assert.deepEqual(item, {
+      id: item.id,
+      entity: 'user',
+      actions,
+      path: '/Units/One',
+      destination: '/Units/Two',
+    });
+  const writes = run.directory.writes();
+  assert.deepEqual(writes.map(({ key }) => key).sort(), [
+    '__proto__',
+    'constructor',
+    'u1',
+    'u2',
+    'u3',
+  ]);
+  for (const write of writes)
+    assert.deepEqual(write.body, { orgUnitPath: '/Units/Two' });
+  const results = await run.results();
+  assert.deepEqual(
+    results.success.map((entry) => Object.keys(entry)[0]).sort(),
+    ['__proto__', 'constructor', 'u1', 'u2', 'u3'],
+  );
+  assert.deepEqual(results.failure, [
+    { 'u-out': { error: 'skipped', reason: 'permission-changed' } },
+  ]);
+});
+
+test('import-apply-memory: an active import batch refuses when only the first input lookup faults', async () => {
+  // Review round 3 F2 follow-up: three users in two batches of two and one. An active import
+  // updateApiData call of batch 0 loses its first store.exists on the batch input to EIO; every
+  // later call reads the real store. The call refuses 503, sends nothing, and writes no file.
+  const ids = ['u1', 'u2', 'u3'];
+  const run = await startImport({
+    items: ids.map((id, index) =>
+      importRow(id, [change.unit('/Units/One', '/Units/Two')], {
+        row: index + 2,
+      }),
+    ),
+    recorded: ownRecord(ids.map((id) => [id, '/Units/One'])),
+    job: { jobId: randomUUID(), customerId: 'C0123456', batchSize: 2 },
+  });
+  const input = batchPath(run.jobId, run.executionId, 'updateApiData', 0);
+  const exists = run.store.exists.bind(run.store);
+  let faults = 0;
+  run.store.exists = async (path) => {
+    if (path === input) {
+      faults += 1;
+      if (faults === 1)
+        throw Object.assign(new Error('synthetic read fault'), { code: 'EIO' });
+    }
+    return await exists(path);
+  };
+  await assert.rejects(
+    run.step('updateApiData', { batch: 0 }),
+    (error) =>
+      error?.name === 'JobStepError' &&
+      error.statusCode === 503 &&
+      error.code === 'job-step-unavailable',
+  );
+  assert.equal(faults, 1, 'the active call looked up its batch input once');
+  assert.deepEqual(run.directory.writes(), []);
+  assert.equal(
+    await run.store.exists(
+      batchResultsPath(run.jobId, run.executionId, 'updateApiData', 0),
+    ),
+    false,
+  );
+  assert.equal(
+    await run.store.exists(
+      batchResultsRoundPath(run.jobId, run.executionId, 'updateApiData', 0, 1),
+    ),
+    false,
+  );
+  // The same attempt recovers once the store answers again and sends both users once.
+  assert.deepEqual(await run.step('updateApiData', { batch: 0 }), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 2,
+  });
+  assert.deepEqual(
+    run.directory
+      .writes()
+      .map(({ key }) => key)
+      .sort(),
+    ['u1', 'u2'],
+  );
+  assert.equal(faults, 2, 'the recovered call looked up its batch input once');
 });

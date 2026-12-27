@@ -260,7 +260,15 @@ export function createDirectory(options = {}) {
       return {
         kind: 'admin#directory#roleAssignments',
         etag: 'real-role-etag',
-        items: holds ? [{ roleId: 'real-role-id' }] : undefined,
+        items: holds
+          ? [
+              {
+                roleId: 'real-role-id',
+                assignedTo: userKey === SUBJECT ? SUBJECT_ID : ACCOUNT.id,
+                assigneeType: 'user',
+              },
+            ]
+          : undefined,
       };
     }
     requireUser(userKeyOf(path));
