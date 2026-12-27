@@ -92,17 +92,29 @@ test('the guard exempts only worker test helpers, not dotted production names', 
   const file = (path, text = '') => ({ path, text });
   assert.deepEqual(
     offenders([
-      file('api/src/app/users/name.case.service.ts', "import './batch-fake.mjs';"),
-      file('worker/src/name.case.ts', "import '@campuscommander/admin-sdk-mock';"),
-      file('frontend/src/app/title.case.pipe.ts', "import './transport-fake.mjs';"),
-      file('libs/job-files/src/lib/file.fixture.ts', "import './batch-fake.mjs';"),
+      file(
+        'api/src/app/users/name.case.service.ts',
+        "import './batch-fake.mjs';",
+      ),
+      file(
+        'worker/src/name.case.ts',
+        "import '@campuscommander/admin-sdk-mock';",
+      ),
+      file(
+        'frontend/src/app/title.case.pipe.ts',
+        "import './transport-fake.mjs';",
+      ),
+      file(
+        'libs/job-files/src/lib/file.fixture.ts',
+        "import './batch-fake.mjs';",
+      ),
       file(
         'api/src/app/users/indirect.ts',
         "import { x } from '../../worker/src/import-apply-memory.fixture.mjs';",
       ),
       file(
         'worker/src/import-apply-memory.case.mjs',
-        "// batch-fake.mjs, @campuscommander/admin-sdk-mock",
+        '// batch-fake.mjs, @campuscommander/admin-sdk-mock',
       ),
       file(
         'worker/src/import-apply-memory.fixture.mjs',
@@ -128,7 +140,7 @@ test('the guard allows a production source that calls a dotted production name',
     offenders([
       {
         path: 'api/src/app/users/name.case.service.ts',
-        text: "export const lower = (value) => value.toLowerCase();",
+        text: 'export const lower = (value) => value.toLowerCase();',
       },
       {
         path: 'api/src/app/users/lowercase.ts',
