@@ -12,6 +12,7 @@ import {
   type UserAccountValue,
 } from '@campus/application-contracts';
 import { countLabel } from '../count-label';
+import { RESET_PASSWORD_ENTRY_REFUSAL_TEXT } from './user-password-reset-messages';
 import {
   nothingSelectedText,
   selectionExpiredText,
@@ -275,10 +276,11 @@ export function accountMoveUserLine(path: string): string {
 
 /** The reason under a menu entry that the API refuses. */
 export function accountEntryReason(refusal: UserAccountRefusal): string {
-  return refusal === 'connection-account'
-    ? ACCOUNT_CONNECTION_REASON
-    : (userAccountFailureText('account-protected') ??
-        'This account is protected.');
+  return (
+    RESET_PASSWORD_ENTRY_REFUSAL_TEXT[refusal] ??
+    userAccountFailureText('account-protected') ??
+    'This account is protected.'
+  );
 }
 
 /** The saved line of the Account card for one outcome. */

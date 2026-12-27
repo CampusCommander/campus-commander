@@ -79,6 +79,11 @@ import {
   type AccountUserAccepted,
   type AccountUserResult,
 } from './user-account-user-dialog';
+import { UserPasswordResetDialog } from './user-password-reset-dialog';
+import {
+  RESET_PASSWORD_ENTRY_LABEL,
+  RESET_PASSWORD_ENTRY_SUPPORT,
+} from './user-password-reset-messages';
 
 /** What the page shows, from the directory status and the record read (A section 11). */
 type DetailView =
@@ -112,10 +117,12 @@ export function readAge(iso: string, now = Date.now()): string {
 }
 
 /** One entry of the Actions menu. The server answer decides its presence, order, and refusal. */
+type AccountMenuAction = AccountBulkAction | 'reset-password';
+
 interface AccountMenuEntry {
-  readonly action: AccountBulkAction;
+  readonly action: AccountMenuAction;
   readonly label: string;
-  /** The support line of Require password change, or the reason of a refused entry. */
+  /** The support line of Require password change or Reset password, or the reason of a refused entry. */
   readonly support: string | null;
   readonly disabled: boolean;
 }
@@ -180,6 +187,7 @@ interface AccountJobRecord {
     UserAttributeEditor,
     EntityJobHistory,
     UserAccountUserDialog,
+    UserPasswordResetDialog,
   ],
   templateUrl: './user-detail.html',
   styleUrl: './user-detail.css',
@@ -255,6 +263,10 @@ export class UserDetailPage {
   private readonly accountConfirmations = inject(UserAccountConfirmationStore);
   protected readonly accountMenuOpen = signal(false);
   protected readonly accountDialog = signal<AccountDialogTarget | null>(null);
+  /** The reset password dialog of one user (S4-F4). It holds its password only in its own component. */
+  protected readonly resetDialog = signal<{ readonly userId: string } | null>(
+    null,
+  );
   private readonly actionsButton = viewChild('actionsButton', {
     read: ElementRef,
   });
@@ -279,7 +291,7 @@ export class UserDetailPage {
   private readonly refocusActions = signal(false);
   /** Bumps per record read, so an older record answer never replaces a newer one. */
   private detailReads = 0;
-  /** The Actions menu of the server answer, without the entry that S4-F4 adds. */
+  /** The Actions menu of the server answer, with Reset password last (S4-F4). */
   protected readonly accountMenuEntries = computed<readonly AccountMenuEntry[]>(
     () => {
       const state = this.accountActions();
@@ -291,15 +303,21 @@ export class UserDetailPage {
         return [];
       const entries: AccountMenuEntry[] = [];
       for (const entry of state.entries) {
-        if (entry.action === 'reset-password') continue;
-        const action: AccountBulkAction = entry.action;
+        const action: AccountMenuAction = entry.action;
         const refusal = entry.refusal;
+        const label =
+          action === 'reset-password'
+            ? RESET_PASSWORD_ENTRY_LABEL
+            : ACCOUNT_ACTIONS[action].label;
+        const support = refusal
+          ? accountEntryReason(refusal)
+          : action === 'reset-password'
+            ? RESET_PASSWORD_ENTRY_SUPPORT
+            : ACCOUNT_USER_ACTIONS[action].support;
         entries.push({
           action,
-          label: ACCOUNT_ACTIONS[action].label,
-          support: refusal
-            ? accountEntryReason(refusal)
-            : ACCOUNT_USER_ACTIONS[action].support,
+          label,
+          support,
           disabled: refusal !== null,
         });
       }
@@ -416,6 +434,7 @@ export class UserDetailPage {
         this.actionsTrigger()?.closeMenu();
         this.accountMenuOpen.set(false);
         this.accountDialog.set(null);
+        this.resetDialog.set(null);
         this.accountContext.set(null);
         this.accountSaved.set(null);
         this.dialogRun = null;
@@ -461,7 +480,8 @@ export class UserDetailPage {
       const person = this.accountConfirmations.person();
       untracked(() => {
         if (person === this.accountPerson) return;
-        const hadDialog = this.accountDialog() !== null;
+        const hadDialog =
+          this.accountDialog() !== null || this.resetDialog() !== null;
         this.abandonAccountOwner(hadDialog);
       });
     });
@@ -483,7 +503,8 @@ export class UserDetailPage {
     effect(() => {
       const userId = this.userId();
       const record = this.accountConfirmations.pendingFor(userId);
-      const dialogOpen = this.accountDialog() !== null;
+      const dialogOpen =
+        this.accountDialog() !== null || this.resetDialog() !== null;
       const displayed = this.displayedUserId();
       untracked(() => {
         if (dialogOpen || this.leaving || displayed !== userId) return;
@@ -539,6 +560,7 @@ export class UserDetailPage {
       this.dialogRun = null;
       this.stopAccountJobs();
       this.accountDialog.set(null);
+      this.resetDialog.set(null);
     });
   }
 
@@ -579,6 +601,11 @@ export class UserDetailPage {
    * return the card shows the running line or the outcome, never a fresh confirm (S4-F3).
    */
   private dismissAccountDialogForLostView(id: string): void {
+    const reset = this.resetDialog();
+    if (reset && reset.userId === id && reset.userId === this.userId()) {
+      this.resetDialog.set(null);
+      this.refocusActions.set(true);
+    }
     const target = this.accountDialog();
     if (!target || target.userId !== id || target.userId !== this.userId())
       return;
@@ -645,7 +672,7 @@ export class UserDetailPage {
   }
 
   /** Open the dialog of one entry for the user on screen. */
-  protected openAccountAction(action: AccountBulkAction): void {
+  protected openAccountAction(action: AccountMenuAction): void {
     const current = this.user();
     if (
       !current ||
@@ -660,12 +687,34 @@ export class UserDetailPage {
     // The saved line leaves with the next action. A job of an earlier action never replaces it.
     this.savedLineSeq = this.accountSequence;
     this.accountSaved.set(null);
+    if (action === 'reset-password') {
+      this.accountDialog.set(null);
+      this.accountContext.set(null);
+      this.dialogRun = null;
+      this.resetDialog.set({ userId: current.userId });
+      return;
+    }
+    this.resetDialog.set(null);
     this.accountContext.set({
       seq: this.accountSequence,
       userId: current.userId,
       takeover: this.accountConfirmations.takeover(),
     });
     this.accountDialog.set({ userId: current.userId, action });
+  }
+
+  /** The reset dialog closed. Its own component has already cleared the password. */
+  protected resetDialogClosed(): void {
+    const target = this.resetDialog();
+    if (!target) return;
+    this.resetDialog.set(null);
+    if (this.leaving || this.userId() !== target.userId) return;
+    if (this.accountConfirmations.person() !== this.accountPerson) {
+      this.abandonAccountOwner(true);
+      return;
+    }
+    if (!this.auth.interrupted()) void this.loadActions(target.userId);
+    this.focusAccountActions();
   }
 
   /** The dialog follows a job of this user. The page shares its one reader. */
@@ -768,6 +817,7 @@ export class UserDetailPage {
     this.actionsTrigger()?.closeMenu();
     this.accountMenuOpen.set(false);
     this.accountDialog.set(null);
+    this.resetDialog.set(null);
     this.accountContext.set(null);
     this.accountSaved.set(null);
     this.accountActions.set(null);
