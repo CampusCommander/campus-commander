@@ -876,6 +876,7 @@ async function answer(route: Route): Promise<void> {
       }),
     );
   }
+  if (path === '/api/jobs/activity') return json({ summary: null });
   const rowsMatch = /^\/api\/jobs\/([^/]+)\/account-rows$/.exec(path);
   if (rowsMatch) {
     const displayId = decodeURIComponent(rowsMatch[1]);
@@ -917,7 +918,6 @@ async function answer(route: Route): Promise<void> {
   if (path === '/api/customer') return json({ customer: null });
   if (path === '/api/google-connection') return json({ connection: null });
   if (path === '/api/google-connection/health') return json({ health: null });
-  if (path === '/api/jobs/activity') return json({ summary: null });
   return json({}, 404);
 }
 
