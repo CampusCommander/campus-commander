@@ -3535,6 +3535,8 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
 
   const resetDialogOf = (element: HTMLElement) =>
     element.querySelector<HTMLElement>('app-user-password-reset-dialog');
+  const typedValue = (label: string) =>
+    `${label} ${crypto.randomUUID().slice(0, 8)}`;
   const resetDialogComponent = <T>(fixture: ComponentFixture<T>) => {
     const found = fixture.debugElement.query(
       By.directive(UserPasswordResetDialog),
@@ -3622,7 +3624,7 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
       fixture.detectChanges();
       expect(passwordInput(element)).not.toBeNull();
     });
-    const typed = 'Abcd 1234';
+    const typed = typedValue('Typed');
     fillSecret(fixture, element, typed);
     resetControl(element, 'Reset password')!.click();
     fixture.detectChanges();
@@ -3721,7 +3723,7 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
       fixture.detectChanges();
       expect(passwordInput(element)).not.toBeNull();
     });
-    const typed = 'Route Change 42';
+    const typed = typedValue('Route Change');
     fillSecret(fixture, element, typed);
     resetControl(element, 'Reset password')!.click();
     fixture.detectChanges();
@@ -3771,7 +3773,7 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
       fixture.detectChanges();
       expect(passwordInput(element)).not.toBeNull();
     });
-    const typed = 'Takeover Hold 9';
+    const typed = typedValue('Takeover Hold');
     fillSecret(fixture, element, typed);
     const oldDialog = resetDialogComponent(fixture);
     expect(oldDialog !== null && oldDialog.secret() === typed).toBe(true);

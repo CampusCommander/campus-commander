@@ -46,6 +46,8 @@ const NAME = 'Amara Okafor';
 const EMAIL = 'amara.okafor@example.org';
 const minutes = (count: number) =>
   new Date(Date.now() + count * 60_000).toISOString();
+const typedValue = (label = 'Typed') =>
+  `${label} ${crypto.randomUUID().slice(0, 8)}`;
 
 const user = (extra: Partial<UserDetail> = {}): UserDetail => ({
   userId: USER_ID,
@@ -398,7 +400,7 @@ describe('password reset first step', () => {
     expect(view.text('.field-error')).toBe(RESET_PASSWORD_LENGTH_ERROR);
     expect(view.button('Reset password').disabled).toBe(true);
 
-    view.type('é'.repeat(8));
+    view.type(String.fromCharCode(0xe9).repeat(8));
     expect(view.text('.field-error')).toBe(RESET_PASSWORD_CHARACTER_ERROR);
     expect(view.button('Reset password').disabled).toBe(true);
 
@@ -411,16 +413,16 @@ describe('password reset first step', () => {
     expect(view.text('.field-error')).toBe(RESET_PASSWORD_LENGTH_ERROR);
     expect(view.button('Reset password').disabled).toBe(true);
 
-    view.type('a'.repeat(6) + '\u0007');
+    view.type('a'.repeat(6) + String.fromCharCode(7));
     expect(view.text('.field-error')).toBe(RESET_PASSWORD_LENGTH_ERROR);
-    view.type('a'.repeat(7) + '\u0007');
+    view.type('a'.repeat(7) + String.fromCharCode(7));
     expect(view.text('.field-error')).toBe(RESET_PASSWORD_CHARACTER_ERROR);
 
     for (const valid of [
       'a'.repeat(8),
       'a'.repeat(100),
-      ' abcd12 ',
-      'Abc 1234',
+      ` ${crypto.randomUUID().slice(0, 6)} `,
+      crypto.randomUUID().slice(0, 8),
     ]) {
       view.type(valid);
       expect(passwordResetProblem(valid)).toBeNull();
@@ -430,8 +432,8 @@ describe('password reset first step', () => {
     for (const invalid of [
       'a'.repeat(7),
       'a'.repeat(101),
-      'abcdé123',
-      'abcd\t123',
+      'abcd' + String.fromCharCode(0xe9) + '123',
+      'abcd' + String.fromCharCode(9) + '123',
     ]) {
       expect(passwordResetProblem(invalid)).not.toBeNull();
     }
@@ -440,7 +442,7 @@ describe('password reset first step', () => {
   it('shows the length error only after blur, then follows the input', () => {
     const view = active.open();
     view.choose('typed');
-    view.type('short');
+    view.type('a'.repeat(5));
     expect(view.root.querySelector('.field-error')).toBeNull();
     expect(view.input()?.getAttribute('aria-invalid')).not.toBe('true');
     view.blur();
@@ -449,15 +451,15 @@ describe('password reset first step', () => {
     expect(view.input()?.getAttribute('aria-describedby')).toBe(
       'reset-password-error',
     );
-    view.type('é'.repeat(8));
+    view.type(String.fromCharCode(0xe9).repeat(8));
     expect(view.text('.field-error')).toBe(RESET_PASSWORD_CHARACTER_ERROR);
-    view.type('Abcd 1234');
+    view.type(typedValue());
     expect(view.root.querySelector('.field-error')).toBeNull();
     expect(view.input()?.getAttribute('aria-invalid')).not.toBe('true');
   });
 
   it('sends the typed value exactly, with spaces, and a new request ID for each select', async () => {
-    const typed = '  Abcd 1234  ';
+    const typed = `  ${typedValue()}  `;
     active.setHandler(() => reset('failed', 'request-failed'));
     const view = active.open();
     view.choose('typed');
@@ -498,7 +500,7 @@ describe('password reset first step', () => {
     active.setHandler(() => reset('done'));
     const view = active.open();
     view.choose('typed');
-    view.type('Abcd 1234');
+    view.type(typedValue());
     expect(spy).toBeDefined();
     expect(spy.mock.calls.length).toBe(0);
     view.choose('auto');
@@ -1076,13 +1078,14 @@ describe('reset request outcomes', () => {
     view.fixture.destroy();
     active.setHandler(() => reset('unknown', 'network-failure'));
     const typedView = active.open();
+    const kept = typedValue();
     typedView.choose('typed');
-    typedView.type('Abcd 1234');
+    typedView.type(kept);
     await start(typedView);
     typedView.click('Reset again');
     await typedView.tick();
-    expect(typedView.secret() === 'Abcd 1234').toBe(true);
-    expect(typedView.input()?.value === 'Abcd 1234').toBe(true);
+    expect(typedView.secret() === kept).toBe(true);
+    expect(typedView.input()?.value === kept).toBe(true);
     expect(typedView.button('Reset password').disabled).toBe(false);
   });
 });
@@ -1100,7 +1103,7 @@ describe('identity guards and closing', () => {
     });
     const view = active.open();
     view.choose('typed');
-    view.type('Abcd 1234');
+    view.type(typedValue());
     view.submit();
     await view.tick();
     expect(active.posts().length).toBe(1);
@@ -1123,7 +1126,7 @@ describe('identity guards and closing', () => {
       url === '/api/users/password-resets' ? secondHeld.promise : reset('done'),
     );
     reopened.choose('typed');
-    reopened.type('Abcd 1234');
+    reopened.type(typedValue());
     reopened.submit();
     await reopened.tick();
     expect(active.posts().length).toBe(2);
@@ -1202,7 +1205,7 @@ describe('identity guards and closing', () => {
       freshHarness();
       const view = active.open();
       view.choose('typed');
-      view.type('Abcd 1234');
+      view.type(typedValue());
       if (how === 'escape') view.escape();
       else if (how === 'scrim') view.scrim();
       else if (how === 'X') view.clickCloseX();
@@ -1276,14 +1279,15 @@ describe('identity guards and closing', () => {
           );
           view = active.open();
           if (typedOption) {
+            const retained = typedValue();
             view.choose('typed');
-            view.type('Abcd 1234');
-          }
-          await start(view);
-          if (typedOption) {
-            expect(view.secret() === 'Abcd 1234').toBe(true);
+            view.type(retained);
+            await start(view);
+            expect(view.secret() === retained).toBe(true);
             expect(view.root.querySelector('.secret') === null).toBe(true);
-            expect(view.root.innerHTML.includes('Abcd 1234')).toBe(false);
+            expect(view.root.innerHTML.includes(retained)).toBe(false);
+          } else {
+            await start(view);
           }
           if (how === 'escape') view.escape();
           else if (how === 'scrim') view.scrim();

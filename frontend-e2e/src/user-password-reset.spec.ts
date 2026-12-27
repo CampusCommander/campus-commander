@@ -58,7 +58,6 @@ const NAME = 'Amara Okafor';
 const EMAIL = 'amara.okafor@example.org';
 const ROLE_ID = '11111111-1111-4111-8111-111111111111';
 const EXAMPLE = 'Example-0O-1lI-Only';
-const SAMPLE = 'Abcd 1234';
 const now = Date.now();
 const at = (minutes: number) => new Date(now + minutes * 60_000).toISOString();
 const observedAt = at(-2);
