@@ -149,6 +149,8 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
   private readonly injector = inject(Injector);
   private readonly dialogInstance = ++nextDialogInstance;
 
+  private readonly dialogRoot =
+    viewChild<ElementRef<HTMLElement>>('dialogRoot');
   private readonly dialogTitle =
     viewChild.required<ElementRef<HTMLElement>>('dialogTitle');
   private readonly stepHeading =
@@ -171,6 +173,7 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
   private attemptSeq = 0;
   private activeAttempt: ResetAttempt | null = null;
   private owner: string | null = null;
+  private targetKey: string | null = null;
   private mounted = false;
   private closing = false;
   private destroyed = false;
@@ -230,15 +233,18 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
     effect(() => {
       const interrupted = this.auth.interrupted();
       const person = this.person();
+      const target = `${this.userId()}\n${this.user().userId}`;
       untracked(() => {
         if (!this.mounted) return;
-        if (interrupted || person !== this.owner) this.end();
+        if (interrupted || person !== this.owner || target !== this.targetKey)
+          this.end();
       });
     });
   }
 
   ngOnInit(): void {
     this.owner = this.person();
+    this.targetKey = `${this.userId()}\n${this.user().userId}`;
     this.mounted = true;
   }
 
@@ -273,9 +279,18 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
   }
 
   protected submit(click?: MouseEvent): void {
-    if ((click?.detail ?? 0) > 1) return;
-    if (this.step() !== 'first' || this.activeAttempt !== null) return;
-    if (this.option() === 'typed' && this.passwordProblem() !== null) return;
+    if ((click?.detail ?? 0) > 1) {
+      this.keepFocusInside();
+      return;
+    }
+    if (this.step() !== 'first' || this.activeAttempt !== null) {
+      this.keepFocusInside();
+      return;
+    }
+    if (this.option() === 'typed' && this.passwordProblem() !== null) {
+      this.keepFocusInside();
+      return;
+    }
     const person = this.person();
     if (!person || !this.auth.session()) {
       this.end();
@@ -305,8 +320,14 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
   }
 
   protected resetAgain(click?: MouseEvent): void {
-    if ((click?.detail ?? 0) > 1) return;
-    if (this.step() !== 'unknown' && this.step() !== 'failed') return;
+    if ((click?.detail ?? 0) > 1) {
+      this.keepFocusInside();
+      return;
+    }
+    if (this.step() !== 'unknown' && this.step() !== 'failed') {
+      this.keepFocusInside();
+      return;
+    }
     if (this.option() === 'auto') this.clearSecret();
     this.copyState.set(null);
     this.failed.set(null);
@@ -316,8 +337,14 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
   }
 
   protected async copyPassword(click?: MouseEvent): Promise<void> {
-    if ((click?.detail ?? 0) > 1) return;
-    if (this.step() !== 'done' || this.closing) return;
+    if ((click?.detail ?? 0) > 1) {
+      this.keepFocusInside();
+      return;
+    }
+    if (this.step() !== 'done' || this.closing) {
+      this.keepFocusInside();
+      return;
+    }
     const value = this.secret();
     if (!value) return;
     try {
@@ -330,21 +357,61 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
     }
   }
 
+  protected scrimMouseDown(event: MouseEvent): void {
+    // The scrim is outside the focus trap. A pointer press must not move focus to the page.
+    event.preventDefault();
+    this.keepFocusInside();
+  }
+
   protected scrimClick(event: MouseEvent): void {
-    if (this.step() === 'progress' || this.step() === 'done') return;
+    if (
+      (event.detail ?? 0) > 1 ||
+      this.step() === 'progress' ||
+      this.step() === 'done'
+    ) {
+      this.keepFocusInside();
+      return;
+    }
     this.close(event);
   }
 
-  /** Escape closes from anywhere in the page while the dialog is open, including after a
-   * scrim click moved focus out of the dialog or while a request runs (UI-09). */
+  /** Escape closes from anywhere in the page while the dialog is open, including while a
+   * request runs (UI-09). */
   @HostListener('document:keydown.escape')
   protected onDocumentEscape(): void {
     this.close();
   }
 
+  /** A modal dialog never hands focus to the page behind it while it is open. */
+  @HostListener('document:focusin', ['$event'])
+  protected onDocumentFocusIn(event: FocusEvent): void {
+    if (this.closing || this.destroyed || !this.mounted) return;
+    const root = this.dialogRoot()?.nativeElement;
+    const target = event.target;
+    if (root && target instanceof Node && root.contains(target)) return;
+    this.focusInside();
+  }
+
   protected close(click?: MouseEvent): void {
-    if ((click?.detail ?? 0) > 1) return;
+    if ((click?.detail ?? 0) > 1) {
+      this.keepFocusInside();
+      return;
+    }
     this.end();
+  }
+
+  private keepFocusInside(): void {
+    const root = this.dialogRoot()?.nativeElement;
+    const active = document.activeElement;
+    if (root && active instanceof Node && root.contains(active)) return;
+    this.focusInside();
+  }
+
+  private focusInside(): void {
+    if (this.closing || this.destroyed) return;
+    const target =
+      this.stepHeading()?.nativeElement ?? this.dialogTitle()?.nativeElement;
+    if (target && document.activeElement !== target) target.focus();
   }
 
   private end(): void {
@@ -380,17 +447,16 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
   }
 
   private async runAttempt(attempt: ResetAttempt): Promise<void> {
+    // The status reads run beside the POST. A POST that never answers must not hide a
+    // result that is already available, and the 45 second deadline covers both.
+    void this.poll(attempt);
     const answer = await this.post(attempt);
     if (!this.isCurrent(attempt)) return;
     if (answer.status === 200) {
       const outcome = this.readOutcome(answer.body);
-      if (outcome !== null) {
-        if (outcome.outcome !== 'running') {
-          this.applyOutcome(attempt, outcome);
-          return;
-        }
+      if (outcome !== null && outcome.outcome !== 'running') {
+        this.applyOutcome(attempt, outcome);
       }
-      await this.poll(attempt);
       return;
     }
     if (answer.status === 401) {
@@ -399,9 +465,7 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
     }
     if (answer.status >= 400 && answer.status < 500) {
       this.applyFailure(attempt, answer);
-      return;
     }
-    await this.poll(attempt);
   }
 
   private async post(attempt: ResetAttempt): Promise<RawAnswer> {
@@ -448,13 +512,9 @@ export class UserPasswordResetDialog implements OnInit, OnDestroy {
 
   private async poll(attempt: ResetAttempt): Promise<void> {
     let repeated = false;
-    let first = true;
     while (this.isCurrent(attempt)) {
-      if (!first) {
-        const waited = await this.pause(attempt, RESET_POLL_INTERVAL_MS);
-        if (!waited || !this.isCurrent(attempt)) return;
-      }
-      first = false;
+      const waited = await this.pause(attempt, RESET_POLL_INTERVAL_MS);
+      if (!waited || !this.isCurrent(attempt)) return;
       const answer = await this.read(attempt);
       if (!this.isCurrent(attempt)) return;
       if (answer.status === 401) {
