@@ -213,6 +213,12 @@ interface State {
   jobs: Record<string, JobFixture>;
   prepareOnce: { status: number; reason: string }[];
   confirmOnce: { status: number; reason: string }[];
+  targetsOnce: { status: number; reason: string }[];
+  holdTargets: HeldGate | null;
+  holdTargetsAt: number | null;
+  rowsOnce: { status: number; reason: string }[];
+  holdRows: HeldGate | null;
+  holdRowsAt: number | null;
   previews: number;
   currentPreviewId: string;
   prepareBodies: unknown[];
@@ -255,6 +261,12 @@ function resetState(extra: Partial<State> = {}): void {
     jobs: {},
     prepareOnce: [],
     confirmOnce: [],
+    targetsOnce: [],
+    holdTargets: null,
+    holdTargetsAt: null,
+    rowsOnce: [],
+    holdRows: null,
+    holdRowsAt: null,
     previews: 0,
     currentPreviewId: '2f1c6a0e-6d3b-4a1f-9f0e-3c4ce0b6a930',
     prepareBodies: [],
@@ -806,6 +818,11 @@ async function answer(route: Route): Promise<void> {
   }
   if (/^\/api\/users\/account-previews\/[^/]+\/targets$/.test(path)) {
     state.targetsReads += 1;
+    const read = state.targetsReads;
+    if (state.holdTargets && state.holdTargetsAt === read)
+      await state.holdTargets.gate;
+    const refusal = state.targetsOnce.shift();
+    if (refusal) return json({ reason: refusal.reason }, refusal.status);
     const [currentValue, newValue] = targetRow(state.exclusionReason);
     return json(
       userAccountTargetsPageSchema.parse({
@@ -864,10 +881,14 @@ async function answer(route: Route): Promise<void> {
     const displayId = decodeURIComponent(rowsMatch[1]);
     const job = state.jobs[displayId];
     if (!job) return json({ reason: 'job-not-found' }, 404);
-    const answerRows = rowsAnswer(job);
     state.rowsReads += 1;
     state.rowsReadsByDisplay[displayId] =
       (state.rowsReadsByDisplay[displayId] ?? 0) + 1;
+    const read = state.rowsReadsByDisplay[displayId];
+    if (state.holdRows && state.holdRowsAt === read) await state.holdRows.gate;
+    const refusal = state.rowsOnce.shift();
+    if (refusal) return json({ reason: refusal.reason }, refusal.status);
+    const answerRows = rowsAnswer(job);
     return json(answerRows);
   }
   const jobMatch = /^\/api\/jobs\/([^/]+)$/.exec(path);
@@ -977,6 +998,47 @@ async function finishAction(
   await expect(dialog.locator('.result-line')).toContainText(
     actionDone[action],
   );
+}
+
+async function reachByTab(page: Page, target: Locator): Promise<void> {
+  for (let press = 0; press < 80; press += 1) {
+    if (await target.evaluate((element) => element === document.activeElement))
+      return;
+    await page.keyboard.press('Tab');
+  }
+  throw new Error('Tab does not reach the control.');
+}
+
+async function openActionByKeyboard(
+  page: Page,
+  action: AccountAction,
+): Promise<Locator> {
+  const trigger = page.locator('.actions-menu button');
+  await expect(trigger).toBeVisible();
+  await reachByTab(page, trigger);
+  await page.keyboard.press('Enter');
+  const menu = page.locator('.mat-mdc-menu-panel');
+  await expect(menu).toBeVisible();
+  await settleMenu(menu);
+  const label = actionLabels[action];
+  for (let press = 0; press < 10; press += 1) {
+    const text = await page.evaluate(
+      () =>
+        (document.activeElement as HTMLElement | null)?.textContent?.trim() ??
+        '',
+    );
+    if (text === label) break;
+    await page.keyboard.press('ArrowDown');
+  }
+  await expect(
+    menu.locator('[mat-menu-item]', { hasText: label }),
+  ).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(menu).toBeHidden();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('#account-title')).toBeFocused();
+  return dialog;
 }
 
 async function expectNoSidewaysScroll(page: Page): Promise<void> {
@@ -2626,4 +2688,86 @@ test('Close keeps one reader for each job while another action runs and results 
     'Require password change',
   ]);
   await page.keyboard.press('Escape');
+});
+
+test('keyboard Retry on a held target read keeps focus inside and Escape closes without a confirm', async ({
+  page,
+}) => {
+  await install(page);
+  const hold = deferred();
+  resetState({
+    proposed: 0,
+    exclusionReason: 'already-suspended',
+    targetsOnce: [{ status: 503, reason: 'users-unavailable' }],
+    holdTargets: hold,
+    holdTargetsAt: 2,
+  });
+  await openDetails(page);
+  const actionsButton = page.locator('.actions-menu button');
+  const dialog = await openActionByKeyboard(page, 'suspend');
+  await reachByTab(page, button(dialog, 'Suspend user'));
+  await page.keyboard.press('Enter');
+  await expect(dialog.locator('.action-note')).toContainText(
+    'Campus Commander could not read the results. Retry.',
+  );
+  await expect.poll(() => state.targetsReads).toBe(1);
+  expect(state.confirmBodies).toHaveLength(0);
+  const retry = button(dialog, 'Retry');
+  await reachByTab(page, retry);
+  await page.keyboard.press('Enter');
+  await expect.poll(() => state.targetsReads).toBe(2);
+  await expect(dialog.locator('#account-title')).toBeFocused();
+  expect(
+    await dialog.evaluate((root) => root.contains(document.activeElement)),
+  ).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(actionsButton).toBeFocused();
+  hold.release();
+  await settle(page);
+  await expect(dialog).toBeHidden();
+  expect(state.confirmBodies).toHaveLength(0);
+  expect(state.targetsReads).toBe(2);
+});
+
+test('keyboard Retry on a held result read keeps focus inside, Escape closes, and the outcome lands on the card', async ({
+  page,
+}) => {
+  await install(page);
+  const hold = deferred();
+  resetState({
+    rowsOnce: [{ status: 503, reason: 'job-results-unavailable' }],
+    holdRows: hold,
+    holdRowsAt: 2,
+  });
+  await openDetails(page);
+  const actionsButton = page.locator('.actions-menu button');
+  const dialog = await openActionByKeyboard(page, 'suspend');
+  await reachByTab(page, button(dialog, 'Suspend user'));
+  await page.keyboard.press('Enter');
+  await expect(dialog.locator('.action-note')).toContainText(
+    'Campus Commander could not read the results. Retry.',
+  );
+  await expect.poll(() => state.rowsReads).toBe(1);
+  const retry = button(dialog, 'Retry');
+  await reachByTab(page, retry);
+  await page.keyboard.press('Enter');
+  await expect.poll(() => state.rowsReads).toBe(2);
+  await expect(dialog.locator('#account-title')).toBeFocused();
+  expect(
+    await dialog.evaluate((root) => root.contains(document.activeElement)),
+  ).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(actionsButton).toBeFocused();
+  hold.release();
+  await expect(page.locator('section.account .saved-line')).toContainText(
+    actionSaved['suspend'],
+  );
+  await expect(
+    page.locator('section.account .facts-list > div', { hasText: 'Status' }),
+  ).toContainText('Suspended');
+  await expect(dialog).toBeHidden();
+  expect(state.rowsReads).toBe(2);
+  expect(state.jobReadsByDisplay['UAC-002']).toBe(1);
 });

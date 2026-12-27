@@ -133,6 +133,10 @@ class Api {
   reason: UserAccountTarget['reason'] = null;
   outcomes: JobAccountOutcome[] = ['succeeded'];
   status: JobStatus = 'completed';
+  /** A controlled job of another action, to prove the dialog never credits it. */
+  jobAction: string | null = null;
+  /** A controlled row value that differs from the requested change. */
+  rowNewValue: UserAccountValue | undefined = undefined;
   previews = 0;
   confirmations = 0;
   readonly displayId = 'UAC-002';
@@ -142,6 +146,8 @@ class Api {
     Record<Route, (() => Response | Promise<Response>)[]>
   > = {};
   readonly held: Partial<Record<Route, Promise<void>>> = {};
+  /** The route call number from which the held answer waits (1 is the first). */
+  readonly heldFrom: Partial<Record<Route, number>> = {};
   readonly calls: { route: Route; path: string; body: unknown }[] = [];
   readonly faults: unknown[] = [];
 
@@ -159,7 +165,8 @@ class Api {
             ? 'prepare'
             : (parts[3] as 'targets' | 'confirm');
     this.calls.push({ route, path, body });
-    await this.held[route];
+    const routeCalls = this.of(route).length;
+    if (routeCalls >= (this.heldFrom[route] ?? 1)) await this.held[route];
     const next = this.once[route]?.shift();
     if (next) return next();
     try {
@@ -246,7 +253,11 @@ class Api {
       primaryEmail: EMAIL,
       currentValue,
       newValue:
-        action === 'move-users' ? (this.destination ?? newValue) : newValue,
+        this.rowNewValue !== undefined
+          ? this.rowNewValue
+          : action === 'move-users'
+            ? (this.destination ?? newValue)
+            : newValue,
       outcome,
       failureText:
         outcome === 'succeeded'
@@ -283,7 +294,7 @@ class Api {
       jobId: this.jobId,
       displayId: this.currentDisplayId,
       revision: 2,
-      action: jobActions[this.action][0],
+      action: this.jobAction ?? jobActions[this.action][0],
       status: this.status,
       entityType: 'user',
       scope: { kind: 'devices', deviceCount: this.outcomes.length },
@@ -1309,6 +1320,72 @@ describe('a confirm without a clear answer', () => {
     });
     release();
     await view.until(() => expect(api.of('job')).toHaveLength(1));
+  });
+
+  it('rejects a job of another action and never declares success', async () => {
+    const api = new Api();
+    api.jobAction = 'sign-out-users';
+    const { open } = setup(api);
+    const view = open('suspend');
+    view.click('Suspend user');
+    await view.until(() =>
+      expect(view.text('.action-note')).toBe(
+        'Campus Commander could not read the job. The job continues. Open the job to follow it.',
+      ),
+    );
+    expect(view.root.querySelector('.result-step')).toBeNull();
+    expect(view.root.textContent).not.toContain(`${NAME} is suspended.`);
+    expect(view.page.result).not.toHaveBeenCalled();
+    expect(api.of('rows')).toEqual([]);
+    expect(api.of('confirm')).toHaveLength(1);
+    expect(view.control('View job')?.getAttribute('href')).toBe(
+      '/jobs/UAC-002',
+    );
+    view.click('Done');
+    expect(view.page.closed).toHaveBeenCalled();
+  });
+
+  it('treats a successful row of another Move destination as unconfirmed', async () => {
+    const api = new Api();
+    api.rowNewValue = '/Students';
+    const { open } = setup(api);
+    const view = open('move-org-unit');
+    await view.tree();
+    view.chooseUnit('ou-students-middle');
+    view.click('Move user');
+    await view.result();
+    expect(view.text('.result-line')).toBe('The result is not confirmed.');
+    expect(view.text('.result-note')).toBe('');
+    const block = view.root.querySelector('.result-block')!;
+    expect(block.classList.contains('is-warning')).toBe(true);
+    expect(block.classList.contains('is-error')).toBe(false);
+    expect(view.root.textContent).not.toContain(
+      `${NAME} is in /Students/Middle School.`,
+    );
+    expect(view.page.result).toHaveBeenCalledWith({
+      userId: USER_ID,
+      action: 'move-org-unit',
+      displayId: 'UAC-002',
+      outcome: 'unknown',
+    });
+    expect(api.of('confirm')).toHaveLength(1);
+  });
+
+  it('treats a successful Suspend row of another value as unconfirmed', async () => {
+    const api = new Api();
+    api.rowNewValue = false;
+    const { open } = setup(api);
+    const view = open('suspend');
+    view.click('Suspend user');
+    await view.result();
+    expect(view.text('.result-line')).toBe('The result is not confirmed.');
+    expect(view.root.textContent).not.toContain(`${NAME} is suspended.`);
+    expect(view.page.result).toHaveBeenCalledWith({
+      userId: USER_ID,
+      action: 'suspend',
+      displayId: 'UAC-002',
+      outcome: 'unknown',
+    });
   });
 });
 

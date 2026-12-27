@@ -8,6 +8,7 @@ import type {
   JobStatus,
   UserAccountActionEntry,
   UserAccountPreview,
+  UserAccountValue,
   UserAttributeCategories,
   UserAttributeField,
   UserDetail,
@@ -1451,6 +1452,26 @@ class AccountApi {
   readonly heldActions: Record<string, Promise<void>> = {};
   heldConfirm: Promise<void> | undefined;
   heldJob: Promise<void> | undefined;
+  /** Result reads of a job that hold or fail on purpose. */
+  readonly onceRows: (() => Response | Promise<Response>)[] = [];
+  heldRows: Promise<void> | undefined;
+  /** The rows call number from which the held answer waits (1 is the first). */
+  holdRowsFrom = 0;
+  /** Display IDs answered to the next confirms, then the fixed display ID. */
+  readonly displayQueue: string[] = [];
+  /** Per-job answers that differ from the action of the preview. */
+  readonly jobOverrides: Record<
+    string,
+    {
+      action?: string;
+      status?: JobStatus;
+      outcome?: JobAccountOutcome;
+      hold?: Promise<void>;
+      newValue?: UserAccountValue;
+      rowUserId?: string | null;
+      rowName?: string | null;
+    }
+  > = {};
   readonly onceConfirm: (() => Response | Promise<Response>)[] = [];
   readonly actionsCalls: string[] = [];
   readonly prepareCalls: { path: string; body: unknown }[] = [];
@@ -1469,6 +1490,15 @@ class AccountApi {
   status: JobStatus = 'completed';
   readonly displayId = 'UAC-002';
   readonly jobId = '8f2b4b19-4c6a-47fd-8d0a-0f3ce4b0f2a1';
+  private readonly jobs: Record<
+    string,
+    {
+      action: AccountBulkActionValue;
+      destination: string | null;
+      outcome: JobAccountOutcome;
+      status: JobStatus;
+    }
+  > = {};
 
   readonly request = async (path: string, body?: unknown) => {
     const url = new URL(path, 'https://campus.example.org');
@@ -1481,6 +1511,33 @@ class AccountApi {
       const once = this.onceActions[userId]?.shift();
       if (once) return once();
       return Response.json({ actions: this.entries[userId] ?? [] });
+    }
+    if (pathname === '/api/users/account-org-units') {
+      return Response.json({
+        state: 'granted',
+        scope:
+          'https://www.googleapis.com/auth/admin.directory.orgunit.readonly',
+        failure: null,
+        orgUnits: [
+          {
+            orgUnitId: 'ou-students',
+            name: 'Students',
+            orgUnitPath: '/Students',
+            parentOrgUnitId: null,
+            writable: true,
+          },
+          {
+            orgUnitId: 'ou-students-middle',
+            name: 'Middle School',
+            orgUnitPath: '/Students/Middle School',
+            parentOrgUnitId: 'ou-students',
+            writable: true,
+          },
+        ],
+        observedAt: '2026-11-01T12:50:00.000Z',
+        stale: false,
+        refreshJobId: null,
+      });
     }
     if (pathname === '/api/users/account-previews') {
       this.prepareCalls.push({ path: pathname, body });
@@ -1506,10 +1563,18 @@ class AccountApi {
         if (this.afterConfirm[this.targetUserId])
           this.entries[this.targetUserId] =
             this.afterConfirm[this.targetUserId];
+        const displayId = this.displayQueue.shift() ?? this.displayId;
+        this.jobs[displayId] = {
+          action: this.action,
+          destination:
+            this.action === 'move-org-unit' ? this.destination : null,
+          outcome: this.outcomes[0]!,
+          status: this.status,
+        };
         return Response.json(
           userAccountJobReceiptSchema.parse({
             jobId: this.jobId,
-            displayId: this.displayId,
+            displayId,
           }),
         );
       } catch (fault) {
@@ -1519,13 +1584,20 @@ class AccountApi {
     }
     if (/^\/api\/jobs\/[^/]+\/account-rows$/.test(pathname)) {
       this.rowsCalls.push(pathname);
-      return Response.json(this.rows());
+      const displayId = decodeURIComponent(pathname.split('/')[3] ?? '');
+      const next = this.onceRows.shift();
+      if (next) return next();
+      if (this.heldRows && this.rowsCalls.length >= this.holdRowsFrom)
+        await this.heldRows;
+      return Response.json(this.rows(displayId));
     }
     if (/^\/api\/jobs\/[^/]+$/.test(pathname)) {
       this.jobCalls.push(pathname);
-      await this.heldJob;
+      const displayId = decodeURIComponent(pathname.split('/')[3] ?? '');
+      const over = this.jobOverrides[displayId];
+      await (over?.hold ?? this.heldJob);
       try {
-        return Response.json(this.job());
+        return Response.json(this.job(displayId));
       } catch (fault) {
         this.faults.push(fault);
         throw fault;
@@ -1551,16 +1623,25 @@ class AccountApi {
     });
   }
 
-  private job(): JobDetail {
+  private job(displayId: string): JobDetail {
     const createdAt = '2026-11-01T13:11:00.000Z';
     const finishedAt = '2026-11-01T13:12:00.000Z';
-    const action = jobActionOf(this.action);
+    const meta = this.jobs[displayId] ?? {
+      action: this.action,
+      destination: this.action === 'move-org-unit' ? this.destination : null,
+      outcome: this.outcomes[0] ?? ('succeeded' as const),
+      status: this.status,
+    };
+    const over = this.jobOverrides[displayId];
+    const outcome = over?.outcome ?? meta.outcome;
+    const action = over?.action ?? jobActionOf(meta.action);
+    const status = over?.status ?? meta.status;
     return jobDetailSchema.parse({
       jobId: this.jobId,
-      displayId: this.displayId,
+      displayId,
       revision: 2,
       action,
-      status: this.status,
+      status,
       entityType: 'user',
       scope: { kind: 'devices', deviceCount: 1 },
       requestedBy: {
@@ -1576,12 +1657,10 @@ class AccountApi {
       finishedAt,
       progress: {
         total: 1,
-        succeeded: this.outcomes[0] === 'succeeded' ? 1 : 0,
-        failed: ['failed', 'unknown', 'cancelled'].includes(this.outcomes[0])
-          ? 1
-          : 0,
+        succeeded: outcome === 'succeeded' ? 1 : 0,
+        failed: ['failed', 'unknown', 'cancelled'].includes(outcome) ? 1 : 0,
         unknown: 0,
-        skipped: this.outcomes[0] === 'skipped' ? 1 : 0,
+        skipped: outcome === 'skipped' ? 1 : 0,
         expired: 0,
         cancelled: 0,
         pending: 0,
@@ -1602,7 +1681,7 @@ class AccountApi {
       latestActivity: {
         at: finishedAt,
         failed: {
-          count: this.outcomes[0] === 'failed' ? 1 : 0,
+          count: outcome === 'failed' ? 1 : 0,
           operations: [],
         },
         unknown: { count: 0, operations: [] },
@@ -1616,30 +1695,47 @@ class AccountApi {
     });
   }
 
-  private rows() {
-    const outcome = this.outcomes[0];
+  private rows(displayId: string) {
+    const meta = this.jobs[displayId] ?? {
+      action: this.action,
+      destination: this.action === 'move-org-unit' ? this.destination : null,
+      outcome: this.outcomes[0] ?? ('succeeded' as const),
+      status: this.status,
+    };
+    const over = this.jobOverrides[displayId];
+    const action = meta.action;
+    const outcome = over?.outcome ?? meta.outcome;
     const currentValue =
-      this.action === 'suspend'
+      action === 'suspend'
         ? false
-        : this.action === 'reactivate'
+        : action === 'reactivate'
           ? true
-          : this.action === 'move-org-unit'
+          : action === 'move-org-unit'
             ? '/Students/High School'
             : null;
-    const newValue =
-      this.action === 'suspend'
+    const planned =
+      action === 'suspend'
         ? true
-        : this.action === 'reactivate'
+        : action === 'reactivate'
           ? false
-          : this.action === 'move-org-unit'
-            ? (this.destination ?? '/Students/Middle School')
+          : action === 'move-org-unit'
+            ? (meta.destination ?? '/Students/Middle School')
             : null;
+    const newValue = over?.newValue !== undefined ? over.newValue : planned;
+    const rowUserId =
+      over?.rowUserId !== undefined
+        ? over.rowUserId
+        : (this.rowUserId ?? this.targetUserId);
+    const rowName =
+      over?.rowName !== undefined
+        ? over.rowName
+        : (this.rowName ?? 'Amara Okafor');
     return jobAccountRowsPageSchema.parse({
       rows: [
         {
           operation: 1,
-          userId: this.rowUserId ?? this.targetUserId,
-          userName: this.rowName ?? 'Amara Okafor',
+          userId: rowUserId,
+          userName: rowName,
           primaryEmail: 'amara.okafor@example.org',
           currentValue,
           newValue,
@@ -2595,12 +2691,14 @@ describe('the Account actions menu and card (S4-F3)', () => {
     ).not.toContain('Suspension reason');
   });
 
-  it('closes the dialog when the record read fails after a result', async () => {
+  it('closes the dialog when the record read fails after a result, and Retry never rearms the action', async () => {
     const api = new AccountApi();
     api.entries['110000000000000000001'] = [
       { action: 'suspend', refusal: null },
     ];
-    const { fixture, element, store } = await setup({ api: api.request });
+    const { fixture, element, store, fact } = await setup({
+      api: api.request,
+    });
     store.user.mockResolvedValueOnce({ kind: 'failed' });
     await pickMenu(fixture, element, 'Suspend');
     await waitDialog(fixture, element);
@@ -2615,7 +2713,485 @@ describe('the Account actions menu and card (S4-F3)', () => {
       expect(element.querySelector('app-user-account-user-dialog')).toBeNull();
     });
     expect(element.querySelector('section.account')).toBeNull();
+
+    store.user.mockResolvedValue({
+      kind: 'user',
+      user: user({ suspended: true, suspensionReason: 'ADMIN' }),
+    });
+    [...element.querySelectorAll('button')]
+      .find((candidate) => cleanText(candidate) === 'Retry')!
+      .click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(fact('Status')).toBe('Suspended');
+    });
+    expect(element.querySelector('app-user-account-user-dialog')).toBeNull();
+    expect(cleanText(element.querySelector('.account .saved-line'))).toContain(
+      'Status saved to Google · Job UAC-002',
+    );
+    expect(api.prepareCalls).toHaveLength(1);
+    expect(api.confirmCalls).toHaveLength(1);
   });
+
+  it('never marks the card saved when the job action does not match, after Close', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = [
+      { action: 'suspend', refusal: null },
+    ];
+    api.jobOverrides['UAC-002'] = { action: 'sign-out-users' };
+    let release: () => void = () => undefined;
+    api.heldJob = new Promise((resolve) => (release = resolve));
+    const { fixture, element, fact } = await setup({ api: api.request });
+    await pickMenu(fixture, element, 'Suspend');
+    await waitDialog(fixture, element);
+    dialogControl(element, 'Suspend user')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        element.querySelector('app-user-account-user-dialog mat-progress-bar'),
+      ).not.toBeNull();
+    });
+    dialogControl(element, 'Close')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(element.querySelector('app-user-account-user-dialog')).toBeNull();
+    });
+    release();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        cleanText(element.querySelector('.account .saved-line')),
+      ).toContain('The job needs review. · Job UAC-002');
+    });
+    expect(element.textContent).not.toContain('Status saved to Google');
+    expect(fact('Status')).toBe('Active');
+    expect(api.rowsCalls).toEqual([]);
+  });
+
+  it('never marks a Move saved when the row names another organization unit', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = [
+      { action: 'move-org-unit', refusal: null },
+    ];
+    api.jobOverrides['UAC-002'] = { newValue: '/Students' };
+    let release: () => void = () => undefined;
+    api.heldJob = new Promise((resolve) => (release = resolve));
+    const { fixture, element, fact } = await setup({ api: api.request });
+    await pickMenu(fixture, element, 'Move to OU');
+    await waitDialog(fixture, element);
+    const unit = await vi.waitFor(() => {
+      fixture.detectChanges();
+      const found = element.querySelector<HTMLElement>(
+        '[role="treeitem"][data-ou-id="ou-students-middle"]',
+      );
+      expect(found).not.toBeNull();
+      return found!;
+    });
+    unit.click();
+    fixture.detectChanges();
+    dialogControl(element, 'Move user')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        element.querySelector('app-user-account-user-dialog mat-progress-bar'),
+      ).not.toBeNull();
+    });
+    expect(api.prepareCalls[0].body).toEqual({
+      userId: '110000000000000000001',
+      action: 'move-org-unit',
+      destination: '/Students/Middle School',
+    });
+    dialogControl(element, 'Close')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(element.querySelector('app-user-account-user-dialog')).toBeNull();
+    });
+    release();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        cleanText(element.querySelector('.account .saved-line')),
+      ).toContain('The job needs review. · Job UAC-002');
+    });
+    expect(element.textContent).not.toContain(
+      'Organization unit saved to Google',
+    );
+    expect(fact('Organization unit')).toBe('/Students/High School');
+    expect(api.rowsCalls).toHaveLength(1);
+  });
+
+  it('names the running job when Close precedes the accepted receipt, then shows its outcome', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = [
+      { action: 'suspend', refusal: null },
+    ];
+    api.afterConfirm['110000000000000000001'] = [
+      { action: 'reactivate', refusal: null },
+    ];
+    let releaseConfirm: () => void = () => undefined;
+    api.heldConfirm = new Promise((resolve) => (releaseConfirm = resolve));
+    let releaseJob: () => void = () => undefined;
+    api.heldJob = new Promise((resolve) => (releaseJob = resolve));
+    const { fixture, element, store, fact } = await setup({
+      api: api.request,
+    });
+    store.user.mockResolvedValue({
+      kind: 'user',
+      user: user({ suspended: true, suspensionReason: 'ADMIN' }),
+    });
+    await pickMenu(fixture, element, 'Suspend');
+    await waitDialog(fixture, element);
+    dialogControl(element, 'Suspend user')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => expect(api.confirmCalls).toHaveLength(1));
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        cleanText(
+          element.querySelector('app-user-account-user-dialog .step h3'),
+        ),
+      ).toBe('Creating the job…');
+    });
+    dialogControl(element, 'Close')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(element.querySelector('app-user-account-user-dialog')).toBeNull();
+    });
+    releaseConfirm();
+    await vi.waitFor(() => expect(api.jobCalls).toHaveLength(1));
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        cleanText(element.querySelector('.account .saved-line')),
+      ).toContain('The job is still running. · Job UAC-002');
+    });
+    expect(
+      element.querySelector('.account .saved-line a')?.getAttribute('href'),
+    ).toBe('/jobs/UAC-002');
+    expect(fact('Status')).toBe('Active');
+    expect(api.jobCalls).toHaveLength(1);
+    releaseJob();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        cleanText(element.querySelector('.account .saved-line')),
+      ).toContain('Status saved to Google · Job UAC-002');
+    });
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(fact('Status')).toBe('Suspended');
+    });
+    expect(api.jobCalls).toHaveLength(1);
+    expect(api.rowsCalls).toHaveLength(1);
+    expect(store.user).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    {
+      outcome: 'succeeded' as const,
+      saved: 'Status saved to Google',
+      after: 'Suspended' as const,
+    },
+    {
+      outcome: 'failed' as const,
+      saved: 'The change did not save.',
+      after: 'Active' as const,
+    },
+    {
+      outcome: 'unknown' as const,
+      saved: 'The job needs review.',
+      after: 'Active' as const,
+    },
+  ])(
+    'keeps the real $outcome result when Close lands during a result Retry',
+    async (item) => {
+      const api = new AccountApi();
+      api.entries['110000000000000000001'] = [
+        { action: 'suspend', refusal: null },
+      ];
+      api.afterConfirm['110000000000000000001'] = [
+        { action: 'reactivate', refusal: null },
+      ];
+      api.outcomes = [item.outcome];
+      api.status = item.outcome === 'unknown' ? 'needs-review' : 'completed';
+      api.onceRows.push(() =>
+        Response.json({ reason: 'job-results-unavailable' }, { status: 503 }),
+      );
+      let releaseRows: () => void = () => undefined;
+      api.heldRows = new Promise((resolve) => (releaseRows = resolve));
+      api.holdRowsFrom = 2;
+      const { fixture, element, store, fact } = await setup({
+        api: api.request,
+      });
+      store.user.mockResolvedValue({
+        kind: 'user',
+        user: user(
+          item.outcome === 'succeeded'
+            ? { suspended: true, suspensionReason: 'ADMIN' }
+            : {},
+        ),
+      });
+      await pickMenu(fixture, element, 'Suspend');
+      await waitDialog(fixture, element);
+      dialogControl(element, 'Suspend user')!.click();
+      fixture.detectChanges();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(
+          cleanText(
+            element.querySelector('app-user-account-user-dialog .action-note'),
+          ),
+        ).toBe('Campus Commander could not read the results. Retry.');
+      });
+      expect(api.rowsCalls).toHaveLength(1);
+      dialogControl(element, 'Retry')!.click();
+      fixture.detectChanges();
+      await vi.waitFor(() => expect(api.rowsCalls).toHaveLength(2));
+      dialogControl(element, 'Close')!.click();
+      fixture.detectChanges();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(
+          element.querySelector('app-user-account-user-dialog'),
+        ).toBeNull();
+      });
+      releaseRows();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(
+          cleanText(element.querySelector('.account .saved-line')),
+        ).toContain(`${item.saved} · Job UAC-002`);
+      });
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(fact('Status')).toBe(item.after);
+      });
+      expect(api.rowsCalls).toHaveLength(2);
+      expect(api.jobCalls).toHaveLength(1);
+      expect(store.user).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('keeps a genuine unreadable result as needs review when Close lands before Retry', async () => {
+    const api = new AccountApi();
+    api.entries['110000000000000000001'] = [
+      { action: 'suspend', refusal: null },
+    ];
+    api.onceRows.push(() =>
+      Response.json({ reason: 'job-results-unavailable' }, { status: 503 }),
+    );
+    const { fixture, element, fact } = await setup({ api: api.request });
+    await pickMenu(fixture, element, 'Suspend');
+    await waitDialog(fixture, element);
+    dialogControl(element, 'Suspend user')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        cleanText(
+          element.querySelector('app-user-account-user-dialog .action-note'),
+        ),
+      ).toBe('Campus Commander could not read the results. Retry.');
+    });
+    dialogControl(element, 'Close')!.click();
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        cleanText(element.querySelector('.account .saved-line')),
+      ).toContain('The job needs review. · Job UAC-002');
+    });
+    expect(fact('Status')).toBe('Active');
+    expect(api.rowsCalls).toHaveLength(1);
+    expect(api.jobCalls).toHaveLength(1);
+  });
+
+  it.each([
+    { open: false, retryBeforeFinish: false },
+    { open: true, retryBeforeFinish: false },
+    { open: true, retryBeforeFinish: true },
+  ])(
+    'keeps the newer result and never rearms Suspend after an older failed refresh (open=$open, retryBeforeFinish=$retryBeforeFinish)',
+    async (variant) => {
+      const api = new AccountApi();
+      const userId = '110000000000000000001';
+      api.entries[userId] = [
+        { action: 'sign-out', refusal: null },
+        { action: 'suspend', refusal: null },
+      ];
+      api.afterConfirm[userId] = api.entries[userId];
+      api.displayQueue.push('UAC-002', 'UAC-003');
+      let release002: () => void = () => undefined;
+      let release003: () => void = () => undefined;
+      api.jobOverrides['UAC-002'] = {
+        hold: new Promise((resolve) => (release002 = resolve)),
+        outcome: 'succeeded',
+      };
+      api.jobOverrides['UAC-003'] = {
+        hold: new Promise((resolve) => (release003 = resolve)),
+        outcome: 'succeeded',
+      };
+      const { fixture, element, store, fact } = await setup({
+        api: api.request,
+      });
+      store.user.mockResolvedValue({ kind: 'failed' });
+
+      await pickMenu(fixture, element, 'Sign out');
+      await waitDialog(fixture, element);
+      dialogControl(element, 'Sign out user')!.click();
+      fixture.detectChanges();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(
+          element.querySelector(
+            'app-user-account-user-dialog mat-progress-bar',
+          ),
+        ).not.toBeNull();
+      });
+      await vi.waitFor(() =>
+        expect(
+          api.jobCalls.filter((path) => path === '/api/jobs/UAC-002'),
+        ).toHaveLength(1),
+      );
+      dialogControl(element, 'Close')!.click();
+      fixture.detectChanges();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(
+          element.querySelector('app-user-account-user-dialog'),
+        ).toBeNull();
+      });
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(
+          cleanText(element.querySelector('.account .saved-line')),
+        ).toContain('The job is still running. · Job UAC-002');
+      });
+
+      await pickMenu(fixture, element, 'Suspend');
+      await waitDialog(fixture, element);
+      dialogControl(element, 'Suspend user')!.click();
+      fixture.detectChanges();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(
+          cleanText(
+            element.querySelector('app-user-account-user-dialog #account-sub'),
+          ),
+        ).toContain('Job UAC-003 · Running');
+      });
+      await vi.waitFor(() =>
+        expect(
+          api.jobCalls.filter((path) => path === '/api/jobs/UAC-003'),
+        ).toHaveLength(1),
+      );
+      if (!variant.open) {
+        dialogControl(element, 'Close')!.click();
+        fixture.detectChanges();
+        await vi.waitFor(() => {
+          fixture.detectChanges();
+          expect(
+            element.querySelector('app-user-account-user-dialog'),
+          ).toBeNull();
+        });
+      }
+
+      release002();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(element.textContent).toContain('User details are unavailable');
+      });
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(
+          element.querySelector('app-user-account-user-dialog'),
+        ).toBeNull();
+      });
+      expect(
+        api.jobCalls.filter((path) => path === '/api/jobs/UAC-002'),
+      ).toHaveLength(1);
+      expect(
+        api.jobCalls.filter((path) => path === '/api/jobs/UAC-003'),
+      ).toHaveLength(1);
+
+      if (variant.retryBeforeFinish) {
+        store.user.mockResolvedValue({
+          kind: 'user',
+          user: user({ suspended: false }),
+        });
+        [...element.querySelectorAll('button')]
+          .find((candidate) => cleanText(candidate) === 'Retry')!
+          .click();
+        fixture.detectChanges();
+        await vi.waitFor(() => {
+          fixture.detectChanges();
+          expect(
+            cleanText(element.querySelector('.account .saved-line')),
+          ).toContain('The job is still running. · Job UAC-003');
+        });
+        expect(
+          element.querySelector('app-user-account-user-dialog'),
+        ).toBeNull();
+        expect(element.textContent).not.toContain('Suspend user');
+        expect(fact('Status')).toBe('Active');
+
+        store.user.mockResolvedValue({
+          kind: 'user',
+          user: user({ suspended: true, suspensionReason: 'ADMIN' }),
+        });
+        release003();
+        await vi.waitFor(() => {
+          fixture.detectChanges();
+          expect(
+            cleanText(element.querySelector('.account .saved-line')),
+          ).toContain('Status saved to Google · Job UAC-003');
+        });
+        await vi.waitFor(() => {
+          fixture.detectChanges();
+          expect(fact('Status')).toBe('Suspended');
+        });
+      } else {
+        release003();
+        await vi.waitFor(() => expect(store.user).toHaveBeenCalledTimes(3));
+        store.user.mockResolvedValue({
+          kind: 'user',
+          user: user({ suspended: true, suspensionReason: 'ADMIN' }),
+        });
+        [...element.querySelectorAll('button')]
+          .find((candidate) => cleanText(candidate) === 'Retry')!
+          .click();
+        fixture.detectChanges();
+        await vi.waitFor(() => {
+          fixture.detectChanges();
+          expect(
+            cleanText(element.querySelector('.account .saved-line')),
+          ).toContain('Status saved to Google · Job UAC-003');
+        });
+        await vi.waitFor(() => {
+          fixture.detectChanges();
+          expect(fact('Status')).toBe('Suspended');
+        });
+      }
+
+      expect(element.querySelector('app-user-account-user-dialog')).toBeNull();
+      expect(element.textContent).not.toContain('Suspend user');
+      expect(api.prepareCalls).toHaveLength(2);
+      expect(api.confirmCalls).toHaveLength(2);
+      expect(
+        api.jobCalls.filter((path) => path === '/api/jobs/UAC-002'),
+      ).toHaveLength(1);
+      expect(
+        api.jobCalls.filter((path) => path === '/api/jobs/UAC-003'),
+      ).toHaveLength(1);
+      expect(api.rowsCalls).toHaveLength(2);
+    },
+  );
 
   it('keeps one job read after Close while another action opens and cancels', async () => {
     const api = new AccountApi();
