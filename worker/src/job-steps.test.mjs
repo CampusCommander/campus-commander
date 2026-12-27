@@ -1291,7 +1291,12 @@ test('G2: an active batch call refuses when only the first input lookup faults',
   );
   assert.equal(faults, 1, 'the active call looked up its batch input once');
   assert.deepEqual(run.spy.sent, []);
-  const finalPath = batchResultsPath(run.jobId, executionId, 'updateApiData', 0);
+  const finalPath = batchResultsPath(
+    run.jobId,
+    executionId,
+    'updateApiData',
+    0,
+  );
   const roundPath = batchResultsRoundPath(
     run.jobId,
     executionId,
