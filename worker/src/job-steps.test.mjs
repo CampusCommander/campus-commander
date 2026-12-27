@@ -1318,6 +1318,7 @@ test('G2: an active batch call refuses when only the first input lookup faults',
   });
   assert.deepEqual(run.spy.sent, [run.ids[0], run.ids[1]]);
   assert.equal(await run.store.exists(finalPath), true);
+  assert.equal(faults, 2, 'the recovered call looked up its batch input once');
 });
 
 test('G3: a batch with a final file finishes from it under a higher attempt', async () => {

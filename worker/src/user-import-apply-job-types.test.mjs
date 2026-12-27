@@ -1571,4 +1571,5 @@ test('import-apply-memory: an active import batch refuses when only the first in
       .sort(),
     ['u1', 'u2'],
   );
+  assert.equal(faults, 2, 'the recovered call looked up its batch input once');
 });
