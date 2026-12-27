@@ -31,9 +31,19 @@ import { iconGap, textBox } from './ui-geometry';
 const shots = process.env['S4F4_SHOTS'] ?? 'dist/s4-f4-shots';
 const reports = process.env['S4F4_REPORT'] ?? 'dist/s4-f4-shots';
 const collisionCheck = process.env['S4F4_COLLISION_CHECK'];
+const noCopyBefore = process.env['PLAYWRIGHT_NO_COPY_PROMPT'];
 test.beforeAll(() => {
+  // Playwright still writes a page accessibility snapshot on failure. That file can hold
+  // a typed value and a shown password. This flag suppresses it for every reset run,
+  // including local and CI retries.
+  process.env['PLAYWRIGHT_NO_COPY_PROMPT'] = '1';
   mkdirSync(shots, { recursive: true });
   mkdirSync(reports, { recursive: true });
+});
+test.afterAll(() => {
+  if (noCopyBefore === undefined)
+    delete process.env['PLAYWRIGHT_NO_COPY_PROMPT'];
+  else process.env['PLAYWRIGHT_NO_COPY_PROMPT'] = noCopyBefore;
 });
 test.use({
   viewport: { width: 1440, height: 900 },
@@ -49,7 +59,7 @@ const EMAIL = 'amara.okafor@example.org';
 const ROLE_ID = '11111111-1111-4111-8111-111111111111';
 const EXAMPLE = 'Example-0O-1lI-Only';
 const SAMPLE = 'Abcd 1234';
-const now = Date.parse('2026-11-01T12:51:00.000Z');
+const now = Date.now();
 const at = (minutes: number) => new Date(now + minutes * 60_000).toISOString();
 const observedAt = at(-2);
 
@@ -197,7 +207,7 @@ interface Fixture {
   email: string;
   suspended: boolean;
   isAdmin: boolean;
-  actionsMode: 'entries' | 'google-admin' | 'no-reset';
+  actionsMode: 'entries' | 'google-admin' | 'campus-admin' | 'no-reset';
   hasReset: boolean;
   postAnswer: PostAnswer;
   readAnswer: ReadAnswer;
@@ -277,7 +287,11 @@ function actionEntries(fixture: Fixture): UserAccountActionEntry[] {
     {
       action: 'reset-password',
       refusal:
-        fixture.actionsMode === 'google-admin' ? 'google-administrator' : null,
+        fixture.actionsMode === 'google-admin'
+          ? 'google-administrator'
+          : fixture.actionsMode === 'campus-admin'
+            ? 'campus-commander-account'
+            : null,
     },
   ];
 }
@@ -531,6 +545,44 @@ async function submitReset(dialog: Locator): Promise<void> {
     .click();
 }
 
+/** Compare text with a boolean, so a failure never prints the received text. */
+async function expectText(
+  locator: Locator,
+  expected: string,
+  label = 'text matches',
+): Promise<void> {
+  const actual = ((await locator.textContent()) ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  expect(actual === expected, label).toBe(true);
+}
+
+async function focusInsideDialog(page: Page): Promise<boolean> {
+  return page.evaluate(() => {
+    const dialog = document.querySelector('[role="dialog"]');
+    const active = document.activeElement;
+    return Boolean(dialog && active && dialog.contains(active));
+  });
+}
+
+/** The modal keeps focus inside after an ignored click, also after Tab and Shift+Tab. */
+async function expectDialogFocus(page: Page, label: string): Promise<void> {
+  expect(
+    await focusInsideDialog(page),
+    `${label}: focus stays inside the dialog`,
+  ).toBe(true);
+  await page.keyboard.press('Tab');
+  expect(
+    await focusInsideDialog(page),
+    `${label}: focus stays inside after Tab`,
+  ).toBe(true);
+  await page.keyboard.press('Shift+Tab');
+  expect(
+    await focusInsideDialog(page),
+    `${label}: focus stays inside after Shift+Tab`,
+  ).toBe(true);
+}
+
 function runtimePassword(length = 16): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
   let out = '';
@@ -751,6 +803,21 @@ async function measureFirstStep(
           ? getComputedStyle(checkboxText).lineHeight
           : '',
         actions: r('.export-actions'),
+        actionButtons: [
+          ...section.querySelectorAll<HTMLButtonElement>(
+            '.export-actions button',
+          ),
+        ].map((button) => {
+          const b = button.getBoundingClientRect();
+          return {
+            label: (button.textContent ?? '').replace(/\s+/g, ' ').trim(),
+            primary: button.classList.contains('mat-mdc-unelevated-button'),
+            x: b.x,
+            y: b.y,
+            width: b.width,
+            height: b.height,
+          };
+        }),
         narrow,
         theme,
       };
@@ -780,6 +847,8 @@ async function measureFirstStep(
     expect(box.actions?.paddingRight).toBe('24px');
     expect(box.actions?.gap).toBe('8px');
   } else {
+    expect(box.width).toBeCloseTo(304, 0);
+    expect(box.x).toBeCloseTo(8, 0);
     expect(box.head?.height).toBeCloseTo(76, 0);
     expect(box.head?.paddingTop).toBe('8px');
     expect(box.head?.paddingLeft).toBe('12px');
@@ -789,6 +858,7 @@ async function measureFirstStep(
     expect(box.title?.lineHeight).toBe('24px');
     expect(box.sub?.fontSize).toBe('12px');
     expect(box.sub?.lineHeight).toBe('16px');
+    expect(box.sub?.marginTop).toBe('4px');
     expect(box.body?.paddingLeft).toBe('12px');
     expect(box.body?.paddingRight).toBe('12px');
     expect(box.body?.paddingBottom).toBe('8px');
@@ -800,6 +870,19 @@ async function measureFirstStep(
     expect(
       Number.parseFloat(box.actions?.height ?? '0'),
     ).toBeGreaterThanOrEqual(0);
+    const primary = box.actionButtons.find((button) => button.primary);
+    const secondary = box.actionButtons.find((button) => !button.primary);
+    expect(primary?.label).toBe('Reset password');
+    expect(primary?.x).toBeCloseTo(20, 0);
+    expect(primary?.width).toBeCloseTo(280, 0);
+    expect(primary?.height).toBeCloseTo(40, 0);
+    expect(secondary?.label).toBe('Cancel');
+    expect(
+      secondary !== undefined &&
+        primary !== undefined &&
+        secondary.y + secondary.height <= primary.y + 1,
+      'Cancel stays off the primary row at 320 px',
+    ).toBe(true);
   }
   expect(box.plain?.marginTop).toBe('0px');
   expect(box.plain?.marginBottom).toBe('0px');
@@ -1038,12 +1121,43 @@ async function measureDone(dialog: Locator, width: number): Promise<void> {
   expect(metrics.next?.lineHeight).toBe('20px');
   expect(metrics.next?.marginTop).toBe('0px');
   expect(metrics.next?.marginBottom).toBe('0px');
+  expect(metrics.copy?.width).toBeCloseTo(149.84, 0);
+  expect(metrics.copyIcon?.fontSize).toBe('15.75px');
+  expect((metrics.copyIcon?.x ?? 0) - (metrics.copy?.x ?? 0)).toBeCloseTo(
+    17,
+    0,
+  );
+  const resultLocator = dialog.locator('.result-line');
+  const resultIcon = resultLocator.locator('.material-symbols-outlined');
+  expect(Math.abs((await iconGap(resultLocator)) - 4)).toBeLessThanOrEqual(1);
+  const resultTextBox = await textBox(resultLocator);
+  const resultIconCenter = await resultIcon.evaluate((icon) => {
+    const box = icon.getBoundingClientRect();
+    return box.top + box.height / 2;
+  });
+  expect(Math.abs(resultTextBox.center - resultIconCenter)).toBeLessThanOrEqual(
+    1,
+  );
+  const copyLocator = dialog.locator('.copy-button');
+  expect(Math.abs((await iconGap(copyLocator)) - 8)).toBeLessThanOrEqual(1);
+  const copyTextBox = await textBox(copyLocator);
+  const copyIconCenter = await copyLocator
+    .locator('.material-symbols-outlined')
+    .evaluate((icon) => {
+      const box = icon.getBoundingClientRect();
+      return box.top + box.height / 2;
+    });
+  expect(Math.abs(copyTextBox.center - copyIconCenter)).toBeLessThanOrEqual(1);
   if (width === 320) {
     expect(metrics.dialogWidth).toBeCloseTo(304, 0);
     expect(metrics.copy?.height).toBeCloseTo(40, 0);
     expect(metrics.copyTop - metrics.ddBottom).toBeCloseTo(12, 0);
     expect(metrics.copyLeft).toBeCloseTo(metrics.secretLeft + 17, 0);
+    expect(metrics.copyRight).toBeCloseTo(metrics.secretLeft + 166.84, 0);
     expect(metrics.secretBottom - metrics.copyBottom).toBeCloseTo(13, 0);
+  } else {
+    expect(metrics.copyRight).toBeCloseTo(metrics.secretRight - 17, 0);
+    expect(metrics.copyLeft - metrics.secretLeft).toBeCloseTo(265.16, 0);
   }
 }
 
@@ -1063,7 +1177,15 @@ async function measureUnknownOrFailed(
     const actions = section.querySelector<HTMLElement>('.export-actions')!;
     const buttons = [...actions.querySelectorAll('button')].map((button) => {
       const b = button.getBoundingClientRect();
-      return { height: b.height, x: b.x, width: b.width, right: b.right };
+      return {
+        label: (button.textContent ?? '').replace(/\s+/g, ' ').trim(),
+        primary: button.classList.contains('mat-mdc-unelevated-button'),
+        height: b.height,
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        right: b.right,
+      };
     });
     return {
       paddingTop: s.paddingTop,
@@ -1111,7 +1233,200 @@ async function measureUnknownOrFailed(
   expect(metrics.bodyMarginTop).toBe('4px');
   for (const button of metrics.buttons)
     expect(button.height).toBeCloseTo(40, 0);
-  if (width === 320) expect(metrics.dialogWidth).toBeCloseTo(304, 0);
+  expect(
+    Math.abs((await iconGap(dialog.locator('.warn-block'))) - 8),
+  ).toBeLessThanOrEqual(1);
+  if (width === 320) {
+    expect(metrics.dialogWidth).toBeCloseTo(304, 0);
+    const primary = metrics.buttons.find((button) => button.primary);
+    const secondary = metrics.buttons.find((button) => !button.primary);
+    expect(primary?.label).toBe('Reset again');
+    expect(primary?.x).toBeCloseTo(20, 0);
+    expect(primary?.width).toBeCloseTo(280, 0);
+    expect(primary?.height).toBeCloseTo(40, 0);
+    expect(secondary?.label).toBe('Close');
+    expect(
+      secondary !== undefined &&
+        primary !== undefined &&
+        secondary.y + secondary.height <= primary.y + 1,
+      'Close stays off the primary row at 320 px',
+    ).toBe(true);
+  }
+}
+
+async function measureRoleEditor(
+  editor: Locator,
+  width: number,
+): Promise<void> {
+  const metrics = await editor.evaluate((section) => {
+    const box = (element: Element | null | undefined) => {
+      if (!element) return null;
+      const b = element.getBoundingClientRect();
+      const s = getComputedStyle(element);
+      return {
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+        paddingTop: s.paddingTop,
+        paddingBottom: s.paddingBottom,
+        paddingLeft: s.paddingLeft,
+        paddingRight: s.paddingRight,
+        fontSize: s.fontSize,
+        lineHeight: s.lineHeight,
+        fontWeight: s.fontWeight,
+        marginBottom: s.marginBottom,
+        gap: s.gap,
+        borderTopWidth: s.borderTopWidth,
+        borderTopLeftRadius: s.borderTopLeftRadius,
+        color: s.color,
+      };
+    };
+    const step = section.querySelector<HTMLElement>('.dlg-body .dstep');
+    const label = section.querySelector<HTMLElement>('.list-label');
+    const groupsWrap = section.querySelector<HTMLElement>('.perm-groups');
+    const groups = [
+      ...section.querySelectorAll<HTMLElement>('.perm-group'),
+    ].map((group) => ({
+      ...box(group),
+      head: box(group.querySelector('.perm-head')),
+      count: box(group.querySelector('.perm-head .count')),
+    }));
+    const rows = [...section.querySelectorAll<HTMLElement>('.perm')].map(
+      (row) => {
+        const checkbox = row.querySelector<HTMLElement>('mat-checkbox');
+        const txt = row.querySelector<HTMLElement>('.txt');
+        const why = row.querySelector<HTMLElement>('.why');
+        const cb = checkbox?.getBoundingClientRect();
+        const tr = txt?.getBoundingClientRect();
+        const s = getComputedStyle(row);
+        return {
+          name: (row.querySelector('.name')?.textContent ?? '').trim(),
+          hasWhy: Boolean(why),
+          height: row.getBoundingClientRect().height,
+          gridTemplateColumns: s.gridTemplateColumns,
+          columnGap: s.columnGap,
+          paddingLeft: s.paddingLeft,
+          checkboxWidth: cb?.width ?? 0,
+          checkboxRight: cb?.right ?? 0,
+          txtLeft: tr?.left ?? 0,
+          txt: box(txt),
+          nameBox: box(row.querySelector('.name')),
+          why: box(why),
+        };
+      },
+    );
+    const actions = section.querySelector<HTMLElement>('.dlg-actions');
+    const buttons = actions
+      ? [...actions.querySelectorAll<HTMLButtonElement>('button')].map(
+          (button) => ({
+            label: (button.textContent ?? '').replace(/\s+/g, ' ').trim(),
+            ...box(button),
+          }),
+        )
+      : [];
+    const children = actions
+      ? [...actions.children].map((child) => ({
+          state: child.classList.contains('dlg-state'),
+          text: (child.textContent ?? '').replace(/\s+/g, ' ').trim(),
+        }))
+      : [];
+    return {
+      width: section.getBoundingClientRect().width,
+      height: section.getBoundingClientRect().height,
+      stepGap: step ? getComputedStyle(step).rowGap : '',
+      label: box(label),
+      groupsGap: groupsWrap ? getComputedStyle(groupsWrap).columnGap : '',
+      groupsRowGap: groupsWrap ? getComputedStyle(groupsWrap).rowGap : '',
+      groups,
+      rows,
+      actions: box(actions),
+      buttons,
+      children,
+    };
+  });
+  expect(metrics.label?.fontSize).toBe('12px');
+  expect(metrics.label?.lineHeight).toBe('16px');
+  expect(metrics.label?.fontWeight).toBe('500');
+  expect(metrics.label?.marginBottom).toBe('8px');
+  expect(metrics.stepGap).toBe('24px');
+  expect(metrics.groups.length).toBe(3);
+  for (const group of metrics.groups) {
+    expect(group.borderTopWidth).toBe('1px');
+    expect(group.borderTopLeftRadius).toBe('4px');
+    expect(group.head?.height).toBeCloseTo(41, 0);
+    expect(group.head?.paddingTop).toBe('10px');
+    expect(group.head?.paddingLeft).toBe('16px');
+    expect(group.head?.paddingRight).toBe('16px');
+    expect(group.head?.fontSize).toBe('14px');
+    expect(group.head?.lineHeight).toBe('20px');
+    expect(group.head?.fontWeight).toBe('500');
+    expect(group.count?.fontSize).toBe('12px');
+    expect(group.count?.lineHeight).toBe('16px');
+  }
+  const resetRow = metrics.rows.find(
+    (row) => row.name === 'User Password Reset',
+  );
+  expect(resetRow !== undefined).toBe(true);
+  expect(resetRow?.hasWhy).toBe(true);
+  expect(resetRow?.txt?.paddingTop).toBe('10px');
+  expect(resetRow?.txt?.paddingBottom).toBe('8px');
+  expect(resetRow?.nameBox?.fontSize).toBe('14px');
+  expect(resetRow?.nameBox?.lineHeight).toBe('20px');
+  expect(resetRow?.why?.fontSize).toBe('12px');
+  expect(resetRow?.why?.lineHeight).toBe('16px');
+  expect(resetRow?.gridTemplateColumns.startsWith('40px')).toBe(true);
+  expect(resetRow?.columnGap).toBe('4px');
+  expect(resetRow?.paddingLeft).toBe('4px');
+  expect(resetRow?.checkboxWidth).toBeCloseTo(40, 0);
+  expect(
+    Math.abs((resetRow?.txtLeft ?? 0) - (resetRow?.checkboxRight ?? 0)),
+  ).toBeLessThanOrEqual(5);
+  const plain = metrics.rows.find((row) => !row.hasWhy);
+  expect(plain !== undefined).toBe(true);
+  expect(plain?.height).toBeCloseTo(40, 0);
+  const footerOrder = metrics.children.map((child) =>
+    child.state ? 'state' : child.text,
+  );
+  expect(footerOrder).toEqual(['Delete role', 'state', 'Cancel', 'Save role']);
+  expect(metrics.buttons.map((button) => button.label)).toEqual([
+    'Delete role',
+    'Cancel',
+    'Save role',
+  ]);
+  for (const button of metrics.buttons)
+    expect(button.height).toBeCloseTo(40, 0);
+  expect(metrics.actions?.gap).toBe('8px');
+  if (width === 1440) {
+    expect(metrics.width).toBeCloseTo(1120, 0);
+    expect(metrics.height).toBeCloseTo(804, 0);
+    expect(metrics.groupsGap).toBe('16px');
+    const widths = metrics.groups.map((group) => group.width);
+    expect(Math.max(...widths) - Math.min(...widths)).toBeLessThanOrEqual(1);
+    expect(resetRow?.height).toBeCloseTo(54, 0);
+    expect(metrics.actions?.paddingTop).toBe('16px');
+    expect(metrics.actions?.paddingLeft).toBe('24px');
+    expect(
+      Number.parseFloat(metrics.actions?.height ?? '0'),
+    ).toBeGreaterThanOrEqual(72);
+  } else {
+    expect(metrics.width).toBeCloseTo(304, 0);
+    expect(metrics.groupsRowGap).toBe('12px');
+    expect(metrics.groups[1]!.y).toBeGreaterThan(metrics.groups[0]!.y);
+    expect(metrics.groups[2]!.y).toBeGreaterThan(metrics.groups[1]!.y);
+    for (const group of metrics.groups) expect(group.width).toBeCloseTo(280, 0);
+    expect((resetRow?.height ?? 0) >= 53).toBe(true);
+  }
+  const whyWithIcon = editor
+    .locator('.perm .why:has(.material-symbols-outlined)')
+    .first();
+  expect(await whyWithIcon.count()).toBeGreaterThan(0);
+  expect(Math.abs((await iconGap(whyWithIcon)) - 4)).toBeLessThanOrEqual(1);
+  const iconBox = await whyWithIcon
+    .locator('.material-symbols-outlined')
+    .boundingBox();
+  expect(iconBox?.width).toBeCloseTo(16, 0);
+  expect(iconBox?.height).toBeCloseTo(16, 0);
 }
 
 test.describe('approved states and display captures', () => {
@@ -1147,7 +1462,7 @@ test.describe('approved states and display captures', () => {
         let dialog = await resetDialog(page);
         await shot(page, `state-12-reset-password-${theme}-${width}`);
         await collision(page, `12-${theme}-${width}`);
-        if (width === 1440) await measureFirstStep(dialog, width, theme);
+        await measureFirstStep(dialog, width, theme);
         await contrastAt(dialog.locator('.export-sub'), 'subtitle');
         await contrastAt(dialog.locator('.first-step > .plain'), 'intro');
         await contrastAt(dialog.locator('.list-label'), 'group label');
@@ -1243,8 +1558,10 @@ test.describe('approved states and display captures', () => {
         await expect(dialog.locator('.warn-block .lead')).toHaveText(
           'The new password is not confirmed',
         );
-        await expect(dialog).toContainText(
+        await expectText(
+          dialog.locator('.warn-block p').nth(1),
           'Google did not answer. Campus Commander does not know if the present password still works. Reset the password again.',
+          'state 15 body',
         );
         await shot(page, `state-15-reset-unknown-${theme}-${width}`);
         await collision(page, `15-${theme}-${width}`);
@@ -1274,8 +1591,10 @@ test.describe('approved states and display captures', () => {
         await expect(dialog.locator('.warn-block .lead')).toHaveText(
           'The password did not change',
         );
-        await expect(dialog).toContainText(
+        await expectText(
+          dialog.locator('.warn-block p').nth(1),
           'The Google connection changed. Reset the password again.',
+          'failed body',
         );
         await shot(page, `state-failed-reset-${theme}-${width}`);
         await collision(page, `failed-${theme}-${width}`);
@@ -1369,14 +1688,7 @@ test.describe('approved states and display captures', () => {
         ).toBeChecked();
         await shot(page, `state-18-role-editor-${theme}-${width}`);
         await collision(page, `18-${theme}-${width}`);
-        if (width === 1440) {
-          const box = await editor.evaluate((section) => {
-            const b = section.getBoundingClientRect();
-            return { width: b.width, height: b.height };
-          });
-          expect(box.width).toBeCloseTo(1120, 0);
-          expect(box.height).toBeCloseTo(804, 0);
-        }
+        await measureRoleEditor(editor, width);
         await contrastAt(
           editor
             .locator('.perm', { hasText: 'User Password Reset' })
@@ -1393,6 +1705,34 @@ test.describe('approved states and display captures', () => {
         join(reports, 'collision-report.json'),
         JSON.stringify(collisionReports, null, 2),
       );
+  });
+
+  test('shows the campus-commander-account refusal reason in Chromium', async ({
+    page,
+  }) => {
+    const fixture = newFixture({ actionsMode: 'campus-admin', isAdmin: true });
+    await openDetails(page, fixture, 1440, 'light');
+    const menu = await openMenu(page);
+    const resetItem = menu.locator('[mat-menu-item]', {
+      hasText: 'Reset password',
+    });
+    await expect(resetItem).toBeDisabled();
+    await expectText(
+      resetItem.locator('.refresh-menu-support'),
+      'Only for full platform administrators',
+      'campus administrator refusal',
+    );
+    const entries = await menu
+      .locator('[mat-menu-item]')
+      .evaluateAll((items) =>
+        items.map((item) =>
+          (item.textContent ?? '').replace(/\s+/g, ' ').trim(),
+        ),
+      );
+    expect(entries.length).toBe(5);
+    expect(entries[4]!.startsWith('Reset password')).toBe(true);
+    await page.keyboard.press('Escape');
+    await expect(menu).toBeHidden();
   });
 });
 
@@ -1440,6 +1780,7 @@ test.describe('keyboard path', () => {
   for (const setup of [
     { theme: 'light' as const, width: 1440, height: 900 },
     { theme: 'dark' as const, width: 1440, height: 900 },
+    { theme: 'light' as const, width: 320, height: 800 },
     { theme: 'dark' as const, width: 320, height: 800 },
   ]) {
     test(`works with the keyboard alone in ${setup.theme} at ${setup.width}`, async ({
@@ -1505,7 +1846,14 @@ test.describe('keyboard path', () => {
       await tabTo(page, radios);
       await page.keyboard.press('ArrowDown');
       await expect(dialog.locator('input[matinput]')).toBeVisible();
-      await typePassword(dialog, secret);
+      const field = dialog.locator('input[matinput]');
+      await tabTo(page, field);
+      await page.keyboard.type(secret);
+      expect(
+        await field.evaluate(
+          (input) => (input as HTMLInputElement).value.length,
+        ),
+      ).toBe(secret.length);
       const submit = dialog.getByRole('button', {
         name: 'Reset password',
         exact: true,
@@ -1542,7 +1890,7 @@ test.describe('keyboard path', () => {
           trigger.evaluate((element) => element === document.activeElement),
         )
         .toBe(true);
-      expect(fixture.posts).toHaveLength(1);
+      expect(fixture.posts.length).toBe(1);
     });
   }
 });
@@ -1647,7 +1995,7 @@ test.describe('password exposure', () => {
     fixture.postAnswer = () => done();
     await submitReset(dialog);
     await expect(dialog.locator('.result-line')).toBeVisible();
-    expect(fixture.posts).toHaveLength(1);
+    expect(fixture.posts.length).toBe(1);
     expect(fixture.posts[0]!.body['userId'] === USER_ID).toBe(true);
     expect(fixture.posts[0]!.body['password'] === first).toBe(true);
     expect(fixture.posts[0]!.body['changeAtNextSignIn'] === true).toBe(true);
@@ -1705,8 +2053,10 @@ test.describe('password exposure', () => {
     await chooseTyped(dialog);
     await typePassword(dialog, fifth);
     await submitReset(dialog);
-    await expect(dialog.locator('.warn-block .lead')).toHaveText(
+    await expectText(
+      dialog.locator('.warn-block .lead'),
       'The password did not change',
+      '400 Failed lead',
     );
     await search(fifth, 'after-400');
     await closeByActionClose(dialog);
@@ -1718,8 +2068,10 @@ test.describe('password exposure', () => {
     await chooseTyped(dialog);
     await typePassword(dialog, sixth);
     await submitReset(dialog);
-    await expect(dialog.locator('.warn-block .lead')).toHaveText(
+    await expectText(
+      dialog.locator('.warn-block .lead'),
       'The new password is not confirmed',
+      'Unknown lead',
     );
     expect(
       await page.evaluate(
@@ -1741,8 +2093,10 @@ test.describe('password exposure', () => {
     await chooseTyped(dialog);
     await typePassword(dialog, seventh);
     await submitReset(dialog);
-    await expect(dialog.locator('.warn-block .lead')).toHaveText(
+    await expectText(
+      dialog.locator('.warn-block .lead'),
       'The password did not change',
+      'Failed lead',
     );
     await search(seventh, 'after-failed');
     await closeByActionClose(dialog);
@@ -1757,7 +2111,11 @@ test.describe('password exposure', () => {
     await chooseTyped(dialog);
     await typePassword(dialog, eighth);
     await submitReset(dialog);
-    await expect(dialog).toContainText('This user is a Google administrator.');
+    await expectText(
+      dialog.locator('.warn-block p').nth(1),
+      'This user is a Google administrator.',
+      'account-protected refusal',
+    );
     await expect(
       dialog.getByRole('button', { name: 'Reset again', exact: true }),
     ).toHaveCount(0);
@@ -1861,8 +2219,10 @@ test.describe('double clicks and held requests', () => {
         body: { reason: 'account-protected', refusal: 'google-administrator' },
       }),
       ready: async (dialog: Locator) => {
-        await expect(dialog).toContainText(
+        await expectText(
+          dialog.locator('.warn-block p').nth(1),
           'This user is a Google administrator.',
+          'account-protected refusal',
         );
       },
       secondTarget: 'Close',
@@ -1913,7 +2273,7 @@ test.describe('double clicks and held requests', () => {
       });
       await clickTwice(page, submit, () => scenario.ready(dialog));
       await expect(dialog).toBeVisible();
-      expect(fixture.posts).toHaveLength(1);
+      expect(fixture.posts.length).toBe(1);
       const clicks = await page.evaluate(
         () =>
           (
@@ -1962,10 +2322,12 @@ test.describe('double clicks and held requests', () => {
         await detail2Click(
           dialog.getByRole('button', { name: 'Reset again', exact: true }),
         );
-        await expect(dialog.locator('.warn-block .lead')).toHaveText(
+        await expectText(
+          dialog.locator('.warn-block .lead'),
           'The password did not change',
+          'fast 409 lead',
         );
-        expect(fixture.posts).toHaveLength(1);
+        expect(fixture.posts.length).toBe(1);
       }
       if (scenario.name === 'fast 409 account-protected') {
         expect(
@@ -1979,8 +2341,10 @@ test.describe('double clicks and held requests', () => {
             .getByRole('button', { name: 'Close', exact: true }),
         );
         await expect(dialog).toBeVisible();
-        await expect(dialog).toContainText(
+        await expectText(
+          dialog.locator('.warn-block p').nth(1),
           'This user is a Google administrator.',
+          'fast account-protected refusal',
         );
       }
       if (scenario.name === 'fast 503') {
@@ -1996,11 +2360,51 @@ test.describe('double clicks and held requests', () => {
         await expect(dialog).toBeVisible();
         await expect(dialog.locator('.wait')).toBeVisible();
       }
-      expect(fixture.posts).toHaveLength(1);
+      await expectDialogFocus(
+        page,
+        `after the second click of a double click (${scenario.name})`,
+      );
+      expect(fixture.posts.length).toBe(1);
       await page.keyboard.press('Escape');
       await expect(dialog).toBeHidden();
     });
   }
+
+  test('recovers the result through status reads while the first POST stays pending', async ({
+    page,
+  }) => {
+    const fixture = newFixture();
+    const secret = runtimePassword();
+    const heldPost = gate();
+    fixture.holdPost = { promise: heldPost.promise };
+    fixture.postAnswer = () => done();
+    fixture.readAnswer = () => done();
+    await openDetails(page, fixture);
+    const dialog = await resetDialog(page);
+    await chooseTyped(dialog);
+    await typePassword(dialog, secret);
+    await submitReset(dialog);
+    await expect.poll(() => fixture.posts.length).toBe(1);
+    expect(fixture.reads.length).toBe(0);
+    await expect(dialog.locator('.result-line')).toBeVisible({
+      timeout: 6_000,
+    });
+    expect(fixture.posts.length).toBe(1);
+    expect(fixture.reads.length).toBeGreaterThanOrEqual(1);
+    expect(
+      (await dialog.locator('.secret dd').textContent()) === secret,
+      'a pending POST still shows the Done of the read',
+    ).toBe(true);
+    fixture.holdPost = null;
+    heldPost.release();
+    await page.waitForTimeout(150);
+    expect(
+      (await dialog.locator('.secret dd').textContent()) === secret,
+      'the late POST answer keeps the same result',
+    ).toBe(true);
+    expect(fixture.posts.length).toBe(1);
+    await closeByDone(dialog);
+  });
 
   test('keeps focus inside and closes on Escape while a request runs, then ignores the late done', async ({
     page,
@@ -2039,8 +2443,13 @@ test.describe('double clicks and held requests', () => {
         'focus stays in the dialog while the request runs',
       ).toBe(true);
     }
-    await page.mouse.click(10, 10);
+    await page.mouse.click(9, 350);
     await expect(dialog).toBeVisible();
+    await expectDialogFocus(
+      page,
+      'after a backdrop click during the held request',
+    );
+    expect(fixture.posts.length).toBe(1);
     await page.keyboard.press('Escape');
     await expect(dialog).toBeHidden();
     fixture.holdPost = null;
@@ -2051,7 +2460,7 @@ test.describe('double clicks and held requests', () => {
       await secretPlaces(page, fixture, secret),
       'late done after Escape',
     );
-    expect(fixture.posts).toHaveLength(1);
+    expect(fixture.posts.length).toBe(1);
   });
 
   test('keeps the dialog and password on a backdrop click in the done state', async ({
@@ -2065,8 +2474,9 @@ test.describe('double clicks and held requests', () => {
     await typePassword(dialog, secret);
     await submitReset(dialog);
     await expect(dialog.locator('.result-line')).toBeVisible();
-    await page.mouse.click(10, 10);
+    await page.mouse.click(9, 350);
     await expect(dialog).toBeVisible();
+    await expectDialogFocus(page, 'after a backdrop click in Done');
     expect(
       (await dialog.locator('.secret dd').textContent()) === secret,
       'backdrop click keeps the password',
@@ -2100,7 +2510,7 @@ test.describe('double clicks and held requests', () => {
     await typePassword(dialog, secondSecret);
     await submitReset(dialog);
     await expect(dialog.locator('.result-line')).toBeVisible();
-    expect(fixture.posts).toHaveLength(2);
+    expect(fixture.posts.length).toBe(2);
     const firstId = String(fixture.posts[0]!.body['requestId']);
     const secondId = String(fixture.posts[1]!.body['requestId']);
     expect(firstId === secondId, 'two attempts use different request IDs').toBe(
@@ -2153,10 +2563,6 @@ test.describe('double clicks and held requests', () => {
     await expect(dialog).toBeHidden();
     const visible = await page.evaluate(() => ({
       text: document.body.textContent ?? '',
-      html: document.documentElement.outerHTML,
-      inputs: [...document.querySelectorAll('input')].map(
-        (input) => input.value,
-      ),
       menu: Boolean(document.querySelector('.mat-mdc-menu-panel')),
     }));
     expect(visible.text.includes(EMAIL), 'former email hidden').toBe(false);
@@ -2166,18 +2572,7 @@ test.describe('double clicks and held requests', () => {
     ).toBe(false);
     expect(visible.menu, 'former menu closed').toBe(false);
     expectNoSecret(
-      {
-        html: visible.html.includes(secret),
-        inputs: visible.inputs.some((value) => value.includes(secret)),
-        url: visible.html.includes(secret),
-        history: false,
-        sessionStorage: false,
-        localStorage: false,
-        cookie: false,
-        title: false,
-        console: fixture.consoleLines.some((line) => line.includes(secret)),
-        requestUrl: fixture.requestUrls.some((url) => url.includes(secret)),
-      },
+      await secretPlaces(page, fixture, secret),
       'takeover with held reads',
     );
     expect(fixture.detailReads).toBeGreaterThan(detailReads);
@@ -2203,6 +2598,8 @@ test.describe('double clicks and held requests', () => {
 
 test.describe('long labels and compact heights', () => {
   for (const setup of [
+    { width: 1440, height: 900, theme: 'light' as const },
+    { width: 1440, height: 900, theme: 'dark' as const },
     { width: 768, height: 650, theme: 'light' as const },
     { width: 768, height: 650, theme: 'dark' as const },
     { width: 1440, height: 500, theme: 'light' as const },
@@ -2292,7 +2689,7 @@ test.describe('long labels and compact heights', () => {
       await done.scrollIntoViewIfNeeded();
       await expect(done).toBeVisible();
       const doneBox = await done.boundingBox();
-      expect(doneBox).not.toBeNull();
+      expect(doneBox !== null).toBe(true);
       expect(doneBox!.x).toBeGreaterThanOrEqual(0);
       expect(doneBox!.x + doneBox!.width).toBeLessThanOrEqual(setup.width + 1);
       expect(doneBox!.y).toBeGreaterThanOrEqual(0);
@@ -2320,8 +2717,10 @@ test.describe('long labels and compact heights', () => {
       });
       await resetRow.scrollIntoViewIfNeeded();
       await expect(resetRow).toBeVisible();
-      await expect(resetRow.locator('.why')).toHaveText(
+      await expectText(
+        resetRow.locator('.why'),
         'Reset password · Includes User Read',
+        'role note',
       );
       await noPageOverflow(page);
       const save = dialog.getByRole('button', {
@@ -2331,7 +2730,7 @@ test.describe('long labels and compact heights', () => {
       await save.scrollIntoViewIfNeeded();
       await expect(save).toBeVisible();
       const saveBox = await save.boundingBox();
-      expect(saveBox).not.toBeNull();
+      expect(saveBox !== null).toBe(true);
       expect(saveBox!.x).toBeGreaterThanOrEqual(0);
       expect(saveBox!.x + saveBox!.width).toBeLessThanOrEqual(setup.width + 1);
       expect(saveBox!.y).toBeGreaterThanOrEqual(0);

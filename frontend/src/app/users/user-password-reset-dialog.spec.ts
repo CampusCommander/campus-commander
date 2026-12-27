@@ -471,12 +471,12 @@ describe('password reset first step', () => {
     await start(view);
 
     const posts = active.posts();
-    expect(posts).toHaveLength(2);
+    expect(posts.length).toBe(2);
     const first = userPasswordResetRequestSchema.parse(posts[0].body);
     const second = userPasswordResetRequestSchema.parse(posts[1].body);
     expect(first['password'] === typed).toBe(true);
     expect(second['password'] === typed).toBe(true);
-    expect(first.requestId).not.toBe(second.requestId);
+    expect(first.requestId === second.requestId).toBe(false);
     expect(first.userId).toBe(USER_ID);
     expect(first.changeAtNextSignIn).toBe(true);
   });
@@ -488,9 +488,9 @@ describe('password reset first step', () => {
     await start(view);
     const body = userPasswordResetRequestSchema.parse(active.posts()[0].body);
     expect(body.changeAtNextSignIn).toBe(false);
-    expect(view.root.textContent).not.toContain(
-      RESET_PASSWORD_NEXT_SIGN_IN_NOTE,
-    );
+    expect(
+      (view.root.textContent ?? '').includes(RESET_PASSWORD_NEXT_SIGN_IN_NOTE),
+    ).toBe(false);
   });
 
   it('hides the Created password creation until the select', async () => {
@@ -500,13 +500,13 @@ describe('password reset first step', () => {
     view.choose('typed');
     view.type('Abcd 1234');
     expect(spy).toBeDefined();
-    expect(spy.mock.calls).toHaveLength(0);
+    expect(spy.mock.calls.length).toBe(0);
     view.choose('auto');
-    expect(spy.mock.calls).toHaveLength(0);
+    expect(spy.mock.calls.length).toBe(0);
     await start(view);
     expect(spy.mock.calls.length).toBeGreaterThanOrEqual(1);
     const body = userPasswordResetRequestSchema.parse(active.posts()[0].body);
-    expect(body.password).toHaveLength(16);
+    expect(body.password.length).toBe(16);
     spy.mockRestore();
   });
 });
@@ -515,12 +515,12 @@ describe('created password', () => {
   it('creates 1000 passwords of 16 permitted characters each', () => {
     for (let index = 0; index < 1000; index++) {
       const value = createResetPassword();
-      expect(value).toHaveLength(16);
+      expect(value.length).toBe(16);
       expect(
         [...value].every((char) => RESET_PASSWORD_ALPHABET.includes(char)),
       ).toBe(true);
     }
-    expect(RESET_PASSWORD_ALPHABET).toHaveLength(57);
+    expect(RESET_PASSWORD_ALPHABET.length).toBe(57);
     for (const missing of ['0', 'O', '1', 'l', 'I']) {
       expect(RESET_PASSWORD_ALPHABET.includes(missing)).toBe(false);
     }
@@ -529,7 +529,7 @@ describe('created password', () => {
   it('uses crypto.getRandomValues and discards each uneven byte', () => {
     const spy = vi.spyOn(crypto, 'getRandomValues');
     const value = createResetPassword();
-    expect(value).toHaveLength(16);
+    expect(value.length).toBe(16);
     expect(spy).toHaveBeenCalled();
     spy.mockRestore();
 
@@ -566,10 +566,10 @@ describe('reset request outcomes', () => {
     expect(view.texts('.step p')).toContain(RESET_PASSWORD_NEXT_SIGN_IN_NOTE);
     expect(view.button('Copy password')).toBeTruthy();
     expect(view.button('Done')).toBeTruthy();
-    expect(view.root.textContent).not.toMatch(/\bS4-/);
-    expect(view.root.querySelector('a')).toBeNull();
-    expect(view.root.querySelector('input')).toBeNull();
-    expect(view.root.innerHTML).not.toContain('data-password');
+    expect(/\bS4-/.test(view.root.textContent ?? '')).toBe(false);
+    expect(view.root.querySelector('a') === null).toBe(true);
+    expect(view.root.querySelector('input') === null).toBe(true);
+    expect(view.root.innerHTML.includes('data-password')).toBe(false);
     for (const attribute of view.root.querySelectorAll('*')) {
       for (const name of attribute.getAttributeNames()) {
         expect(attribute.getAttribute(name) === body.password).toBe(false);
@@ -621,10 +621,12 @@ describe('reset request outcomes', () => {
     expect(view.texts('.warn-block p')[1]).toBe(RESET_PASSWORD_UNKNOWN_NETWORK);
     expect(view.button('Close')).toBeTruthy();
     expect(view.button('Reset again')).toBeTruthy();
-    expect(view.root.querySelector('.secret')).toBeNull();
+    expect(view.root.querySelector('.secret') === null).toBe(true);
     expect(view.root.innerHTML.includes(sent)).toBe(false);
-    expect(view.root.textContent).not.toContain('The password did not change');
-    expect(view.secret()).toBe('');
+    expect(
+      (view.root.textContent ?? '').includes('The password did not change'),
+    ).toBe(false);
+    expect(view.secret() === '').toBe(true);
   });
 
   it('shows Unknown for request-failed and permission-denied with the dialog text, never the Failed text', async () => {
@@ -637,29 +639,35 @@ describe('reset request outcomes', () => {
       expect(userPasswordResetFailureText('unknown', reason)).toBe(
         'Google did not confirm the new password.',
       );
-      expect(view.root.textContent).not.toContain(
-        passwordResetFailedText(reason),
-      );
+      expect(
+        (view.root.textContent ?? '').includes(passwordResetFailedText(reason)),
+      ).toBe(false);
       view.fixture.destroy();
       freshHarness();
     }
   });
 
-  it('shows Failed with the contract failure text, Close and Reset again, and no password', async () => {
-    active.setHandler(() => reset('failed', 'request-failed'));
-    const view = active.open();
-    await start(view);
-    expect(view.text('.warn-block .lead')).toBe(RESET_PASSWORD_FAILED_LEAD);
-    expect(view.texts('.warn-block p')[1]).toBe(
-      userPasswordResetFailureText('failed', 'request-failed'),
-    );
-    expect(view.button('Close')).toBeTruthy();
-    expect(view.button('Reset again')).toBeTruthy();
-    expect(view.root.querySelector('.secret')).toBeNull();
-    expect(view.secret()).toBe('');
-    expect(view.root.textContent).not.toContain(
-      'The new password is not confirmed',
-    );
+  it('shows Failed for request-failed and permission-denied with the contract failure text, Close and Reset again, and no password', async () => {
+    for (const reason of ['request-failed', 'permission-denied']) {
+      active.setHandler(() => reset('failed', reason));
+      const view = active.open();
+      await start(view);
+      expect(view.text('.warn-block .lead')).toBe(RESET_PASSWORD_FAILED_LEAD);
+      expect(view.texts('.warn-block p')[1]).toBe(
+        userPasswordResetFailureText('failed', reason),
+      );
+      expect(view.button('Close')).toBeTruthy();
+      expect(view.button('Reset again')).toBeTruthy();
+      expect(view.root.querySelector('.secret') === null).toBe(true);
+      expect(view.secret() === '').toBe(true);
+      expect(
+        (view.root.textContent ?? '').includes(
+          'The new password is not confirmed',
+        ),
+      ).toBe(false);
+      view.fixture.destroy();
+      freshHarness();
+    }
   });
 
   it('shows each failed refusal text with Close alone', async () => {
@@ -679,7 +687,7 @@ describe('reset request outcomes', () => {
       expect(
         view.buttons().some((button) => view.clean(button) === 'Reset again'),
       ).toBe(false);
-      expect(view.secret()).toBe('');
+      expect(view.secret() === '').toBe(true);
       view.fixture.destroy();
       freshHarness();
     }
@@ -696,24 +704,28 @@ describe('reset request outcomes', () => {
     await start(view);
     expect(view.text('.wait')).toBe(RESET_PASSWORD_SAVING_TEXT);
     expect(view.root.querySelector('mat-progress-bar')).toBeTruthy();
-    expect(active.reads()).toHaveLength(1);
+    expect(active.reads().length).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
+    expect(active.reads().length).toBe(1);
     expect(active.reads()[0].url).toBe(
       `/api/users/password-resets/${userPasswordResetRequestSchema.parse(active.posts()[0].body).requestId}`,
     );
 
     await vi.advanceTimersByTimeAsync(2_000);
     await view.tick();
-    expect(active.reads()).toHaveLength(2);
+    expect(active.reads().length).toBe(2);
 
-    await vi.advanceTimersByTimeAsync(43_000);
+    await vi.advanceTimersByTimeAsync(41_000);
     await view.tick();
     expect(view.text('.warn-block .lead')).toBe(RESET_PASSWORD_UNKNOWN_LEAD);
     expect(view.texts('.warn-block p')[1]).toBe(RESET_PASSWORD_UNKNOWN_TIMEOUT);
-    expect(view.secret()).toBe('');
+    expect(view.secret() === '').toBe(true);
     const readsAtTimeout = active.reads().length;
     await vi.advanceTimersByTimeAsync(10_000);
     await view.tick();
-    expect(active.reads()).toHaveLength(readsAtTimeout);
+    expect(active.reads().length).toBe(readsAtTimeout);
   });
 
   it('repeats the same POST once for the first 404 password-reset-not-found read', async () => {
@@ -734,16 +746,22 @@ describe('reset request outcomes', () => {
     const view = active.open();
     await start(view);
     await view.tick();
+    expect(active.posts().length).toBe(1);
+    expect(active.reads().length).toBe(0);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
     const posts = active.posts();
-    expect(posts).toHaveLength(2);
-    expect(posts[1].body).toEqual(posts[0].body);
-    expect(active.reads()).toHaveLength(1);
+    expect(posts.length).toBe(2);
+    expect(
+      JSON.stringify(posts[1].body) === JSON.stringify(posts[0].body),
+    ).toBe(true);
+    expect(active.reads().length).toBe(1);
     expect(view.text('.result-line')).toBe('');
     await vi.advanceTimersByTimeAsync(2_000);
     await view.tick();
-    expect(active.reads()).toHaveLength(2);
+    expect(active.reads().length).toBe(2);
     expect(view.text('.result-line')).toBe(RESET_PASSWORD_DONE_LINE);
-    expect(active.posts()).toHaveLength(2);
+    expect(active.posts().length).toBe(2);
   });
 
   it('keeps reading after a 403 to the repeat and ends with the outcome of the read', async () => {
@@ -765,12 +783,18 @@ describe('reset request outcomes', () => {
     const view = active.open();
     await start(view);
     await view.tick();
-    expect(active.posts()).toHaveLength(2);
-    expect(view.text('.warn-block')).toBe('');
+    expect(active.posts().length).toBe(1);
+    expect(active.reads().length).toBe(0);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
+    expect(active.posts().length).toBe(2);
+    expect(view.text('.warn-block') === '').toBe(true);
     await vi.advanceTimersByTimeAsync(2_000);
     await view.tick();
     expect(view.text('.result-line')).toBe(RESET_PASSWORD_DONE_LINE);
-    expect(view.root.textContent).not.toContain(RESET_PASSWORD_FAILED_LEAD);
+    expect(
+      (view.root.textContent ?? '').includes(RESET_PASSWORD_FAILED_LEAD),
+    ).toBe(false);
   });
 
   it('does not repeat a second 404 password-reset-not-found read', async () => {
@@ -782,17 +806,21 @@ describe('reset request outcomes', () => {
     const view = active.open();
     await start(view);
     await view.tick();
-    expect(active.posts()).toHaveLength(2);
+    expect(active.posts().length).toBe(1);
+    expect(active.reads().length).toBe(0);
     await vi.advanceTimersByTimeAsync(2_000);
     await view.tick();
-    expect(active.posts()).toHaveLength(2);
+    expect(active.posts().length).toBe(2);
     await vi.advanceTimersByTimeAsync(2_000);
     await view.tick();
-    expect(active.posts()).toHaveLength(2);
-    expect(view.text('.warn-block .lead')).toBe('');
-    await vi.advanceTimersByTimeAsync(41_000);
+    expect(active.posts().length).toBe(2);
+    await vi.advanceTimersByTimeAsync(2_000);
     await view.tick();
-    expect(active.posts()).toHaveLength(2);
+    expect(active.posts().length).toBe(2);
+    expect(view.text('.warn-block .lead') === '').toBe(true);
+    await vi.advanceTimersByTimeAsync(39_000);
+    await view.tick();
+    expect(active.posts().length).toBe(2);
     expect(view.text('.warn-block .lead')).toBe(RESET_PASSWORD_UNKNOWN_LEAD);
   });
 
@@ -811,13 +839,68 @@ describe('reset request outcomes', () => {
       const view = active.open();
       await start(view);
       await view.tick();
+      expect(active.reads().length).toBe(0);
+      await vi.advanceTimersByTimeAsync(2_000);
+      await view.tick();
       expect(active.reads().length).toBeGreaterThanOrEqual(1);
       expect(view.text('.result-line')).toBe(RESET_PASSWORD_DONE_LINE);
-      expect(active.posts()).toHaveLength(1);
+      expect(active.posts().length).toBe(1);
       view.fixture.destroy();
       vi.useRealTimers();
       freshHarness();
     }
+  });
+
+  it('reads the result while the first POST stays pending, with and without a ready result', async () => {
+    vi.useFakeTimers();
+    const heldPost = deferred<Response>();
+    active.setHandler((url) => {
+      if (url === '/api/users/password-resets') return heldPost.promise;
+      return reset('done');
+    });
+    const view = active.open();
+    await start(view);
+    expect(active.posts().length).toBe(1);
+    expect(active.reads().length).toBe(0);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
+    expect(active.reads().length).toBe(1);
+    expect(view.text('.result-line')).toBe(RESET_PASSWORD_DONE_LINE);
+    heldPost.resolve(reset('failed', 'request-failed'));
+    await view.tick();
+    expect(view.text('.result-line')).toBe(RESET_PASSWORD_DONE_LINE);
+    expect(view.text('.warn-block .lead') === RESET_PASSWORD_FAILED_LEAD).toBe(
+      false,
+    );
+    expect(active.posts().length).toBe(1);
+
+    view.fixture.destroy();
+    freshHarness();
+    const heldForever = deferred<Response>();
+    active.setHandler((url) => {
+      if (url === '/api/users/password-resets') return heldForever.promise;
+      return reset('running');
+    });
+    const waiting = active.open();
+    await start(waiting);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await waiting.tick();
+    expect(active.reads().length).toBeGreaterThanOrEqual(1);
+    expect(waiting.text('.wait')).toBe(RESET_PASSWORD_SAVING_TEXT);
+    await vi.advanceTimersByTimeAsync(43_000);
+    await waiting.tick();
+    expect(waiting.text('.warn-block .lead')).toBe(RESET_PASSWORD_UNKNOWN_LEAD);
+    expect(waiting.texts('.warn-block p')[1]).toBe(
+      RESET_PASSWORD_UNKNOWN_TIMEOUT,
+    );
+    expect(waiting.secret() === '').toBe(true);
+    const readsAtTimeout = active.reads().length;
+    await vi.advanceTimersByTimeAsync(5_000);
+    await waiting.tick();
+    expect(active.reads().length).toBe(readsAtTimeout);
+    heldForever.resolve(reset('done'));
+    await waiting.tick();
+    expect(waiting.root.querySelector('.secret') === null).toBe(true);
   });
 
   it('shows Failed for each first POST 4xx answer', async () => {
@@ -874,7 +957,8 @@ describe('reset request outcomes', () => {
       expect(
         view.buttons().some((button) => view.clean(button) === 'Reset again'),
       ).toBe(!item.closeOnly);
-      expect(view.root.querySelector('.secret')).toBeNull();
+      expect(view.root.querySelector('.secret') === null).toBe(true);
+      expect(view.secret() === '').toBe(true);
       view.fixture.destroy();
       freshHarness();
     }
@@ -909,8 +993,8 @@ describe('reset request outcomes', () => {
     const view = active.open();
     await start(view);
     expect(view.closed).toHaveBeenCalledTimes(1);
-    expect(view.secret()).toBe('');
-    expect(view.root.querySelector('.warn-block')).toBeNull();
+    expect(view.secret() === '').toBe(true);
+    expect(view.root.querySelector('.warn-block') === null).toBe(true);
   });
 
   it('does not send a second request for a double click on Reset password', async () => {
@@ -933,7 +1017,7 @@ describe('reset request outcomes', () => {
       new MouseEvent('click', { bubbles: true, detail: 2 }),
     );
     view.detect();
-    expect(active.posts()).toHaveLength(1);
+    expect(active.posts().length).toBe(1);
     expect(view.closed).not.toHaveBeenCalled();
     expect(view.text('.wait')).toBe(RESET_PASSWORD_SAVING_TEXT);
     held.resolve(reset('done'));
@@ -946,7 +1030,7 @@ describe('reset request outcomes', () => {
     const view = active.open();
     view.click('Reset password', 2);
     await view.tick();
-    expect(active.posts()).toHaveLength(0);
+    expect(active.posts().length).toBe(0);
     expect(view.root.querySelector('section')?.getAttribute('role')).toBe(
       'dialog',
     );
@@ -961,14 +1045,14 @@ describe('reset request outcomes', () => {
     expect(view.text('.warn-block .lead')).toBe(RESET_PASSWORD_FAILED_LEAD);
     view.click('Close', 2);
     expect(view.closed).not.toHaveBeenCalled();
-    expect(active.posts()).toHaveLength(before);
+    expect(active.posts().length).toBe(before);
   });
 
   it('Reset again opens the first step with the same choices, drops a created password, and keeps a typed one', async () => {
     active.setHandler(() => reset('failed', 'request-failed'));
     const view = active.open();
     await start(view);
-    expect(view.secret()).toBe('');
+    expect(view.secret() === '').toBe(true);
     view.click('Reset again');
     expect(
       view.root
@@ -982,13 +1066,12 @@ describe('reset request outcomes', () => {
     const secondBody = userPasswordResetRequestSchema.parse(
       active.posts()[1].body,
     );
-    expect(secondBody.password).toHaveLength(16);
+    expect(secondBody.password.length).toBe(16);
     expect(secondBody['password'] === firstBody['password']).toBe(false);
     expect(
-      userPasswordResetRequestSchema.parse(active.posts()[0].body).requestId,
-    ).not.toBe(
-      userPasswordResetRequestSchema.parse(active.posts()[1].body).requestId,
-    );
+      userPasswordResetRequestSchema.parse(active.posts()[0].body).requestId ===
+        userPasswordResetRequestSchema.parse(active.posts()[1].body).requestId,
+    ).toBe(false);
 
     view.fixture.destroy();
     active.setHandler(() => reset('unknown', 'network-failure'));
@@ -1020,20 +1103,20 @@ describe('identity guards and closing', () => {
     view.type('Abcd 1234');
     view.submit();
     await view.tick();
-    expect(active.posts()).toHaveLength(1);
+    expect(active.posts().length).toBe(1);
     view.click('Close');
     expect(view.closed).toHaveBeenCalledTimes(1);
-    expect(view.secret()).toBe('');
+    expect(view.secret() === '').toBe(true);
 
     view.fixture.destroy();
     const reopened = active.open();
     held.resolve(reset('done'));
     await reopened.tick();
-    expect(reopened.root.querySelector('.secret')).toBeNull();
+    expect(reopened.root.querySelector('.secret') === null).toBe(true);
     expect(reopened.text('.plain')).toBe(
       'The new password replaces the present password now.',
     );
-    expect(reopened.secret()).toBe('');
+    expect(reopened.secret() === '').toBe(true);
 
     const secondHeld = deferred<Response>();
     active.setHandler((url) =>
@@ -1043,7 +1126,7 @@ describe('identity guards and closing', () => {
     reopened.type('Abcd 1234');
     reopened.submit();
     await reopened.tick();
-    expect(active.posts()).toHaveLength(2);
+    expect(active.posts().length).toBe(2);
     secondHeld.resolve(reset('unknown', 'network-failure'));
     await reopened.tick();
     expect(reopened.text('.warn-block .lead')).toBe(
@@ -1066,13 +1149,51 @@ describe('identity guards and closing', () => {
     first.resolve(reset('done'));
     await reopened.tick();
     expect(reopened.text('.wait')).toBe(RESET_PASSWORD_SAVING_TEXT);
-    expect(reopened.root.querySelector('.secret')).toBeNull();
+    expect(reopened.root.querySelector('.secret') === null).toBe(true);
 
     active.session.set({ identity: otherPerson });
     reopened.detect();
     await reopened.tick();
     expect(reopened.closed).toHaveBeenCalledTimes(1);
-    expect(reopened.secret()).toBe('');
+    expect(reopened.secret() === '').toBe(true);
+  });
+
+  it('ignores an old read during a new attempt on the same open dialog after timeout', async () => {
+    vi.useFakeTimers();
+    const oldRead = deferred<Response>();
+    let postCount = 0;
+    let readCount = 0;
+    active.setHandler((url) => {
+      if (url === '/api/users/password-resets') {
+        postCount++;
+        return reset('running');
+      }
+      readCount++;
+      return readCount === 1 ? oldRead.promise : reset('running');
+    });
+    const view = active.open();
+    await start(view);
+    await view.tick();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
+    expect(readCount).toBe(1);
+    await vi.advanceTimersByTimeAsync(43_000);
+    await view.tick();
+    expect(view.text('.warn-block .lead')).toBe(RESET_PASSWORD_UNKNOWN_LEAD);
+
+    view.click('Reset again');
+    await start(view);
+    await view.tick();
+    expect(postCount).toBe(2);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await view.tick();
+    expect(readCount).toBe(2);
+    oldRead.resolve(reset('done'));
+    await view.tick();
+    expect(view.root.querySelector('.secret') === null).toBe(true);
+    expect(view.text('.wait')).toBe(RESET_PASSWORD_SAVING_TEXT);
+    expect(view.text('.result-line') === '').toBe(true);
+    view.fixture.destroy();
   });
 
   it('clears the field and closes on each close path in each step', async () => {
@@ -1086,8 +1207,8 @@ describe('identity guards and closing', () => {
       else if (how === 'scrim') view.scrim();
       else if (how === 'X') view.clickCloseX();
       else view.click(how);
-      expect(view.secret()).toBe('');
-      expect(view.input()?.value ?? '').toBe('');
+      expect(view.secret() === '').toBe(true);
+      expect((view.input()?.value ?? '') === '').toBe(true);
       expect(view.closed).toHaveBeenCalledTimes(1);
       view.fixture.destroy();
     }
@@ -1107,11 +1228,11 @@ describe('identity guards and closing', () => {
       else if (how === 'X') view.clickCloseX();
       else view.click(how);
       expect(view.closed).toHaveBeenCalledTimes(1);
-      expect(view.secret()).toBe('');
+      expect(view.secret() === '').toBe(true);
       expect(before.length).toBeGreaterThanOrEqual(16);
       held.resolve(reset('done'));
       await view.tick();
-      expect(view.root.querySelector('.secret')).toBeNull();
+      expect(view.root.querySelector('.secret') === null).toBe(true);
       view.fixture.destroy();
     }
 
@@ -1127,7 +1248,7 @@ describe('identity guards and closing', () => {
     expect(view.text('.secret dd') === shown).toBe(true);
     view.click('Done');
     expect(view.closed).toHaveBeenCalledTimes(1);
-    expect(view.secret()).toBe('');
+    expect(view.secret() === '').toBe(true);
     view.fixture.destroy();
 
     for (const how of ['X', 'escape'] as const) {
@@ -1135,32 +1256,43 @@ describe('identity guards and closing', () => {
       active.setHandler(() => reset('done'));
       view = active.open();
       await start(view);
-      expect(view.secret()).toHaveLength(16);
+      expect(view.secret().length).toBe(16);
       if (how === 'escape') view.escape();
       else view.clickCloseX();
       expect(view.closed).toHaveBeenCalledTimes(1);
-      expect(view.secret()).toBe('');
+      expect(view.secret() === '').toBe(true);
       view.fixture.destroy();
     }
 
-    // Unknown and Failed states.
+    // Unknown and Failed states, with a created password and with a retained typed value.
     for (const outcome of ['unknown', 'failed'] as const) {
-      for (const how of ['Close', 'X', 'escape', 'scrim'] as const) {
-        freshHarness();
-        active.setHandler(() =>
-          outcome === 'unknown'
-            ? reset('unknown', 'network-failure')
-            : reset('failed', 'request-failed'),
-        );
-        view = active.open();
-        await start(view);
-        if (how === 'escape') view.escape();
-        else if (how === 'scrim') view.scrim();
-        else if (how === 'X') view.clickCloseX();
-        else view.click(how);
-        expect(view.closed).toHaveBeenCalledTimes(1);
-        expect(view.secret()).toBe('');
-        view.fixture.destroy();
+      for (const typedOption of [false, true]) {
+        for (const how of ['Close', 'X', 'escape', 'scrim'] as const) {
+          freshHarness();
+          active.setHandler(() =>
+            outcome === 'unknown'
+              ? reset('unknown', 'network-failure')
+              : reset('failed', 'request-failed'),
+          );
+          view = active.open();
+          if (typedOption) {
+            view.choose('typed');
+            view.type('Abcd 1234');
+          }
+          await start(view);
+          if (typedOption) {
+            expect(view.secret() === 'Abcd 1234').toBe(true);
+            expect(view.root.querySelector('.secret') === null).toBe(true);
+            expect(view.root.innerHTML.includes('Abcd 1234')).toBe(false);
+          }
+          if (how === 'escape') view.escape();
+          else if (how === 'scrim') view.scrim();
+          else if (how === 'X') view.clickCloseX();
+          else view.click(how);
+          expect(view.closed).toHaveBeenCalledTimes(1);
+          expect(view.secret() === '').toBe(true);
+          view.fixture.destroy();
+        }
       }
     }
 
@@ -1171,7 +1303,7 @@ describe('identity guards and closing', () => {
     await start(view);
     expect(view.text('.wait')).toBe(RESET_PASSWORD_SAVING_TEXT);
     view.escape();
-    expect(view.secret()).toBe('');
+    expect(view.secret() === '').toBe(true);
     expect(view.closed).toHaveBeenCalledTimes(1);
     view.fixture.destroy();
   });
@@ -1185,10 +1317,11 @@ describe('identity guards and closing', () => {
     view.detect();
     await view.tick();
     expect(view.closed).toHaveBeenCalledTimes(1);
-    expect(view.secret()).toBe('');
+    expect(view.secret() === '').toBe(true);
     held.resolve(reset('done'));
     await view.tick();
-    expect(view.root.querySelector('.secret')).toBeNull();
+    expect(view.root.querySelector('.secret') === null).toBe(true);
+    expect(view.secret() === '').toBe(true);
     view.fixture.destroy();
 
     freshHarness();
@@ -1200,8 +1333,11 @@ describe('identity guards and closing', () => {
     view.detect();
     await view.tick();
     expect(view.closed).toHaveBeenCalledTimes(1);
-    expect(view.secret()).toBe('');
+    expect(view.secret() === '').toBe(true);
     heldOther.resolve(reset('done'));
+    await view.tick();
+    expect(view.root.querySelector('.secret') === null).toBe(true);
+    expect(view.secret() === '').toBe(true);
     view.fixture.destroy();
 
     freshHarness();
@@ -1210,34 +1346,37 @@ describe('identity guards and closing', () => {
     view = active.open();
     await start(view);
     const secretBefore = view.secret();
-    expect(secretBefore).toHaveLength(16);
+    expect(secretBefore.length).toBe(16);
     view.fixture.destroy();
-    expect(view.secret()).toBe('');
+    expect(view.secret() === '').toBe(true);
     heldDestroy.resolve(reset('done'));
     await Promise.resolve();
     expect(view.closed).not.toHaveBeenCalled();
-    expect(view.secret()).toBe('');
+    expect(view.secret() === '').toBe(true);
   });
 
-  it('uses the dialog instance and target user in the answer guard', async () => {
+  it('ends and clears when the target user input changes, ignoring a late answer', async () => {
     const held = deferred<Response>();
     active.setHandler((url, _body, index) =>
       index === 0 ? held.promise : reset('done'),
     );
     const view = active.open();
     await start(view);
+    const before = view.secret();
+    expect(before.length).toBe(16);
     // Another user takes over the route while the answer is in flight.
     view.fixture.componentRef.setInput('userId', OTHER_USER_ID);
     view.fixture.componentRef.setInput('user', user({ userId: OTHER_USER_ID }));
     view.detect();
+    await view.tick();
+    expect(view.closed).toHaveBeenCalledTimes(1);
+    expect(view.secret() === '').toBe(true);
     held.resolve(reset('done'));
     await view.tick();
-    expect(view.text('.wait')).toBe(RESET_PASSWORD_SAVING_TEXT);
-    expect(view.root.querySelector('.secret')).toBeNull();
-    expect(view.closed).not.toHaveBeenCalled();
-    expect(view.secret()).toHaveLength(16);
+    expect(view.root.querySelector('.secret') === null).toBe(true);
+    expect(view.text('.result-line') === '').toBe(true);
     view.fixture.destroy();
-    expect(view.secret()).toBe('');
+    expect(view.secret() === '').toBe(true);
   });
 
   it('accepts the answer after a same-person access refresh', async () => {

@@ -1,5 +1,6 @@
 import { signal } from '@angular/core';
-import { TestBed } from '@angular/core/testing';
+import { TestBed, type ComponentFixture } from '@angular/core/testing';
+import { By } from '@angular/platform-browser';
 import { Router, provideRouter } from '@angular/router';
 import { beforeEach, vi } from 'vitest';
 import type {
@@ -27,6 +28,7 @@ import {
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { UserDetailPage, readAge } from './user-detail';
+import { UserPasswordResetDialog } from './user-password-reset-dialog';
 import { UserAttributeEditFlow } from './user-attribute-edit-flow';
 import { UserAttributeConfirmationStore } from './user-attribute-confirmation';
 import {
@@ -3533,6 +3535,14 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
 
   const resetDialogOf = (element: HTMLElement) =>
     element.querySelector<HTMLElement>('app-user-password-reset-dialog');
+  const resetDialogComponent = <T>(fixture: ComponentFixture<T>) => {
+    const found = fixture.debugElement.query(
+      By.directive(UserPasswordResetDialog),
+    );
+    return found
+      ? (found.componentInstance as unknown as { secret(): string })
+      : null;
+  };
   const resetControl = (element: HTMLElement, name: string) => {
     const dialog = resetDialogOf(element);
     if (!dialog) throw new Error('No reset dialog');
@@ -3582,14 +3592,14 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
       'Amara Okafor · amara.okafor@example.org',
     );
     expect(dialog.querySelector('a')).toBeNull();
-    expect(api.resetPosts).toHaveLength(0);
+    expect(api.resetPosts.length).toBe(0);
     resetControl(element, 'Cancel')!.click();
     fixture.detectChanges();
     await vi.waitFor(() => {
       fixture.detectChanges();
       expect(resetDialogOf(element)).toBeNull();
     });
-    expect(api.resetPosts).toHaveLength(0);
+    expect(api.resetPosts.length).toBe(0);
     await vi.waitFor(() =>
       expect(document.activeElement).toBe(
         element.querySelector('.actions-menu button'),
@@ -3619,24 +3629,25 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
     await vi.waitFor(() => {
       fixture.detectChanges();
       expect(
-        cleanText(resetDialogOf(element)?.querySelector('.secret dd')),
-      ).toBe(typed);
+        cleanText(resetDialogOf(element)?.querySelector('.secret dd')) ===
+          typed,
+      ).toBe(true);
     });
-    expect(api.resetPosts).toHaveLength(1);
+    expect(api.resetPosts.length).toBe(1);
     const body = userPasswordResetRequestSchema.parse(api.resetPosts[0].body);
     expect(body.userId).toBe('110000000000000000001');
-    expect(body.password).toBe(typed);
+    expect(body['password'] === typed).toBe(true);
     expect(body.changeAtNextSignIn).toBe(true);
     const dialog = resetDialogOf(element)!;
-    expect(dialog.querySelector('a')).toBeNull();
-    expect(dialog.innerHTML).not.toContain('UAC-002');
+    expect(dialog.querySelector('a') === null).toBe(true);
+    expect(dialog.innerHTML.includes('UAC-002')).toBe(false);
     resetControl(element, 'Done')!.click();
     fixture.detectChanges();
     await vi.waitFor(() => {
       fixture.detectChanges();
-      expect(resetDialogOf(element)).toBeNull();
+      expect(resetDialogOf(element) === null).toBe(true);
     });
-    expect(element.innerHTML).not.toContain(typed);
+    expect(element.innerHTML.includes(typed)).toBe(false);
     expect(sessionStorage.length).toBe(0);
     expect(localStorage.length).toBe(0);
   });
@@ -3657,7 +3668,7 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
     });
     resetControl(element, 'Reset password')!.click();
     fixture.detectChanges();
-    await vi.waitFor(() => expect(api.resetPosts).toHaveLength(1));
+    await vi.waitFor(() => expect(api.resetPosts.length).toBe(1));
     await vi.waitFor(() => {
       fixture.detectChanges();
       expect(cleanText(resetDialogOf(element)?.querySelector('.wait'))).toBe(
@@ -3685,7 +3696,7 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
     expect(reopened.querySelector('.result-line')).toBeNull();
     expect(cleanText(reopened.querySelector('h2'))).toBe('Reset password');
     expect(sessionStorage.length).toBe(0);
-    expect(api.resetPosts).toHaveLength(1);
+    expect(api.resetPosts.length).toBe(1);
   });
 
   it('closes and clears the reset dialog on a route change during the request', async () => {
@@ -3714,26 +3725,32 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
     fillSecret(fixture, element, typed);
     resetControl(element, 'Reset password')!.click();
     fixture.detectChanges();
-    await vi.waitFor(() => expect(api.resetPosts).toHaveLength(1));
+    await vi.waitFor(() => expect(api.resetPosts.length).toBe(1));
+    const oldDialog = resetDialogComponent(fixture);
+    expect(
+      oldDialog !== null && oldDialog.secret().length === typed.length,
+    ).toBe(true);
     store.user.mockResolvedValue({ kind: 'user', user: nextPageUser });
     fixture.componentRef.setInput('userId', nextPageUser.userId);
     fixture.detectChanges();
     await vi.waitFor(() => {
       fixture.detectChanges();
-      expect(element.textContent).toContain('Ania Reyes');
+      expect((element.textContent ?? '').includes('Ania Reyes')).toBe(true);
     });
     expect(resetDialogOf(element)).toBeNull();
-    expect(element.innerHTML).not.toContain(typed);
+    expect(oldDialog !== null && oldDialog.secret() === '').toBe(true);
+    expect(element.innerHTML.includes(typed)).toBe(false);
     expect(sessionStorage.length).toBe(0);
     postHeld.release(
       Response.json({ outcome: 'done', reason: null, refusal: null }),
     );
     await new Promise((resolve) => setTimeout(resolve, 20));
     fixture.detectChanges();
-    expect(element.textContent).not.toContain(
-      'Google accepted the new password.',
-    );
-    expect(element.innerHTML).not.toContain(typed);
+    expect(
+      (element.textContent ?? '').includes('Google accepted the new password.'),
+    ).toBe(false);
+    expect(element.innerHTML.includes(typed)).toBe(false);
+    expect(oldDialog !== null && oldDialog.secret() === '').toBe(true);
     expect(resetDialogOf(element)).toBeNull();
   });
 
@@ -3756,6 +3773,8 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
     });
     const typed = 'Takeover Hold 9';
     fillSecret(fixture, element, typed);
+    const oldDialog = resetDialogComponent(fixture);
+    expect(oldDialog !== null && oldDialog.secret() === typed).toBe(true);
     const detail = held<UserRead>();
     store.user.mockImplementationOnce(() => detail.promise);
     const actions = held<undefined>();
@@ -3768,14 +3787,17 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
     fixture.detectChanges();
     await vi.waitFor(() => expect(api.actionsCalls).toHaveLength(2));
     fixture.detectChanges();
-    expect(element.textContent).toContain('Loading user details');
-    expect(element.textContent).not.toContain('Amara Okafor');
-    expect(element.textContent).not.toContain('Super admin');
-    expect(element.textContent).not.toContain('204518');
-    expect(element.querySelector('.account')).toBeNull();
-    expect(element.querySelector('.actions-menu')).toBeNull();
+    expect((element.textContent ?? '').includes('Loading user details')).toBe(
+      true,
+    );
+    expect((element.textContent ?? '').includes('Amara Okafor')).toBe(false);
+    expect((element.textContent ?? '').includes('Super admin')).toBe(false);
+    expect((element.textContent ?? '').includes('204518')).toBe(false);
+    expect(element.querySelector('.account') === null).toBe(true);
+    expect(element.querySelector('.actions-menu') === null).toBe(true);
     expect(resetDialogOf(element)).toBeNull();
-    expect(element.innerHTML).not.toContain(typed);
+    expect(oldDialog !== null && oldDialog.secret() === '').toBe(true);
+    expect(element.innerHTML.includes(typed)).toBe(false);
     expect(sessionStorage.length).toBe(0);
     actions.release(undefined);
     detail.release({ kind: 'missing' });
@@ -3783,7 +3805,8 @@ describe('the Reset password dialog of one user (S4-F4)', () => {
       fixture.detectChanges();
       expect(cleanText(element.querySelector('h1'))).toBe('User not found');
     });
-    expect(element.innerHTML).not.toContain(typed);
+    expect(element.innerHTML.includes(typed)).toBe(false);
+    expect(oldDialog !== null && oldDialog.secret() === '').toBe(true);
     expect(resetDialogOf(element)).toBeNull();
   });
 });
