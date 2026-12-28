@@ -35,6 +35,7 @@ const grants = [
   { action: 'users:read', scope: { kind: 'platform' } },
   { action: 'users:write', scope: { kind: 'platform' } },
   { action: 'users:bulk-actions', scope: { kind: 'platform' } },
+  { action: 'users:export', scope: { kind: 'platform' } },
   { action: 'devices:read', scope: { kind: 'platform' } },
   { action: 'connection:diagnose', scope: { kind: 'district', customerId } },
 ];
@@ -587,6 +588,7 @@ async function signIn(page: Page, options: SignInOptions = {}) {
                   'users:read',
                   'users:write',
                   'users:bulk-actions',
+                  'users:export',
                   'jobs:read',
                   'jobs:manage',
                 ].includes(grant.action),
@@ -925,14 +927,22 @@ test('reproduces UM state 01: the users grid', async ({ page }) => {
   });
 });
 
-test('disables Bulk Actions without a note when no user is selected (N1)', async ({
+test('opens Bulk Actions with every entry disabled and no note when no user is selected (N1)', async ({
   page,
 }) => {
   await openUsers(page);
   const bulk = page.getByRole('button', { name: 'Bulk Actions', exact: true });
   await expect(bulk).toBeVisible();
-  await expect(bulk).toBeDisabled();
-  expect(await bulk.getAttribute('aria-describedby')).toBeNull();
+  await expect(bulk).toBeEnabled();
+  await bulk.click();
+  const menu = page.getByRole('menu');
+  await expect(menu).toBeVisible();
+  await settleMenu(menu);
+  for (const item of await menu.getByRole('menuitem').all()) {
+    await expect(item).toBeDisabled();
+    expect(await item.getAttribute('aria-describedby')).toBeNull();
+  }
+  await page.keyboard.press('Escape');
   // N1 A: the Users page shows no selection note, and no box above the grid.
   await expect(page.locator('.action-note')).toHaveCount(0);
   await expect(page.locator('#bulk-note')).toHaveCount(0);

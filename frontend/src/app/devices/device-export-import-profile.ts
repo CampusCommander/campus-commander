@@ -248,16 +248,11 @@ export const DEVICE_EXPORT_IMPORT_PROFILE: ExportImportProfile<DeviceExportImpor
     drive: true,
     sheet: true,
     schedule: true,
-    routes: { exports: '/api/devices/exports', imports: DEVICE_IMPORTS_PATH },
-    actions: { export: 'export-devices', validate: 'validate-device-import' },
-    answers: {
-      exportReceipt: deviceExportReceiptSchema,
-      importReceipt: deviceImportReceiptSchema,
-      report: deviceImportReportSchema,
-      cancel: deviceImportPlanCancelAnswerSchema,
-      execute: deviceImportExecuteAnswerSchema,
-    },
-    matchHeaders: matchDeviceEditHeaders,
+    plainFormat: false,
+    fileExpires: true,
+    routes: { exports: '/api/devices/exports' },
+    actions: { export: 'export-devices' },
+    answers: { exportReceipt: deviceExportReceiptSchema },
     exportRequest: (
       { gridId, tabId, sort },
       { purpose, format, columns, schedule },
@@ -274,78 +269,95 @@ export const DEVICE_EXPORT_IMPORT_PROFILE: ExportImportProfile<DeviceExportImpor
       noun: DEVICE_NOUN,
       exportTitle: EXPORT_TITLE,
       reportTitle: REPORT_TITLE,
-      importTitle: IMPORT_TITLE,
       limit: exportLimitText,
       leftOut: exportOmittedText,
-      refreshPhase: IMPORT_PHASE_LABELS['refresh'],
-      refresh: reportRefreshLine,
-      oldest: reportOldestLine,
-      stoppedReads: importStoppedReadsLine,
       exportRefusal: (status, reason) =>
         exportRefusalTextFor(DEVICE_NOUN, status, reason),
       exportFailure: exportFailureText,
-      uploadRefusal: importUploadFailureText,
-      validationFailure: importFailureView,
-      executeRefusal: executeFailureText,
+      exportReceiptUnexpected:
+        'Campus Commander answered an unexpected export receipt. Try again.',
+      exportUnreachable:
+        'Cannot reach Campus Commander. The export did not start.',
     },
     columnLabel: (column) => DEVICE_REPORT_FIELD_LABELS[column],
-    identity: {
-      column: 'Device',
-      route: '/devices',
-      id: (line) => line.deviceId,
-      linkLabel: (line) => `Open device ${line.deviceId}`,
-      name: (line) => line.serialNumber ?? line.deviceId ?? '',
-      missing: () => NOT_IN_INVENTORY_LABEL,
-    },
-    change: {
-      chip: reportChangeChip,
-      values: reportChangeValues,
-      // A path cuts at a `/` boundary and keeps whole trailing segments, and the tooltip of the
-      // cell holds the whole path (design section 9, ruling 3).
-      cellText: (value) =>
-        value.path ? cutDevicePath(value.text, 32) : value.text,
-    },
-    plan: {
-      // One line for each field change and each status change. A status action counts its changes,
-      // never the devices of an overlapping field change (R2).
-      changes: (changes) =>
-        changes.fieldChanges +
-        changes.disable +
-        changes.reenable +
-        changes.deprovision.reduce((sum, entry) => sum + entry.devices, 0),
-      // The proposed source rows of the report, one row per device (state 16).
-      records: (counts) => counts.proposed,
-      summary: reportChangeLine,
-      // A Disable, a Re-enable, or any Deprovision reason group is a status change (G3 A).
-      job: (changes) =>
-        executeJobsLine(
-          changes.fieldChanges > 0,
-          changes.disable > 0 ||
-            changes.reenable > 0 ||
-            changes.deprovision.length > 0,
-        ),
-      lines: planLines,
-      oneWay: oneWayWarnings,
-    },
-    typedWord: {
-      needed: (changes) => changes.deprovision.length > 0,
-      label: phraseLabel('deprovision'),
-      error: phraseError('deprovision'),
-      matches: (typed) => phraseMatches('deprovision', typed),
-    },
-    results: {
-      path: ({ displayId, view, page }) =>
-        importReportPath(DEVICE_IMPORTS_PATH, displayId, view, page),
-      answer: deviceImportReportSchema,
-      operation: (line) =>
-        line.jobDisplayId && line.operationNumber !== null
-          ? { job: line.jobDisplayId, number: line.operationNumber }
-          : null,
-      cell: resultCell,
-    },
     help: EXPORT_HELP_TOPICS.map((id) => ({
       id,
       label: EXPORT_HELP_TOPIC_LABELS[id],
       blocks: HELP_BLOCKS[id],
     })),
+    imports: {
+      routes: { imports: DEVICE_IMPORTS_PATH },
+      actions: { validate: 'validate-device-import' },
+      answers: {
+        importReceipt: deviceImportReceiptSchema,
+        report: deviceImportReportSchema,
+        cancel: deviceImportPlanCancelAnswerSchema,
+        execute: deviceImportExecuteAnswerSchema,
+      },
+      matchHeaders: matchDeviceEditHeaders,
+      texts: {
+        importTitle: IMPORT_TITLE,
+        refreshPhase: IMPORT_PHASE_LABELS['refresh'],
+        refresh: reportRefreshLine,
+        oldest: reportOldestLine,
+        stoppedReads: importStoppedReadsLine,
+        uploadRefusal: importUploadFailureText,
+        validationFailure: importFailureView,
+        executeRefusal: executeFailureText,
+      },
+      identity: {
+        column: 'Device',
+        route: '/devices',
+        id: (line) => line.deviceId,
+        linkLabel: (line) => `Open device ${line.deviceId}`,
+        name: (line) => line.serialNumber ?? line.deviceId ?? '',
+        missing: () => NOT_IN_INVENTORY_LABEL,
+      },
+      change: {
+        chip: reportChangeChip,
+        values: reportChangeValues,
+        // A path cuts at a `/` boundary and keeps whole trailing segments, and the tooltip of the
+        // cell holds the whole path (design section 9, ruling 3).
+        cellText: (value) =>
+          value.path ? cutDevicePath(value.text, 32) : value.text,
+      },
+      plan: {
+        // One line for each field change and each status change. A status action counts its changes,
+        // never the devices of an overlapping field change (R2).
+        changes: (changes) =>
+          changes.fieldChanges +
+          changes.disable +
+          changes.reenable +
+          changes.deprovision.reduce((sum, entry) => sum + entry.devices, 0),
+        // The proposed source rows of the report, one row per device (state 16).
+        records: (counts) => counts.proposed,
+        summary: reportChangeLine,
+        // A Disable, a Re-enable, or any Deprovision reason group is a status change (G3 A).
+        job: (changes) =>
+          executeJobsLine(
+            changes.fieldChanges > 0,
+            changes.disable > 0 ||
+              changes.reenable > 0 ||
+              changes.deprovision.length > 0,
+          ),
+        lines: planLines,
+        oneWay: oneWayWarnings,
+      },
+      typedWord: {
+        needed: (changes) => changes.deprovision.length > 0,
+        label: phraseLabel('deprovision'),
+        error: phraseError('deprovision'),
+        matches: (typed) => phraseMatches('deprovision', typed),
+      },
+      results: {
+        path: ({ displayId, view, page }) =>
+          importReportPath(DEVICE_IMPORTS_PATH, displayId, view, page),
+        answer: deviceImportReportSchema,
+        operation: (line) =>
+          line.jobDisplayId && line.operationNumber !== null
+            ? { job: line.jobDisplayId, number: line.operationNumber }
+            : null,
+        cell: resultCell,
+      },
+    },
   };

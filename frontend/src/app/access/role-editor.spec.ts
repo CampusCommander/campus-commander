@@ -418,8 +418,8 @@ it('renders the approved permission order and saves in catalog order', async () 
     'User Write',
     'User Password Reset',
     'User Bulk Actions',
-    'User Schema Manage',
     'User Export',
+    'User Schema Manage',
   ]);
   checkbox(element, 'Device Deprovision').click();
   checkbox(element, 'User Schema Manage').click();
@@ -483,6 +483,177 @@ it('shows the User Password Reset row note, leaves it unchecked for User Write, 
       'users:bulk-actions',
       'users:reset-password',
     ],
+  });
+});
+
+it('shows the User Export row note and keeps Read included without granting another action', async () => {
+  const withExport = {
+    ...roleRecord([
+      'devices:read',
+      'users:read',
+      'users:write',
+      'users:bulk-actions',
+      'users:export',
+    ]),
+    coverage: [
+      'devices:read',
+      'users:read',
+      'users:write',
+      'users:bulk-actions',
+      'users:export',
+    ],
+  } as never;
+  const { fixture, element, request } = await openEditor(
+    async () => saveAnswer(),
+    1,
+    () => Response.json(withExport),
+  );
+  const rows = [...element.querySelectorAll<HTMLElement>('.perm')];
+  const rowOf = (label: string) =>
+    rows.find(
+      (row) => row.querySelector('.name')?.textContent?.trim() === label,
+    )!;
+  expect(rowOf('User Export').querySelector('.why')?.textContent?.trim()).toBe(
+    'Export, Reports · Includes User Read',
+  );
+  expect(
+    rowOf('User Password Reset').querySelector('.why')?.textContent?.trim(),
+  ).toBe('Reset password · Includes User Read');
+  expect(checkbox(element, 'User Export').checked).toBe(true);
+  expect(checkbox(element, 'User Password Reset').checked).toBe(false);
+  expect(checkbox(element, 'User Schema Manage').checked).toBe(false);
+  checkbox(element, 'User Write').click();
+  checkbox(element, 'User Bulk Actions').click();
+  checkbox(element, 'User Export').click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(checkbox(element, 'User Read').checked).toBe(true);
+  expect(checkbox(element, 'User Read').disabled).toBe(false);
+  await click(fixture, element, 'Save role');
+  expect(request).toHaveBeenCalledWith(`/api/access/roles/${ROLE_ID}`, {
+    expectedRevision: REVISION,
+    name: 'Building Technician',
+    permissions: ['devices:read', 'users:read'],
+  });
+});
+
+it('ticks and locks User Read when only User Export is selected, and releases it on removal', async () => {
+  const alone = { ...roleRecord([]), coverage: [] } as never;
+  const { fixture, element, request } = await openEditor(
+    async () => saveAnswer(),
+    1,
+    () => Response.json(alone),
+  );
+  expect(checkbox(element, 'User Read').checked).toBe(false);
+  checkbox(element, 'User Export').click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(checkbox(element, 'User Export').checked).toBe(true);
+  expect(checkbox(element, 'User Read').checked).toBe(true);
+  expect(checkbox(element, 'User Read').disabled).toBe(true);
+  expect(checkbox(element, 'User Write').checked).toBe(false);
+  expect(checkbox(element, 'User Bulk Actions').checked).toBe(false);
+  await click(fixture, element, 'Save role');
+  expect(request).toHaveBeenCalledWith(`/api/access/roles/${ROLE_ID}`, {
+    expectedRevision: REVISION,
+    name: 'Building Technician',
+    permissions: ['users:read', 'users:export'],
+  });
+
+  checkbox(element, 'User Export').click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(checkbox(element, 'User Export').checked).toBe(false);
+  expect(checkbox(element, 'User Read').checked).toBe(false);
+  expect(checkbox(element, 'User Read').disabled).toBe(false);
+});
+
+it('keeps User Read locked when Export is removed with another dependency and saves the combined selection in catalog order', async () => {
+  const both = {
+    ...roleRecord([
+      'users:read',
+      'users:write',
+      'users:bulk-actions',
+      'users:export',
+    ]),
+    coverage: [
+      'users:read',
+      'users:write',
+      'users:bulk-actions',
+      'users:export',
+    ],
+  } as never;
+  const remove = await openEditor(
+    async () => saveAnswer(),
+    1,
+    () => Response.json(both),
+  );
+  expect(checkbox(remove.element, 'User Export').checked).toBe(true);
+  expect(checkbox(remove.element, 'User Read').disabled).toBe(true);
+  // Remove Export while Write and Bulk Actions still include Read.
+  checkbox(remove.element, 'User Export').click();
+  remove.fixture.detectChanges();
+  await remove.fixture.whenStable();
+  expect(checkbox(remove.element, 'User Export').checked).toBe(false);
+  expect(checkbox(remove.element, 'User Read').checked).toBe(true);
+  expect(checkbox(remove.element, 'User Read').disabled).toBe(true);
+  await click(remove.fixture, remove.element, 'Save role');
+  expect(remove.request).toHaveBeenCalledWith(`/api/access/roles/${ROLE_ID}`, {
+    expectedRevision: REVISION,
+    name: 'Building Technician',
+    permissions: ['users:read', 'users:write', 'users:bulk-actions'],
+  });
+});
+
+it('saves Export combined with another Read dependency in catalog order', async () => {
+  const withoutExport = {
+    ...roleRecord(['users:read', 'users:write']),
+    coverage: ['users:read', 'users:write'],
+  } as never;
+  const add = await openEditor(
+    async () => saveAnswer(),
+    1,
+    () => Response.json(withoutExport),
+  );
+  checkbox(add.element, 'User Export').click();
+  add.fixture.detectChanges();
+  await add.fixture.whenStable();
+  expect(checkbox(add.element, 'User Export').checked).toBe(true);
+  expect(checkbox(add.element, 'User Read').checked).toBe(true);
+  expect(checkbox(add.element, 'User Read').disabled).toBe(true);
+  await click(add.fixture, add.element, 'Save role');
+  expect(add.request).toHaveBeenCalledWith(`/api/access/roles/${ROLE_ID}`, {
+    expectedRevision: REVISION,
+    name: 'Building Technician',
+    permissions: ['users:read', 'users:write', 'users:export'],
+  });
+});
+
+it('keeps User Read chosen by hand after User Export is removed', async () => {
+  const both = {
+    ...roleRecord(['users:read', 'users:export']),
+    coverage: ['users:read', 'users:export'],
+  } as never;
+  const { fixture, element, request } = await openEditor(
+    async () => saveAnswer(),
+    1,
+    () => Response.json(both),
+  );
+  checkbox(element, 'User Export').click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(checkbox(element, 'User Export').checked).toBe(false);
+  expect(checkbox(element, 'User Read').checked).toBe(true);
+  expect(checkbox(element, 'User Read').disabled).toBe(false);
+  checkbox(element, 'User Read').click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(checkbox(element, 'User Read').checked).toBe(false);
+  await click(fixture, element, 'Save role');
+  expect(request).toHaveBeenCalledWith(`/api/access/roles/${ROLE_ID}`, {
+    expectedRevision: REVISION,
+    name: 'Building Technician',
+    permissions: [],
   });
 });
 

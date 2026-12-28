@@ -15,6 +15,8 @@ interface State {
   recent: boolean;
   attention: boolean;
   failSeen: boolean;
+  userExport?: 'own' | 'other';
+  grants?: string[];
 }
 
 /** The activity summary of the approved mockup. Durations start at test time. */
@@ -190,9 +192,45 @@ function summary(state: State) {
         }),
       ]
     : [];
+  const userExport =
+    state.userExport === undefined
+      ? []
+      : [
+          job({
+            jobId: '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+            displayId: 'EXP-001',
+            action: 'export-users',
+            status: 'running',
+            entityType: 'user',
+            scope: { kind: 'rows', deviceCount: 48 },
+            requestedBy:
+              state.userExport === 'own'
+                ? person
+                : {
+                    id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+                    displayName: 'District Admin',
+                  },
+            startedAt: new Date(now - 10_000).toISOString(),
+            progress: {
+              total: 48,
+              succeeded: 32,
+              failed: 0,
+              unknown: 0,
+              skipped: 0,
+              expired: 0,
+              cancelled: 0,
+              pending: 16,
+            },
+            cancelRequest: null,
+            phase: { name: 'write-rows', done: 32, total: 48 },
+            exportSummary: { purpose: 'edit' },
+            importSummary: null,
+          }),
+        ];
   const oldestRecent = recent.at(-1)?.finishedAt ?? null;
+  const runningJobs = [...running, ...userExport];
   return {
-    running: { count: running.length, jobs: running },
+    running: { count: runningJobs.length, jobs: runningJobs },
     waiting: { count: waiting.length, jobs: waiting },
     recent: {
       count: recent.length,
@@ -220,7 +258,8 @@ async function signIn(page: Page, state: State) {
           build: 'client-review',
         },
       });
-    if (path === '/api/auth/session')
+    if (path === '/api/auth/session') {
+      const grants = state.grants ?? ['jobs:read', 'devices:read'];
       return route.fulfill({
         json: {
           identity: {
@@ -228,11 +267,11 @@ async function signIn(page: Page, state: State) {
             displayName: person.displayName,
             permissionVersion: 1,
             permissions: [],
-            grants: ['jobs:read', 'devices:read'].map((action) => ({
+            grants: grants.map((action) => ({
               action,
               scope: { kind: 'platform' },
             })),
-            assetCoverage: ['jobs:read', 'devices:read'].map((action) => ({
+            assetCoverage: grants.map((action) => ({
               action,
               coverage: 'all' as const,
             })),
@@ -242,6 +281,7 @@ async function signIn(page: Page, state: State) {
           expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
         },
       });
+    }
     if (path === '/api/jobs/activity/seen') {
       if (state.failSeen) return route.fulfill({ status: 500 });
       state.attention = false;
@@ -670,4 +710,58 @@ test('opens the Devices dialog from an own export row', async ({ page }) => {
     'href',
     '/devices?job=EXP-001',
   );
+});
+
+test('sends the requester user export bell row to Users with the job link', async ({
+  page,
+}) => {
+  const state: State = {
+    running: false,
+    waiting: false,
+    recent: false,
+    attention: false,
+    failSeen: false,
+    userExport: 'own',
+    grants: [
+      'jobs:read',
+      'devices:read',
+      'users:read',
+      'users:bulk-actions',
+      'users:export',
+    ],
+  };
+  await installLiveStreams(page);
+  await signIn(page, state);
+  await page.goto('/account');
+  await bell(page).click();
+  const row = page.locator('a.row[href="/users?job=EXP-001"]');
+  await expect(row).toHaveCount(1);
+  await expect(row).toContainText('Export users');
+  await row.click();
+  await expect(page).toHaveURL(/\/users\?job=EXP-001$/);
+});
+
+test('sends another person user export bell row to Jobs', async ({ page }) => {
+  const state: State = {
+    running: false,
+    waiting: false,
+    recent: false,
+    attention: false,
+    failSeen: false,
+    userExport: 'other',
+    grants: [
+      'jobs:read',
+      'devices:read',
+      'users:read',
+      'users:bulk-actions',
+      'users:export',
+    ],
+  };
+  await installLiveStreams(page);
+  await signIn(page, state);
+  await page.goto('/account');
+  await bell(page).click();
+  const row = page.locator('a.row[href="/jobs/EXP-001"]');
+  await expect(row).toHaveCount(1);
+  await expect(row).toContainText('Export users');
 });

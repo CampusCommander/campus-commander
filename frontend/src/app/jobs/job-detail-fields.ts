@@ -503,6 +503,7 @@ export function cancelState(job: JobDetail): CancelState {
     return 'none';
   if (
     job.action === 'export-devices' ||
+    job.action === 'export-users' ||
     job.action === 'validate-device-import'
   )
     return 'request';
@@ -597,11 +598,13 @@ export function cancelQuestion(job: JobDetail): CancelQuestion {
   const title = `Cancel pending work on ${job.displayId}?`;
   const confirmLabel = 'Cancel pending work';
   const succeeded = job.progress.succeeded;
-  if (job.action === 'export-devices') {
+  if (job.action === 'export-devices' || job.action === 'export-users') {
     const rows = exportRows(job);
     const written = countText(rows.written);
     const scopeTotal =
       rows.total ?? job.scope.deviceCount ?? job.progress.pending ?? 0;
+    const noChanges =
+      job.action === 'export-users' ? 'No user changes.' : 'No device changes.';
     const stopsBeforeWork =
       job.status === 'accepted' ||
       job.status === 'queued' ||
@@ -612,7 +615,7 @@ export function cancelQuestion(job: JobDetail): CancelQuestion {
         title,
         paragraphs: [
           'No row is written. The export ends Cancelled.',
-          'No file is written. No device changes.',
+          `No file is written. ${noChanges}`,
         ],
         dismissLabel: 'Keep export waiting',
         confirmLabel: 'Stop the export',
@@ -623,7 +626,7 @@ export function cancelQuestion(job: JobDetail): CancelQuestion {
         `${written} of ${countText(scopeTotal)} ${
           scopeTotal === 1 ? 'row is' : 'rows are'
         } written. The export stops at its next batch.`,
-        'No file is written. No device changes.',
+        `No file is written. ${noChanges}`,
       ],
       dismissLabel: 'Keep export running',
       confirmLabel: 'Stop the export',
@@ -1133,7 +1136,8 @@ function exportActivityLine(job: JobDetail): string {
  */
 export function latestActivityLine(job: JobDetail): string {
   if (job.action === 'refresh-inventory') return refreshCounterLine(job);
-  if (job.action === 'export-devices') return exportActivityLine(job);
+  if (job.action === 'export-devices' || job.action === 'export-users')
+    return exportActivityLine(job);
   if (isCommandJob(job)) return commandCounterLine(job);
   const cancelled = job.status === 'cancelled';
   const jobSubject: FailureSubject =

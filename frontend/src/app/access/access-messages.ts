@@ -78,6 +78,7 @@ export const SPLIT_ACTIONS: Readonly<Partial<Record<AssetAction, string>>> = {
   'devices:status': 'Disable, Re-enable',
   'devices:export': 'Export, Reports',
   'users:reset-password': 'Reset password',
+  'users:export': 'Export, Reports',
   'jobs:manage': 'Cancel',
 };
 

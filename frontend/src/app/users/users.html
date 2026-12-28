@@ -222,13 +222,12 @@
           </button>
           }
         </mat-menu>
-        @if (canBulkAct()) {
+        @if (canBulkMenu()) {
         <button
           mat-stroked-button
           type="button"
           #bulkButton
           [matMenuTriggerFor]="bulkMenu"
-          [disabled]="selectedCount() === 0"
           (menuOpened)="bulkMenuOpen.set(true)"
           (menuClosed)="bulkMenuOpen.set(false)"
         >
@@ -247,18 +246,55 @@
           class="toolbar-menu"
           aria-label="Bulk Actions"
         >
-          <button mat-menu-item type="button" (click)="openSetAttributes()">
+          @if (canBulkAct()) {
+          <button
+            mat-menu-item
+            type="button"
+            [disabled]="selectedCount() === 0"
+            (click)="openSetAttributes()"
+          >
             {{ BULK_SET_ATTRIBUTES_LABEL }}
           </button>
           @for (entry of accountMenu; track entry.action) {
           <button
             mat-menu-item
             type="button"
+            [disabled]="selectedCount() === 0"
             (click)="openAccountAction(entry.action)"
           >
             {{ entry.label }}
           </button>
           }
+          <mat-divider></mat-divider>
+          }
+          <button
+            mat-menu-item
+            type="button"
+            [disabled]="exportDisabled().export"
+            [attr.aria-describedby]="exportNoteId('export')"
+            (click)="openExport()"
+          >
+            <span class="user-menu-label">{{ USER_EXPORT_ENTRY_LABEL }}</span>
+            @if (exportNote('export'); as note) {
+            <span class="user-menu-support" [id]="exportNoteId('export')"
+              >{{ note }}</span
+            >
+            }
+          </button>
+          <button
+            mat-menu-item
+            type="button"
+            [disabled]="exportDisabled().report"
+            [attr.aria-describedby]="exportNoteId('report')"
+            (click)="openReport()"
+          >
+            <span class="user-menu-label">{{ USER_REPORT_ENTRY_LABEL }}</span>
+            @if (exportNote('report'); as note) {
+            <span class="user-menu-support" [id]="exportNoteId('report')"
+              >{{ note }}</span
+            >
+            }
+          </button>
         </mat-menu>
         }
       </div>
@@ -423,4 +459,9 @@
     (closed)="closeBulk()"
   />
   }
+  <app-user-export-dialog
+    [tabId]="store.selectionTab"
+    [sort]="store.view().sort"
+    (closed)="exportClosed()"
+  />
 </div>

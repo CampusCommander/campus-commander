@@ -469,12 +469,20 @@ test('filters the Jobs list by each of the six account actions', async ({
   };
 
   await openFilter();
-  const labels = actions.map(({ action }) => JOB_ACTION_LABELS[action]);
+  const labels = [
+    'Suspend users',
+    'Reactivate users',
+    'Move users',
+    'Sign out users',
+    'Require password change',
+    'Reset password',
+  ];
   const boxes = page.getByRole('checkbox');
-  await expect(boxes).toHaveCount(21);
+  await expect(boxes).toHaveCount(22);
   await expect(boxes.nth(14)).toHaveAccessibleName('Set attributes');
   for (const [index, label] of labels.entries())
     await expect(boxes.nth(15 + index)).toHaveAccessibleName(label);
+  await expect(boxes.last()).toHaveAccessibleName('Export users');
   await boxes.last().scrollIntoViewIfNeeded();
   await capture(page, 'jobs-filter');
   await page.keyboard.press('Escape');

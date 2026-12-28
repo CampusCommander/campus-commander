@@ -1,6 +1,8 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  ElementRef,
+  afterRenderEffect,
   computed,
   effect,
   inject,
@@ -49,7 +51,7 @@ import {
   ExportImportStore,
   type DeviceExportDialogStep,
 } from './device-export-import.store';
-import type { ExportImportTypes } from './export-import-profile';
+import type { ChangeOf, ExportImportTypes } from './export-import-profile';
 import { DeviceExportHelp } from './device-export-help';
 import {
   CREATE_REPORT_LABEL,
@@ -137,7 +139,9 @@ import {
   resultEndLine,
   resultJobViews,
   resultPagerText,
+  type ResultCellView,
 } from './device-import-results';
+import type { ReportChangeChip, ReportValue } from './device-import-messages';
 
 /** One dot of the export phase list (state 04). */
 export interface ExportPhaseView {
@@ -157,6 +161,21 @@ export interface ReportTabView {
 }
 
 const thousands = (value: number) => value.toLocaleString('en-US');
+
+/** The import-only view fallbacks of an export-only profile. They render in no export step. */
+const EMPTY_REPORT_VALUE: ReportValue = {
+  text: '',
+  full: '',
+  clear: false,
+  code: false,
+  path: false,
+};
+const EMPTY_REPORT_CHIP: ReportChangeChip = { label: '', tone: 'neutral' };
+const EMPTY_RESULT_CELL: ResultCellView = {
+  chip: { label: '', tone: 'neutral' },
+  failure: '',
+  notes: [],
+};
 
 /**
  * The one dialog of Export, Reports, and Import of a grid (design section 9).
@@ -198,6 +217,7 @@ export class ExportImportDialog {
   protected readonly store = inject<ExportImportStore>(ExportImportStore);
   protected readonly profile = this.store.profile;
   private readonly router = inject(Router);
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   protected readonly when = signal<WhenChoice>('now');
   protected readonly scheduleState = signal<ScheduleFormState | null>(null);
   protected readonly scheduleBody = signal<JobScheduleBody | null>(null);
@@ -225,10 +245,40 @@ export class ExportImportDialog {
         }
       });
     });
+    // A transition that replaces the focused action (start, Ready) keeps focus in the dialog
+    // so Escape and Tab still reach its controls (S5-F2 F7).
+    afterRenderEffect(() => {
+      if (!this.store.open()) return;
+      // Re-read every transition that replaces the action bar.
+      void this.store.step();
+      void this.store.submitting();
+      void this.store.job()?.status;
+      void this.store.helpTopic();
+      this.keepDialogFocus();
+    });
+  }
+
+  /** Keep keyboard focus inside the dialog when a step change removes the focused action. */
+  private keepDialogFocus(): void {
+    const root =
+      this.host.nativeElement.querySelector<HTMLElement>('.export-dialog');
+    if (!root) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && root.contains(active)) return;
+    const actions = Array.from(
+      root.querySelectorAll<HTMLElement>(
+        '.export-actions button:not([disabled]), .export-actions a.mdc-button',
+      ),
+    );
+    const target =
+      actions.at(-1) ?? root.querySelector<HTMLElement>('#export-dialog-title');
+    target?.focus();
   }
   /** The clock that flips a ready file to Expired at its deadline (UI-08). */
-  private readonly now = expiryClock(
-    () => this.store.job()?.exportFile?.expiresAt ?? null,
+  private readonly now = expiryClock(() =>
+    this.profile.fileExpires
+      ? (this.store.job()?.exportFile?.expiresAt ?? null)
+      : null,
   );
   /** The clock that flips an open plan to Expired at its deadline (state 19). */
   private readonly planNow = expiryClock(() => {
@@ -268,6 +318,13 @@ export class ExportImportDialog {
   protected readonly DOWNLOAD_CSV_LABEL = DOWNLOAD_CSV_LABEL;
   protected readonly EXPORT_CLOSING_LINE = EXPORT_CLOSING_LINE;
   protected readonly EXPORT_CANCELLED_LINE = EXPORT_CANCELLED_LINE;
+  /** A plain CSV file item instead of the two format cards. */
+  protected readonly plainFormat = this.profile.plainFormat;
+  /** The file link expires; an export-only profile has no expiry line or clock. */
+  protected readonly fileExpires = this.profile.fileExpires;
+  /** The personal data note above the actions, or the empty string. */
+  protected readonly personalDataNote =
+    this.profile.texts.personalDataNote ?? '';
 
   /**
    * The omitted line of the started export (V2-1 A, choice 26). The count comes from the export
@@ -288,7 +345,7 @@ export class ExportImportDialog {
       step === 'confirm' ||
       step === 'results'
     )
-      return this.profile.texts.importTitle;
+      return this.profile.imports?.texts.importTitle ?? '';
     return this.store.purpose() === 'report'
       ? this.profile.texts.reportTitle
       : this.profile.texts.exportTitle;
@@ -360,7 +417,7 @@ export class ExportImportDialog {
   );
   protected readonly overLimit = this.store.overLimit;
   protected readonly limitText = computed(() =>
-    this.profile.texts.limit(this.store.count()),
+    this.profile.texts.limit(this.store.count(), this.store.purpose()),
   );
   protected readonly actionLabel = computed(() => {
     if (this.when() === 'schedule') return 'Create schedule';
@@ -376,6 +433,9 @@ export class ExportImportDialog {
     () =>
       this.store.overLimit() ||
       this.store.submitting() ||
+      this.store.count() === 0 ||
+      (this.store.purpose() === 'report' &&
+        this.store.columns().length === 0) ||
       (this.when() === 'schedule' && this.scheduleBody() === null),
   );
   protected readonly submitting = this.store.submitting;
@@ -408,20 +468,58 @@ export class ExportImportDialog {
     const job = this.store.job();
     return job ? JOB_STATUS_LABELS[job.status] : '';
   });
+  /** The live status of the dialog, for the progress and completion announcements (F7). */
+  protected readonly statusAnnouncement = computed(() => {
+    if (!this.store.open()) return '';
+    if (this.store.submitting()) return this.busyLabel();
+    const step = this.store.step();
+    if (step === 'configure') return '';
+    if (step === 'schedule') return this.scheduleReceiptLine();
+    const job = this.store.job();
+    const displayId = this.store.displayId() ?? job?.displayId ?? '';
+    if (!job) return displayId ? `Job ${displayId} · Reading the job` : '';
+    const base = `Job ${displayId} · ${JOB_STATUS_LABELS[job.status]}`;
+    if (step === 'file') {
+      const file = this.file();
+      const state = file ? (file.expired ? 'Expired' : 'Ready') : '';
+      return state ? `${base} · ${state}` : base;
+    }
+    if (step === 'monitor') {
+      const phase = this.phases().find((item) => item.state === 'current');
+      const detail = phase
+        ? [phase.label, phase.detail].filter(Boolean).join(' ')
+        : '';
+      const outcome =
+        this.jobFailed() || this.jobCancelled()
+          ? this.jobCancelled()
+            ? EXPORT_CANCELLED_LINE
+            : this.failureText()
+          : '';
+      return [base, detail, outcome].filter(Boolean).join('. ');
+    }
+    return base;
+  });
   protected readonly failureText = computed(() =>
     this.profile.texts.exportFailure(this.store.job()?.failure ?? null),
   );
   protected readonly file = computed(() => {
-    const file = this.store.job()?.exportFile ?? null;
+    const job = this.store.job();
+    const file = job?.exportFile ?? null;
     if (!file) return null;
-    // A Sheet never expires, so it holds no expiry (Drive slice design section 1).
-    const expiresAt = file.expiresAt;
+    // A grid whose file does not expire keeps no expiry line and no clock (S5-F2).
+    const expiresAt = this.profile.fileExpires ? file.expiresAt : null;
     const expired = expiresAt !== null && Date.parse(expiresAt) <= this.now();
+    const sheet = this.profile.sheet && file.format === 'sheet';
+    const ready =
+      job?.status === 'completed' || job?.status === 'completed-with-errors';
     return {
       ...file,
-      sheet: file.format === 'sheet',
+      sheet,
+      ready,
       expired,
-      facts: exportFileFactList(file),
+      facts: exportFileFactList(
+        sheet || file.format === 'csv' ? file : { ...file, format: 'csv' },
+      ),
       until:
         expiresAt === null
           ? ''
@@ -438,6 +536,8 @@ export class ExportImportDialog {
   });
   /** The export writes a Google Sheet, so its last phase is Create Google Sheet (state 02). */
   protected readonly sheetExport = computed(() => {
+    // A grid that exports CSV only never shows a Sheet phase (S5-F2 F6).
+    if (!this.profile.sheet) return false;
     const job = this.store.job();
     if (!job) return this.store.format() === 'sheet';
     if (job.exportFile?.format === 'sheet') return true;
@@ -575,7 +675,10 @@ export class ExportImportDialog {
 
   /** The validation step of states 12, 23, and 24. */
   protected readonly importPhases = computed(() =>
-    importPhasesFor(this.profile.texts.refreshPhase, this.store.job()),
+    importPhasesFor(
+      this.profile.imports?.texts.refreshPhase ?? '',
+      this.store.job(),
+    ),
   );
   protected readonly importCounters = computed(() => {
     // A run that stopped at the header check read no row, so it shows no counter (state 23).
@@ -611,7 +714,9 @@ export class ExportImportDialog {
   /** The reason and the note of a failed validation (states 23 and 26). */
   protected readonly failureView = computed(() => {
     if (!this.jobFailed()) return null;
-    return this.profile.texts.validationFailure(this.store.job());
+    return (
+      this.profile.imports?.texts.validationFailure(this.store.job()) ?? null
+    );
   });
   /** The cancel request of a stopped validation, and the reads that stay stored (state 24). */
   protected readonly cancelledLine = computed(() => {
@@ -627,7 +732,8 @@ export class ExportImportDialog {
     if (job?.status !== 'cancelled') return '';
     const phase = job.phase;
     if (phase?.name !== 'refresh' || phase.done <= 0) return '';
-    return this.profile.texts.stoppedReads(phase.done);
+    const imports = this.profile.imports;
+    return imports ? imports.texts.stoppedReads(phase.done) : '';
   });
 
   /** The report step of states 13 to 15 and 18 to 22. */
@@ -638,16 +744,17 @@ export class ExportImportDialog {
   });
   protected readonly changeLine = computed(() => {
     const changes = this.store.reportChanges();
-    return changes ? this.profile.plan.summary(changes) : '';
+    return changes ? (this.profile.imports?.plan.summary(changes) ?? '') : '';
   });
   protected readonly refreshLine = computed(() => {
     const refresh = this.store.reportRefresh();
-    return refresh ? this.profile.texts.refresh(refresh) : '';
+    return refresh ? (this.profile.imports?.texts.refresh(refresh) ?? '') : '';
   });
-  protected readonly oldestLine = computed(() =>
-    this.profile.texts.oldest(
-      this.store.reportRefresh()?.oldestObservedAt ?? null,
-    ),
+  protected readonly oldestLine = computed(
+    () =>
+      this.profile.imports?.texts.oldest(
+        this.store.reportRefresh()?.oldestObservedAt ?? null,
+      ) ?? '',
   );
   /** The meta line of the report: the mode note, the refresh, and the oldest observation. */
   protected readonly metaLine = computed(() =>
@@ -778,7 +885,7 @@ export class ExportImportDialog {
   protected readonly thousands = thousands;
   protected readonly typedPhrase = this.store.typedPhrase;
   protected readonly needsPhrase = this.store.needsTypedWord;
-  protected readonly PHRASE_LABEL = this.profile.typedWord.label;
+  protected readonly PHRASE_LABEL = this.profile.imports?.typedWord.label ?? '';
   /** A typed phrase that is not empty and does not match shows the error of the built sheet. */
   protected readonly phraseInvalid = computed(
     () =>
@@ -786,10 +893,12 @@ export class ExportImportDialog {
       this.store.typedPhrase().trim().length > 0 &&
       !this.phraseOk(),
   );
-  protected readonly phraseError = this.profile.typedWord.error;
+  protected readonly phraseError = this.profile.imports?.typedWord.error ?? '';
   /** The typed phrase matches the API's case-sensitive, trimmed comparison (R3). */
-  protected readonly phraseOk = computed(() =>
-    this.profile.typedWord.matches(this.store.typedPhrase()),
+  protected readonly phraseOk = computed(
+    () =>
+      this.profile.imports?.typedWord.matches(this.store.typedPhrase()) ??
+      false,
   );
   /** The question, the job that Execute creates, and the rows that stay out (state 16). */
   protected readonly confirmView = computed(() => {
@@ -802,7 +911,7 @@ export class ExportImportDialog {
         this.executeCount(),
         this.store.planRecords(),
       ),
-      jobs: changes ? this.profile.plan.job(changes) : '',
+      jobs: changes ? (this.profile.imports?.plan.job(changes) ?? '') : '',
       staysOut: rejected > 0 ? executeStaysOutLine(rejected) : '',
     };
   });
@@ -868,11 +977,13 @@ export class ExportImportDialog {
       : NO_UPDATE_VIEW_LINE,
   );
   /** The Result cell of one change: the chip, the failure text, and the notes (section 8). */
-  protected resultCell(line: ExportImportTypes['line']) {
-    return this.profile.results.cell(
-      line,
-      this.store.planJobs(),
-      this.store.resultOps(),
+  protected resultCell(line: ExportImportTypes['line']): ResultCellView {
+    return (
+      this.profile.imports?.results.cell(
+        line,
+        this.store.planJobs(),
+        this.store.resultOps(),
+      ) ?? EMPTY_RESULT_CELL
     );
   }
   protected readonly NOT_RUN_LABEL = NOT_RUN_LABEL;
@@ -902,13 +1013,14 @@ export class ExportImportDialog {
    */
   protected readonly planJobLines = computed(() => {
     const changes = this.store.reportChanges();
-    return changes ? this.profile.plan.lines(changes) : [];
+    return changes ? (this.profile.imports?.plan.lines(changes) ?? []) : [];
   });
   /** The one-way warnings of the plan (state 16). */
   protected readonly oneWay = computed(() => {
     const changes = this.store.reportChanges();
     return changes
-      ? this.profile.plan.oneWay(changes, this.store.reportLines())
+      ? (this.profile.imports?.plan.oneWay(changes, this.store.reportLines()) ??
+          [])
       : [];
   });
 
@@ -1020,9 +1132,21 @@ export class ExportImportDialog {
   }
 
   /** The cells of one report line (states 13 and 18). */
-  protected readonly values = this.profile.change.values;
-  protected readonly chip = this.profile.change.chip;
-  protected readonly cellText = this.profile.change.cellText;
+  protected values(change: ChangeOf<ExportImportTypes>) {
+    return (
+      this.profile.imports?.change.values(change) ?? {
+        current: EMPTY_REPORT_VALUE,
+        next: EMPTY_REPORT_VALUE,
+        note: '',
+      }
+    );
+  }
+  protected chip(change: ChangeOf<ExportImportTypes>): ReportChangeChip {
+    return this.profile.imports?.change.chip(change) ?? EMPTY_REPORT_CHIP;
+  }
+  protected cellText(value: ReportValue): string {
+    return this.profile.imports?.change.cellText(value) ?? '';
+  }
 
   protected keydown(event: KeyboardEvent): void {
     if (event.key !== 'Escape') return;

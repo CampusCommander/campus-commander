@@ -11,8 +11,9 @@ import {
 import { RouterTestingHarness } from '@angular/router/testing';
 import { filter, take } from 'rxjs';
 import { vi } from 'vitest';
-import type {
-  UserAttributeCategory,
+import {
+  jobDetailSchema,
+  type UserAttributeCategory,
   UserAttributeEdit,
   UserAttributeField,
   UserFleetStatus,
@@ -25,6 +26,7 @@ import { AuthStore } from '../auth.store';
 import { AccessMeStore } from '../access-scope/access-me.store';
 import { UsersPage } from './users';
 import { UsersStore } from './users.store';
+import { UserExportStore } from './user-export.store';
 import { UserGrid } from './user-grid';
 import { UserAccountBulkDialog } from './user-account-bulk-dialog';
 import {
@@ -101,6 +103,8 @@ class GridStub {
   readonly filtersChange = output<unknown>();
   readonly details = output<{ row: unknown; index: number }>();
   readonly opened = output<{ row: unknown; index: number }>();
+  /** The visible columns in grid order that a user report sends. */
+  readonly reportColumns = vi.fn(() => [] as string[]);
 }
 
 const ready = (extra: Partial<UserSyncState> = {}): UserSyncState => ({
@@ -165,12 +169,14 @@ function setup(options: {
       id: string;
       permissionVersion: number;
       assetCoverage: { action: string; coverage: 'scoped' }[];
+      grants: unknown[];
     };
   } | null>({
     identity: {
       id: options.principal ?? 'local-test-principal',
       permissionVersion: 1,
       assetCoverage,
+      grants: [],
     },
   });
   const store = {
@@ -208,6 +214,7 @@ function setup(options: {
     revision: signal(0),
     selection: {
       spec: signal(selectionSpec),
+      revision: vi.fn(() => 0),
       getSpec: vi.fn().mockResolvedValue({
         terms: [],
         added: 0,
@@ -664,7 +671,7 @@ describe('the Users page', () => {
     expect(text(fixture)).toContain('User directory status is unavailable.');
   });
 
-  it('shows Bulk Actions disabled without a hint for an operator with both grants (K27, N1)', () => {
+  it('opens Bulk Actions with no selection and disables every entry (S5-F2)', () => {
     setup({
       sync: ready(),
       page: { matching: 25, total: 25, observedAt: null },
@@ -673,14 +680,29 @@ describe('the Users page', () => {
     const fixture = render();
     const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
     expect(bulk).toBeTruthy();
-    expect(bulk.disabled).toBe(true);
-    expect(bulk.getAttribute('aria-describedby')).toBeNull();
+    expect(bulk.disabled).toBe(false);
+    bulk.click();
+    fixture.detectChanges();
+    const entries = [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        '.mat-mdc-menu-panel [mat-menu-item]',
+      ),
+    ];
+    expect(entries.map((entry) => entry.textContent?.trim())).toEqual([
+      'Set attributes',
+      'Suspend',
+      'Reactivate',
+      'Move to OU',
+      'Sign out',
+      'Require password change',
+      'ExportRequires User Export',
+      'ReportsRequires User Export',
+    ]);
+    for (const entry of entries) expect(entry.disabled).toBe(true);
     expect(
-      (fixture.nativeElement as HTMLElement).querySelector('#bulk-note'),
-    ).toBeNull();
-    expect(
-      (fixture.nativeElement as HTMLElement).querySelector('.action-note'),
-    ).toBeNull();
+      document.querySelectorAll('.mat-mdc-menu-panel .user-menu-support')
+        .length,
+    ).toBe(2);
   });
 
   it('enables Bulk Actions with a selection and drops the hint (K27)', () => {
@@ -711,7 +733,7 @@ describe('the Users page', () => {
     expect(text(fixture)).not.toContain('Set attributes');
   });
 
-  it('hides Bulk Actions without users:write (B section 11)', () => {
+  it('shows two disabled entries for Read and Bulk Actions alone (S5-F2)', () => {
     setup({
       sync: ready(),
       page: { matching: 25, total: 25, observedAt: null },
@@ -719,16 +741,69 @@ describe('the Users page', () => {
       selectedCount: 25,
     });
     const fixture = render();
-    expect(button(fixture, 'Bulk Actions')).toBeUndefined();
+    const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
+    expect(bulk.disabled).toBe(false);
+    bulk.click();
+    fixture.detectChanges();
+    const entries = [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        '.mat-mdc-menu-panel [mat-menu-item]',
+      ),
+    ];
+    expect(entries).toHaveLength(2);
+    expect(entries.map((entry) => entry.disabled)).toEqual([true, true]);
+    expect(
+      [
+        ...document.querySelectorAll('.mat-mdc-menu-panel .user-menu-label'),
+      ].map((label) => label.textContent?.trim()),
+    ).toEqual(['Export', 'Reports']);
+    expect(
+      [
+        ...document.querySelectorAll('.mat-mdc-menu-panel .user-menu-support'),
+      ].map((label) => label.textContent?.trim()),
+    ).toEqual(['Requires User Export', 'Requires User Export']);
+    for (const entry of entries) {
+      const reason = entry.getAttribute('aria-describedby');
+      expect(reason).toBeTruthy();
+      expect(document.getElementById(reason!)?.textContent?.trim()).toBe(
+        'Requires User Export',
+      );
+    }
+    expect(text(fixture)).not.toContain('Import');
+    expect(text(fixture)).not.toContain('Reset password');
+  });
+
+  it('lets an exporter without User Write open both entries and no write action (S5-F2)', () => {
+    setup({
+      sync: ready(),
+      page: { matching: 25, total: 25, observedAt: null },
+      actions: ['users:read', 'users:bulk-actions', 'users:export'],
+      selectedCount: 25,
+    });
+    const fixture = render();
+    const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
+    expect(bulk.disabled).toBe(false);
+    bulk.click();
+    fixture.detectChanges();
+    const entries = [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        '.mat-mdc-menu-panel [mat-menu-item]',
+      ),
+    ];
+    expect(entries.map((entry) => entry.textContent?.trim())).toEqual([
+      'Export',
+      'Reports',
+    ]);
+    expect(entries.map((entry) => entry.disabled)).toEqual([false, false]);
     expect(text(fixture)).not.toContain('Set attributes');
   });
 
-  it('shows Bulk Actions with coverage of users:write and users:bulk-actions and no grant (S2-F2)', () => {
+  it('shows Bulk Actions with coverage of Read and Bulk Actions and no grant (S2-F2, S5-F2)', () => {
     setup({
       sync: ready(),
       page: { matching: 25, total: 25, observedAt: null },
       grants: ['connection:diagnose'],
-      coverage: ['users:write', 'users:bulk-actions'],
+      coverage: ['users:read', 'users:write', 'users:bulk-actions'],
       selectedCount: 25,
     });
     const fixture = render();
@@ -737,16 +812,17 @@ describe('the Users page', () => {
     expect(bulk.disabled).toBe(false);
   });
 
-  it.each(['users:write', 'users:bulk-actions'] as const)(
-    'hides Bulk Actions without coverage of %s with both grants (S2-F2)',
-    (missing) => {
+  it.each([
+    ['users:read', ['users:write', 'users:bulk-actions']],
+    ['users:bulk-actions', ['users:read', 'users:write']],
+  ] as const)(
+    'hides Bulk Actions without coverage of %s (S5-F2)',
+    (missing, rest) => {
       setup({
         sync: ready(),
         page: { matching: 25, total: 25, observedAt: null },
-        grants: ['users:write', 'users:bulk-actions'],
-        coverage: ['users:write', 'users:bulk-actions'].filter(
-          (action) => action !== missing,
-        ),
+        grants: ['users:read', 'users:write', 'users:bulk-actions'],
+        coverage: [...rest],
         selectedCount: 25,
       });
       const fixture = render();
@@ -754,6 +830,32 @@ describe('the Users page', () => {
       expect(text(fixture)).not.toContain('Set attributes');
     },
   );
+
+  it('keeps Bulk Actions without write coverage and omits the six write entries (S5-F2)', () => {
+    setup({
+      sync: ready(),
+      page: { matching: 25, total: 25, observedAt: null },
+      grants: ['users:read', 'users:write', 'users:bulk-actions'],
+      coverage: ['users:read', 'users:bulk-actions'],
+      selectedCount: 25,
+    });
+    const fixture = render();
+    const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
+    expect(bulk).toBeTruthy();
+    expect(bulk.disabled).toBe(false);
+    bulk.click();
+    fixture.detectChanges();
+    const entries = [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        '.mat-mdc-menu-panel [mat-menu-item]',
+      ),
+    ];
+    expect(entries.map((entry) => entry.textContent?.trim())).toEqual([
+      'ExportRequires User Export',
+      'ReportsRequires User Export',
+    ]);
+    expect(text(fixture)).not.toContain('Set attributes');
+  });
 });
 
 const previewId = '11111111-1111-4111-8111-111111111111';
@@ -948,18 +1050,33 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
     sessionStorage.clear();
   });
 
-  it('holds the six entries in the approved order', () => {
+  it('holds the six entries in the approved order, then Export and Reports (S5-F2)', () => {
     setup(operator);
     const fixture = render();
     button(fixture, 'Bulk Actions')!.click();
     fixture.detectChanges();
-    expect(items().map(({ label }) => label)).toEqual([
+    const entries = items();
+    expect(entries.map(({ label }) => label)).toEqual([
       'Set attributes',
       'Suspend',
       'Reactivate',
       'Move to OU',
       'Sign out',
       'Require password change',
+      'ExportRequires User Export',
+      'ReportsRequires User Export',
+    ]);
+    expect(entries.slice(0, 6).map(({ item }) => item.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+    ]);
+    expect(entries.slice(6).map(({ item }) => item.disabled)).toEqual([
+      true,
+      true,
     ]);
   });
 
@@ -987,28 +1104,51 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
     expect(document.activeElement).toBe(button(fixture, 'Bulk Actions'));
   });
 
-  it('opens no menu for an empty selection', () => {
+  it('opens Bulk Actions for an empty selection with every entry disabled (S5-F2)', () => {
     setup({ ...operator, selectedCount: 0 });
     const fixture = render();
     const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
-    expect(bulk.disabled).toBe(true);
+    expect(bulk.disabled).toBe(false);
     bulk.click();
     fixture.detectChanges();
-    expect(items()).toEqual([]);
+    const entries = items();
+    expect(entries).toHaveLength(8);
+    for (const entry of entries) expect(entry.item.disabled).toBe(true);
+    expect(
+      document.querySelectorAll('.mat-mdc-menu-panel .user-menu-support')
+        .length,
+    ).toBe(2);
   });
 
-  it.each(['users:write', 'users:bulk-actions'])(
-    'offers no account action without %s',
-    (missing) => {
-      setup({
-        ...operator,
-        actions: operator.actions.filter((action) => action !== missing),
-      });
-      const fixture = render();
-      expect(button(fixture, 'Bulk Actions')).toBeUndefined();
-      expect(items()).toEqual([]);
-    },
-  );
+  it('opens Export and Reports only without users:write (S5-F2)', () => {
+    setup({
+      ...operator,
+      actions: ['users:read', 'users:bulk-actions'],
+    });
+    const fixture = render();
+    const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
+    expect(bulk).toBeTruthy();
+    expect(bulk.disabled).toBe(false);
+    bulk.click();
+    fixture.detectChanges();
+    expect(items().map(({ label }) => label)).toEqual([
+      'ExportRequires User Export',
+      'ReportsRequires User Export',
+    ]);
+    expect(items().every(({ item }) => item.disabled)).toBe(true);
+  });
+
+  it('offers no Bulk Actions without users:bulk-actions', () => {
+    setup({
+      ...operator,
+      actions: operator.actions.filter(
+        (action) => action !== 'users:bulk-actions',
+      ),
+    });
+    const fixture = render();
+    expect(button(fixture, 'Bulk Actions')).toBeUndefined();
+    expect(items()).toEqual([]);
+  });
 
   it('reads the rows on screen after the job, also after Close', async () => {
     const store = setup(operator);
@@ -1088,34 +1228,31 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
     expect(sessionStorage.getItem(storageKey)).toBeNull();
   });
 
-  it.each([
+  it('focuses the page heading when Bulk Actions is gone after Close', async () => {
+    const store = setup(operator);
+    const fixture = render();
+    await choose(fixture, 'Suspend');
     // The store starts again for another person, so the toolbar is gone.
-    [
-      'gone',
-      ({ sync, syncLoaded }: ReturnType<typeof setup>) => {
-        sync.set(null);
-        syncLoaded.set(false);
-      },
-    ],
-    // The selection of the person ended while the dialog was open.
-    [
-      'disabled',
-      ({ selectedCount }: ReturnType<typeof setup>) => selectedCount.set(0),
-    ],
-  ])(
-    'focuses the page heading when Bulk Actions is %s after Close',
-    async (_, change) => {
-      const store = setup(operator);
-      const fixture = render();
-      await choose(fixture, 'Suspend');
-      change(store);
-      dialog(fixture)!.closed.emit();
-      await settle(fixture);
-      expect(button(fixture, 'Bulk Actions')?.disabled ?? true).toBe(true);
-      expect(document.activeElement?.tagName).toBe('H1');
-      expect(document.activeElement?.textContent).toBe('Users');
-    },
-  );
+    store.sync.set(null);
+    store.syncLoaded.set(false);
+    dialog(fixture)!.closed.emit();
+    await settle(fixture);
+    expect(button(fixture, 'Bulk Actions')).toBeUndefined();
+    expect(document.activeElement?.tagName).toBe('H1');
+    expect(document.activeElement?.textContent).toBe('Users');
+  });
+
+  it('focuses Bulk Actions when the selection is empty after Close (S5-F2)', async () => {
+    const store = setup(operator);
+    const fixture = render();
+    await choose(fixture, 'Suspend');
+    store.selectedCount.set(0);
+    dialog(fixture)!.closed.emit();
+    await settle(fixture);
+    const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
+    expect(bulk.disabled).toBe(false);
+    expect(document.activeElement).toBe(bulk);
+  });
 
   it('leaves an unclear confirm to the next account action', async () => {
     sessionStorage.setItem(storageKey, record(null));
@@ -1538,7 +1675,12 @@ describe('the in-grid attribute draft (design K26)', () => {
     // The page navigates away before the answer arrives, and another person signs in.
     fixture.destroy();
     session.set({
-      identity: { id: second, permissionVersion: 1, assetCoverage: [] },
+      identity: {
+        id: second,
+        permissionVersion: 1,
+        assetCoverage: [],
+        grants: [],
+      },
     });
     const confirmations = TestBed.inject(UserAttributeConfirmationStore);
     confirmations.restore();
@@ -3620,4 +3762,410 @@ describe('the Users Fleet Status landing (design section 8.4)', () => {
     expect(router.url).toBe('/users');
     expect(location.path()).toBe('/users');
   });
+});
+
+describe('the direct user export handlers and landing (S5-F2 behaviors 1 and 5)', () => {
+  const exportSetup = (options: Parameters<typeof setup>[0]) => {
+    const store = setup(options);
+    TestBed.inject(UserExportStore).eventSource = () =>
+      ({ addEventListener: () => undefined, close: () => undefined }) as never;
+    return store;
+  };
+  const person = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const base = {
+    sync: ready(),
+    page: { matching: 25, total: 25, observedAt: null },
+    actions: ['users:read', 'users:bulk-actions', 'users:export'],
+    selectedCount: 25,
+    principal: person,
+  };
+  type ExportPage = {
+    openExport(): void;
+    openReport(): void;
+    exportClosed(): void;
+  };
+  const page = (fixture: ReturnType<typeof render>) =>
+    fixture.componentInstance as unknown as ExportPage;
+  const posts = (request: ReturnType<typeof vi.fn>) =>
+    request.mock.calls.filter(([path]) => path === '/api/users/exports');
+  const landedJob = () =>
+    jobDetailSchema.parse({
+      jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+      displayId: 'EXP-001',
+      revision: 4,
+      action: 'export-users',
+      status: 'completed',
+      entityType: 'user',
+      scope: { kind: 'rows', deviceCount: 48 },
+      requestedBy: { id: person, displayName: 'Local Admin' },
+      createdAt: '2026-12-24T12:00:00.000Z',
+      startedAt: '2026-12-24T12:00:01.000Z',
+      finishedAt: '2026-12-24T12:00:05.000Z',
+      progress: {
+        total: 48,
+        succeeded: 48,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 0,
+      },
+      cancelRequest: null,
+      failure: null,
+      confirmedBy: null,
+      previewDisplayId: null,
+      changes: null,
+      commandType: null,
+      statusAction: null,
+      deprovisionReason: null,
+      targetOrgUnitPaths: [],
+      canCancel: false,
+      correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      latestActivity: {
+        at: '2026-12-24T12:00:05.000Z',
+        failed: { count: 0, operations: [] },
+        unknown: { count: 0, operations: [] },
+      },
+      phase: null,
+      exportSummary: { purpose: 'edit' },
+      importSummary: null,
+      exportFile: {
+        name: 'users-for-editing-EXP-001.csv',
+        format: 'csv',
+        sizeBytes: 11400,
+        rows: 48,
+        columns: 21,
+        expiresAt: null,
+        sheetUrl: null,
+        canDownload: true,
+      },
+      importSource: null,
+      plan: null,
+      importDisplayId: null,
+      planJobs: null,
+      executionCounts: null,
+    });
+
+  it('opens both paths without users:write and sends no POST', () => {
+    const request = vi.fn();
+    const store = exportSetup({ ...base, request: request as never });
+    const fixture = render();
+    const grid = vi
+      .spyOn(UserGrid.prototype, 'reportColumns')
+      .mockReturnValue([
+        'fullName',
+        'primaryEmail',
+        'attr:Student.grade_level',
+      ]);
+    try {
+      page(fixture).openExport();
+      const exportStore = TestBed.inject(UserExportStore);
+      expect(exportStore.open()).toBe(true);
+      expect(exportStore.purpose()).toBe('edit');
+      expect(exportStore.step()).toBe('configure');
+      expect(posts(request)).toHaveLength(0);
+      // No write dialog and no editable write request from the exporter.
+      expect(
+        fixture.nativeElement.querySelector('app-user-account-bulk-dialog'),
+      ).toBeNull();
+      expect(store.selection.applyOps).not.toHaveBeenCalled();
+
+      exportStore.close();
+      page(fixture).openReport();
+      expect(exportStore.open()).toBe(true);
+      expect(exportStore.purpose()).toBe('report');
+      expect(exportStore.step()).toBe('configure');
+      expect(exportStore.columns()).toEqual([
+        'fullName',
+        'primaryEmail',
+        'attr:Student.grade_level',
+      ]);
+      expect(posts(request)).toHaveLength(0);
+    } finally {
+      grid.mockRestore();
+    }
+  });
+
+  it('refuses a report from the handler when the grid has no visible columns', () => {
+    exportSetup({ ...base });
+    const fixture = render();
+    const grid = vi
+      .spyOn(UserGrid.prototype, 'reportColumns')
+      .mockReturnValue([]);
+    try {
+      page(fixture).openReport();
+      expect(TestBed.inject(UserExportStore).open()).toBe(false);
+    } finally {
+      grid.mockRestore();
+    }
+  });
+
+  it.each([
+    ['offline', { ...base, offline: true }],
+    ['an empty selection', { ...base, selectedCount: 0 }],
+    ['no connected customer', { ...base, sync: null }],
+    [
+      'grants without export coverage',
+      {
+        ...base,
+        coverage: ['users:read', 'users:bulk-actions'],
+      },
+    ],
+    [
+      'missing Bulk Actions',
+      { ...base, actions: ['users:read', 'users:export'] },
+    ],
+    [
+      'missing User Read',
+      { ...base, actions: ['users:bulk-actions', 'users:export'] },
+    ],
+  ])('opens neither path directly with %s', (_, options) => {
+    exportSetup(options);
+    const fixture = render();
+    const grid = vi
+      .spyOn(UserGrid.prototype, 'reportColumns')
+      .mockReturnValue(['fullName', 'primaryEmail']);
+    try {
+      page(fixture).openExport();
+      page(fixture).openReport();
+      const exportStore = TestBed.inject(UserExportStore);
+      expect(exportStore.open()).toBe(false);
+      expect(exportStore.purpose()).toBe('edit');
+    } finally {
+      grid.mockRestore();
+    }
+  });
+
+  it('sends no POST when Users Export coverage is lost while the edit setup is open', async () => {
+    const request = vi.fn();
+    const store = exportSetup({ ...base, request: request as never });
+    const fixture = render();
+    page(fixture).openExport();
+    const exportStore = TestBed.inject(UserExportStore);
+    expect(exportStore.open()).toBe(true);
+    store.session.set({
+      ...store.session()!,
+      identity: {
+        ...store.session()!.identity,
+        assetCoverage: store
+          .session()!
+          .identity.assetCoverage.filter(
+            (entry) => entry.action !== 'users:export',
+          ),
+      },
+    });
+    fixture.detectChanges();
+    expect(
+      await exportStore.submit({
+        gridId: 'users',
+        tabId: store.selectionTab,
+        purpose: 'edit',
+        sort: { field: 'fullName', direction: 'asc' },
+        columns: [],
+      }),
+    ).toBe(false);
+    expect(posts(request)).toHaveLength(0);
+  });
+
+  it('ignores a non-export ?job= value without a request or dialog', async () => {
+    const request = vi.fn();
+    exportSetup({ ...base, request: request as never });
+    const fixture = render();
+    const router = TestBed.inject(Router);
+    router.setUpLocationChangeListener();
+    await router.navigateByUrl('/users?job=JOB-1042');
+    await flush();
+    fixture.detectChanges();
+    expect(request).not.toHaveBeenCalledWith('/api/jobs/JOB-1042');
+    expect(TestBed.inject(UserExportStore).open()).toBe(false);
+    expect(fixture.nativeElement.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('dismisses a pending landing on Back and preserves other parameters (S5-F2 F5)', async () => {
+    const gate = deferred<Response>();
+    const request = vi.fn((path: string) =>
+      path === '/api/jobs/EXP-001'
+        ? gate.promise
+        : Response.json({}, { status: 404 }),
+    );
+    exportSetup({ ...base, request: request as never });
+    const fixture = render();
+    const router = TestBed.inject(Router);
+    const location = TestBed.inject(Location);
+    router.setUpLocationChangeListener();
+    await router.navigateByUrl('/users?keep=1');
+    await router.navigateByUrl('/users?keep=1&job=EXP-001');
+    expect(request).toHaveBeenCalledWith('/api/jobs/EXP-001');
+    expect(TestBed.inject(UserExportStore).open()).toBe(false);
+    location.back();
+    await flush();
+    expect(router.url).toBe('/users?keep=1');
+    gate.resolve(Response.json(landedJob()));
+    await flush();
+    fixture.detectChanges();
+    const exportStore = TestBed.inject(UserExportStore);
+    expect(exportStore.open()).toBe(false);
+    expect(exportStore.job()).toBeNull();
+    expect(exportStore.validLanding()).toBeNull();
+    expect(exportStore.displayId()).toBeNull();
+    expect(fixture.nativeElement.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('drops only job on close of a valid landing and reopens the same link (S5-F2 F5)', async () => {
+    const request = vi.fn((path: string) =>
+      path === '/api/jobs/EXP-001'
+        ? Response.json(landedJob())
+        : Response.json({}, { status: 404 }),
+    );
+    exportSetup({ ...base, request: request as never });
+    const fixture = render();
+    const router = TestBed.inject(Router);
+    router.setUpLocationChangeListener();
+    await router.navigateByUrl('/users?keep=1&job=EXP-001');
+    await flush();
+    fixture.detectChanges();
+    const exportStore = TestBed.inject(UserExportStore);
+    expect(exportStore.open()).toBe(true);
+    expect(exportStore.validLanding()).toBe('EXP-001');
+    expect(
+      fixture.nativeElement.querySelector('[role="dialog"]'),
+    ).not.toBeNull();
+    exportStore.close();
+    page(fixture).exportClosed();
+    await vi.waitFor(() => expect(router.url).toBe('/users?keep=1'));
+    expect(exportStore.open()).toBe(false);
+    expect(exportStore.validLanding()).toBeNull();
+    // The same link opens the dialog again.
+    await router.navigateByUrl('/users?keep=1&job=EXP-001');
+    await flush();
+    fixture.detectChanges();
+    expect(exportStore.open()).toBe(true);
+    expect(exportStore.validLanding()).toBe('EXP-001');
+  });
+
+  it('dismisses a pending landing when the page is destroyed (S5-F2 F5)', async () => {
+    const gate = deferred<Response>();
+    const request = vi.fn(() => gate.promise);
+    exportSetup({ ...base, request: request as never });
+    const fixture = render();
+    const router = TestBed.inject(Router);
+    router.setUpLocationChangeListener();
+    await router.navigateByUrl('/users?job=EXP-001');
+    expect(request).toHaveBeenCalledWith('/api/jobs/EXP-001');
+    fixture.destroy();
+    gate.resolve(Response.json(landedJob()));
+    await flush();
+    const exportStore = TestBed.inject(UserExportStore);
+    expect(exportStore.open()).toBe(false);
+    expect(exportStore.job()).toBeNull();
+    expect(exportStore.validLanding()).toBeNull();
+    expect(exportStore.activeJobs().edit).toBeNull();
+  });
+
+  it.each(['edit', 'report'] as const)(
+    'ends a grid-started %s dialog view on page destroy and re-reads on explicit reopen (S5-F2 F5)',
+    async (purpose) => {
+      const displayId = purpose === 'report' ? 'EXP-002' : 'EXP-001';
+      const baseJob = landedJob();
+      const detailFor = (canDownload: boolean) =>
+        jobDetailSchema.parse({
+          ...baseJob,
+          displayId,
+          exportSummary: { purpose },
+          exportFile: {
+            ...baseJob.exportFile!,
+            name:
+              purpose === 'report'
+                ? `user-report-${displayId}.csv`
+                : `users-for-editing-${displayId}.csv`,
+            canDownload,
+          },
+        });
+      const first = deferred<Response>();
+      let reads = 0;
+      const request = vi.fn((path: string, body?: unknown) => {
+        if (path === '/api/users/exports') {
+          const sent = (body as { purpose: string }).purpose;
+          return Response.json(
+            {
+              jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+              displayId: sent === 'report' ? 'EXP-002' : 'EXP-001',
+              status: 'accepted',
+              rows: 48,
+              omittedCount: 2,
+            },
+            { status: 201 },
+          );
+        }
+        if (path === `/api/jobs/${displayId}`) {
+          reads += 1;
+          return reads === 1 ? first.promise : Response.json(detailFor(false));
+        }
+        return Response.json({}, { status: 404 });
+      });
+      exportSetup({ ...base, request: request as never });
+      const fixture = render();
+      const grid = vi
+        .spyOn(UserGrid.prototype, 'reportColumns')
+        .mockReturnValue(['fullName']);
+      try {
+        if (purpose === 'report') page(fixture).openReport();
+        else page(fixture).openExport();
+        const exportStore = TestBed.inject(UserExportStore);
+        expect(exportStore.open()).toBe(true);
+        const body = exportStore.profile.exportRequest(
+          {
+            gridId: 'users',
+            tabId: '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+            sort: { field: 'fullName', direction: 'asc' },
+          },
+          {
+            purpose,
+            format: 'csv',
+            schedule: null,
+            columns: purpose === 'report' ? ['fullName'] : [],
+          },
+        );
+        expect(await exportStore.submit(body)).toBe(true);
+        await flush();
+        expect(exportStore.open()).toBe(true);
+        expect(exportStore.displayId()).toBe(displayId);
+        expect(exportStore.job()).toBeNull();
+        expect(reads).toBe(1);
+
+        // Page destroy ends the grid-started view and fences the held read.
+        fixture.destroy();
+        await flush();
+        expect(exportStore.open()).toBe(false);
+        expect(exportStore.job()).toBeNull();
+        expect(exportStore.displayId()).toBeNull();
+        expect(exportStore.activeJobs()[purpose]?.displayId).toBe(displayId);
+        first.resolve(Response.json(detailFor(true)));
+        await flush();
+        expect(exportStore.open()).toBe(false);
+        expect(exportStore.job()).toBeNull();
+        expect(exportStore.displayId()).toBeNull();
+
+        // The bare page shows no dialog or link; an explicit reopen reads first.
+        const reopened = render();
+        reopened.detectChanges();
+        expect(
+          reopened.nativeElement.querySelector('[role="dialog"]'),
+        ).toBeNull();
+        expect(reopened.nativeElement.querySelector('a[download]')).toBeNull();
+        if (purpose === 'report') page(reopened).openReport();
+        else page(reopened).openExport();
+        await flush();
+        reopened.detectChanges();
+        expect(reads).toBe(2);
+        expect(exportStore.job()?.displayId).toBe(displayId);
+        expect(exportStore.job()?.exportFile?.canDownload).toBe(false);
+        expect(reopened.nativeElement.querySelector('a[download]')).toBeNull();
+        expect(posts(request)).toHaveLength(1);
+      } finally {
+        grid.mockRestore();
+      }
+    },
+  );
 });

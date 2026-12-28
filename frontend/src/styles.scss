@@ -182,3 +182,123 @@ p {
     transition-duration: 0.01ms !important;
   }
 }
+/* S5-F2: the shared export dialog keeps the approved spacing of the user export screens
+   (N:138-151). The format reads as a plain file item, the personal data note sits 2 px
+   inset with a 16 px icon, and a phase label wraps without cutting. */
+.export-dialog .file-item.is-plain {
+  align-items: center;
+}
+.export-dialog .icon-note {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--cc-space-xs);
+  max-width: none;
+}
+.export-dialog .icon-note .material-symbols-outlined {
+  flex: none;
+  margin-block-start: 2px;
+  font-size: 16px;
+}
+.export-dialog .note {
+  max-width: none;
+}
+.export-dialog .action-note p {
+  max-width: none;
+}
+.export-dialog .file-block {
+  margin-block-start: 0;
+}
+.export-dialog .phase-label {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+.export-dialog .phase-detail {
+  white-space: nowrap;
+}
+/* S5-F2: the user Bulk Actions export rows keep a support reason at 12/16 px in the full
+   secondary color. Only the disabled label dims; a row with a reason is 64 px high. */
+.toolbar-menu .mat-mdc-menu-item:has(.user-menu-support) {
+  min-height: 64px;
+  padding-block: var(--cc-space-sm);
+}
+.toolbar-menu .user-menu-label,
+.toolbar-menu .user-menu-support {
+  display: block;
+}
+.toolbar-menu .user-menu-support {
+  color: var(--cc-text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+.toolbar-menu
+  .mat-mdc-menu-item[disabled]
+  .mat-mdc-menu-item-text:has(.user-menu-label) {
+  opacity: 1;
+}
+.toolbar-menu
+  .mat-mdc-menu-item[disabled]
+  .mat-mdc-menu-item-text
+  .user-menu-label {
+  opacity: 0.38;
+}
+/* S5-F2 F7: Material resets focus outlines on buttons and the dialog theme clears them.
+   The dialog draws a visible ring on every keyboard stop and keeps filled labels at 4.5:1. */
+.export-dialog .mdc-button:focus-visible,
+.export-dialog .mat-mdc-icon-button:focus-visible,
+.export-dialog .mat-mdc-tab-link:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 2px;
+}
+.export-dialog .mat-mdc-unelevated-button {
+  --mat-button-filled-focus-state-layer-opacity: 0;
+  --mat-button-filled-hover-state-layer-opacity: 0;
+  --mat-button-filled-pressed-state-layer-opacity: 0;
+}
+.export-dialog .help-topics .mat-button-toggle-button:focus-visible {
+  outline: 2px solid var(--cc-text-link);
+  outline-offset: 2px;
+}
+/* S5-F2 F8: at narrow widths the help pane replaces the step and stays inside the shell. */
+@media (max-width: 1031px) {
+  .picker-wrap.picker-wrap .export-dialog.has-help:not(.is-wide) {
+    display: flex;
+    flex-direction: column;
+    width: 480px;
+  }
+  .picker-wrap.picker-wrap
+    .export-dialog.has-help:not(.is-wide)
+    > .export-main {
+    display: none;
+  }
+  .picker-wrap.picker-wrap
+    .export-dialog.has-help:not(.is-wide)
+    app-device-export-help {
+    flex: 1 1 auto;
+    min-height: 0;
+    border-inline-start: 0;
+    overflow-y: auto;
+  }
+}
+@media (max-width: 599px) {
+  .export-dialog app-device-export-help .export-help.export-help {
+    padding: var(--cc-space-md) var(--cc-space-md) var(--cc-space-lg);
+  }
+  app-job-detail .file-card.file-card {
+    flex-wrap: wrap;
+  }
+  app-job-detail .file-card.file-card .file-main.file-main {
+    flex: 1 1 calc(100% - 64px);
+  }
+  app-job-detail .file-card.file-card .file-head.file-head {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  app-job-detail .file-card.file-card .file-name.file-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  app-job-detail .file-card.file-card > a.mat-mdc-button-base,
+  app-job-detail .file-card.file-card > button {
+    margin-inline-start: calc(48px + var(--cc-space-lg));
+  }
+}

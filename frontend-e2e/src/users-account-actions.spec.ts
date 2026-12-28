@@ -151,7 +151,13 @@ interface KeptPreview {
 class Campus {
   person = lee;
   permissionVersion = 1;
-  grants = ['users:read', 'users:write', 'users:bulk-actions', 'jobs:read'];
+  grants = [
+    'users:read',
+    'users:write',
+    'users:bulk-actions',
+    'users:export',
+    'jobs:read',
+  ];
   readonly users = people.map(userRow);
   selected = 0;
   /** The selected users that left the read access of the person. */
@@ -573,9 +579,15 @@ async function loadUsers(page: Page) {
   ).toBeVisible();
 }
 
-async function openMenu(page: Page): Promise<Locator> {
-  if (await bulkButton(page).isDisabled())
-    await page.locator('.lgr-ssrm-selection-footer__select-all').click();
+async function openMenu(page: Page, select = true): Promise<Locator> {
+  if (select) {
+    const all = page.locator('.lgr-ssrm-selection-footer__select-all');
+    const toggle = page.locator('.lgr-ssrm-selection-footer__view-toggle');
+    if ((await toggle.count()) > 0 && (await toggle.isDisabled())) {
+      await all.click();
+      await expect(toggle).toBeEnabled();
+    }
+  }
   await expect(bulkButton(page)).toBeEnabled();
   await bulkButton(page).click();
   const menu = page.getByRole('menu');
@@ -636,9 +648,9 @@ test.describe('the four actions', () => {
     page,
   }) => {
     await openUsers(page);
-    // An empty selection disables the menu.
-    await expect(bulkButton(page)).toBeDisabled();
-    const menu = await openMenu(page);
+    // An empty selection opens the menu with every entry disabled (S5-F2).
+    await expect(bulkButton(page)).toBeEnabled();
+    const menu = await openMenu(page, false);
     await expect(menu.getByRole('menuitem')).toHaveText([
       'Set attributes',
       'Suspend',
@@ -646,16 +658,40 @@ test.describe('the four actions', () => {
       'Move to OU',
       'Sign out',
       'Require password change',
+      'Export',
+      'Reports',
     ]);
+    for (const item of await menu.getByRole('menuitem').all())
+      await expect(item).toBeDisabled();
   });
 
-  for (const missing of ['users:write', 'users:bulk-actions'])
-    test(`are absent without ${missing}`, async ({ page }) => {
-      const campus = new Campus();
-      campus.grants = campus.grants.filter((action) => action !== missing);
-      await openUsers(page, campus);
-      await expect(bulkButton(page)).toHaveCount(0);
-    });
+  test('keep Export and Reports disabled without users:export, and hide them without users:bulk-actions', async ({
+    page,
+  }) => {
+    const campus = new Campus();
+    campus.grants = ['users:read', 'users:bulk-actions'];
+    await openUsers(page, campus);
+    await expect(bulkButton(page)).toBeEnabled();
+    const menu = await openMenu(page, true);
+    await expect(menu.getByRole('menuitem')).toHaveText([
+      'ExportRequires User Export',
+      'ReportsRequires User Export',
+    ]);
+    for (const item of await menu.getByRole('menuitem').all()) {
+      await expect(item).toBeDisabled();
+      await expect(item).toHaveAttribute(
+        'aria-describedby',
+        /bulk-(export|report)-reason/,
+      );
+    }
+
+    const noBulk = new Campus();
+    noBulk.grants = noBulk.grants.filter(
+      (action) => action !== 'users:bulk-actions',
+    );
+    await openUsers(page, noBulk);
+    await expect(bulkButton(page)).toHaveCount(0);
+  });
 
   test('Suspend goes from the menu to its results (states 03, 04, and 05)', async ({
     page,
@@ -1650,9 +1686,11 @@ test.describe('the measures of the spacing review', () => {
     expect(panel.right).toBeCloseTo(bulk.right, 0);
     const items = await menu.getByRole('menuitem').all();
     const boxes = await Promise.all(items.map(boxOf));
-    expect(boxes.map(({ height }) => height)).toEqual([48, 48, 48, 48, 48, 48]);
+    expect(boxes.map(({ height }) => height)).toEqual([
+      48, 48, 48, 48, 48, 48, 48, 48,
+    ]);
     expect(boxes[0].y - panel.y).toBe(8);
-    expect(panel.bottom - boxes[5].bottom).toBe(8);
+    expect(panel.bottom - boxes[7].bottom).toBe(8);
     const labels = await Promise.all(
       items.map((item) => boxOf(item.locator('.mat-mdc-menu-item-text'))),
     );

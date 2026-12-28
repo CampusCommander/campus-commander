@@ -26,7 +26,8 @@ import type { ResultCellView } from './device-import-results';
  * (`docs/superpowers/specs/2026-12-24-user-export-import-design.md`, section 1).
  *
  * `ExportImportStore` and `ExportImportDialog` hold everything that the grids share. Each grid
- * gives them one profile.
+ * gives them one profile. A grid that exports only gives no `imports` member, so a fake import
+ * parser or an unreachable device route cannot satisfy an import type.
  */
 
 /** The noun of one grid, such as `device` and `devices`. */
@@ -133,6 +134,12 @@ export interface ExportChoice<TColumn> {
   readonly schedule: JobScheduleBody | null;
 }
 
+/** The facts that one refusal of an export start uses to pick its sentence. */
+export interface ExportRefusalContext {
+  readonly purpose: JobExportPurpose;
+  readonly count: number;
+}
+
 /** One line of the job that Execute creates, in the confirm step. */
 export interface PlanLine {
   readonly key: string;
@@ -172,32 +179,25 @@ export interface HelpTopic {
   readonly blocks: readonly HelpBlock[];
 }
 
-export interface ExportImportProfile<
+/**
+ * The import steps of one grid: upload and Drive sources, the report, the Execute confirmation
+ * and the results. A grid that exports only gives no such member.
+ */
+export interface ImportProfile<
   T extends ExportImportTypes = ExportImportTypes,
 > {
-  /** Import from Google Drive: the source cards, the Drive zone, and their Google reads. */
-  readonly drive: boolean;
-  /** Export into a Google Sheet: the Sheet card and the read of its access. */
-  readonly sheet: boolean;
-  /** Export on a schedule: When to run. */
-  readonly schedule: boolean;
-
   readonly routes: {
-    /** `POST` starts an export, and `/{displayId}/file` answers its file. */
-    readonly exports: string;
     /**
      * `POST` takes an upload, and `/drive` takes a Google Drive file. `/{displayId}` leads to
      * `report`, `rejected`, `cancel`, `revalidate`, and `execute`.
      */
     readonly imports: string;
   };
-  /** The job actions that open an export step and an import step. */
+  /** The job action that opens a validation step. */
   readonly actions: {
-    readonly export: JobAction;
     readonly validate: JobAction;
   };
   readonly answers: {
-    readonly exportReceipt: AnswerReader<ExportReceipt>;
     readonly importReceipt: AnswerReader<ImportReceipt>;
     readonly report: AnswerReader<ImportReport<T>>;
     readonly cancel: AnswerReader<PlanAnswer>;
@@ -208,33 +208,19 @@ export interface ExportImportProfile<
     header: readonly string[],
     mode: DeviceImportMode,
   ) => { readonly ok: true } | { readonly ok: false; readonly reason: string };
-  readonly exportRequest: (
-    source: T['source'],
-    choice: ExportChoice<T['column']>,
-  ) => T['request'];
 
   readonly texts: {
-    readonly noun: EntityNoun;
-    readonly exportTitle: string;
-    readonly reportTitle: string;
     readonly importTitle: string;
-    /** The selection is above the row limit. */
-    readonly limit: (count: number) => string;
-    /** The selected records that the job left out. Zero answers an empty text. */
-    readonly leftOut: (count: number, purpose: JobExportPurpose) => string;
     /** The label of the refresh phase. */
     readonly refreshPhase: string;
     readonly refresh: (refresh: T['refresh']) => string;
     readonly oldest: (oldestObservedAt: string | null) => string;
     /** The reads that a stopped validation keeps. */
     readonly stoppedReads: (reads: number) => string;
-    readonly exportRefusal: (status: number, reason: unknown) => string;
-    readonly exportFailure: (failure: JobFailure | null) => string;
     readonly uploadRefusal: (status: number, reason: string | null) => string;
     readonly validationFailure: (job: JobDetail | null) => ImportFailureView;
     readonly executeRefusal: (status: number, reason: string | null) => string;
   };
-  readonly columnLabel: (column: T['column']) => string;
 
   /** The record cell of a line: its title, its link, and its name. */
   readonly identity: {
@@ -298,6 +284,64 @@ export interface ExportImportProfile<
       operations: ReadonlyMap<string, JobOperation>,
     ) => ResultCellView;
   };
+}
+
+export interface ExportImportProfile<
+  T extends ExportImportTypes = ExportImportTypes,
+> {
+  /** Import from Google Drive: the source cards, the Drive zone, and their Google reads. */
+  readonly drive: boolean;
+  /** Export into a Google Sheet: the Sheet card and the read of its access. */
+  readonly sheet: boolean;
+  /** Export on a schedule: When to run. */
+  readonly schedule: boolean;
+  /** The CSV format reads as a plain file item, not a pair of format cards. */
+  readonly plainFormat: boolean;
+  /** The file download link expires after the configured days. */
+  readonly fileExpires: boolean;
+
+  readonly routes: {
+    /** `POST` starts an export, and `/{displayId}/file` answers its file. */
+    readonly exports: string;
+  };
+  /** The job action that opens the export steps. */
+  readonly actions: {
+    readonly export: JobAction;
+  };
+  readonly answers: {
+    readonly exportReceipt: AnswerReader<ExportReceipt>;
+  };
+  readonly exportRequest: (
+    source: T['source'],
+    choice: ExportChoice<T['column']>,
+  ) => T['request'];
+
+  readonly texts: {
+    readonly noun: EntityNoun;
+    readonly exportTitle: string;
+    readonly reportTitle: string;
+    /** The selection is above the row limit. */
+    readonly limit: (count: number, purpose?: JobExportPurpose) => string;
+    /** The selected records that the job left out. Zero answers an empty text. */
+    readonly leftOut: (count: number, purpose: JobExportPurpose) => string;
+    readonly exportRefusal: (
+      status: number,
+      reason: unknown,
+      context?: ExportRefusalContext,
+    ) => string;
+    readonly exportFailure: (failure: JobFailure | null) => string;
+    /** An accepted receipt that does not parse. */
+    readonly exportReceiptUnexpected: string;
+    /** A start that never reached the server. */
+    readonly exportUnreachable: string;
+    /** The note about personal data, last above the actions. */
+    readonly personalDataNote?: string;
+  };
+  readonly columnLabel: (column: T['column']) => string;
+
   /** The topics of the help pane, in the order of their buttons. */
   readonly help: readonly HelpTopic[];
+
+  /** Import steps and their texts. Absent for an export-only grid. */
+  readonly imports?: ImportProfile<T>;
 }

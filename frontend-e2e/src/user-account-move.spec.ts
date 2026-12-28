@@ -273,7 +273,13 @@ interface KeptPreview {
 class MoveCampus {
   person = lee;
   permissionVersion = 1;
-  grants = ['users:read', 'users:write', 'users:bulk-actions', 'jobs:read'];
+  grants = [
+    'users:read',
+    'users:write',
+    'users:bulk-actions',
+    'users:export',
+    'jobs:read',
+  ];
   readonly users: UserRow[];
   selected = 0;
   outside: number;
@@ -679,9 +685,15 @@ async function openUsers(page: Page, campus: MoveCampus) {
   ).toBeVisible();
 }
 
-async function openMenu(page: Page): Promise<Locator> {
-  if (await bulkButton(page).isDisabled())
-    await page.locator('.lgr-ssrm-selection-footer__select-all').click();
+async function openMenu(page: Page, select = true): Promise<Locator> {
+  if (select) {
+    const all = page.locator('.lgr-ssrm-selection-footer__select-all');
+    const toggle = page.locator('.lgr-ssrm-selection-footer__view-toggle');
+    if ((await toggle.count()) > 0 && (await toggle.isDisabled())) {
+      await all.click();
+      await expect(toggle).toBeEnabled();
+    }
+  }
   await expect(bulkButton(page)).toBeEnabled();
   await bulkButton(page).click();
   const menu = page.getByRole('menu');
@@ -1607,7 +1619,7 @@ const iconLine = (line: Locator) =>
   });
 
 test.describe('the browser states of Move to OU', () => {
-  test('state 01: the Bulk Actions menu holds the six entries in order', async ({
+  test('state 01: the Bulk Actions menu holds the eight entries in order', async ({
     page,
   }) => {
     const campus = new MoveCampus();
@@ -1620,8 +1632,10 @@ test.describe('the browser states of Move to OU', () => {
       'Move to OU',
       'Sign out',
       'Require password change',
+      'Export',
+      'Reports',
     ]);
-    // The menu keeps the visibility rule of S4-F1: it is absent without selection.
+    // Opening the larger menu still prepares no move.
     await expect(campus.of('prepare')).toEqual([]);
     await inspect(page, 'menu', menu);
     for (const item of await menu.getByRole('menuitem').all())
@@ -2694,10 +2708,12 @@ test.describe('the measures of the spacing review in Move to OU', () => {
     const bulk = await boxOf(bulkButton(page));
     expect(panel.y - bulk.bottom).toBe(4);
     const items = await menu.getByRole('menuitem').all();
-    expect(items).toHaveLength(6);
+    expect(items).toHaveLength(8);
     const boxes = await Promise.all(items.map(boxOf));
-    expect(boxes.map(({ height }) => height)).toEqual([48, 48, 48, 48, 48, 48]);
-    expect(panel.bottom - boxes[5]!.bottom).toBe(8);
+    expect(boxes.map(({ height }) => height)).toEqual([
+      48, 48, 48, 48, 48, 48, 48, 48,
+    ]);
+    expect(panel.bottom - boxes[7]!.bottom).toBe(8);
     await page.keyboard.press('Escape');
     await expect(bulkButton(page)).toBeFocused();
 

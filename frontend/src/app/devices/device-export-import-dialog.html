@@ -12,6 +12,7 @@
     cdkTrapFocus
     [cdkTrapFocusAutoCapture]="true"
     (keydown)="keydown($event)"
+    (document:keydown)="keydown($event)"
   >
     <header class="export-head">
       <div class="export-titles">
@@ -101,6 +102,16 @@
           }
           <section class="group" aria-labelledby="format-label">
             <p id="format-label" class="list-label">{{ FORMAT_LABEL }}</p>
+            @if (plainFormat) {
+            <div class="file-item is-plain">
+              <span class="file-glyph" aria-hidden="true">
+                <span class="material-symbols-outlined">csv</span>
+              </span>
+              <div class="file-text">
+                <p class="file-name">{{ CSV_FORMAT_LABEL }}</p>
+              </div>
+            </div>
+            } @else {
             <mat-radio-group
               class="option-cards"
               aria-labelledby="format-label"
@@ -125,6 +136,7 @@
               </mat-radio-button>
               }
             </mat-radio-group>
+            }
           </section>
           @if (driveAlert(); as alert) {
           <div class="action-note error" role="alert">
@@ -152,7 +164,14 @@
           />
           @if (when() === 'schedule') {
           <p class="run-note">{{ scheduleRunNote() }}</p>
-          } }
+          } } @if (personalDataNote) {
+          <p class="note icon-note">
+            <span class="material-symbols-outlined" aria-hidden="true"
+              >info</span
+            >
+            <span>{{ personalDataNote }}</span>
+          </p>
+          }
         </div>
         } @case ('schedule') {
         <div class="step">
@@ -215,12 +234,15 @@
                 <a
                   class="file-name"
                   [href]="exportFile.sheetUrl"
+                  [title]="exportFile.name"
                   target="_blank"
                   rel="noopener noreferrer"
                   >{{ exportFile.name }}</a
                 >
                 } @else {
-                <p class="file-name">{{ exportFile.name }}</p>
+                <p class="file-name" [title]="exportFile.name">
+                  {{ exportFile.name }}
+                </p>
                 }
                 <span
                   class="status-chip small"
@@ -243,7 +265,7 @@
                 >
                 {{ SHEET_SAVED_LINE }}
               </p>
-              } @else {
+              } @else if (exportFile.until) {
               <p class="until">
                 <span class="material-symbols-outlined" aria-hidden="true"
                   >schedule</span
@@ -658,7 +680,7 @@
                     <tr>
                       <th scope="col" class="col-row">Row</th>
                       <th scope="col" class="col-device">
-                        {{ profile.identity.column }}
+                        {{ profile.imports?.identity.column }}
                       </th>
                       <th scope="col" class="col-reason">Warning</th>
                     </tr>
@@ -666,7 +688,7 @@
                     <tr>
                       <th scope="col" class="col-row">Row</th>
                       <th scope="col" class="col-device">
-                        {{ profile.identity.column }}
+                        {{ profile.imports?.identity.column }}
                       </th>
                       <th scope="col" class="col-change">Cell</th>
                       <th scope="col" class="col-value">Submitted value</th>
@@ -676,7 +698,7 @@
                     <tr>
                       <th scope="col" class="col-row">Row</th>
                       <th scope="col" class="col-device">
-                        {{ profile.identity.column }}
+                        {{ profile.imports?.identity.column }}
                       </th>
                       <th scope="col" class="col-change">Change</th>
                       <th scope="col" class="col-value">Current value</th>
@@ -700,14 +722,14 @@
                       </td>
                       <td
                         class="col-device"
-                        [attr.data-label]="profile.identity.column"
+                        [attr.data-label]="profile.imports?.identity.column"
                       >
-                        @if (profile.identity.id(line); as id) {
+                        @if (profile.imports?.identity.id(line); as id) {
                         <span class="device-cell">
                           <a
                             class="device-link"
-                            [routerLink]="[profile.identity.route, id]"
-                            [attr.aria-label]="profile.identity.linkLabel(line)"
+                            [routerLink]="[profile.imports?.identity.route ?? '', id]"
+                            [attr.aria-label]="profile.imports?.identity.linkLabel(line) ?? ''"
                           >
                             <span
                               class="material-symbols-outlined"
@@ -716,14 +738,16 @@
                             >
                           </a>
                           <span class="nw"
-                            >{{ profile.identity.name(line) }}</span
+                            >{{ profile.imports?.identity.name(line) ?? ''
+                            }}</span
                           >
                         </span>
                         } @else if (view() === 'warnings') {
                         <span class="muted">Header row</span>
                         } @else {
                         <span class="muted"
-                          >{{ profile.identity.missing(line) }}</span
+                          >{{ profile.imports?.identity.missing(line) ?? ''
+                          }}</span
                         >
                         }
                       </td>
@@ -1043,7 +1067,7 @@
                     <tr>
                       <th scope="col" class="col-row">Row</th>
                       <th scope="col" class="col-device">
-                        {{ profile.identity.column }}
+                        {{ profile.imports?.identity.column }}
                       </th>
                       <th scope="col" class="col-change">Change</th>
                       <th scope="col" class="col-value">Current value</th>
@@ -1067,14 +1091,14 @@
                       </td>
                       <td
                         class="col-device"
-                        [attr.data-label]="profile.identity.column"
+                        [attr.data-label]="profile.imports?.identity.column"
                       >
-                        @if (profile.identity.id(line); as id) {
+                        @if (profile.imports?.identity.id(line); as id) {
                         <span class="device-cell">
                           <a
                             class="device-link"
-                            [routerLink]="[profile.identity.route, id]"
-                            [attr.aria-label]="profile.identity.linkLabel(line)"
+                            [routerLink]="[profile.imports?.identity.route ?? '', id]"
+                            [attr.aria-label]="profile.imports?.identity.linkLabel(line) ?? ''"
                           >
                             <span
                               class="material-symbols-outlined"
@@ -1083,12 +1107,14 @@
                             >
                           </a>
                           <span class="nw"
-                            >{{ profile.identity.name(line) }}</span
+                            >{{ profile.imports?.identity.name(line) ?? ''
+                            }}</span
                           >
                         </span>
                         } @else {
                         <span class="muted"
-                          >{{ profile.identity.missing(line) }}</span
+                          >{{ profile.imports?.identity.missing(line) ?? ''
+                          }}</span
                         >
                         }
                       </td>
@@ -1218,6 +1244,14 @@
     ></app-device-export-help>
     }
 
+    <p
+      class="visually-hidden"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+    >
+      {{ statusAnnouncement() }}
+    </p>
     <div class="export-actions">
       @switch (step()) { @case ('configure') { @if (submitError(); as error) {
       <p class="export-state error" role="alert">{{ error }}</p>
@@ -1280,7 +1314,7 @@
       <button mat-flat-button type="button" disabled>
         {{ DOWNLOAD_CSV_LABEL }}
       </button>
-      } @else {
+      } @else if (exportFile.ready && exportFile.canDownload === true) {
       <a mat-flat-button [href]="fileHref()" download
         >{{ DOWNLOAD_CSV_LABEL }}</a
       >

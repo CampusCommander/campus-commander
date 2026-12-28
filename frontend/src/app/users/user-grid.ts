@@ -52,7 +52,12 @@ import type {
   UserOrgUnit,
   UserPage,
   UserPredicate,
+  UserReportColumn,
   UserRow,
+} from '@campus/application-contracts';
+import {
+  USER_REPORT_FIELD_IDS,
+  userReportColumnSchema,
 } from '@campus/application-contracts';
 import {
   cellOpensDialog,
@@ -587,6 +592,30 @@ export class UserGrid implements OnInit {
       onOpen: (row, node) => this.openedRow(row, node),
       draft: this.draftOptions(),
     });
+  }
+
+  /**
+   * The report columns: the displayed grid columns in grid order, columns outside the
+   * viewport included, without the details, selector, and attribute category columns
+   * (design section 5, S5-F2). A grid that has not started yet answers the static
+   * columns that its default state shows. Each key is validated by the contract.
+   */
+  reportColumns(): UserReportColumn[] {
+    const reportFields = new Set<string>(USER_REPORT_FIELD_IDS);
+    const accept = (id: string): UserReportColumn | null => {
+      const parsed = userReportColumnSchema.safeParse(id);
+      return parsed.success ? parsed.data : null;
+    };
+    // The displayed order includes pinned columns first and off-screen columns, while the
+    // raw column state ignores the pinned order (S5-F2 F3). A grid without an API has no
+    // current columns and refuses a report.
+    const displayed = this.api?.getAllDisplayedColumns();
+    if (!displayed) return [];
+    return displayed
+      .map((column) => column.getColId())
+      .filter((colId) => reportFields.has(colId) || colId.startsWith('attr:'))
+      .map((colId) => accept(colId))
+      .filter((column): column is UserReportColumn => column !== null);
   }
 
   /** The signed-in person. Without one, the grid reads and writes no layout (E2). */

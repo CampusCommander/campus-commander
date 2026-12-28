@@ -105,6 +105,7 @@ export const JOB_ACTIONS: readonly JobAction[] = [
   'delete-category',
   'set-attributes',
   ...ACCOUNT_JOB_ACTIONS,
+  'export-users',
 ];
 
 /** One tone per status for the chip dot and label (UI-04). */
@@ -364,7 +365,8 @@ function refreshProgress(job: JobSummary): [string, string] {
 export function progressLines(job: JobSummary): [string, string] {
   if (job.action === 'refresh-inventory') return refreshProgress(job);
   // An export counts the rows that it wrote (design section 9, state 26).
-  if (job.action === 'export-devices') return exportProgress(job);
+  if (job.action === 'export-devices' || job.action === 'export-users')
+    return exportProgress(job);
   // A validation names its phase, its refusal, or its plan (state 26, behavior 7).
   if (job.action === 'validate-device-import') return importProgress(job);
   return updateProgress(job);
@@ -511,8 +513,10 @@ export function exportFailureLabel(failure: JobFailure | null): string {
 }
 
 /** The second line of a running export: the phase that holds the file (design section 2). */
-function exportPhaseLine(phase: JobPhase | null): string {
-  if (phase?.name === 'create-sheet') return 'Creating Google Sheet';
+function exportPhaseLine(phase: JobPhase | null, userExport: boolean): string {
+  // A user export writes one CSV file and never runs a Sheet phase (S5-F2 F6).
+  if (!userExport && phase?.name === 'create-sheet')
+    return 'Creating Google Sheet';
   return phase?.name === 'prepare-download'
     ? 'Preparing the download'
     : 'Writing rows';
@@ -528,14 +532,15 @@ function exportPhaseLine(phase: JobPhase | null): string {
  * (Drive slice design section 6). The scope holds the row count of the completed write phase.
  */
 export function exportRows(
-  job: Pick<JobSummary, 'scope' | 'progress' | 'phase'>,
+  job: Pick<JobSummary, 'scope' | 'progress' | 'phase' | 'action'>,
 ): { written: number; total: number | null } {
   const target = job.scope.deviceCount ?? job.progress.total ?? null;
+  const userExport = job.action === 'export-users';
   if (job.phase?.name === 'write-rows')
     return { written: job.phase.done, total: job.phase.total ?? target };
   if (
     job.phase?.name === 'prepare-download' ||
-    job.phase?.name === 'create-sheet'
+    (!userExport && job.phase?.name === 'create-sheet')
   ) {
     const total = target ?? job.progress.succeeded;
     // Every row was written before the file phase began.
@@ -552,10 +557,11 @@ export function exportRows(
 function exportProgress(job: JobSummary): [string, string] {
   const { written, total } = exportRows(job);
   const rows = (value: number) => countLabel(value, 'row', 'rows');
+  const userExport = job.action === 'export-users';
   const ready =
     job.exportSummary?.purpose === 'report'
       ? 'Report ready'
-      : job.phase?.name === 'create-sheet'
+      : !userExport && job.phase?.name === 'create-sheet'
         ? 'Google Sheet ready'
         : 'Edit file ready';
   switch (job.status) {
@@ -564,7 +570,7 @@ function exportProgress(job: JobSummary): [string, string] {
         total === null
           ? `${rows(written)} written`
           : `${count(written)} of ${countLabel(total, 'row', 'rows')} written`,
-        exportPhaseLine(job.phase),
+        exportPhaseLine(job.phase, userExport),
       ];
     case 'completed':
       return [`${rows(written)} written`, ready];
@@ -650,7 +656,7 @@ export function recentLine(job: JobSummary): string {
 /** The share of a job that is complete. A job without a total has no determinate bar. */
 export function progressPercent(job: JobSummary): number | null {
   const rows =
-    job.action === 'export-devices'
+    job.action === 'export-devices' || job.action === 'export-users'
       ? exportRows(job)
       : { written: job.progress.succeeded, total: job.progress.total };
   if (rows.total === null || rows.total === 0) return null;

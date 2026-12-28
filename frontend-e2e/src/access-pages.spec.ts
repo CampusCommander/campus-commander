@@ -1101,12 +1101,34 @@ test('B4: states 01, 02, 06, and 12 keep the approved geometry', async ({
     'User Write',
     'User Password Reset',
     'User Bulk Actions',
-    'User Schema Manage',
     'User Export',
+    'User Schema Manage',
   ]);
   await expect(
     page.locator('.perm', { hasText: 'User Password Reset' }).locator('.why'),
   ).toHaveText('Reset password · Includes User Read');
+  const usersGroup = page.locator('.perm-group').nth(1);
+  await expect(usersGroup.locator('.perm-head')).toContainText('Google users');
+  await expect(usersGroup.locator('.perm-head .count')).toHaveText('1 of 6');
+  await expect(
+    usersGroup.locator('.perm', { hasText: 'User Export' }).locator('.why'),
+  ).toHaveText('Export, Reports · Includes User Read');
+  await expect(
+    usersGroup
+      .locator('.perm', { hasText: 'User Bulk Actions' })
+      .locator('.why'),
+  ).toHaveText('Includes User Read');
+  await expect(
+    usersGroup
+      .locator('.perm', { hasText: 'User Schema Manage' })
+      .locator('.why'),
+  ).toContainText('Applies to the whole domain');
+  await expect(
+    usersGroup
+      .locator('.perm')
+      .filter({ has: page.locator('.name', { hasText: /^User Read$/ }) })
+      .locator('.why'),
+  ).toHaveCount(0);
   approx((await boxOf(page, '.name-row')).y, 172, 'name row y');
   approx((await boxOf(page, '.perm-groups')).y, 282, 'panels y');
   approx((await boxOf(page, '.dlg-actions')).y, 811, 'actions y');

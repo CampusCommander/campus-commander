@@ -3229,3 +3229,159 @@ it('S5-B3 hides Download', () => {
   for (const status of ['completed', 'running'] as const)
     expect(controls(reportJob({ status })).names).toEqual(['Download report']);
 });
+
+describe('user export file decision on Jobs (S5-F2 behaviors 6 and F1/F6)', () => {
+  const now = new Date().toISOString();
+  const userFileJob = (
+    file: Partial<NonNullable<JobDetail['exportFile']>> = {},
+    overrides: Partial<JobDetail> = {},
+  ) =>
+    job({
+      displayId: 'EXP-001',
+      action: 'export-users',
+      status: 'completed',
+      scope: { kind: 'rows', deviceCount: 48 },
+      phase: null,
+      exportSummary: { purpose: 'edit' },
+      exportFile: {
+        name: 'users-for-editing-EXP-001.csv',
+        format: 'csv',
+        sizeBytes: 11673,
+        rows: 48,
+        columns: 21,
+        expiresAt: null,
+        sheetUrl: null,
+        canDownload: true,
+        ...file,
+      },
+      changes: null,
+      finishedAt: now,
+      ...overrides,
+    });
+  const card = (shown: JobDetail) => {
+    const { element } = setup({ job: shown, operations: [] });
+    const region = element.querySelector<HTMLElement>('.file-card');
+    return {
+      page: text(element),
+      region: region ? text(region) : '',
+      html: region?.innerHTML ?? '',
+      links: [
+        ...(region?.querySelectorAll<HTMLAnchorElement>('a[href]') ?? []),
+      ].map((link) => ({
+        href: link.getAttribute('href'),
+        label: link.textContent?.trim(),
+      })),
+      buttons: [...(region?.querySelectorAll('button') ?? [])].map((control) =>
+        control.textContent?.trim(),
+      ),
+    };
+  };
+
+  it('offers the user CSV route only with canDownload true and keeps facts on false', () => {
+    const allowed = card(userFileJob());
+    expect(allowed.links).toEqual([
+      {
+        href: '/api/users/exports/EXP-001/file',
+        label: 'Download CSV',
+      },
+    ]);
+    expect(allowed.html).not.toContain('/api/devices/exports/');
+    expect(allowed.region).toContain(
+      'CSV file · 11.4 KB · 48 rows · 21 columns',
+    );
+    expect(allowed.page).toContain('The export file is ready.');
+
+    for (const shown of [
+      userFileJob({ canDownload: false }),
+      userFileJob({ canDownload: undefined as never }),
+    ]) {
+      const refused = card(shown);
+      expect(refused.links).toEqual([]);
+      expect(refused.buttons).toEqual([]);
+      expect(refused.html).not.toContain('Download');
+      expect(refused.html).not.toContain('/file');
+      expect(refused.region).toContain('users-for-editing-EXP-001.csv');
+      expect(refused.region).toContain('Ready');
+      expect(refused.region).toContain(
+        'CSV file · 11.4 KB · 48 rows · 21 columns',
+      );
+      expect(refused.page).toContain('The export file is ready.');
+    }
+  });
+
+  it('rejects incomplete user file facts and a Sheet phase', () => {
+    expect(card(userFileJob({ sizeBytes: null })).links).toEqual([]);
+    expect(card(userFileJob({ sizeBytes: null })).region).toBe('');
+    expect(
+      card(
+        userFileJob(
+          {},
+          { phase: { name: 'create-sheet', done: 0, total: 48 } },
+        ),
+      ).region,
+    ).toBe('');
+    expect(
+      card(
+        userFileJob({
+          format: 'sheet',
+          name: 'users-for-editing-EXP-001',
+          sizeBytes: null,
+          sheetUrl: 'https://docs.google.com/spreadsheets/d/1Abc_def/edit',
+        }),
+      ).region,
+    ).toBe('');
+  });
+
+  it('removes the user download while stale or offline and keeps facts and Ready', () => {
+    for (const flag of ['stale', 'offline'] as const) {
+      const { element } = setup({
+        job: userFileJob(),
+        operations: [],
+        [flag]: true,
+      });
+      const region = element.querySelector<HTMLElement>('.file-card');
+      expect(region).not.toBeNull();
+      expect(text(region!)).toContain('users-for-editing-EXP-001.csv');
+      expect(text(region!)).toContain('Ready');
+      expect(text(region!)).toContain('48 rows');
+      expect(
+        [...(region?.querySelectorAll('a[href], button') ?? [])].map(
+          (control) => control.textContent?.trim(),
+        ),
+      ).toEqual([]);
+      expect(region!.innerHTML).not.toContain('/api/users/exports/');
+      expect(region!.innerHTML).not.toContain('Download');
+      expect(text(element)).toContain('The export file is ready.');
+    }
+  });
+
+  it('keeps the device CSV link when a device job is stale', () => {
+    const device = job({
+      displayId: 'EXP-004',
+      action: 'export-devices',
+      status: 'completed',
+      scope: { kind: 'devices', deviceCount: 6 },
+      phase: null,
+      exportSummary: { purpose: 'edit' },
+      exportFile: {
+        name: 'devices-for-editing-EXP-004.csv',
+        format: 'csv',
+        sizeBytes: 7987,
+        rows: 6,
+        columns: 10,
+        expiresAt: null,
+        sheetUrl: null,
+        canDownload: true,
+      },
+      changes: null,
+      finishedAt: now,
+    });
+    const { element } = setup({ job: device, operations: [], stale: true });
+    const link = [
+      ...element.querySelectorAll<HTMLAnchorElement>('a[href]'),
+    ].find((candidate) => candidate.textContent?.trim() === 'Download CSV');
+    expect(link?.getAttribute('href')).toBe(
+      '/api/devices/exports/EXP-004/file',
+    );
+  });
+});

@@ -136,7 +136,7 @@ app-device-export-help {
 /* The open help button takes the open style of the Activity button. */
 .export-tools .mat-mdc-icon-button.is-on {
   background: var(--cc-surface-selected);
-  color: var(--cc-accent);
+  color: var(--cc-text-link);
 }
 
 .export-main {

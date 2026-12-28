@@ -1861,8 +1861,8 @@ test.describe('approved states and display captures', () => {
               'User Write',
               'User Password Reset',
               'User Bulk Actions',
-              'User Schema Manage',
               'User Export',
+              'User Schema Manage',
             ]),
           'role permission labels',
         ).toBe(true);

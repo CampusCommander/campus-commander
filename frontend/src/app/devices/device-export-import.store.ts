@@ -70,6 +70,7 @@ import {
 import type {
   ExportImportProfile,
   ExportImportTypes,
+  ImportProfile,
   ImportReceipt,
   ImportReport,
   ImportResults,
@@ -166,6 +167,63 @@ export abstract class ExportImportStore<
    * exist yet while the field initializers of this class run (ES2022).
    */
   abstract get profile(): ExportImportProfile<T>;
+
+  /** The import part of this grid, or null for a grid that exports only. */
+  protected imports(): ImportProfile<T> | null {
+    return this.profile.imports ?? null;
+  }
+
+  /**
+   * A grid refuses a start before it sends. Null lets the request through, and '' refuses with
+   * no visible sentence. The refusal never touches the network.
+   */
+  protected beforeSubmit(_request: T['request']): string | null {
+    return null;
+  }
+
+  /**
+   * A job detail is checked before it reaches the screen. A grid with its own job rules answers
+   * false for a detail of another person, action, or purpose.
+   */
+  protected acceptDetail(_detail: JobDetail, _displayId: string): boolean {
+    return true;
+  }
+
+  /** A check that `acceptDetail` refused leaves no stale detail or link on the screen. */
+  protected refuseDetail(): void {
+    this.failed(false);
+  }
+
+  /**
+   * Whether a job link opens the dialog while its detail read runs. A grid with its own
+   * landing rules returns false, so no dialog shows before the detail passes its check.
+   */
+  protected opensWhileReading(): boolean {
+    return true;
+  }
+
+  /** The session, person, or permission version reset every held answer and the dialog. */
+  protected afterReset(): void {
+    // Device exports keep the shared reset behavior.
+  }
+
+  /**
+   * An invalid receipt or a lost answer leaves the start unconfirmed. A grid that never
+   * repeats an unconfirmed start blocks another send until a new setup opens.
+   */
+  protected onUncertainStart(): void {
+    // Device exports keep the shared start flow.
+  }
+
+  /** Whether a reopened setup resumes a held start of the same person and purpose (S5-F2 F4). */
+  protected reconcilesPendingStart(): boolean {
+    return false;
+  }
+
+  /** Whether a failed detail refresh drops the shown job and its file link (S5-F2 F1). */
+  protected discardsDetailOnReadFailure(): boolean {
+    return false;
+  }
 
   private readonly auth = inject(AuthStore);
   /** The root injector's lifetime: its destroy clears the monitor wait, reader, and feed. */
@@ -302,17 +360,19 @@ export abstract class ExportImportStore<
   /** The plan holds a one-way change, so Execute needs the typed word (section 7, step 2). */
   readonly needsTypedWord = computed(() => {
     const changes = this.reportChanges();
-    return changes !== null && this.profile.typedWord.needed(changes);
+    return (
+      changes !== null && (this.imports()?.typedWord.needed(changes) ?? false)
+    );
   });
   /** The complete change total of the plan (state 16 and the All changes pill of section 8). */
   readonly planChanges = computed(() => {
     const changes = this.reportChanges();
-    return changes === null ? 0 : this.profile.plan.changes(changes);
+    return changes === null ? 0 : (this.imports()?.plan.changes(changes) ?? 0);
   });
   /** The records that the plan changes. A record with two changes counts once (R2). */
   readonly planRecords = computed(() => {
     const counts = this.reportCounts();
-    return counts === null ? 0 : this.profile.plan.records(counts);
+    return counts === null ? 0 : (this.imports()?.plan.records(counts) ?? 0);
   });
   /** The views of the results table: All changes and Failed (design section 8, ruling 4). */
   readonly resultsView = computed<ResultsView>(() =>
@@ -412,9 +472,24 @@ export abstract class ExportImportStore<
   /** Increments on another person. A late answer is dropped. */
   private epoch = 0;
   private identity: string | null = null;
+  /** The first effect run records the starting person without clearing fresh store state. */
+  private identitySet = false;
+  /**
+   * The open attempt of the dialog. A new open, close, or Done increments it, so a held answer
+   * of an earlier attempt never paints the new view (F2).
+   */
+  private attempt = 0;
   /** The one live submit. A late answer of an earlier request never touches this one. */
   private nextRequest = 0;
   private activeRequest: number | null = null;
+  /** The held start of this person and purpose, so a reopened setup resumes it (F4). */
+  private pendingStart: {
+    readonly requestId: number;
+    readonly epoch: number;
+    readonly identity: string | null;
+    readonly purpose: JobExportPurpose;
+    attempt: number;
+  } | null = null;
   /** The import entry on screen. A late answer of an earlier entry is dropped. */
   private importEntry = 0;
   /** The one upload before its receipt. A late receipt of an earlier upload is dropped. */
@@ -458,10 +533,19 @@ export abstract class ExportImportStore<
       this.stop();
     });
     effect(() => {
-      const identity = this.auth.session()?.identity.id ?? null;
+      const session = this.auth.session();
+      const identity = session
+        ? `${session.identity.id}:${session.identity.permissionVersion}`
+        : null;
+      const interrupted = this.auth.interrupted?.() ?? false;
       untracked(() => {
-        if (this.identity !== null && identity !== this.identity) this.reset();
+        // The first run only records the starting person. Later runs clear the dialog, the
+        // retained jobs, and every held answer when the person, the permission version, the
+        // session, or its interruption changes (F2, S5-F2).
+        if (this.identitySet && (identity !== this.identity || interrupted))
+          this.reset();
         this.identity = identity;
+        this.identitySet = true;
       });
     });
   }
@@ -894,6 +978,8 @@ export abstract class ExportImportStore<
     file: DriveFileChoice,
     header: readonly string[],
   ): void {
+    const imports = this.imports();
+    if (!imports) return;
     this.driveFile.set(
       header.length === 0
         ? {
@@ -903,7 +989,7 @@ export abstract class ExportImportStore<
             columns: 0,
           }
         : (() => {
-            const match = this.profile.matchHeaders(header, this.mode());
+            const match = imports.matchHeaders(header, this.mode());
             return match.ok
               ? { ...file, check: 'passed' as const, columns: header.length }
               : {
@@ -1036,6 +1122,7 @@ export abstract class ExportImportStore<
    * intent, so closing the dialog never starts a second upload (R3).
    */
   openImport(): void {
+    if (!this.imports()) return;
     this.purpose.set('edit');
     this.open.set(true);
     this.helpTopic.set(null);
@@ -1073,10 +1160,14 @@ export abstract class ExportImportStore<
 
   /** The Activity row of an export or an import opens the dialog at the job's step (behavior 5). */
   openJob(displayId: string): void {
-    this.open.set(true);
-    // An import step stays on its own step until the read names the job's step.
-    if (!this.isImportStep()) this.step.set('monitor');
-    this.helpTopic.set(null);
+    this.attempt++;
+    const deferred = !this.open() && !this.opensWhileReading();
+    if (!deferred) {
+      this.open.set(true);
+      // An import step stays on its own step until the read names the job's step.
+      if (!this.isImportStep()) this.step.set('monitor');
+      this.helpTopic.set(null);
+    }
     this.submitError.set('');
     this.job.set(null);
     this.error.set('');
@@ -1090,6 +1181,7 @@ export abstract class ExportImportStore<
 
   /** Closing keeps the job for the Bulk Actions entry (behavior 6). */
   close(): void {
+    this.attempt++;
     this.open.set(false);
     this.helpTopic.set(null);
     this.stop();
@@ -1160,17 +1252,33 @@ export abstract class ExportImportStore<
    */
   async submit(request: T['request']): Promise<boolean> {
     if (this.submitting()) return false;
+    const blocked = this.beforeSubmit(request);
+    if (blocked !== null) {
+      if (blocked) this.submitError.set(blocked);
+      return false;
+    }
     const requestId = ++this.nextRequest;
-    this.activeRequest = requestId;
-    this.submitting.set(true);
-    this.submitError.set('');
     const epoch = this.epoch;
     const identity = this.identity;
+    const attempt = this.attempt;
+    this.activeRequest = requestId;
+    this.pendingStart = {
+      requestId,
+      epoch,
+      identity,
+      purpose: request.purpose,
+      attempt,
+    };
+    this.submitting.set(true);
+    this.submitError.set('');
     /** The answer belongs to the current principal and the current request. */
     const owned = () => epoch === this.epoch && identity === this.identity;
+    /** The dialog attempt still owns this start, including a reopened setup (F4). */
+    const attemptCurrent = () => this.currentStartAttempt(requestId);
     /** The dialog still shows the entry that sent this request. */
     const sameEntry = () =>
       owned() &&
+      attemptCurrent() &&
       this.activeRequest === requestId &&
       this.open() &&
       this.step() === 'configure' &&
@@ -1212,6 +1320,7 @@ export abstract class ExportImportStore<
         const message = this.profile.texts.exportRefusal(
           response.status,
           reasonOf(body),
+          { purpose: request.purpose, count: this.count() },
         );
         if (!owned()) return false;
         if (sameEntry()) this.submitError.set(message);
@@ -1222,10 +1331,9 @@ export abstract class ExportImportStore<
       );
       if (!owned()) return false;
       if (!receipt.success) {
+        if (owned() && attemptCurrent()) this.onUncertainStart();
         if (sameEntry())
-          this.submitError.set(
-            'Campus Commander answered an unexpected export receipt. Try again.',
-          );
+          this.submitError.set(this.profile.texts.exportReceiptUnexpected);
         return false;
       }
       // The accepted job belongs to its entry, even after the dialog moved on.
@@ -1254,15 +1362,15 @@ export abstract class ExportImportStore<
       this.requestRead();
       return true;
     } catch {
+      if (owned() && attemptCurrent()) this.onUncertainStart();
       if (sameEntry())
-        this.submitError.set(
-          'Cannot reach Campus Commander. The export did not start.',
-        );
+        this.submitError.set(this.profile.texts.exportUnreachable);
       return false;
     } finally {
       // Only the owning request clears the fence of its successor.
       if (this.activeRequest === requestId) {
         this.activeRequest = null;
+        this.pendingStart = null;
         this.submitting.set(false);
       }
     }
@@ -1287,6 +1395,8 @@ export abstract class ExportImportStore<
    * above 1 GiB refuses here and never reaches the upload (design section 4).
    */
   async chooseImportFile(file: File): Promise<void> {
+    const imports = this.imports();
+    if (!imports) return;
     const check = ++this.fileCheck;
     const entry = this.importEntry;
     /** The answer belongs to the current entry and the current file choice. */
@@ -1333,7 +1443,7 @@ export abstract class ExportImportStore<
         });
         return;
       }
-      const match = this.profile.matchHeaders(header, this.mode());
+      const match = imports.matchHeaders(header, this.mode());
       this.importFile.set(
         match.ok
           ? { ...base, columns: header.length }
@@ -1361,6 +1471,8 @@ export abstract class ExportImportStore<
    * receipt, and a stop that arrived first cancels the job as soon as its ID exists.
    */
   async startValidation(): Promise<boolean> {
+    const imports = this.imports();
+    if (!imports) return false;
     if (this.importSource() === 'drive') return this.startDriveValidation();
     const chosen = this.importFile();
     if (!chosen || !this.importReady() || this.uploadPending) return false;
@@ -1395,11 +1507,7 @@ export abstract class ExportImportStore<
     this.resetReportFacts();
     try {
       const response = await this.auth.request(
-        importUploadPathFor(
-          this.profile.routes.imports,
-          this.mode(),
-          chosen.name,
-        ),
+        importUploadPathFor(imports.routes.imports, this.mode(), chosen.name),
         undefined,
         {
           raw: chosen.file,
@@ -1415,12 +1523,12 @@ export abstract class ExportImportStore<
         // The owning upload always releases its busy state, even when another entry shows (R3).
         this.uploading.set(false);
         this.uploadError.set(
-          this.profile.texts.uploadRefusal(response.status, reason),
+          imports.texts.uploadRefusal(response.status, reason),
         );
         if (showing()) this.step.set('import');
         return false;
       }
-      const receipt = this.profile.answers.importReceipt.safeParse(
+      const receipt = imports.answers.importReceipt.safeParse(
         await response.json().catch(() => null),
       );
       if (!sameUpload()) return false;
@@ -1455,6 +1563,8 @@ export abstract class ExportImportStore<
    * the browser sends no name and no size.
    */
   private async startDriveValidation(): Promise<boolean> {
+    const imports = this.imports();
+    if (!imports) return false;
     const file = this.driveFile();
     if (!file || !this.importReady() || this.uploadPending) return false;
     const requestId = ++this.nextRequest;
@@ -1499,7 +1609,7 @@ export abstract class ExportImportStore<
         return false;
       }
       const response = await this.auth.request(
-        `${this.profile.routes.imports}/drive`,
+        `${imports.routes.imports}/drive`,
         {
           mode: this.mode(),
           fileId: file.fileId,
@@ -1650,6 +1760,8 @@ export abstract class ExportImportStore<
 
   /** Cancel import cancels the open plan (state 20). Nothing runs, and the report stays. */
   async cancelImport(): Promise<boolean> {
+    const imports = this.imports();
+    if (!imports) return false;
     const plan = this.plan();
     const displayId = this.displayId();
     if (!plan || !displayId || plan.state !== 'open' || this.actionBusy())
@@ -1677,7 +1789,7 @@ export abstract class ExportImportStore<
         if (owned()) this.actionError.set(message);
         return false;
       }
-      const answer = this.profile.answers.cancel.safeParse(
+      const answer = imports.answers.cancel.safeParse(
         await response.json().catch(() => null),
       );
       if (!owned()) return false;
@@ -1712,6 +1824,8 @@ export abstract class ExportImportStore<
 
   /** Validate again starts a new validation from the stored file (state 19). */
   async revalidate(): Promise<boolean> {
+    const imports = this.imports();
+    if (!imports) return false;
     const displayId = this.displayId();
     if (!displayId || this.actionBusy()) return false;
     const requestId = ++this.actionRequest;
@@ -1736,7 +1850,7 @@ export abstract class ExportImportStore<
         if (owned()) this.actionError.set(message);
         return false;
       }
-      const receipt = this.profile.answers.importReceipt.safeParse(
+      const receipt = imports.answers.importReceipt.safeParse(
         await response.json().catch(() => null),
       );
       if (!owned()) return false;
@@ -1765,12 +1879,13 @@ export abstract class ExportImportStore<
   /** The rejected rows download (design section 1). */
   readonly rejectedHref = computed(() => {
     const displayId = this.displayId();
-    return displayId ? `${this.importPath(displayId)}/rejected` : '';
+    if (!displayId || !this.imports()) return '';
+    return `${this.importPath(displayId)}/rejected`;
   });
 
   /** The routes of one import (design section 1). */
   private importPath(displayId: string): string {
-    return `${this.profile.routes.imports}/${encodeURIComponent(displayId)}`;
+    return `${this.imports()?.routes.imports ?? ''}/${encodeURIComponent(displayId)}`;
   }
 
   /* ---------- State 16: the Execute confirmation (design section 7) ---------- */
@@ -1778,6 +1893,7 @@ export abstract class ExportImportStore<
   /** Execute opens the confirmation of state 16. Only an open plan can run. */
   openConfirm(): void {
     if (
+      !this.imports() ||
       this.plan()?.state !== 'open' ||
       this.actionBusy() ||
       this.executeBusy()
@@ -1800,6 +1916,8 @@ export abstract class ExportImportStore<
    * the dialog then reads the IMP detail for the jobs and the counts of section 8.
    */
   async execute(): Promise<boolean> {
+    const imports = this.imports();
+    if (!imports) return false;
     const plan = this.plan();
     const displayId = this.displayId();
     if (!plan || !displayId || plan.state !== 'open' || this.executeBusy())
@@ -1838,7 +1956,7 @@ export abstract class ExportImportStore<
           this.executeError.set('');
           this.executeScopeChanged.set(true);
           this.actionError.set(
-            this.profile.texts.executeRefusal(response.status, reason),
+            imports.texts.executeRefusal(response.status, reason),
           );
           this.step.set('report');
           this.helpTopic.set(null);
@@ -1846,11 +1964,11 @@ export abstract class ExportImportStore<
         }
         if (owned())
           this.executeError.set(
-            this.profile.texts.executeRefusal(response.status, reason),
+            imports.texts.executeRefusal(response.status, reason),
           );
         return false;
       }
-      const answer = this.profile.answers.execute.safeParse(
+      const answer = imports.answers.execute.safeParse(
         await response.json().catch(() => null),
       );
       if (!owned()) return false;
@@ -2083,9 +2201,14 @@ export abstract class ExportImportStore<
     displayId: string,
     token: number,
   ): Promise<void> {
+    const imports = this.imports();
+    if (!imports) {
+      this.resultOps.set(new Map());
+      return;
+    }
     const groups = new Map<string, Set<number>>();
     for (const line of this.reportLines()) {
-      const operation = this.profile.results.operation(line);
+      const operation = imports.results.operation(line);
       if (operation === null) continue;
       const numbers = groups.get(operation.job) ?? new Set<number>();
       numbers.add(operation.number);
@@ -2312,7 +2435,9 @@ export abstract class ExportImportStore<
     page: number,
     results: boolean,
   ): Promise<ReportRead<T>> {
-    const profile = this.profile;
+    const profile = this.imports();
+    const empty: ReportRead<T> = { report: null, error: '' };
+    if (!profile) return empty;
     const epoch = this.epoch;
     const entry = this.importEntry;
     /** A late page of another job, entry, or principal is dropped. */
@@ -2321,7 +2446,6 @@ export abstract class ExportImportStore<
       entry === this.importEntry &&
       displayId === this.reportJob &&
       displayId === this.displayId();
-    const empty: ReportRead<T> = { report: null, error: '' };
     try {
       const response = await this.auth.request(
         results
@@ -2492,11 +2616,46 @@ export abstract class ExportImportStore<
     this.loading.set(false);
   }
 
+  private currentStartAttempt(requestId: number): boolean {
+    return (
+      this.pendingStart?.requestId === requestId &&
+      this.pendingStart.attempt === this.attempt
+    );
+  }
+
   private openFor(
     purpose: JobExportPurpose,
     count: number,
     columns: readonly T['column'][],
   ): void {
+    const pending = this.pendingStart;
+    if (
+      this.reconcilesPendingStart() &&
+      pending !== null &&
+      this.submitting() &&
+      this.activeRequest === pending.requestId &&
+      pending.epoch === this.epoch &&
+      pending.identity === this.identity &&
+      pending.purpose === purpose
+    ) {
+      // A reopened setup resumes its held start and enables no second one (S5-F2 F4).
+      this.count.set(count);
+      this.columns.set(columns);
+      this.submitError.set('');
+      this.helpTopic.set(null);
+      this.scheduleReceipt.set(null);
+      this.purpose.set(purpose);
+      this.open.set(true);
+      this.step.set('configure');
+      this.attempt++;
+      pending.attempt = this.attempt;
+      this.displayId.set(null);
+      this.job.set(null);
+      this.error.set('');
+      this.loading.set(false);
+      this.stop();
+      return;
+    }
     this.count.set(count);
     this.columns.set(columns);
     this.submitError.set('');
@@ -2511,6 +2670,7 @@ export abstract class ExportImportStore<
       return;
     }
     this.step.set('configure');
+    this.attempt++;
     this.displayId.set(null);
     this.job.set(null);
     this.error.set('');
@@ -2606,11 +2766,13 @@ export abstract class ExportImportStore<
 
   private reset(): void {
     this.epoch++;
+    this.attempt++;
     // The credential belongs to the person who minted it, so another person never receives it (B1).
     this.driveSession = null;
     this.driveMint = null;
     this.driveOpen++;
     this.activeRequest = null;
+    this.pendingStart = null;
     this.activeJobs.set({ edit: null, report: null });
     this.activeImport.set(null);
     this.resetImport();
@@ -2630,6 +2792,7 @@ export abstract class ExportImportStore<
     this.submitError.set('');
     this.scheduleReceipt.set(null);
     this.resetDriveAccess();
+    this.afterReset();
   }
 
   /** One read of the open job (design section 9, states 04, 05, and 08). */
@@ -2653,9 +2816,12 @@ export abstract class ExportImportStore<
     const displayId = this.displayId();
     if (!displayId) return [];
     const epoch = this.epoch;
+    const attempt = this.attempt;
     const path = `/api/jobs/${encodeURIComponent(displayId)}`;
     const current = () =>
-      epoch === this.epoch && this.displayId() === displayId;
+      epoch === this.epoch &&
+      attempt === this.attempt &&
+      this.displayId() === displayId;
     try {
       const response = await this.auth.request(path);
       if (!current()) return [];
@@ -2674,6 +2840,14 @@ export abstract class ExportImportStore<
       if (!detail.success) {
         this.failed(false);
         return null;
+      }
+      if (!this.acceptDetail(detail.data, displayId)) {
+        this.refuseDetail();
+        return [];
+      }
+      if (!this.open() && !this.opensWhileReading()) {
+        this.open.set(true);
+        if (!this.isImportStep()) this.step.set('monitor');
       }
       this.job.set(detail.data);
       this.loading.set(false);
@@ -2704,7 +2878,7 @@ export abstract class ExportImportStore<
       // The job names its own step: a published file opens the file card (behavior 5). An
       // import row opens the validation or the report of that job (behavior 5).
       if (this.open()) {
-        if (detail.data.action === this.profile.actions.validate) {
+        if (detail.data.action === this.imports()?.actions.validate) {
           this.activeImport.set(detail.data.displayId);
           this.importName.set(
             detail.data.importSource?.name ?? this.importName(),
@@ -2830,6 +3004,11 @@ export abstract class ExportImportStore<
         ? 'Cannot reach Campus Commander. The export state may be out of date.'
         : 'The export state is unavailable.',
     );
+    if (this.discardsDetailOnReadFailure()) {
+      // A refused, incomplete, or interrupted refresh clears the shown file and its link (F1).
+      this.job.set(null);
+      if (this.step() === 'file') this.step.set('monitor');
+    }
   }
 
   private onEvent(data: string): void {

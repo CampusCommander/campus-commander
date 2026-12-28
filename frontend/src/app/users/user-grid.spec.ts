@@ -243,6 +243,18 @@ function mounted(
     setFilterModel,
     getFilterModel: () => ({}),
     getColumnState: () => columnState,
+    // AG Grid's displayed order: pinned-left, center, pinned-right, hidden excluded. Off-screen
+    // columns stay in the list in their displayed order.
+    getAllDisplayedColumns: () => {
+      const visible = columnState.filter((column) => !column.hide);
+      return [
+        ...visible.filter((column) => column.pinned === 'left'),
+        ...visible.filter(
+          (column) => column.pinned !== 'left' && column.pinned !== 'right',
+        ),
+        ...visible.filter((column) => column.pinned === 'right'),
+      ].map((column) => ({ getColId: () => String(column.colId) }));
+    },
     applyColumnState,
     resetColumnState,
     refreshServerSide,
@@ -636,4 +648,61 @@ it('S G6 removes the entry after a removed attribute and Reset Columns', () => {
     api: { getGridOption: () => false },
   });
   expect(storage.items.has(key)).toBe(false);
+});
+
+describe('reportColumns (S5-F2 F3)', () => {
+  it('reads displayed order with a pinned column first, not raw state order', () => {
+    const { fixture, ready, api } = mounted(principal);
+    ready();
+    api.applyColumnState({
+      state: [{ colId: 'primaryEmail' }, { colId: 'fullName' }],
+      applyOrder: true,
+    });
+    // The raw state now holds primaryEmail before fullName.
+    const raw = api.getColumnState().map((column) => String(column.colId));
+    expect(raw.indexOf('primaryEmail')).toBeLessThan(raw.indexOf('fullName'));
+    const keys = fixture.componentInstance.reportColumns();
+    expect(keys.slice(0, 4)).toEqual([
+      'fullName',
+      'primaryEmail',
+      'orgUnitPath',
+      'status',
+    ]);
+  });
+
+  it('keeps moved, hidden, off-screen and same-label attribute columns distinct', () => {
+    const schoolGrade = attribute('School', 'grade_level', 'Grade level');
+    const { fixture, ready, api, setColumn } = mounted(principal);
+    ready();
+    fixture.componentRef.setInput('attributes', [gradeLevel, schoolGrade]);
+    fixture.detectChanges();
+    // Show the optional columns and both same-label attributes; hide one attribute and Status.
+    setColumn('title', { hide: false });
+    setColumn('creationTime', { hide: false });
+    setColumn(gradeLevel.id, { hide: false });
+    setColumn(schoolGrade.id, { hide: false });
+    api.applyColumnState({
+      state: [{ colId: 'title' }, { colId: 'primaryEmail' }],
+      applyOrder: true,
+    });
+    setColumn('status', { hide: true });
+    setColumn(gradeLevel.id, { hide: true });
+    // Rebuild displayed columns from the current state: the fake reads columnState.
+    const keys = fixture.componentInstance.reportColumns();
+    expect(keys.slice(0, 3)).toEqual(['fullName', 'title', 'primaryEmail']);
+    expect(keys).not.toContain('status');
+    expect(keys).not.toContain(gradeLevel.id);
+    // The other category's same-label attribute keeps its own attr: key.
+    expect(keys).toContain(schoolGrade.id);
+    expect(keys).not.toContain('Grade level');
+    // The far-right column is present even when the viewport cannot show it.
+    expect(keys).toContain('creationTime');
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it('returns no columns without a ready grid instead of substituting defaults', () => {
+    const { fixture } = mounted(principal);
+    (fixture.componentInstance as unknown as { api: unknown }).api = null;
+    expect(fixture.componentInstance.reportColumns()).toEqual([]);
+  });
 });
