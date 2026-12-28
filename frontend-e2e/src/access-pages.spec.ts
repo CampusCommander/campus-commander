@@ -5,7 +5,7 @@ import {
   type GoogleHealthCapability,
 } from '@campus/application-contracts';
 import { installLiveStreams } from './live-streams';
-import { expectFocusIndicator } from './ui-focus';
+import { expectFocusIndicator, focusResult } from './ui-focus';
 import {
   expectSidewaysTable,
   expectStickyHeader,
@@ -1562,6 +1562,7 @@ test.describe('S4-V1 F5 Role editor focus rings and labels', () => {
           disabled: boolean;
         }[] = [];
         let toggled = false;
+        let roleControl = false;
         for (let press = 0; press < 80; press += 1) {
           await page.keyboard.press('Tab');
           const active = await page.evaluate(() => {
@@ -1585,6 +1586,45 @@ test.describe('S4-V1 F5 Role editor focus rings and labels', () => {
             checked: result.checked,
             disabled: result.disabled,
           });
+          if (
+            !roleControl &&
+            result.kind === 'checkbox' &&
+            result.label &&
+            !result.disabled
+          ) {
+            roleControl = true;
+            // Control: recoloring the measured permission name to its fill makes the
+            // contrast 1:1. The settled read must fail on label contrast, not its ring.
+            const style = await page.addStyleTag({
+              content: `.dlg .perm .name { color: ${result.label.fill} !important; }`,
+            });
+            const recolored = await focusResult(page);
+            expect(recolored.name, 'Role control focused permission').toBe(
+              result.name,
+            );
+            expect(recolored.ring.style, 'Role control ring style').toBe(
+              'solid',
+            );
+            expect(
+              recolored.ring.contrast,
+              'Role control ring contrast',
+            ).toBeGreaterThanOrEqual(3);
+            expect(
+              recolored.label?.contrast ?? 99,
+              'Role control label contrast against its fill',
+            ).toBeLessThan(4.5);
+            let rejected = '';
+            try {
+              await expectFocusIndicator(page);
+            } catch (error) {
+              rejected = error instanceof Error ? error.message : String(error);
+            }
+            expect(
+              rejected,
+              'Role control rejected for its label contrast',
+            ).toContain('label contrast');
+            await style.evaluate((node) => node.remove());
+          }
           if (
             result.kind === 'checkbox' &&
             !toggled &&

@@ -56,8 +56,66 @@ export const contrast = (first: string, second: string): number => {
   return (b! + 0.05) / (a! + 0.05);
 };
 
+/**
+ * Wait until the CDK focus origin class and the Material state layer or halo of the active
+ * control reach their settled values before measuring (S4 F5). A keyboard focus adds the
+ * focus class on a later frame, and a filled action transitions its state layer to 0.12.
+ */
+async function settleFocusState(page: Page): Promise<void> {
+  await page.evaluate(async () => {
+    const active = document.activeElement as HTMLElement | null;
+    if (!active) return;
+    const read = () => {
+      const host = active.closest<HTMLElement>(
+        'mat-checkbox, mat-radio-button',
+      );
+      const nodes = [
+        active,
+        ...active.querySelectorAll<HTMLElement>('*'),
+        ...(host ? [host, ...host.querySelectorAll<HTMLElement>('*')] : []),
+      ];
+      const parts: string[] = [];
+      for (const node of new Set(nodes)) {
+        const style = getComputedStyle(node);
+        parts.push(
+          node.className,
+          style.outlineStyle,
+          style.outlineWidth,
+          style.outlineColor,
+          style.opacity,
+          style.backgroundColor,
+          style.color,
+        );
+        for (const pseudo of ['::before', '::after']) {
+          const layer = getComputedStyle(node, pseudo);
+          parts.push(
+            layer.opacity,
+            layer.backgroundColor,
+            layer.outlineStyle,
+            layer.outlineWidth,
+            layer.outlineColor,
+            layer.boxShadow,
+          );
+        }
+      }
+      return parts.join('|');
+    };
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+    let previous = read();
+    for (let step = 0; step < 40; step += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      const current = read();
+      if (current === previous) return;
+      previous = current;
+    }
+  });
+}
+
 /** Measure the focused control's ring and label against the painted surface under it. */
 export async function focusResult(page: Page): Promise<FocusResult> {
+  await settleFocusState(page);
   const raw = await page.evaluate((): RawFocus => {
     const active = document.activeElement as HTMLElement | null;
     if (!active) throw new Error('No element is focused.');
@@ -133,12 +191,16 @@ export async function focusResult(page: Page): Promise<FocusResult> {
       if (!host) throw new Error('The checkbox has no Material host.');
       const box = host.querySelector<HTMLElement>('.mdc-checkbox__background');
       const ripple = host.querySelector<HTMLElement>('.mdc-checkbox__ripple');
-      const label =
-        host.querySelector<HTMLElement>('.mdc-label') ??
+      const candidates = [
+        host.querySelector<HTMLElement>('.mdc-label'),
         host
           .closest<HTMLElement>('.perm')
-          ?.querySelector<HTMLElement>('.name') ??
-        host;
+          ?.querySelector<HTMLElement>('.name') ?? null,
+      ];
+      const label =
+        candidates.find(
+          (element) => (element?.textContent ?? '').trim().length > 0,
+        ) ?? null;
       const ring = outlineOf(box);
       const backdrop = backdropOf(box, false);
       const halo = ripple
@@ -246,6 +308,20 @@ export async function expectFocusIndicator(page: Page): Promise<FocusResult> {
   ).toBeGreaterThanOrEqual(3);
   if (result.haloOpacity !== null)
     expect(result.haloOpacity, `${result.name} focus halo`).toBeLessThan(0.01);
+  if (
+    result.kind === 'button' ||
+    result.kind === 'checkbox' ||
+    result.kind === 'radio'
+  ) {
+    expect(
+      result.label,
+      `${result.name} measured label for ${result.kind}`,
+    ).not.toBeNull();
+    expect(
+      result.label?.text ?? '',
+      `${result.name} measured label text`,
+    ).not.toBe('');
+  }
   if (result.label && !result.disabled)
     expect(
       result.label.contrast,
@@ -306,17 +382,30 @@ export async function tableLinkReport(page: Page): Promise<TableLinkReport> {
       right: wr.left + wrap.clientLeft + wrap.clientWidth,
       bottom: wr.top + wrap.clientTop + wrap.clientHeight,
     };
-    const head = wrap.querySelector<HTMLElement>('thead');
-    const headRect = head?.getBoundingClientRect();
-    const headStyle = head ? getComputedStyle(head) : null;
-    const headDrawn =
-      !!head &&
-      headStyle?.position !== 'absolute' &&
-      headStyle?.display !== 'none' &&
-      headStyle?.visibility !== 'hidden' &&
-      !(headStyle?.clipPath ?? 'none').includes('inset(50%)');
-    const headerBottom = headDrawn
-      ? Math.max(view.top, headRect ? headRect.bottom : view.top)
+    // The sticky heading is the visible `th` cells, not the scrolling `thead` box.
+    const headCells = [
+      ...wrap.querySelectorAll<HTMLElement>('thead th'),
+    ].filter((cell) => {
+      const style = getComputedStyle(cell);
+      if (style.position !== 'sticky') return false;
+      for (
+        let node: HTMLElement | null = cell;
+        node && node !== wrap;
+        node = node.parentElement
+      ) {
+        const around = getComputedStyle(node);
+        if (around.display === 'none' || around.visibility === 'hidden')
+          return false;
+        if ((around.clipPath ?? 'none').includes('inset(50%)')) return false;
+      }
+      const box = cell.getBoundingClientRect();
+      return box.width > 1 && box.height > 1;
+    });
+    const headerBottom = headCells.length
+      ? Math.max(
+          view.top,
+          ...headCells.map((cell) => cell.getBoundingClientRect().bottom),
+        )
       : view.top;
     const visibleWidth =
       Math.min(lr.right, view.right) - Math.max(lr.left, view.left);
@@ -537,6 +626,258 @@ export async function expectStackedDetailsRows(
 }
 
 /**
+ * Check stacked rows with keyboard focus: each focused details link keeps the 18 px eye on
+ * the first name line, its 24 px target and 7 px gap, a visible ring, and clearance between
+ * the ring and the stacked User label (S4 F4, UI-09).
+ */
+interface StackedFocusReport {
+  name: string;
+  annotated: boolean;
+  ring: { top: number; right: number; bottom: number; left: number };
+  label: {
+    top: number;
+    bottom: number;
+    left: number;
+    right: number;
+    glyphTop: number;
+    glyphBottom: number;
+  };
+  link: { left: number; top: number; right: number; bottom: number };
+  target: { width: number; height: number };
+  glyph: { width: number; height: number; gap: number; centerDelta: number };
+  centerHit: boolean;
+}
+
+async function stackedRowFocusReport(
+  dialog: Locator,
+): Promise<StackedFocusReport | null> {
+  return dialog.evaluate((root): StackedFocusReport | null => {
+    const active = document.activeElement as HTMLElement | null;
+    if (
+      !active ||
+      !root.contains(active) ||
+      !active.matches('.user-cell .user-link')
+    )
+      return null;
+    const row = active.closest('tr')!;
+    const cell = active.closest('td')!;
+    const name = row.querySelector<HTMLElement>('.user-cell .nw')!;
+    const glyph = active.querySelector<HTMLElement>(
+      '.material-symbols-outlined',
+    )!;
+    const text = [...name.childNodes].find(
+      (node) =>
+        node.nodeType === Node.TEXT_NODE &&
+        (node.textContent ?? '').trim().length > 0,
+    );
+    const range = document.createRange();
+    range.selectNodeContents(text ?? name);
+    const rects = [...range.getClientRects()].filter(
+      (rect) => rect.width > 0 && rect.height > 0,
+    );
+    const firstLine = rects[0] ?? name.getBoundingClientRect();
+    const linkBox = active.getBoundingClientRect();
+    const style = getComputedStyle(active);
+    const ring =
+      style.outlineStyle === 'none'
+        ? 0
+        : (parseFloat(style.outlineWidth) || 0) +
+          Math.max(0, parseFloat(style.outlineOffset) || 0);
+    const cellStyle = getComputedStyle(cell);
+    const cellBox = cell.getBoundingClientRect();
+    const before = getComputedStyle(cell, '::before');
+    const paddingLeft = parseFloat(cellStyle.paddingLeft) || 0;
+    const paddingRight = parseFloat(cellStyle.paddingRight) || 0;
+    const paddingTop = parseFloat(cellStyle.paddingTop) || 0;
+    const labelLeft = cellBox.left + paddingLeft;
+    const labelTop = cellBox.top + paddingTop;
+    const labelWidth = Math.max(0, cellBox.width - paddingLeft - paddingRight);
+    const labelHeight =
+      parseFloat(before.lineHeight) || parseFloat(before.fontSize) || 0;
+    // A fixed reference with the label's font and width measures the label glyphs, not the
+    // whole annotation block.
+    const probe = document.createElement('span');
+    probe.textContent = cell.getAttribute('data-label') ?? '';
+    probe.style.cssText = [
+      'position:fixed',
+      'margin:0',
+      'padding:0',
+      'border:0',
+      'visibility:hidden',
+      'white-space:pre',
+      'display:block',
+      `left:${labelLeft}px`,
+      `top:${labelTop}px`,
+      `width:${labelWidth}px`,
+      `font-family:${before.fontFamily}`,
+      `font-size:${before.fontSize}`,
+      `font-weight:${before.fontWeight}`,
+      `font-style:${before.fontStyle}`,
+      `letter-spacing:${before.letterSpacing}`,
+      `line-height:${before.lineHeight}`,
+    ].join(';');
+    document.body.appendChild(probe);
+    const probeRange = document.createRange();
+    probeRange.selectNodeContents(probe);
+    const labelGlyph = probeRange.getBoundingClientRect();
+    probe.remove();
+    const glyphBox = glyph.getBoundingClientRect();
+    const centerX = (linkBox.left + linkBox.right) / 2;
+    const centerY = (linkBox.top + linkBox.bottom) / 2;
+    const hit = document.elementFromPoint(centerX, centerY);
+    return {
+      name: name.textContent?.trim() ?? '',
+      annotated: !!row.querySelector(
+        '.row-warning, .row-excluded, .row-attribute',
+      ),
+      ring: {
+        top: linkBox.top - ring,
+        right: linkBox.right + ring,
+        bottom: linkBox.bottom + ring,
+        left: linkBox.left - ring,
+      },
+      label: {
+        top: labelTop,
+        bottom: labelTop + labelHeight,
+        left: labelLeft,
+        right: labelLeft + labelWidth,
+        glyphTop: labelGlyph.top,
+        glyphBottom: labelGlyph.bottom,
+      },
+      link: {
+        left: linkBox.left,
+        top: linkBox.top,
+        right: linkBox.right,
+        bottom: linkBox.bottom,
+      },
+      target: { width: linkBox.width, height: linkBox.height },
+      glyph: {
+        width: glyphBox.width,
+        height: glyphBox.height,
+        gap: firstLine.left - glyphBox.right,
+        centerDelta:
+          (glyphBox.top + glyphBox.bottom) / 2 -
+          (firstLine.top + firstLine.bottom) / 2,
+      },
+      centerHit: !!hit && (hit === active || active.contains(hit)),
+    };
+  });
+}
+
+export async function expectStackedDetailsFocus(
+  page: Page,
+  dialog: Locator,
+  context: string,
+  annotations: 'both' | 'some' = 'both',
+): Promise<void> {
+  const wrap = dialog.locator('.report-table-wrap');
+  await wrap.focus();
+  const seen: string[] = [];
+  let ordinary = false;
+  let annotated = false;
+  for (let press = 0; press < 40; press += 1) {
+    await page.keyboard.press('Tab');
+    const focused = await page.evaluate(
+      () => document.activeElement?.matches('a.user-link') ?? false,
+    );
+    if (!focused) break;
+    await waitForTableIdle(page);
+    const report = await stackedRowFocusReport(dialog);
+    if (!report) break;
+    await expectTableLinkVisible(page, `${context} ${report.name}`);
+    expect(
+      report.target.width,
+      `${context} ${report.name} target width`,
+    ).toBeCloseTo(24, 1);
+    expect(
+      report.target.height,
+      `${context} ${report.name} target height`,
+    ).toBeCloseTo(24, 1);
+    expect(
+      report.glyph.width,
+      `${context} ${report.name} eye width`,
+    ).toBeCloseTo(18, 1);
+    expect(
+      report.glyph.height,
+      `${context} ${report.name} eye height`,
+    ).toBeCloseTo(18, 1);
+    expect(
+      Math.abs(report.glyph.centerDelta),
+      `${context} ${report.name} eye center against first name line`,
+    ).toBeLessThanOrEqual(1);
+    expect(report.glyph.gap, `${context} ${report.name} glyph gap`).toBeCloseTo(
+      7,
+      1,
+    );
+    expect(
+      report.ring.top,
+      `${context} ${report.name} ring clears label box (label ${report.label.top}-${report.label.bottom}, ring ${report.ring.top})`,
+    ).toBeGreaterThanOrEqual(report.label.bottom - 0.05);
+    expect(
+      report.ring.top,
+      `${context} ${report.name} ring clears label glyphs (glyphs ${report.label.glyphTop}-${report.label.glyphBottom}, ring ${report.ring.top})`,
+    ).toBeGreaterThanOrEqual(report.label.glyphBottom - 0.05);
+    expect(report.centerHit, `${context} ${report.name} center hit`).toBe(true);
+    if (report.annotated) annotated = true;
+    else ordinary = true;
+    seen.push(report.name);
+  }
+  expect(seen.length, `${context} focused links`).toBeGreaterThanOrEqual(2);
+  if (annotations === 'both') {
+    expect(ordinary, `${context} ordinary focused row`).toBe(true);
+    expect(annotated, `${context} annotated focused row`).toBe(true);
+  }
+}
+
+/**
+ * Scroll the focused link so its ring sits 2 px behind the sticky heading cells or the
+ * scroll area top edge. Used as the F1 control for a clipped ring.
+ */
+async function clipFocusedRing(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const active = document.activeElement as HTMLElement | null;
+    const wrap = active?.closest<HTMLElement>('.report-table-wrap');
+    if (!active || !wrap || !active.matches('a.user-link'))
+      throw new Error('The clipped-ring control needs a focused user link.');
+    const wr = wrap.getBoundingClientRect();
+    const viewTop = wr.top + wrap.clientTop;
+    const headCells = [
+      ...wrap.querySelectorAll<HTMLElement>('thead th'),
+    ].filter((cell) => {
+      if (getComputedStyle(cell).position !== 'sticky') return false;
+      for (
+        let node: HTMLElement | null = cell;
+        node && node !== wrap;
+        node = node.parentElement
+      ) {
+        const around = getComputedStyle(node);
+        if (around.display === 'none' || around.visibility === 'hidden')
+          return false;
+        if ((around.clipPath ?? 'none').includes('inset(50%)')) return false;
+      }
+      const box = cell.getBoundingClientRect();
+      return box.width > 1 && box.height > 1;
+    });
+    const edge = headCells.length
+      ? Math.max(
+          viewTop,
+          ...headCells.map((cell) => cell.getBoundingClientRect().bottom),
+        )
+      : viewTop;
+    const style = getComputedStyle(active);
+    const ring =
+      style.outlineStyle === 'none'
+        ? 0
+        : (parseFloat(style.outlineWidth) || 0) +
+          Math.max(0, parseFloat(style.outlineOffset) || 0);
+    const link = active.getBoundingClientRect();
+    const delta = link.top - ring - (edge - 2);
+    const maxScroll = wrap.scrollHeight - wrap.clientHeight;
+    wrap.scrollTop = Math.max(0, Math.min(maxScroll, wrap.scrollTop + delta));
+  });
+}
+
+/**
  * Check F1 at one review or results state: ArrowDown then Tab from the table origin, a Tab
  * after a 36 px partial scroll, and forward and back from the first pager button through
  * every link of the page.
@@ -605,5 +946,46 @@ export async function checkTableFocus(
     forward.push(report.label);
   }
   expect(forward, `${context} forward order`).toEqual([...back].reverse());
+
+  // Control: a ring clipped 2 px behind the sticky cells or the scroll edge must fail the
+  // same check, while the link stays inside and its center hits.
+  await dialog.evaluate((root) => {
+    const wrap = root.querySelector<HTMLElement>('.report-table-wrap');
+    if (wrap) wrap.scrollTop = 0;
+  });
+  await dialog.locator('tbody a.user-link').first().focus();
+  await waitForTableIdle(page);
+  await clipFocusedRing(page);
+  const clipped = await tableLinkReport(page);
+  expect(clipped.active, `${context} clipped-ring control link`).toBe(true);
+  expect(
+    clipped.linkInside,
+    `${context} clipped-ring control link inside`,
+  ).toBe(true);
+  expect(clipped.centerHit, `${context} clipped-ring control center hit`).toBe(
+    true,
+  );
+  expect(
+    clipped.clearance.top,
+    `${context} clipped-ring control clearance`,
+  ).toBeLessThan(-1);
+  expect(
+    clipped.clearance.top,
+    `${context} clipped-ring control clearance`,
+  ).toBeGreaterThan(-3);
+  expect(
+    clipped.ringInside,
+    `${context} clipped-ring control ring clipped`,
+  ).toBe(false);
+  let clippedRejected = '';
+  try {
+    await expectTableLinkVisible(page, `${context} clipped-ring control`);
+  } catch (error) {
+    clippedRejected = error instanceof Error ? error.message : String(error);
+  }
+  expect(
+    clippedRejected,
+    `${context} clipped-ring control rejected for its ring`,
+  ).toContain('ring inside');
   return { back, forward };
 }

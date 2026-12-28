@@ -32,7 +32,7 @@ import { installLiveStreams } from './live-streams';
 import { settleMenu } from './menu-settling';
 import { settle } from './page-actions';
 import { menuTextContrast } from './ui-contrast';
-import { expectFocusIndicator } from './ui-focus';
+import { expectFocusIndicator, focusResult } from './ui-focus';
 import { textBox } from './ui-geometry';
 
 /**
@@ -2818,5 +2818,34 @@ test.describe('S4-V1 F5 Suspend one focus rings and labels', () => {
           seen.some((entry) => entry.name === required),
           `Suspend ${theme} focus reaches ${required}`,
         ).toBe(true);
+      // Control: restoring the Material focus layer to 0.12 lightens the filled action to
+      // 4.12:1 behind its label. The settled read must fail on label contrast, not its ring.
+      await page.addStyleTag({
+        content:
+          '.export-dialog .mat-mdc-unelevated-button { --mat-button-filled-focus-state-layer-opacity: 0.12 !important; }',
+      });
+      const layered = await focusResult(page);
+      expect(layered.name, 'Suspend control focused action').toBe(
+        'Suspend user',
+      );
+      expect(layered.ring.style, 'Suspend control ring style').toBe('solid');
+      expect(
+        layered.ring.contrast,
+        'Suspend control ring contrast',
+      ).toBeGreaterThanOrEqual(3);
+      expect(
+        layered.label?.contrast ?? 99,
+        'Suspend control label contrast against the lightened fill',
+      ).toBeLessThan(4.5);
+      let rejected = '';
+      try {
+        await expectFocusIndicator(page);
+      } catch (error) {
+        rejected = error instanceof Error ? error.message : String(error);
+      }
+      expect(
+        rejected,
+        'Suspend control rejected for its label contrast',
+      ).toContain('label contrast');
     });
 });

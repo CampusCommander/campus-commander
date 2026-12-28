@@ -34,7 +34,9 @@ import { textContrast } from './ui-contrast';
 import {
   checkTableFocus,
   expectFocusIndicator,
+  expectStackedDetailsFocus,
   expectStackedDetailsRows,
+  focusResult,
 } from './ui-focus';
 import { textBox } from './ui-geometry';
 
@@ -2955,10 +2957,50 @@ test.describe('S4-V1 F4 Move stacked rows center the details eye', () => {
         `320 Move review ${theme}`,
         'both',
       );
+      await expectStackedDetailsFocus(
+        page,
+        dialog,
+        `320 Move review ${theme}`,
+        'both',
+      );
       await confirmMove(dialog);
       await expectStackedDetailsRows(
         dialog,
         `320 Move results ${theme}`,
+        'some',
+      );
+      await expectStackedDetailsFocus(
+        page,
+        dialog,
+        `320 Move results ${theme}`,
+        'some',
+      );
+    });
+
+  for (const theme of ['light', 'dark'] as const)
+    test(`F4 long Move review keeps the eye and focused ring clear at 320x800 ${theme}`, async ({
+      page,
+    }) => {
+      const campus = new MoveCampus(MOVE_NAMES, 0);
+      campus.treeAnswer = () =>
+        freshTree({
+          orgUnits: orgUnits.map((unit) =>
+            unit.orgUnitId === 'ou-students-high'
+              ? { ...unit, name: 'Secondary Programs', orgUnitPath: LONG_PATH }
+              : unit,
+          ),
+        });
+      const dialog = await openMove(page, campus);
+      await treeItem(dialog, 'ou-students-high').click();
+      await reviewMove(dialog);
+      await setMoveView(page, 320, 800, theme);
+      await expect(dialog.locator('.new-value').first()).toContainText(
+        LONG_PATH,
+      );
+      await expectStackedDetailsFocus(
+        page,
+        dialog,
+        `320 long Move review ${theme}`,
         'some',
       );
     });
@@ -3009,5 +3051,32 @@ test.describe('S4-V1 F5 Move focus rings and labels', () => {
           seen.some((entry) => entry.name === required),
           `Move ${theme} focus reaches ${required}`,
         ).toBe(true);
+      // Control: restoring the Material focus layer to 0.12 lightens the filled action to
+      // 3.72:1 behind its label. The settled read must fail on label contrast, not its ring.
+      await page.addStyleTag({
+        content:
+          '.export-dialog .mat-mdc-unelevated-button { --mat-button-filled-focus-state-layer-opacity: 0.12 !important; }',
+      });
+      const layered = await focusResult(page);
+      expect(layered.name, 'Move control focused action').toBe('Review');
+      expect(layered.ring.style, 'Move control ring style').toBe('solid');
+      expect(
+        layered.ring.contrast,
+        'Move control ring contrast',
+      ).toBeGreaterThanOrEqual(3);
+      expect(
+        layered.label?.contrast ?? 99,
+        'Move control label contrast against the lightened fill',
+      ).toBeLessThan(4.5);
+      let rejected = '';
+      try {
+        await expectFocusIndicator(page);
+      } catch (error) {
+        rejected = error instanceof Error ? error.message : String(error);
+      }
+      expect(
+        rejected,
+        'Move control rejected for its label contrast',
+      ).toContain('label contrast');
     });
 });

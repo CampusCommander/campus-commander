@@ -33,7 +33,11 @@ import { installLiveStreams } from './live-streams';
 import { settleMenu } from './menu-settling';
 import { clickTwice, readSession, settle, takeOver } from './page-actions';
 import { menuTextContrast, textContrast } from './ui-contrast';
-import { checkTableFocus, expectStackedDetailsRows } from './ui-focus';
+import {
+  checkTableFocus,
+  expectStackedDetailsFocus,
+  expectStackedDetailsRows,
+} from './ui-focus';
 import { textBox } from './ui-geometry';
 
 /**
@@ -2189,6 +2193,11 @@ test.describe('S4-V1 F4 details eye centers in stacked rows', () => {
 
       await setView(page, 320, 800, theme);
       await expectStackedDetailsRows(dialog, `320 Suspend review ${theme}`);
+      await expectStackedDetailsFocus(
+        page,
+        dialog,
+        `320 Suspend review ${theme}`,
+      );
 
       await confirmWith(dialog, 'SUSPEND');
       await button(dialog, 'Suspend 20 users').click();
@@ -2196,6 +2205,12 @@ test.describe('S4-V1 F4 details eye centers in stacked rows', () => {
       await settle(page);
       dialog = page.getByRole('dialog');
       await expectStackedDetailsRows(
+        dialog,
+        `320 Suspend results ${theme}`,
+        'some',
+      );
+      await expectStackedDetailsFocus(
+        page,
         dialog,
         `320 Suspend results ${theme}`,
         'some',
@@ -2210,6 +2225,11 @@ test.describe('S4-V1 F4 details eye centers in stacked rows', () => {
         dialog,
         `320 Require password change review ${theme}`,
       );
+      await expectStackedDetailsFocus(
+        page,
+        dialog,
+        `320 Require password change review ${theme}`,
+      );
       await page.keyboard.press('Escape');
       await expect(dialog).toBeHidden();
 
@@ -2217,12 +2237,23 @@ test.describe('S4-V1 F4 details eye centers in stacked rows', () => {
       await setView(page, 320, 800, theme);
       dialog = await review(page, 'Sign out');
       await expectStackedDetailsRows(dialog, `320 Sign out review ${theme}`);
+      await expectStackedDetailsFocus(
+        page,
+        dialog,
+        `320 Sign out review ${theme}`,
+      );
       await confirmWith(dialog, 'SIGN OUT');
       await button(dialog, 'Sign out 22 users').click();
       await expect(step(dialog, 'Results')).toBeVisible();
       await settle(page);
       dialog = page.getByRole('dialog');
       await expectStackedDetailsRows(
+        dialog,
+        `320 Sign out results ${theme}`,
+        'some',
+      );
+      await expectStackedDetailsFocus(
+        page,
         dialog,
         `320 Sign out results ${theme}`,
         'some',
