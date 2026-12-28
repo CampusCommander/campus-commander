@@ -476,3 +476,27 @@
   font-size: 12px;
   line-height: 16px;
 }
+
+/* At a narrow width the file card reflows: the text keeps the full row minus the glyph and
+   the download moves under it, so the name, the Ready chip and the action never overlap
+   (S5-F2 F8). */
+@media (max-width: 599px) {
+  .file-card {
+    flex-wrap: wrap;
+  }
+  .file-main {
+    flex: 1 1 calc(100% - 64px);
+  }
+  .file-head {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  .file-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .file-card > a.mat-mdc-button-base,
+  .file-card > button {
+    margin-inline-start: calc(48px + var(--cc-space-lg));
+  }
+}

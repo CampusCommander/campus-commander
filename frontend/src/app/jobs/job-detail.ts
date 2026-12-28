@@ -294,7 +294,7 @@ export class JobDetailPage implements OnChanges, OnDestroy {
     if (!file) return null;
     const userExport = job.action === 'export-users';
     // A user export file is a ready CSV with no Sheet and no expiry (S5-F2). Any other
-    // answer is invalid and gives no file link.
+    // answer is invalid and gives no file link. A Sheet phase is never user work (F6).
     if (
       userExport &&
       job.status !== 'completed' &&
@@ -305,9 +305,15 @@ export class JobDetailPage implements OnChanges, OnDestroy {
       userExport &&
       (file.format !== 'csv' ||
         file.sheetUrl !== null ||
-        file.expiresAt !== null)
+        file.expiresAt !== null ||
+        file.sizeBytes === null ||
+        job.phase?.name === 'create-sheet')
     )
       return null;
+    // A retained user detail after a failed refresh permits no download until a current
+    // valid answer arrives (S5-F2 F1). The facts and Ready label stay.
+    const staleDecision =
+      userExport && (this.store.stale() || this.store.offline());
     // A Sheet never expires, so it holds no expiry (Drive slice design section 1).
     const expiresAt = file.expiresAt;
     const expired = expiresAt !== null && Date.parse(expiresAt) <= this.now();
@@ -335,7 +341,7 @@ export class JobDetailPage implements OnChanges, OnDestroy {
         : exportFileHref(job.displayId),
       downloadLabel: 'Download CSV',
       // The server decides who gets the file. Without the right, the card shows no download.
-      canDownload: file.canDownload,
+      canDownload: staleDecision ? false : file.canDownload,
     };
   });
   protected readonly activity = computed(() => {

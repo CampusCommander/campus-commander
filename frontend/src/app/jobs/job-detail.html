@@ -103,12 +103,13 @@
           <a
             class="file-name"
             [href]="file.sheetUrl"
+            [title]="file.name"
             target="_blank"
             rel="noopener noreferrer"
             >{{ file.name }}</a
           >
           } @else {
-          <p class="file-name">{{ file.name }}</p>
+          <p class="file-name" [title]="file.name">{{ file.name }}</p>
           } @if (!file.pending) {
           <span
             class="status-chip small"

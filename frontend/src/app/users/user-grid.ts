@@ -109,11 +109,7 @@ import {
   type UserPendingDatasource,
 } from './user-descriptor';
 import type { EntityRowRefresh } from '../entity-kit/entity-row-refresh';
-import {
-  USER_FIELDS,
-  attributeFor,
-  type UserAttributeColumn,
-} from './user-fields';
+import { attributeFor, type UserAttributeColumn } from './user-fields';
 import {
   UserAttributeGridDraft,
   cellFor,
@@ -610,18 +606,15 @@ export class UserGrid implements OnInit {
       const parsed = userReportColumnSchema.safeParse(id);
       return parsed.success ? parsed.data : null;
     };
-    const state = this.api?.getColumnState();
-    if (!state)
-      return USER_FIELDS.filter(
-        (field) => !field.optional && reportFields.has(field.id),
-      ).map((field) => field.id as UserReportColumn);
-    return state
-      .filter(
-        (column) =>
-          !column.hide &&
-          (reportFields.has(column.colId) || column.colId.startsWith('attr:')),
-      )
-      .map((column) => accept(column.colId))
+    // The displayed order includes pinned columns first and off-screen columns, while the
+    // raw column state ignores the pinned order (S5-F2 F3). A grid without an API has no
+    // current columns and refuses a report.
+    const displayed = this.api?.getAllDisplayedColumns();
+    if (!displayed) return [];
+    return displayed
+      .map((column) => column.getColId())
+      .filter((colId) => reportFields.has(colId) || colId.startsWith('attr:'))
+      .map((colId) => accept(colId))
       .filter((column): column is UserReportColumn => column !== null);
   }
 

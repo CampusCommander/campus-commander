@@ -215,6 +215,16 @@ export abstract class ExportImportStore<
     // Device exports keep the shared start flow.
   }
 
+  /** Whether a reopened setup resumes a held start of the same person and purpose (S5-F2 F4). */
+  protected reconcilesPendingStart(): boolean {
+    return false;
+  }
+
+  /** Whether a failed detail refresh drops the shown job and its file link (S5-F2 F1). */
+  protected discardsDetailOnReadFailure(): boolean {
+    return false;
+  }
+
   private readonly auth = inject(AuthStore);
   /** The root injector's lifetime: its destroy clears the monitor wait, reader, and feed. */
   private readonly destroyRef = inject(DestroyRef);
@@ -472,6 +482,14 @@ export abstract class ExportImportStore<
   /** The one live submit. A late answer of an earlier request never touches this one. */
   private nextRequest = 0;
   private activeRequest: number | null = null;
+  /** The held start of this person and purpose, so a reopened setup resumes it (F4). */
+  private pendingStart: {
+    readonly requestId: number;
+    readonly epoch: number;
+    readonly identity: string | null;
+    readonly purpose: JobExportPurpose;
+    attempt: number;
+  } | null = null;
   /** The import entry on screen. A late answer of an earlier entry is dropped. */
   private importEntry = 0;
   /** The one upload before its receipt. A late receipt of an earlier upload is dropped. */
@@ -1240,18 +1258,27 @@ export abstract class ExportImportStore<
       return false;
     }
     const requestId = ++this.nextRequest;
-    this.activeRequest = requestId;
-    this.submitting.set(true);
-    this.submitError.set('');
     const epoch = this.epoch;
     const identity = this.identity;
     const attempt = this.attempt;
+    this.activeRequest = requestId;
+    this.pendingStart = {
+      requestId,
+      epoch,
+      identity,
+      purpose: request.purpose,
+      attempt,
+    };
+    this.submitting.set(true);
+    this.submitError.set('');
     /** The answer belongs to the current principal and the current request. */
     const owned = () => epoch === this.epoch && identity === this.identity;
+    /** The dialog attempt still owns this start, including a reopened setup (F4). */
+    const attemptCurrent = () => this.currentStartAttempt(requestId);
     /** The dialog still shows the entry that sent this request. */
     const sameEntry = () =>
       owned() &&
-      attempt === this.attempt &&
+      attemptCurrent() &&
       this.activeRequest === requestId &&
       this.open() &&
       this.step() === 'configure' &&
@@ -1304,7 +1331,7 @@ export abstract class ExportImportStore<
       );
       if (!owned()) return false;
       if (!receipt.success) {
-        if (owned() && attempt === this.attempt) this.onUncertainStart();
+        if (owned() && attemptCurrent()) this.onUncertainStart();
         if (sameEntry())
           this.submitError.set(this.profile.texts.exportReceiptUnexpected);
         return false;
@@ -1335,7 +1362,7 @@ export abstract class ExportImportStore<
       this.requestRead();
       return true;
     } catch {
-      if (owned() && attempt === this.attempt) this.onUncertainStart();
+      if (owned() && attemptCurrent()) this.onUncertainStart();
       if (sameEntry())
         this.submitError.set(this.profile.texts.exportUnreachable);
       return false;
@@ -1343,6 +1370,7 @@ export abstract class ExportImportStore<
       // Only the owning request clears the fence of its successor.
       if (this.activeRequest === requestId) {
         this.activeRequest = null;
+        this.pendingStart = null;
         this.submitting.set(false);
       }
     }
@@ -2588,11 +2616,46 @@ export abstract class ExportImportStore<
     this.loading.set(false);
   }
 
+  private currentStartAttempt(requestId: number): boolean {
+    return (
+      this.pendingStart?.requestId === requestId &&
+      this.pendingStart.attempt === this.attempt
+    );
+  }
+
   private openFor(
     purpose: JobExportPurpose,
     count: number,
     columns: readonly T['column'][],
   ): void {
+    const pending = this.pendingStart;
+    if (
+      this.reconcilesPendingStart() &&
+      pending !== null &&
+      this.submitting() &&
+      this.activeRequest === pending.requestId &&
+      pending.epoch === this.epoch &&
+      pending.identity === this.identity &&
+      pending.purpose === purpose
+    ) {
+      // A reopened setup resumes its held start and enables no second one (S5-F2 F4).
+      this.count.set(count);
+      this.columns.set(columns);
+      this.submitError.set('');
+      this.helpTopic.set(null);
+      this.scheduleReceipt.set(null);
+      this.purpose.set(purpose);
+      this.open.set(true);
+      this.step.set('configure');
+      this.attempt++;
+      pending.attempt = this.attempt;
+      this.displayId.set(null);
+      this.job.set(null);
+      this.error.set('');
+      this.loading.set(false);
+      this.stop();
+      return;
+    }
     this.count.set(count);
     this.columns.set(columns);
     this.submitError.set('');
@@ -2709,6 +2772,7 @@ export abstract class ExportImportStore<
     this.driveMint = null;
     this.driveOpen++;
     this.activeRequest = null;
+    this.pendingStart = null;
     this.activeJobs.set({ edit: null, report: null });
     this.activeImport.set(null);
     this.resetImport();
@@ -2940,6 +3004,11 @@ export abstract class ExportImportStore<
         ? 'Cannot reach Campus Commander. The export state may be out of date.'
         : 'The export state is unavailable.',
     );
+    if (this.discardsDetailOnReadFailure()) {
+      // A refused, incomplete, or interrupted refresh clears the shown file and its link (F1).
+      this.job.set(null);
+      if (this.step() === 'file') this.step.set('monitor');
+    }
   }
 
   private onEvent(data: string): void {

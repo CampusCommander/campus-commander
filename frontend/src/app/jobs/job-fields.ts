@@ -513,8 +513,10 @@ export function exportFailureLabel(failure: JobFailure | null): string {
 }
 
 /** The second line of a running export: the phase that holds the file (design section 2). */
-function exportPhaseLine(phase: JobPhase | null): string {
-  if (phase?.name === 'create-sheet') return 'Creating Google Sheet';
+function exportPhaseLine(phase: JobPhase | null, userExport: boolean): string {
+  // A user export writes one CSV file and never runs a Sheet phase (S5-F2 F6).
+  if (!userExport && phase?.name === 'create-sheet')
+    return 'Creating Google Sheet';
   return phase?.name === 'prepare-download'
     ? 'Preparing the download'
     : 'Writing rows';
@@ -530,14 +532,15 @@ function exportPhaseLine(phase: JobPhase | null): string {
  * (Drive slice design section 6). The scope holds the row count of the completed write phase.
  */
 export function exportRows(
-  job: Pick<JobSummary, 'scope' | 'progress' | 'phase'>,
+  job: Pick<JobSummary, 'scope' | 'progress' | 'phase' | 'action'>,
 ): { written: number; total: number | null } {
   const target = job.scope.deviceCount ?? job.progress.total ?? null;
+  const userExport = job.action === 'export-users';
   if (job.phase?.name === 'write-rows')
     return { written: job.phase.done, total: job.phase.total ?? target };
   if (
     job.phase?.name === 'prepare-download' ||
-    job.phase?.name === 'create-sheet'
+    (!userExport && job.phase?.name === 'create-sheet')
   ) {
     const total = target ?? job.progress.succeeded;
     // Every row was written before the file phase began.
@@ -554,10 +557,11 @@ export function exportRows(
 function exportProgress(job: JobSummary): [string, string] {
   const { written, total } = exportRows(job);
   const rows = (value: number) => countLabel(value, 'row', 'rows');
+  const userExport = job.action === 'export-users';
   const ready =
     job.exportSummary?.purpose === 'report'
       ? 'Report ready'
-      : job.phase?.name === 'create-sheet'
+      : !userExport && job.phase?.name === 'create-sheet'
         ? 'Google Sheet ready'
         : 'Edit file ready';
   switch (job.status) {
@@ -566,7 +570,7 @@ function exportProgress(job: JobSummary): [string, string] {
         total === null
           ? `${rows(written)} written`
           : `${count(written)} of ${countLabel(total, 'row', 'rows')} written`,
-        exportPhaseLine(job.phase),
+        exportPhaseLine(job.phase, userExport),
       ];
     case 'completed':
       return [`${rows(written)} written`, ready];

@@ -12,6 +12,7 @@
     cdkTrapFocus
     [cdkTrapFocusAutoCapture]="true"
     (keydown)="keydown($event)"
+    (document:keydown)="keydown($event)"
   >
     <header class="export-head">
       <div class="export-titles">
@@ -233,12 +234,15 @@
                 <a
                   class="file-name"
                   [href]="exportFile.sheetUrl"
+                  [title]="exportFile.name"
                   target="_blank"
                   rel="noopener noreferrer"
                   >{{ exportFile.name }}</a
                 >
                 } @else {
-                <p class="file-name">{{ exportFile.name }}</p>
+                <p class="file-name" [title]="exportFile.name">
+                  {{ exportFile.name }}
+                </p>
                 }
                 <span
                   class="status-chip small"
@@ -1240,6 +1244,14 @@
     ></app-device-export-help>
     }
 
+    <p
+      class="visually-hidden"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+    >
+      {{ statusAnnouncement() }}
+    </p>
     <div class="export-actions">
       @switch (step()) { @case ('configure') { @if (submitError(); as error) {
       <p class="export-state error" role="alert">{{ error }}</p>

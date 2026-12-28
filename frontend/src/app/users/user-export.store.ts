@@ -36,6 +36,7 @@ interface ExportSetupSnapshot {
   readonly personId: string;
   readonly permissionVersion: number;
   readonly customerId: string;
+  readonly generation: number;
   readonly connectionKey: string | null;
   readonly selectionRevision: number;
   readonly selectionCount: number;
@@ -104,6 +105,16 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
     return false;
   }
 
+  /** A reopened setup of the same person and purpose resumes its held start (F4). */
+  protected override reconcilesPendingStart(): boolean {
+    return true;
+  }
+
+  /** A refused or interrupted detail refresh clears the file and its link (F1). */
+  protected override discardsDetailOnReadFailure(): boolean {
+    return true;
+  }
+
   protected override afterReset(): void {
     this.setup = null;
     this.landingRequest = null;
@@ -134,6 +145,19 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
     this.validLanding.set(null);
   }
 
+  /** The route dropped a job link or the page closed: fence its reads and dismiss it (F5). */
+  abandonLanding(): void {
+    if (this.landingRequest === null && this.validLanding() === null) return;
+    this.landingRequest = null;
+    this.validLanding.set(null);
+    this.close();
+    this.job.set(null);
+    this.displayId.set(null);
+    this.loading.set(false);
+    this.error.set('');
+    this.submitError.set('');
+  }
+
   /** Export opens the setup of the selection, or this tab's own edit export. */
   override openExport(
     count: number,
@@ -152,7 +176,7 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
     count: number,
     columns: readonly UserReportColumn[],
   ): void {
-    if (!this.mayOpen(count)) return;
+    if (!this.mayOpen(count) || columns.length === 0) return;
     this.validLanding.set(null);
     this.landingRequest = null;
     this.uncertainStart = false;
@@ -173,6 +197,13 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
     return pending;
   }
 
+  /** A closed setup drops the click window, so a deliberate reopen can start again. */
+  override close(): void {
+    this.lastSendKey = '';
+    this.lastSendAt = 0;
+    super.close();
+  }
+
   /** The three export rights, the connection, the selection and the visible request hold. */
   protected override beforeSubmit(request: UserExportRequest): string | null {
     const setup = this.setup;
@@ -189,10 +220,14 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
       return this.purpose() === 'report'
         ? USER_EXPORT_OFFLINE_REPORT_TEXT
         : USER_EXPORT_OFFLINE_EXPORT_TEXT;
-    const customerId = this.users.sync()?.customerId ?? null;
+    const sync = this.users.sync();
+    const customerId = sync?.customerId ?? null;
     if (!customerId) return USER_EXPORT_CONNECTION_REQUIRED_TEXT;
     if (!this.rightsNow()) return USER_EXPORT_PERMISSION_DENIED_TEXT;
-    if (customerId !== setup.customerId)
+    if (
+      customerId !== setup.customerId ||
+      (sync?.generation ?? -1) !== setup.generation
+    )
       return USER_EXPORT_CONNECTION_CHANGED_TEXT;
     if (this.connectionKey() !== setup.connectionKey)
       return USER_EXPORT_CONNECTION_CHANGED_TEXT;
@@ -233,7 +268,11 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
       if (!sameColumns(request.columns, setup.columns))
         return USER_EXPORT_CATEGORY_CHANGED_TEXT;
       const currentColumns = this.columnsSource?.() ?? null;
-      if (currentColumns && !sameColumns(currentColumns, setup.columns))
+      if (
+        currentColumns === null ||
+        currentColumns.length === 0 ||
+        !sameColumns(currentColumns, setup.columns)
+      )
         return USER_EXPORT_CATEGORY_CHANGED_TEXT;
       if (
         attributeSignatureOf(this.users.attributes()) !==
@@ -263,11 +302,14 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
       return false;
     const expected = this.expectedPurpose(displayId);
     if (expected !== null && summary.purpose !== expected) return false;
+    // A user export writes one CSV file and never runs a Sheet phase (S5-F2 F6).
+    if (detail.phase?.name === 'create-sheet') return false;
     const file = detail.exportFile;
     if (file) {
       if (file.format !== 'csv') return false;
       if (file.sheetUrl !== null) return false;
       if (file.expiresAt !== null) return false;
+      if (file.sizeBytes === null) return false;
       if (
         detail.status !== 'completed' &&
         detail.status !== 'completed-with-errors'
@@ -317,6 +359,7 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
       personId: session?.identity.id ?? '',
       permissionVersion: session?.identity.permissionVersion ?? 0,
       customerId: this.users.sync()?.customerId ?? '',
+      generation: this.users.sync()?.generation ?? -1,
       connectionKey: this.connectionKey(),
       selectionRevision: this.users.selection.revision(),
       selectionCount: this.users.selectedCount(),

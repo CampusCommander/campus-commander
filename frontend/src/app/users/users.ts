@@ -419,6 +419,8 @@ export class UsersPage implements OnInit, OnDestroy {
     this.destroyed = true;
     this.landingToken += 1;
     this.querySub?.unsubscribe();
+    // A job landing and its held read end with the page (S5-F2 F5).
+    this.userExport.abandonLanding();
     this.userExport.setColumnsSource(null);
     // A preview that no confirmation owns dies with the page, so its list is released (R3-B).
     this.releasePrepared();
@@ -1045,7 +1047,11 @@ export class UsersPage implements OnInit, OnDestroy {
   /** A ?job= link opens the export dialog for this person's user export (S5-F2). */
   private landExportJob(job: string | null): void {
     if (job === null) {
-      this.openedJob = null;
+      if (this.openedJob !== null) {
+        this.openedJob = null;
+        // Back or a bare link ends a valid or a pending job landing (S5-F2 F5).
+        this.userExport.abandonLanding();
+      }
       return;
     }
     if (job === this.openedJob) return;

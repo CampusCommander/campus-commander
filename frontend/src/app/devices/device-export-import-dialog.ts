@@ -1,6 +1,8 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  ElementRef,
+  afterRenderEffect,
   computed,
   effect,
   inject,
@@ -215,6 +217,7 @@ export class ExportImportDialog {
   protected readonly store = inject<ExportImportStore>(ExportImportStore);
   protected readonly profile = this.store.profile;
   private readonly router = inject(Router);
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   protected readonly when = signal<WhenChoice>('now');
   protected readonly scheduleState = signal<ScheduleFormState | null>(null);
   protected readonly scheduleBody = signal<JobScheduleBody | null>(null);
@@ -242,6 +245,34 @@ export class ExportImportDialog {
         }
       });
     });
+    // A transition that replaces the focused action (start, Ready) keeps focus in the dialog
+    // so Escape and Tab still reach its controls (S5-F2 F7).
+    afterRenderEffect(() => {
+      if (!this.store.open()) return;
+      // Re-read every transition that replaces the action bar.
+      void this.store.step();
+      void this.store.submitting();
+      void this.store.job()?.status;
+      void this.store.helpTopic();
+      this.keepDialogFocus();
+    });
+  }
+
+  /** Keep keyboard focus inside the dialog when a step change removes the focused action. */
+  private keepDialogFocus(): void {
+    const root =
+      this.host.nativeElement.querySelector<HTMLElement>('.export-dialog');
+    if (!root) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && root.contains(active)) return;
+    const actions = Array.from(
+      root.querySelectorAll<HTMLElement>(
+        '.export-actions button:not([disabled]), .export-actions a.mdc-button',
+      ),
+    );
+    const target =
+      actions.at(-1) ?? root.querySelector<HTMLElement>('#export-dialog-title');
+    target?.focus();
   }
   /** The clock that flips a ready file to Expired at its deadline (UI-08). */
   private readonly now = expiryClock(() =>
@@ -437,6 +468,37 @@ export class ExportImportDialog {
     const job = this.store.job();
     return job ? JOB_STATUS_LABELS[job.status] : '';
   });
+  /** The live status of the dialog, for the progress and completion announcements (F7). */
+  protected readonly statusAnnouncement = computed(() => {
+    if (!this.store.open()) return '';
+    if (this.store.submitting()) return this.busyLabel();
+    const step = this.store.step();
+    if (step === 'configure') return '';
+    if (step === 'schedule') return this.scheduleReceiptLine();
+    const job = this.store.job();
+    const displayId = this.store.displayId() ?? job?.displayId ?? '';
+    if (!job) return displayId ? `Job ${displayId} · Reading the job` : '';
+    const base = `Job ${displayId} · ${JOB_STATUS_LABELS[job.status]}`;
+    if (step === 'file') {
+      const file = this.file();
+      const state = file ? (file.expired ? 'Expired' : 'Ready') : '';
+      return state ? `${base} · ${state}` : base;
+    }
+    if (step === 'monitor') {
+      const phase = this.phases().find((item) => item.state === 'current');
+      const detail = phase
+        ? [phase.label, phase.detail].filter(Boolean).join(' ')
+        : '';
+      const outcome =
+        this.jobFailed() || this.jobCancelled()
+          ? this.jobCancelled()
+            ? EXPORT_CANCELLED_LINE
+            : this.failureText()
+          : '';
+      return [base, detail, outcome].filter(Boolean).join('. ');
+    }
+    return base;
+  });
   protected readonly failureText = computed(() =>
     this.profile.texts.exportFailure(this.store.job()?.failure ?? null),
   );
@@ -474,6 +536,8 @@ export class ExportImportDialog {
   });
   /** The export writes a Google Sheet, so its last phase is Create Google Sheet (state 02). */
   protected readonly sheetExport = computed(() => {
+    // A grid that exports CSV only never shows a Sheet phase (S5-F2 F6).
+    if (!this.profile.sheet) return false;
     const job = this.store.job();
     if (!job) return this.store.format() === 'sheet';
     if (job.exportFile?.format === 'sheet') return true;
