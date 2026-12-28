@@ -188,9 +188,9 @@ class ExportCampus {
   cancelRequests: string[] = [];
   exportPosts: { body: unknown; tabId: string; purpose: string }[] = [];
   jobReads = 0;
-  /** Browser downloads, one entry per download event; never merged. */
+  /** Browser download events, one entry per event; never merged. */
   downloads: string[] = [];
-  /** Intercepted file requests, one entry per route hit; never merged. */
+  /** Page requests for a user export file, one entry per request; never merged. */
   fileRequests: string[] = [];
   recordDownload(path: string): void {
     this.downloads.push(path);
@@ -436,7 +436,6 @@ class ExportCampus {
         observedAt: at(0),
       });
     if (path === '/api/users/exports/EXP-001/file') {
-      this.recordFileRequest(path);
       return route.fulfill({
         status: 200,
         headers: {
@@ -448,7 +447,6 @@ class ExportCampus {
       });
     }
     if (path === '/api/users/exports/EXP-002/file') {
-      this.recordFileRequest(path);
       return route.fulfill({
         status: 200,
         headers: {
@@ -483,6 +481,8 @@ const bulkButton = (page: Page) =>
   page.getByRole('button', { name: 'Bulk Actions', exact: true });
 
 const USER_LAYOUT_KEY = `cc.grid-layout.users.${PERSON.id}`;
+/** Any user export file path, whichever export ID it carries. */
+const USER_EXPORT_FILE_PATH = /^\/api\/users\/exports\/[^/]+\/file$/;
 
 async function storedColumnIds(page: Page): Promise<string[]> {
   const raw = await page.evaluate(
@@ -550,6 +550,12 @@ async function openUsers(page: Page, campus = new ExportCampus()) {
   await installLiveStreams(page);
   page.on('download', (download) => {
     campus.recordDownload(new URL(download.url()).pathname);
+  });
+  // Separate path-wide observation: every page request for any user export
+  // file, with no merging or double count against downloads.
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (USER_EXPORT_FILE_PATH.test(path)) campus.recordFileRequest(path);
   });
   await page.route('**/api/**', (route) => campus.answer(route));
   await page.goto('/users');
@@ -664,6 +670,7 @@ test('an exporter without User Write sends one edit POST, closes without cancel,
   const link = dialog(page).locator('a[download]');
   await expect(link).toHaveAttribute('href', '/api/users/exports/EXP-001/file');
   await expect(link).toHaveText('Download CSV');
+  expect(campus.downloads).toEqual([]);
   expect(campus.fileRequests).toEqual([]);
   await page.screenshot({ path: `${shots}/03-edit-ready.png` });
   const downloadPromise = page.waitForEvent('download');
@@ -672,6 +679,10 @@ test('an exporter without User Write sends one edit POST, closes without cancel,
   expect(new URL(download.url()).pathname).toBe(
     '/api/users/exports/EXP-001/file',
   );
+  // One permitted click is the positive control: exactly one browser event,
+  // and no separate page request for the file.
+  expect(campus.downloads).toEqual(['/api/users/exports/EXP-001/file']);
+  expect(campus.fileRequests).toEqual([]);
   await button(dialog(page), 'Done').click();
   await expect(dialog(page)).toHaveCount(0);
   // A new Export opens a fresh setup; no automatic resend happened.
@@ -681,6 +692,8 @@ test('an exporter without User Write sends one edit POST, closes without cancel,
   ).toBeVisible();
   await expect(button(fresh, 'Cancel')).toBeVisible();
   expect(campus.exportPosts).toHaveLength(1);
+  expect(campus.downloads).toEqual(['/api/users/exports/EXP-001/file']);
+  expect(campus.fileRequests).toEqual([]);
 });
 
 test('a report sends the visible grid columns in order, shows the pending no-file facts with false canDownload, and downloads only on click', async ({
@@ -710,6 +723,7 @@ test('a report sends the visible grid columns in order, shows the pending no-fil
   await expect(panel).not.toContainText('Download CSV');
   await expect(panel).not.toContainText('mandatory');
   await expect(panel.locator('a[download]')).toHaveCount(0);
+  expect(campus.downloads).toEqual([]);
   expect(campus.fileRequests).toEqual([]);
   expect(campus.exportPosts).toHaveLength(1);
   expect(campus.exportPosts[0]!.body).toStrictEqual({
@@ -746,6 +760,7 @@ test('a ready report with canDownload true issues the user file request only on 
   await expect(panel).toContainText('6 columns');
   await expect(panel).not.toContainText('Expired');
   await expect(panel).not.toContainText('Available until');
+  expect(campus.downloads).toEqual([]);
   expect(campus.fileRequests).toEqual([]);
   const downloadPromise = page.waitForEvent('download');
   await link.click();
@@ -753,6 +768,10 @@ test('a ready report with canDownload true issues the user file request only on 
   expect(new URL(download.url()).pathname).toBe(
     '/api/users/exports/EXP-002/file',
   );
+  // One permitted click is the positive control: exactly one browser event,
+  // and no separate page request for the file.
+  expect(campus.downloads).toEqual(['/api/users/exports/EXP-002/file']);
+  expect(campus.fileRequests).toEqual([]);
 });
 
 test('double click at the start button with an immediate refusal sends one POST and shows the reason', async ({
@@ -873,6 +892,7 @@ test('a forged user export landing for another person opens no dialog and shows 
   ).toBeVisible();
   await expect(dialog(page)).toHaveCount(0);
   await expect(page.locator('a[download]')).toHaveCount(0);
+  expect(campus.downloads).toEqual([]);
   expect(campus.fileRequests).toEqual([]);
 });
 
@@ -1007,6 +1027,8 @@ test('in-place refresh clears the user file link in the dialog for false and den
     'href',
     '/api/users/exports/EXP-002/file',
   );
+  expect(campus.downloads).toEqual([]);
+  expect(campus.fileRequests).toEqual([]);
   await liveStreams(page).waitForOpen('/api/events');
   const event = {
     type: 'job-changed',
@@ -1022,12 +1044,14 @@ test('in-place refresh clears the user file link in the dialog for false and den
   await expect(panel).toContainText('user-report-EXP-002.csv');
   await expect(panel).toContainText('Ready');
   await expect(panel).toContainText('6 columns');
+  expect(campus.downloads).toEqual([]);
   expect(campus.fileRequests).toEqual([]);
   // A denied refresh clears the refused detail and its link.
   campus.answerMode = '403';
   await liveStreams(page).send('/api/events', 'job-changed', event);
   await expect(panel.locator('a[download]')).toHaveCount(0);
   await expect(panel).not.toContainText('user-report-EXP-002.csv');
+  expect(campus.downloads).toEqual([]);
   expect(campus.fileRequests).toEqual([]);
 });
 
@@ -1147,7 +1171,8 @@ test('Jobs shows the user CSV route only with canDownload true, counts two allow
     );
   };
   // Two allowed clicks on the same file count twice as downloads. Chromium's
-  // download handling bypasses page.route here, so intercepted requests stay empty.
+  // download handling emits no page request for the file, so the request
+  // counter stays empty.
   await downloadOnce();
   await downloadOnce();
   expect(campus.downloads).toEqual([
@@ -1890,6 +1915,8 @@ test('a bell job link lands on Users, Back clears the view and Forward reads cur
   const link = panel.locator('a[href="/api/users/exports/EXP-001/file"]');
   await expect(link).toBeVisible();
   expect(reads.calls).toBe(1);
+  expect(campus.downloads).toEqual([]);
+  expect(campus.fileRequests).toEqual([]);
 
   // Back clears the landing view; bare Users shows no dialog or link.
   await page.goBack();
@@ -1903,6 +1930,8 @@ test('a bell job link lands on Users, Back clears the view and Forward reads cur
     page.locator('a[href="/api/users/exports/EXP-001/file"]'),
   ).toHaveCount(0);
   expect(reads.calls).toBe(1);
+  expect(campus.downloads).toEqual([]);
+  expect(campus.fileRequests).toEqual([]);
 
   // Forward holds its read; no dialog or link until the current detail answers.
   holdNext = true;
@@ -1916,6 +1945,8 @@ test('a bell job link lands on Users, Back clears the view and Forward reads cur
   await expect(
     page.locator('a[href="/api/users/exports/EXP-001/file"]'),
   ).toHaveCount(0);
+  expect(campus.downloads).toEqual([]);
+  expect(campus.fileRequests).toEqual([]);
   await reads.held!.fulfill({
     json: detail({
       displayId: 'EXP-001',
@@ -1931,11 +1962,15 @@ test('a bell job link lands on Users, Back clears the view and Forward reads cur
   await expect(
     page.locator('a[href="/api/users/exports/EXP-001/file"]'),
   ).toHaveCount(0);
+  expect(campus.downloads).toEqual([]);
+  expect(campus.fileRequests).toEqual([]);
 
   // Closing the landed job removes only its own query.
   await button(panel, 'Done').click();
   await expect(dialog(page)).toHaveCount(0);
   await expect(page).toHaveURL(/\/users$/);
+  expect(campus.downloads).toEqual([]);
+  expect(campus.fileRequests).toEqual([]);
 });
 
 test('closing a landed job keeps other Users query parameters (S5-F2 F5)', async ({
@@ -1953,4 +1988,6 @@ test('closing a landed job keeps other Users query parameters (S5-F2 F5)', async
   await button(panel, 'Done').click();
   await expect(dialog(page)).toHaveCount(0);
   await expect(page).toHaveURL(/\/users\?keep=1$/);
+  expect(campus.downloads).toEqual([]);
+  expect(campus.fileRequests).toEqual([]);
 });
