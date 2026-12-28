@@ -482,9 +482,9 @@ async function startExport(page: Page) {
     dialog.getByRole('heading', { name: 'Export devices' }),
   ).toBeVisible();
   await dialog.getByRole('button', { name: 'Export 122 devices' }).click();
-  await expect(
-    dialog.getByText(`Job ${displayId}`, { exact: false }),
-  ).toBeVisible();
+  await expect(dialog.locator('#export-dialog-sub')).toContainText(
+    `Job ${displayId}`,
+  );
   return dialog;
 }
 
@@ -517,8 +517,8 @@ test.describe('the export omitted line', () => {
     );
     // One plain paragraph: no icon, box, or link.
     await expect(note.locator('*')).toHaveCount(0);
-    await expect(dialog.getByText('Write rows')).toBeVisible();
-    await expect(dialog.getByText('0 of 120')).toBeVisible();
+    await expect(step.getByText('Write rows')).toBeVisible();
+    await expect(step.getByText('0 of 120')).toBeVisible();
     // The state draws no permission note box above the grid.
     await expect(page.locator('.action-note')).toHaveCount(0);
     await shot(page, '17-scoped-export-omitted');
@@ -564,9 +564,9 @@ test.describe('the export omitted line', () => {
     await page.getByRole('menuitem', { name: 'Export' }).click();
     const dialog = page.getByRole('dialog');
     await dialog.getByRole('button', { name: 'Export 122 devices' }).click();
-    await expect(
-      dialog.getByText(`Job ${displayId}`, { exact: false }),
-    ).toBeVisible();
+    await expect(dialog.locator('#export-dialog-sub')).toContainText(
+      `Job ${displayId}`,
+    );
     await expect(dialog.locator('.note')).toHaveCount(0);
   });
 
