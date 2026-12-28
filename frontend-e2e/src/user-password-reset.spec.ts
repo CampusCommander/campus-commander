@@ -15,7 +15,7 @@ import type {
 } from '@campus/application-contracts';
 import { installLiveStreams } from './live-streams';
 import { settleMenu } from './menu-settling';
-import { clickTwice, settle, takeOver } from './page-actions';
+import { clickTwice, readSession, settle } from './page-actions';
 import { menuTextContrast, textContrast } from './ui-contrast';
 import { iconGap, textBox } from './ui-geometry';
 
@@ -2963,10 +2963,19 @@ test.describe('double clicks and held requests', () => {
     fixture.holdActions = { promise: holdActions.promise };
     const detailReads = fixture.detailReads;
     const actionReads = fixture.actionReads;
-    await takeOver(page, fixture, {
+    // The shared takeOver helper ends with a locator assertion. A missing header on a
+    // failed handover would record the accessibility snapshot, and with it the typed
+    // password. Keep the handover check value-safe here.
+    const second = {
       id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
       displayName: 'Second reviewer',
-    });
+    };
+    fixture.person = second;
+    await readSession(page);
+    await expectVisible(
+      page.getByRole('button', { name: second.displayName, exact: true }),
+      'new person header',
+    );
     await expectVisible(
       page.locator('section[aria-label="Loading user details"]'),
       'loading user details',
