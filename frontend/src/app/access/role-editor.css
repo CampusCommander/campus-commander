@@ -24,7 +24,7 @@
     line-height: 16px;
   }
   .dlg-body {
-    padding: 0 var(--cc-space-md) var(--cc-space-sm);
+    padding: var(--cc-space-xs) var(--cc-space-md) var(--cc-space-sm);
   }
   .name-row {
     grid-template-columns: minmax(0, 1fr);
@@ -50,4 +50,39 @@
   .dlg-actions .mdc-button:first-of-type {
     margin-inline-end: auto;
   }
+}
+
+/* The note icon stays on the first text line when a narrow role layout wraps the note
+   (S4 F3). The 16 px icon and the 16 px first line share the same top edge. */
+.perm .why {
+  align-items: flex-start;
+}
+
+/* Keyboard focus draws its own ring on the role editor controls (UI-09, S4 F5). The
+   Material button reset removes the global outline, so the editor adds the ring back. */
+.dlg .mdc-button:focus-visible,
+.dlg .mat-mdc-icon-button:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 2px;
+}
+
+/* A focused filled action keeps its resting fill and label contrast of 4.5:1. */
+.dlg .mat-mdc-unelevated-button {
+  --mat-button-filled-focus-state-layer-opacity: 0;
+}
+
+/* The Material focus halo of a checkbox measures 1.1 to 1.4 to 1 against the card. The
+   box keeps the halo off and draws a ring on its 18 px indicator instead. */
+.dlg mat-checkbox {
+  --mat-checkbox-unselected-focus-state-layer-opacity: 0;
+  --mat-checkbox-selected-focus-state-layer-opacity: 0;
+}
+
+.dlg
+  mat-checkbox
+  ::ng-deep
+  .mdc-checkbox__native-control:focus-visible
+  ~ .mdc-checkbox__background {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 2px;
 }

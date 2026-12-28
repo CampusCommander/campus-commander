@@ -271,6 +271,8 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
     viewChild<ElementRef<HTMLElement>>('stepHeading');
   private readonly rowsRegion =
     viewChild<ElementRef<HTMLElement>>('rowsRegion');
+  private pendingTableFocus: HTMLElement | null = null;
+  private tableFocusTimer: ReturnType<typeof setTimeout> | null = null;
 
   protected readonly step = signal<AccountStep>('preparing');
   protected readonly helpOpen = signal(false);
@@ -547,6 +549,86 @@ export class UserAccountBulkDialog implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.closing = true;
+    if (this.tableFocusTimer !== null) clearTimeout(this.tableFocusTimer);
+  }
+
+  /**
+   * Keep a focused row link and its 3 px ring clear of the sticky heading and scroll edge
+   * after a browser scroll animation ends (UI-09, S4 F1). The reveal runs once per focus
+   * after the table stops scrolling.
+   */
+  protected onTableFocusIn(event: FocusEvent): void {
+    const link = (event.target as Element | null)?.closest<HTMLElement>(
+      'a.user-link',
+    );
+    if (!link) return;
+    this.pendingTableFocus = link;
+    this.queueTableReveal();
+  }
+
+  protected onTableScroll(): void {
+    if (this.pendingTableFocus) this.queueTableReveal();
+  }
+
+  protected onTableScrollEnd(): void {
+    if (!this.pendingTableFocus) return;
+    if (this.tableFocusTimer !== null) {
+      clearTimeout(this.tableFocusTimer);
+      this.tableFocusTimer = null;
+    }
+    this.revealTableFocus();
+  }
+
+  private queueTableReveal(): void {
+    if (this.tableFocusTimer !== null) clearTimeout(this.tableFocusTimer);
+    this.tableFocusTimer = setTimeout(() => {
+      this.tableFocusTimer = null;
+      this.revealTableFocus();
+    }, 80);
+  }
+
+  private revealTableFocus(): void {
+    const link = this.pendingTableFocus;
+    this.pendingTableFocus = null;
+    const wrap = link?.closest<HTMLElement>('.report-table-wrap');
+    if (!link || !wrap || document.activeElement !== link) return;
+    const style = getComputedStyle(link);
+    const ring =
+      style.outlineStyle === 'none'
+        ? 0
+        : parseFloat(style.outlineWidth) +
+          Math.max(0, parseFloat(style.outlineOffset));
+    const head = wrap.querySelector<HTMLElement>('thead th');
+    const headHeight =
+      head && getComputedStyle(head).position === 'sticky'
+        ? head.getBoundingClientRect().height
+        : 0;
+    const topInset = Math.max(
+      parseFloat(style.scrollMarginTop) || 0,
+      headHeight + ring,
+    );
+    const bottomInset = parseFloat(style.scrollMarginBottom) || 0;
+    const leftInset = parseFloat(style.scrollMarginLeft) || 0;
+    const rightInset = parseFloat(style.scrollMarginRight) || 0;
+    const wr = wrap.getBoundingClientRect();
+    const lr = link.getBoundingClientRect();
+    const viewTop = wr.top + wrap.clientTop;
+    const viewLeft = wr.left + wrap.clientLeft;
+    let top = wrap.scrollTop;
+    let left = wrap.scrollLeft;
+    const above = lr.top - ring - (viewTop + topInset);
+    if (above < -0.5) top += above;
+    const below =
+      lr.bottom + ring - (viewTop + wrap.clientHeight - bottomInset);
+    if (below > 0.5) top += below;
+    const before = viewLeft + leftInset - (lr.left - ring);
+    if (before > 0.5) left -= before;
+    const after = lr.right + ring - (viewLeft + wrap.clientWidth - rightInset);
+    if (after > 0.5) left += after;
+    top = Math.max(0, Math.min(wrap.scrollHeight - wrap.clientHeight, top));
+    left = Math.max(0, Math.min(wrap.scrollWidth - wrap.clientWidth, left));
+    if (Math.abs(top - wrap.scrollTop) > 0.5) wrap.scrollTop = top;
+    if (Math.abs(left - wrap.scrollLeft) > 0.5) wrap.scrollLeft = left;
   }
 
   /**

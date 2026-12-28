@@ -227,3 +227,73 @@
     max-height: 72px;
   }
 }
+
+/* A focused row link keeps its whole 3 px ring below the 36 px sticky heading and inside
+   the scroll area (UI-09, S4 F1). The 44 px start margin leaves the heading, the ring, and
+   a 5 px gap; the 8 px end and inline margins clear the scroll edge. */
+.export-dialog .report-table-wrap tbody a.user-link {
+  scroll-margin-block-start: calc(
+    var(--cc-space-xxl) + var(--cc-space-sm) + var(--cc-space-xs)
+  );
+  scroll-margin-block-end: var(--cc-space-sm);
+  scroll-margin-inline: var(--cc-space-sm);
+}
+
+@media (max-width: 599px) {
+  /* The stacked table hides its heading, so only the ring needs room. */
+  .export-dialog .report-table-wrap tbody a.user-link {
+    scroll-margin-block-start: var(--cc-space-sm);
+  }
+}
+
+/* Keyboard focus draws its own ring on the account controls (UI-09, S4 F5). The Material
+   button reset removes the global outline, so the dialog adds the ring back. */
+.export-dialog .mdc-button:focus-visible,
+.export-dialog .mat-mdc-icon-button:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 2px;
+}
+
+.export-dialog .mat-mdc-tab-link:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: -2px;
+}
+
+/* The Material focus state layer lightens the fill under the white label to 3.72:1 on the
+   accent and 4.12:1 on the error red. The ring replaces the layer on filled actions. */
+.export-dialog .mat-mdc-unelevated-button {
+  --mat-button-filled-focus-state-layer-opacity: 0;
+}
+
+/* The Material focus halo of a box and a radio measures 1.1 to 1.4 to 1 against the card.
+   The control keeps the halo off and draws a ring on its indicator instead. */
+.export-dialog mat-checkbox {
+  --mat-checkbox-unselected-focus-state-layer-opacity: 0;
+  --mat-checkbox-selected-focus-state-layer-opacity: 0;
+}
+
+.export-dialog
+  mat-checkbox
+  ::ng-deep
+  .mdc-checkbox__native-control:focus-visible
+  ~ .mdc-checkbox__background {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 2px;
+}
+
+.export-dialog
+  ::ng-deep
+  .mdc-radio__native-control:focus
+  + .mdc-radio__background::before {
+  opacity: 0;
+}
+
+.export-dialog
+  mat-radio-button.option-card
+  ::ng-deep
+  .mdc-radio__native-control:focus-visible
+  + .mdc-radio__background {
+  border-radius: 50%;
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 2px;
+}
