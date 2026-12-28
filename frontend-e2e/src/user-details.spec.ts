@@ -1145,11 +1145,15 @@ test('reproduces S4-F3: the Actions menu, the single-user suspend dialog, and th
     'Move to OU',
     'Sign out',
     'Require password change',
+    'Reset password',
   ]);
-  await expect(menu.getByRole('menuitem')).toHaveCount(4);
+  await expect(menu.getByRole('menuitem')).toHaveCount(5);
   await expect(
     menu.locator('[mat-menu-item]', { hasText: 'Require password change' }),
   ).toContainText('Keeps the password until the next sign-in');
+  await expect(
+    menu.locator('[mat-menu-item]', { hasText: 'Reset password' }),
+  ).toContainText('Replaces the password now');
   await page.screenshot({
     path: `${scratch}/um-s4-f3-actions-menu-light-1440.png`,
   });
@@ -1244,6 +1248,7 @@ test('reproduces S4-F3: the Actions menu, the single-user suspend dialog, and th
     'Move to OU',
     'Sign out',
     'Require password change',
+    'Reset password',
   ]);
 });
 
@@ -1308,6 +1313,7 @@ test('captures S4-F3 states in both themes at 1440 and 320', async ({
         'Move to OU',
         'Sign out',
         'Require password change',
+        'Reset password',
       ]);
       await page.screenshot({
         path: `${scratch}/um-s4-f3-actions-menu-${theme}-${width}.png`,

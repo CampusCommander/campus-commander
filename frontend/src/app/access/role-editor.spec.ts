@@ -416,9 +416,9 @@ it('renders the approved permission order and saves in catalog order', async () 
   expect(labels.slice(8, 14)).toEqual([
     'User Read',
     'User Write',
+    'User Password Reset',
     'User Bulk Actions',
     'User Schema Manage',
-    'User Password Reset',
     'User Export',
   ]);
   checkbox(element, 'Device Deprovision').click();
@@ -440,6 +440,61 @@ it('renders the approved permission order and saves in catalog order', async () 
       'users:schema-manage',
     ],
   });
+});
+
+it('shows the User Password Reset row note, leaves it unchecked for User Write, and keeps catalog order on save', async () => {
+  const { fixture, element, request } = await openEditor(async () =>
+    saveAnswer(),
+  );
+  const rows = [...element.querySelectorAll<HTMLElement>('.perm')];
+  const rowOf = (label: string) =>
+    rows.find(
+      (row) => row.querySelector('.name')?.textContent?.trim() === label,
+    )!;
+  const resetRow = rowOf('User Password Reset');
+  expect(resetRow.querySelector('.why')?.textContent?.trim()).toBe(
+    'Reset password · Includes User Read',
+  );
+  const resetBox = checkbox(element, 'User Password Reset');
+  expect(resetBox.checked).toBe(false);
+  expect(resetBox.disabled).toBe(false);
+
+  checkbox(element, 'User Write').click();
+  checkbox(element, 'User Password Reset').click();
+  checkbox(element, 'User Bulk Actions').click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(checkbox(element, 'User Write').checked).toBe(true);
+  expect(resetBox.checked).toBe(true);
+  expect(checkbox(element, 'User Read').checked).toBe(true);
+  expect(checkbox(element, 'User Read').disabled).toBe(true);
+  await click(fixture, element, 'Save role');
+  expect(request).toHaveBeenCalledWith(`/api/access/roles/${ROLE_ID}`, {
+    expectedRevision: REVISION,
+    name: 'Building Technician',
+    permissions: [
+      'devices:read',
+      'devices:write',
+      'devices:bulk-actions',
+      'devices:commands',
+      'devices:status',
+      'users:read',
+      'users:write',
+      'users:bulk-actions',
+      'users:reset-password',
+    ],
+  });
+});
+
+it('keeps User Password Reset unchecked when only User Write is checked', async () => {
+  const { fixture, element } = await openEditor(async () => saveAnswer());
+  checkbox(element, 'User Write').click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  expect(checkbox(element, 'User Write').checked).toBe(true);
+  expect(checkbox(element, 'User Password Reset').checked).toBe(false);
+  expect(checkbox(element, 'User Read').checked).toBe(true);
+  expect(checkbox(element, 'User Read').disabled).toBe(true);
 });
 
 it('freezes the opened revision and invalidates the draft when the role changes', async () => {
