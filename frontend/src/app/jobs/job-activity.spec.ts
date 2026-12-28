@@ -432,7 +432,7 @@ it('sends the requester user export to Users only with User Read and keeps devic
     grants: ['jobs:read', 'users:read'],
     summary: activity({
       recent: {
-        count: 4,
+        count: 5,
         jobs: [
           job({
             displayId: 'EXP-001',
@@ -440,6 +440,7 @@ it('sends the requester user export to Users only with User Read and keeps devic
             ...finished,
             exportSummary: { purpose: 'edit' },
           }),
+          // The requester pair holds the purpose fixed; the other person's row stays on Jobs.
           job({
             displayId: 'EXP-003',
             action: 'export-users',
@@ -450,6 +451,23 @@ it('sends the requester user export to Users only with User Read and keeps devic
           }),
           job({
             displayId: 'EXP-004',
+            action: 'export-users',
+            entityType: 'user',
+            scope: { kind: 'rows', deviceCount: 48 },
+            requestedBy: other,
+            ...finished,
+            exportSummary: { purpose: 'edit' },
+          }),
+          job({
+            displayId: 'EXP-005',
+            action: 'export-users',
+            entityType: 'user',
+            scope: { kind: 'rows', deviceCount: 48 },
+            ...finished,
+            exportSummary: { purpose: 'report' },
+          }),
+          job({
+            displayId: 'EXP-006',
             action: 'export-users',
             entityType: 'user',
             scope: { kind: 'rows', deviceCount: 48 },
@@ -471,6 +489,8 @@ it('sends the requester user export to Users only with User Read and keeps devic
     '/devices?job=EXP-001',
     '/users?job=EXP-003',
     '/jobs/EXP-004',
+    '/users?job=EXP-005',
+    '/jobs/EXP-006',
   ]);
 });
 

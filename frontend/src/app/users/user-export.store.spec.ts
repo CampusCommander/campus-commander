@@ -63,6 +63,7 @@ interface DetailOptions {
   requestedBy?: JobDetail['requestedBy'];
   purpose?: 'edit' | 'report';
   status?: JobDetail['status'];
+  phase?: JobDetail['phase'];
   file?: Partial<NonNullable<JobDetail['exportFile']>> | null;
 }
 
@@ -114,7 +115,7 @@ function userJob(options: DetailOptions = {}): JobDetail {
       failed: { count: 0, operations: [] },
       unknown: { count: 0, operations: [] },
     },
-    phase: null,
+    phase: options.phase ?? null,
     exportSummary: { purpose },
     importSummary: null,
     exportFile:
@@ -241,6 +242,9 @@ function setup(
   TestBed.flushEffects();
   store.eventSource = () =>
     ({ addEventListener: () => undefined, close: () => undefined }) as never;
+  // A mounted Users page provides the visible grid columns; the default here keeps them
+  // equal to the setup columns until a case changes its source.
+  store.setColumnsSource(() => store.columns());
   return {
     store,
     session,
@@ -268,6 +272,63 @@ const source = (tabId = TAB) => ({
   tabId,
   sort: { field: 'fullName' as const, direction: 'asc' as const },
 });
+
+/** The export POST calls of one request double. */
+const posts = (request: ReturnType<typeof vi.fn>) =>
+  request.mock.calls.filter(([path]) => path === '/api/users/exports');
+
+/** A held response that a test releases at its chosen moment. */
+function deferred<T>() {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+/** The parts of EventSource that the live feeds use, so a test can deliver an event. */
+class FakeSource {
+  readyState = 1;
+  readonly listeners = new Map<string, ((event: Event) => void)[]>();
+
+  addEventListener(name: string, listener: (event: Event) => void): void {
+    const list = this.listeners.get(name) ?? [];
+    list.push(listener);
+    this.listeners.set(name, list);
+  }
+
+  close(): void {
+    this.readyState = 2;
+  }
+
+  emit(name: string, event: Event = new Event(name)): void {
+    for (const listener of this.listeners.get(name) ?? []) listener(event);
+  }
+}
+
+/** One job-changed frame of the confirmed job. */
+const jobChanged = (revision = 5) =>
+  new MessageEvent('job-changed', {
+    data: JSON.stringify({
+      type: 'job-changed',
+      jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+      displayId: 'EXP-001',
+      revision,
+      requestedBy: PERSON,
+    }),
+  });
+
+const accepted = (displayId = 'EXP-001', omittedCount = 2) =>
+  Response.json(
+    {
+      jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+      displayId,
+      status: 'accepted',
+      rows: 48,
+      omittedCount,
+    },
+    { status: 201 },
+  );
 
 afterEach(() => {
   vi.useRealTimers();
@@ -445,6 +506,40 @@ describe('open and send coverage (behavior 1)', () => {
     );
   });
 
+  it.each(['edit', 'report'] as const)(
+    'sends no %s POST when only the Users sync generation changes (S5-F2 F2)',
+    async (purpose) => {
+      const columns = purpose === 'report' ? ['fullName'] : [];
+      const open = (target: ReturnType<typeof setup>) => {
+        target.store.setColumnsSource(() => target.store.columns());
+        if (purpose === 'report') target.store.openReport(48, [...columns]);
+        else target.store.openExport(48);
+        return target.store.profile.exportRequest(source(), {
+          purpose,
+          format: 'csv',
+          schedule: null,
+          columns: [...columns],
+        });
+      };
+      // Control: the unchanged generation sends one POST for each purpose.
+      const control = setup();
+      expect(await control.store.submit(open(control))).toBe(true);
+      expect(posts(control.request)).toHaveLength(1);
+
+      // Only generation changes: customer, selection, revision and connection stay stable.
+      const generation = setup();
+      const body = open(generation);
+      generation.sync.set({ customerId: 'C0123', generation: 2 });
+      expect(await generation.store.submit(body)).toBe(false);
+      expect(posts(generation.request)).toHaveLength(0);
+      expect(generation.store.submitError()).toBe(
+        USER_EXPORT_CONNECTION_CHANGED_TEXT,
+      );
+      expect(generation.store.open()).toBe(true);
+      expect(generation.store.submitting()).toBe(false);
+    },
+  );
+
   it('refuses an offline send with the offline reason', async () => {
     const { store, offline, request } = setup();
     store.openExport(48);
@@ -569,6 +664,45 @@ describe('open and send coverage (behavior 1)', () => {
     ).toBe(false);
     expect(moved.request).not.toHaveBeenCalled();
     expect(moved.store.submitError()).toBe(USER_EXPORT_CATEGORY_CHANGED_TEXT);
+  });
+
+  it('refuses a report without current visible columns (S5-F2 F3)', async () => {
+    const empty = setup();
+    empty.store.openReport(48, []);
+    expect(empty.store.open()).toBe(false);
+    expect(empty.request).not.toHaveBeenCalled();
+
+    const cleared = setup();
+    cleared.store.openReport(48, ['fullName']);
+    cleared.store.setColumnsSource(() => []);
+    expect(
+      await cleared.store.submit(
+        cleared.store.profile.exportRequest(source(), {
+          purpose: 'report',
+          format: 'csv',
+          schedule: null,
+          columns: ['fullName'],
+        }),
+      ),
+    ).toBe(false);
+    expect(cleared.request).not.toHaveBeenCalled();
+    expect(cleared.store.submitError()).toBe(USER_EXPORT_CATEGORY_CHANGED_TEXT);
+
+    const missing = setup();
+    missing.store.openReport(48, ['fullName']);
+    missing.store.setColumnsSource(null);
+    expect(
+      await missing.store.submit(
+        missing.store.profile.exportRequest(source(), {
+          purpose: 'report',
+          format: 'csv',
+          schedule: null,
+          columns: ['fullName'],
+        }),
+      ),
+    ).toBe(false);
+    expect(missing.request).not.toHaveBeenCalled();
+    expect(missing.store.submitError()).toBe(USER_EXPORT_CATEGORY_CHANGED_TEXT);
   });
 
   it('refuses invalid columns, mismatched requests and stale setup before any POST', async () => {
@@ -869,6 +1003,115 @@ describe('one start (behavior 2)', () => {
       request.mock.calls.filter(([path]) => path === '/api/users/exports'),
     ).toHaveLength(2);
   });
+
+  it.each(['edit', 'report'] as const)(
+    'resumes a held %s start when its setup reopens (S5-F2 F4)',
+    async (purpose) => {
+      const gate = deferred<Response>();
+      const { store, request } = setup({
+        respond: (path) =>
+          path === '/api/users/exports'
+            ? gate.promise
+            : Response.json(userJob({ purpose })),
+      });
+      const columns = purpose === 'report' ? ['fullName'] : [];
+      const open = () => {
+        store.setColumnsSource(() => store.columns());
+        if (purpose === 'report') store.openReport(48, [...columns]);
+        else store.openExport(48);
+      };
+      const body = store.profile.exportRequest(source(), {
+        purpose,
+        format: 'csv',
+        schedule: null,
+        columns: [...columns],
+      });
+      open();
+      const first = store.submit(body);
+      expect(store.submitting()).toBe(true);
+      // Close (X) and reopen the same entry while the POST is held.
+      store.close();
+      expect(store.open()).toBe(false);
+      open();
+      expect(store.open()).toBe(true);
+      expect(store.step()).toBe('configure');
+      expect(store.submitting()).toBe(true);
+      // Beyond the 700 ms duplicate-click window the reopened view still sends nothing.
+      await new Promise((resolve) => setTimeout(resolve, 750));
+      expect(await store.submit(body)).toBe(false);
+      expect(posts(request)).toHaveLength(1);
+      gate.resolve(accepted());
+      expect(await first).toBe(true);
+      expect(store.step()).toBe('monitor');
+      expect(store.displayId()).toBe('EXP-001');
+      expect(store.activeJobs()[purpose]?.displayId).toBe('EXP-001');
+      expect(posts(request)).toHaveLength(1);
+      await flush();
+      expect(store.job()?.displayId).toBe('EXP-001');
+    },
+  );
+
+  it('keeps a report setup when a held edit start answers after close (S5-F2 F4)', async () => {
+    const gate = deferred<Response>();
+    let exportPosts = 0;
+    const { store, request } = setup({
+      respond: (path, body) => {
+        if (path === '/api/users/exports') {
+          exportPosts += 1;
+          if (exportPosts === 1) return gate.promise;
+          return accepted('EXP-002', 0);
+        }
+        const id = path.split('/').at(-1) ?? 'EXP-001';
+        return Response.json(
+          userJob({
+            displayId: id,
+            purpose:
+              (body as { purpose?: string } | undefined)?.purpose ===
+                'report' || id === 'EXP-002'
+                ? 'report'
+                : 'edit',
+          }),
+        );
+      },
+    });
+    store.openExport(48);
+    const editBody = store.profile.exportRequest(source(), {
+      purpose: 'edit',
+      format: 'csv',
+      schedule: null,
+      columns: [],
+    });
+    const first = store.submit(editBody);
+    store.close();
+    store.openReport(48, ['fullName']);
+    expect(store.open()).toBe(true);
+    expect(store.purpose()).toBe('report');
+    expect(store.submitting()).toBe(true);
+    gate.resolve(accepted());
+    expect(await first).toBe(true);
+    await flush();
+    // The held edit start does not replace the report setup on screen.
+    expect(store.open()).toBe(true);
+    expect(store.purpose()).toBe('report');
+    expect(store.step()).toBe('configure');
+    expect(store.displayId()).toBeNull();
+    expect(store.job()).toBeNull();
+    expect(store.activeJobs().edit?.displayId).toBe('EXP-001');
+    expect(store.submitting()).toBe(false);
+    // The report setup now sends its own start and follows its own job.
+    const reportBody = store.profile.exportRequest(source(), {
+      purpose: 'report',
+      format: 'csv',
+      schedule: null,
+      columns: ['fullName'],
+    });
+    expect(await store.submit(reportBody)).toBe(true);
+    await flush();
+    expect(posts(request)).toHaveLength(2);
+    expect(store.activeJobs().report?.displayId).toBe('EXP-002');
+    expect(store.displayId()).toBe('EXP-002');
+    expect(store.job()?.displayId).toBe('EXP-002');
+  });
 });
 
 describe('own job and file decision (behaviors 4 and 6)', () => {
@@ -938,6 +1181,14 @@ describe('own job and file decision (behaviors 4 and 6)', () => {
       userJob({ file: { sheetUrl: 'https://example.org/sheet' } }),
     ],
     ['expiry', userJob({ file: { expiresAt: '2026-12-25T00:00:00.000Z' } })],
+    ['missing file size', userJob({ file: { sizeBytes: null } })],
+    [
+      'sheet phase',
+      userJob({
+        phase: { name: 'create-sheet', done: 0, total: 48 },
+        file: null,
+      }),
+    ],
     ['running file', userJob({ status: 'running' })],
     ['no file', userJob({ file: null })],
   ])(
@@ -1134,5 +1385,191 @@ describe('old answers, identity and landing links (behavior 5)', () => {
     expect(store.job()).toBeNull();
     expect(store.validLanding()).toBeNull();
     expect(store.error()).toBe('The export state is unavailable.');
+  });
+
+  it('ignores a held landing answer after the person changes', async () => {
+    const gate = deferred<Response>();
+    const { store, session } = setup({ respond: () => gate.promise });
+    store.openLanding('EXP-001');
+    session.set({
+      ...session()!,
+      identity: {
+        ...session()!.identity,
+        id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      },
+    });
+    TestBed.flushEffects();
+    gate.resolve(Response.json(userJob()));
+    await flush();
+    expect(store.open()).toBe(false);
+    expect(store.job()).toBeNull();
+    expect(store.validLanding()).toBeNull();
+  });
+
+  it.each(['person', 'permission version'] as const)(
+    'ignores a held POST answer after the %s changes',
+    async (change) => {
+      const gate = deferred<Response>();
+      const { store, session, request } = setup({
+        respond: (path) =>
+          path === '/api/users/exports'
+            ? gate.promise
+            : Response.json(userJob()),
+      });
+      store.openExport(48);
+      const first = store.submit(
+        store.profile.exportRequest(source(), {
+          purpose: 'edit',
+          format: 'csv',
+          schedule: null,
+          columns: [],
+        }),
+      );
+      expect(store.submitting()).toBe(true);
+      session.set({
+        ...session()!,
+        identity: {
+          ...session()!.identity,
+          ...(change === 'person'
+            ? { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' }
+            : { permissionVersion: 2 }),
+        },
+      });
+      TestBed.flushEffects();
+      gate.resolve(accepted());
+      expect(await first).toBe(false);
+      expect(posts(request)).toHaveLength(1);
+      expect(store.activeJobs().edit).toBeNull();
+      expect(store.open()).toBe(false);
+      expect(store.displayId()).toBeNull();
+      expect(store.job()).toBeNull();
+      expect(store.submitting()).toBe(false);
+    },
+  );
+
+  it('ignores a held landing answer after the link is abandoned (S5-F2 F5)', async () => {
+    const gate = deferred<Response>();
+    const { store } = setup({ respond: () => gate.promise });
+    store.openLanding('EXP-001');
+    expect(store.open()).toBe(false);
+    store.abandonLanding();
+    gate.resolve(Response.json(userJob()));
+    await flush();
+    expect(store.open()).toBe(false);
+    expect(store.job()).toBeNull();
+    expect(store.displayId()).toBeNull();
+    expect(store.validLanding()).toBeNull();
+    expect(store.loading()).toBe(false);
+  });
+
+  it('closes a valid landing on abandon and keeps the accepted work (S5-F2 F5)', async () => {
+    const { store } = setup({
+      respond: (path) =>
+        path === '/api/users/exports' ? accepted() : Response.json(userJob()),
+    });
+    store.openExport(48);
+    expect(
+      await store.submit(
+        store.profile.exportRequest(source(), {
+          purpose: 'edit',
+          format: 'csv',
+          schedule: null,
+          columns: [],
+        }),
+      ),
+    ).toBe(true);
+    await flush();
+    expect(store.open()).toBe(true);
+    expect(store.job()?.exportFile?.canDownload).toBe(true);
+    // Reopen the retained job from its ?job= link, then leave to a bare link.
+    store.close();
+    expect(store.open()).toBe(false);
+    store.openLanding('EXP-001');
+    await flush();
+    expect(store.open()).toBe(true);
+    expect(store.validLanding()).toBe('EXP-001');
+    expect(store.job()?.exportFile?.canDownload).toBe(true);
+    store.abandonLanding();
+    expect(store.open()).toBe(false);
+    expect(store.job()).toBeNull();
+    expect(store.displayId()).toBeNull();
+    expect(store.validLanding()).toBeNull();
+    expect(store.activeJobs().edit?.displayId).toBe('EXP-001');
+  });
+
+  it.each(['403', 'missing flag', 'string flag', 'network'] as const)(
+    'clears a shown file when an in-place refresh answers %s (S5-F2 F1)',
+    async (mode) => {
+      const fake = new FakeSource();
+      let refresh = false;
+      const ready = userJob();
+      const raw =
+        mode === 'missing flag'
+          ? {
+              ...ready,
+              exportFile: Object.fromEntries(
+                Object.entries(ready.exportFile!).filter(
+                  ([key]) => key !== 'canDownload',
+                ),
+              ),
+            }
+          : mode === 'string flag'
+            ? {
+                ...ready,
+                exportFile: { ...ready.exportFile, canDownload: 'yes' },
+              }
+            : ready;
+      const { store, request } = setup({
+        respond: (path) => {
+          if (!path.startsWith('/api/jobs/')) return Response.json({});
+          if (!refresh) return Response.json(ready);
+          if (mode === '403') return Response.json({}, { status: 403 });
+          if (mode === 'network') throw new Error('offline');
+          return Response.json(raw);
+        },
+      });
+      store.eventSource = () => fake as never;
+      store.openLanding('EXP-001');
+      await flush();
+      expect(store.open()).toBe(true);
+      expect(store.job()?.exportFile?.canDownload).toBe(true);
+      refresh = true;
+      fake.emit('job-changed', jobChanged());
+      await new Promise((resolve) => setTimeout(resolve, 320));
+      expect(store.job()).toBeNull();
+      expect(store.step()).toBe('monitor');
+      expect(store.loading()).toBe(false);
+      expect(store.error()).not.toBe('');
+      expect(
+        request.mock.calls.some(([path]) => String(path).endsWith('/file')),
+      ).toBe(false);
+      store.close();
+    },
+  );
+
+  it('keeps the file facts and removes the link on a valid false refresh (S5-F2 F1)', async () => {
+    const fake = new FakeSource();
+    let refresh = false;
+    const { store } = setup({
+      respond: (path) =>
+        path.startsWith('/api/jobs/')
+          ? Response.json(
+              refresh ? userJob({ file: { canDownload: false } }) : userJob(),
+            )
+          : Response.json({}),
+    });
+    store.eventSource = () => fake as never;
+    store.openLanding('EXP-001');
+    await flush();
+    expect(store.job()?.exportFile?.canDownload).toBe(true);
+    refresh = true;
+    fake.emit('job-changed', jobChanged());
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    expect(store.open()).toBe(true);
+    expect(store.step()).toBe('file');
+    expect(store.job()?.exportFile?.canDownload).toBe(false);
+    expect(store.job()?.exportFile?.rows).toBe(48);
+    expect(store.error()).toBe('');
+    store.close();
   });
 });

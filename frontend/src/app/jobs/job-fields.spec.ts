@@ -159,6 +159,78 @@ describe('progressLines', () => {
     ).toEqual(['48 rows written', 'Google Sheet ready']);
   });
 
+  it('never names a Sheet phase or Sheet file for a user export (S5-F2 F6)', () => {
+    const user = (overrides: Partial<JobSummary> = {}) =>
+      summary({
+        action: 'export-users',
+        displayId: 'EXP-001',
+        entityType: 'user',
+        scope: { kind: 'rows', deviceCount: 48 },
+        exportSummary: { purpose: 'edit' },
+        ...overrides,
+      });
+    expect(
+      progressLines(
+        user({
+          status: 'running',
+          progress: progress({ total: 48, succeeded: 0, pending: 48 }),
+          phase: { name: 'write-rows', done: 32, total: 48 },
+        }),
+      ),
+    ).toEqual(['32 of 48 rows written', 'Writing rows']);
+    expect(
+      progressLines(
+        user({
+          status: 'running',
+          progress: progress({ total: 48, succeeded: 0, pending: 0 }),
+          phase: { name: 'prepare-download', done: 0, total: null },
+        }),
+      ),
+    ).toEqual(['48 of 48 rows written', 'Preparing the download']);
+    // An inconsistent Sheet phase is ignored on a user export.
+    expect(
+      progressLines(
+        user({
+          status: 'running',
+          progress: progress({ total: 48, succeeded: 0, pending: 0 }),
+          phase: { name: 'create-sheet', done: 0, total: null },
+        }),
+      ),
+    ).toEqual(['0 of 48 rows written', 'Writing rows']);
+    expect(
+      progressLines(
+        user({
+          status: 'completed',
+          progress: progress({ total: 48, succeeded: 48, pending: 0 }),
+          phase: { name: 'create-sheet', done: 0, total: null },
+        }),
+      ),
+    ).toEqual(['48 rows written', 'Edit file ready']);
+    expect(
+      progressLines(
+        user({
+          status: 'completed',
+          progress: progress({ total: 48, succeeded: 48, pending: 0 }),
+          phase: { name: 'create-sheet', done: 0, total: null },
+          exportSummary: { purpose: 'report' },
+        }),
+      ),
+    ).toEqual(['48 rows written', 'Report ready']);
+    // The device Sheet export keeps its Sheet wording.
+    expect(
+      progressLines(
+        summary({
+          action: 'export-devices',
+          displayId: 'EXP-003',
+          status: 'completed',
+          progress: progress({ succeeded: 48, pending: 0 }),
+          phase: { name: 'create-sheet', done: 0, total: null },
+          exportSummary: { purpose: 'edit' },
+        }),
+      ),
+    ).toEqual(['48 rows written', 'Google Sheet ready']);
+  });
+
   it('names the Drive failures of a Sheet export', () => {
     expect(
       progressLines(

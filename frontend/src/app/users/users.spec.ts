@@ -11,8 +11,9 @@ import {
 import { RouterTestingHarness } from '@angular/router/testing';
 import { filter, take } from 'rxjs';
 import { vi } from 'vitest';
-import type {
-  UserAttributeCategory,
+import {
+  jobDetailSchema,
+  type UserAttributeCategory,
   UserAttributeEdit,
   UserAttributeField,
   UserFleetStatus,
@@ -25,6 +26,7 @@ import { AuthStore } from '../auth.store';
 import { AccessMeStore } from '../access-scope/access-me.store';
 import { UsersPage } from './users';
 import { UsersStore } from './users.store';
+import { UserExportStore } from './user-export.store';
 import { UserGrid } from './user-grid';
 import { UserAccountBulkDialog } from './user-account-bulk-dialog';
 import {
@@ -167,12 +169,14 @@ function setup(options: {
       id: string;
       permissionVersion: number;
       assetCoverage: { action: string; coverage: 'scoped' }[];
+      grants: unknown[];
     };
   } | null>({
     identity: {
       id: options.principal ?? 'local-test-principal',
       permissionVersion: 1,
       assetCoverage,
+      grants: [],
     },
   });
   const store = {
@@ -1671,7 +1675,12 @@ describe('the in-grid attribute draft (design K26)', () => {
     // The page navigates away before the answer arrives, and another person signs in.
     fixture.destroy();
     session.set({
-      identity: { id: second, permissionVersion: 1, assetCoverage: [] },
+      identity: {
+        id: second,
+        permissionVersion: 1,
+        assetCoverage: [],
+        grants: [],
+      },
     });
     const confirmations = TestBed.inject(UserAttributeConfirmationStore);
     confirmations.restore();
@@ -3752,5 +3761,305 @@ describe('the Users Fleet Status landing (design section 8.4)', () => {
     expect(store.setPredicates.mock.calls).toEqual([[statusLink]]);
     expect(router.url).toBe('/users');
     expect(location.path()).toBe('/users');
+  });
+});
+
+describe('the direct user export handlers and landing (S5-F2 behaviors 1 and 5)', () => {
+  const exportSetup = (options: Parameters<typeof setup>[0]) => {
+    const store = setup(options);
+    TestBed.inject(UserExportStore).eventSource = () =>
+      ({ addEventListener: () => undefined, close: () => undefined }) as never;
+    return store;
+  };
+  const person = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const base = {
+    sync: ready(),
+    page: { matching: 25, total: 25, observedAt: null },
+    actions: ['users:read', 'users:bulk-actions', 'users:export'],
+    selectedCount: 25,
+    principal: person,
+  };
+  type ExportPage = {
+    openExport(): void;
+    openReport(): void;
+    exportClosed(): void;
+  };
+  const page = (fixture: ReturnType<typeof render>) =>
+    fixture.componentInstance as unknown as ExportPage;
+  const posts = (request: ReturnType<typeof vi.fn>) =>
+    request.mock.calls.filter(([path]) => path === '/api/users/exports');
+  const landedJob = () =>
+    jobDetailSchema.parse({
+      jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+      displayId: 'EXP-001',
+      revision: 4,
+      action: 'export-users',
+      status: 'completed',
+      entityType: 'user',
+      scope: { kind: 'rows', deviceCount: 48 },
+      requestedBy: { id: person, displayName: 'Local Admin' },
+      createdAt: '2026-12-24T12:00:00.000Z',
+      startedAt: '2026-12-24T12:00:01.000Z',
+      finishedAt: '2026-12-24T12:00:05.000Z',
+      progress: {
+        total: 48,
+        succeeded: 48,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 0,
+      },
+      cancelRequest: null,
+      failure: null,
+      confirmedBy: null,
+      previewDisplayId: null,
+      changes: null,
+      commandType: null,
+      statusAction: null,
+      deprovisionReason: null,
+      targetOrgUnitPaths: [],
+      canCancel: false,
+      correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      latestActivity: {
+        at: '2026-12-24T12:00:05.000Z',
+        failed: { count: 0, operations: [] },
+        unknown: { count: 0, operations: [] },
+      },
+      phase: null,
+      exportSummary: { purpose: 'edit' },
+      importSummary: null,
+      exportFile: {
+        name: 'users-for-editing-EXP-001.csv',
+        format: 'csv',
+        sizeBytes: 11400,
+        rows: 48,
+        columns: 21,
+        expiresAt: null,
+        sheetUrl: null,
+        canDownload: true,
+      },
+      importSource: null,
+      plan: null,
+      importDisplayId: null,
+      planJobs: null,
+      executionCounts: null,
+    });
+
+  it('opens both paths without users:write and sends no POST', () => {
+    const request = vi.fn();
+    const store = exportSetup({ ...base, request: request as never });
+    const fixture = render();
+    const grid = vi
+      .spyOn(UserGrid.prototype, 'reportColumns')
+      .mockReturnValue([
+        'fullName',
+        'primaryEmail',
+        'attr:Student.grade_level',
+      ]);
+    try {
+      page(fixture).openExport();
+      const exportStore = TestBed.inject(UserExportStore);
+      expect(exportStore.open()).toBe(true);
+      expect(exportStore.purpose()).toBe('edit');
+      expect(exportStore.step()).toBe('configure');
+      expect(posts(request)).toHaveLength(0);
+      // No write dialog and no editable write request from the exporter.
+      expect(
+        fixture.nativeElement.querySelector('app-user-account-bulk-dialog'),
+      ).toBeNull();
+      expect(store.selection.applyOps).not.toHaveBeenCalled();
+
+      exportStore.close();
+      page(fixture).openReport();
+      expect(exportStore.open()).toBe(true);
+      expect(exportStore.purpose()).toBe('report');
+      expect(exportStore.step()).toBe('configure');
+      expect(exportStore.columns()).toEqual([
+        'fullName',
+        'primaryEmail',
+        'attr:Student.grade_level',
+      ]);
+      expect(posts(request)).toHaveLength(0);
+    } finally {
+      grid.mockRestore();
+    }
+  });
+
+  it('refuses a report from the handler when the grid has no visible columns', () => {
+    exportSetup({ ...base });
+    const fixture = render();
+    const grid = vi
+      .spyOn(UserGrid.prototype, 'reportColumns')
+      .mockReturnValue([]);
+    try {
+      page(fixture).openReport();
+      expect(TestBed.inject(UserExportStore).open()).toBe(false);
+    } finally {
+      grid.mockRestore();
+    }
+  });
+
+  it.each([
+    ['offline', { ...base, offline: true }],
+    ['an empty selection', { ...base, selectedCount: 0 }],
+    ['no connected customer', { ...base, sync: null }],
+    [
+      'grants without export coverage',
+      {
+        ...base,
+        coverage: ['users:read', 'users:bulk-actions'],
+      },
+    ],
+    [
+      'missing Bulk Actions',
+      { ...base, actions: ['users:read', 'users:export'] },
+    ],
+    [
+      'missing User Read',
+      { ...base, actions: ['users:bulk-actions', 'users:export'] },
+    ],
+  ])('opens neither path directly with %s', (_, options) => {
+    exportSetup(options);
+    const fixture = render();
+    const grid = vi
+      .spyOn(UserGrid.prototype, 'reportColumns')
+      .mockReturnValue(['fullName', 'primaryEmail']);
+    try {
+      page(fixture).openExport();
+      page(fixture).openReport();
+      const exportStore = TestBed.inject(UserExportStore);
+      expect(exportStore.open()).toBe(false);
+      expect(exportStore.purpose()).toBe('edit');
+    } finally {
+      grid.mockRestore();
+    }
+  });
+
+  it('sends no POST when Users Export coverage is lost while the edit setup is open', async () => {
+    const request = vi.fn();
+    const store = exportSetup({ ...base, request: request as never });
+    const fixture = render();
+    page(fixture).openExport();
+    const exportStore = TestBed.inject(UserExportStore);
+    expect(exportStore.open()).toBe(true);
+    store.session.set({
+      ...store.session()!,
+      identity: {
+        ...store.session()!.identity,
+        assetCoverage: store
+          .session()!
+          .identity.assetCoverage.filter(
+            (entry) => entry.action !== 'users:export',
+          ),
+      },
+    });
+    fixture.detectChanges();
+    expect(
+      await exportStore.submit({
+        gridId: 'users',
+        tabId: store.selectionTab,
+        purpose: 'edit',
+        sort: { field: 'fullName', direction: 'asc' },
+        columns: [],
+      }),
+    ).toBe(false);
+    expect(posts(request)).toHaveLength(0);
+  });
+
+  it('ignores a non-export ?job= value without a request or dialog', async () => {
+    const request = vi.fn();
+    exportSetup({ ...base, request: request as never });
+    const fixture = render();
+    const router = TestBed.inject(Router);
+    router.setUpLocationChangeListener();
+    await router.navigateByUrl('/users?job=JOB-1042');
+    await flush();
+    fixture.detectChanges();
+    expect(request).not.toHaveBeenCalledWith('/api/jobs/JOB-1042');
+    expect(TestBed.inject(UserExportStore).open()).toBe(false);
+    expect(fixture.nativeElement.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('dismisses a pending landing on Back and preserves other parameters (S5-F2 F5)', async () => {
+    const gate = deferred<Response>();
+    const request = vi.fn((path: string) =>
+      path === '/api/jobs/EXP-001'
+        ? gate.promise
+        : Response.json({}, { status: 404 }),
+    );
+    exportSetup({ ...base, request: request as never });
+    const fixture = render();
+    const router = TestBed.inject(Router);
+    const location = TestBed.inject(Location);
+    router.setUpLocationChangeListener();
+    await router.navigateByUrl('/users?keep=1');
+    await router.navigateByUrl('/users?keep=1&job=EXP-001');
+    expect(request).toHaveBeenCalledWith('/api/jobs/EXP-001');
+    expect(TestBed.inject(UserExportStore).open()).toBe(false);
+    location.back();
+    await flush();
+    expect(router.url).toBe('/users?keep=1');
+    gate.resolve(Response.json(landedJob()));
+    await flush();
+    fixture.detectChanges();
+    const exportStore = TestBed.inject(UserExportStore);
+    expect(exportStore.open()).toBe(false);
+    expect(exportStore.job()).toBeNull();
+    expect(exportStore.validLanding()).toBeNull();
+    expect(exportStore.displayId()).toBeNull();
+    expect(fixture.nativeElement.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('drops only job on close of a valid landing and reopens the same link (S5-F2 F5)', async () => {
+    const request = vi.fn((path: string) =>
+      path === '/api/jobs/EXP-001'
+        ? Response.json(landedJob())
+        : Response.json({}, { status: 404 }),
+    );
+    exportSetup({ ...base, request: request as never });
+    const fixture = render();
+    const router = TestBed.inject(Router);
+    router.setUpLocationChangeListener();
+    await router.navigateByUrl('/users?keep=1&job=EXP-001');
+    await flush();
+    fixture.detectChanges();
+    const exportStore = TestBed.inject(UserExportStore);
+    expect(exportStore.open()).toBe(true);
+    expect(exportStore.validLanding()).toBe('EXP-001');
+    expect(
+      fixture.nativeElement.querySelector('[role="dialog"]'),
+    ).not.toBeNull();
+    exportStore.close();
+    page(fixture).exportClosed();
+    await vi.waitFor(() => expect(router.url).toBe('/users?keep=1'));
+    expect(exportStore.open()).toBe(false);
+    expect(exportStore.validLanding()).toBeNull();
+    // The same link opens the dialog again.
+    await router.navigateByUrl('/users?keep=1&job=EXP-001');
+    await flush();
+    fixture.detectChanges();
+    expect(exportStore.open()).toBe(true);
+    expect(exportStore.validLanding()).toBe('EXP-001');
+  });
+
+  it('dismisses a pending landing when the page is destroyed (S5-F2 F5)', async () => {
+    const gate = deferred<Response>();
+    const request = vi.fn(() => gate.promise);
+    exportSetup({ ...base, request: request as never });
+    const fixture = render();
+    const router = TestBed.inject(Router);
+    router.setUpLocationChangeListener();
+    await router.navigateByUrl('/users?job=EXP-001');
+    expect(request).toHaveBeenCalledWith('/api/jobs/EXP-001');
+    fixture.destroy();
+    gate.resolve(Response.json(landedJob()));
+    await flush();
+    const exportStore = TestBed.inject(UserExportStore);
+    expect(exportStore.open()).toBe(false);
+    expect(exportStore.job()).toBeNull();
+    expect(exportStore.validLanding()).toBeNull();
+    expect(exportStore.activeJobs().edit).toBeNull();
   });
 });

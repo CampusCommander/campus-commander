@@ -2133,10 +2133,11 @@ describe('cancel', () => {
       phase: { name: 'write-rows', done: 32, total: 48 },
       progress: progress({
         total: 48,
-        succeeded: 32,
+        // Production keeps succeeded at zero during the write phase; the phase holds the count.
+        succeeded: 0,
         failed: 0,
         unknown: 0,
-        pending: 16,
+        pending: 48,
       }),
       canCancel: true,
     });
@@ -2163,6 +2164,42 @@ describe('cancel', () => {
     expect(cancelState(waiting)).toBe('request');
     expect(cancelState({ ...userJob, canCancel: false })).toBe('none');
     expect(cancelState(waiting)).not.toBe('none');
+  });
+
+  it('keeps the completed count when a user export phase resets for the file (S5-F2)', () => {
+    const userJob = running({
+      displayId: 'EXP-002',
+      action: 'export-users',
+      entityType: 'user',
+      scope: { kind: 'rows', deviceCount: 48 },
+      phase: { name: 'prepare-download', done: 0, total: null },
+      progress: progress({
+        total: 48,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+        pending: 0,
+      }),
+      canCancel: true,
+    });
+    expect(cancelQuestion(userJob).paragraphs[0]).toBe(
+      '48 of 48 rows are written. The export stops at its next batch.',
+    );
+    const ready = {
+      ...userJob,
+      status: 'completed' as const,
+      phase: { name: 'prepare-download' as const, done: 0, total: null },
+      progress: progress({
+        total: 48,
+        succeeded: 48,
+        failed: 0,
+        unknown: 0,
+        pending: 0,
+      }),
+    };
+    expect(latestActivityLine(ready)).toContain(
+      '48 of 48 rows written. The export file is ready.',
+    );
   });
 
   it('counts the completed write phase of an export that prepares its file', () => {

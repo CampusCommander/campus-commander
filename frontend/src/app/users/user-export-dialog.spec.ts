@@ -237,6 +237,7 @@ function setup(
     button,
     request,
     session,
+    users,
   };
 }
 
@@ -522,5 +523,161 @@ describe('UserExportDialog (behaviors 2 and 6)', () => {
         ([path]) => typeof path === 'string' && path.includes('/cancel'),
       ),
     ).toBe(false);
+  });
+
+  it('holds one POST on a double click and resumes the held start after reopen (S5-F2 F4)', async () => {
+    let release: (value: Response) => void = () => undefined;
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const { store, render, panel, text, button, request } = setup({
+      submit: () => held,
+    });
+    store.openExport(48);
+    await render();
+    button('Export 48 users')?.click();
+    button('Export 48 users')?.click();
+    await render();
+    expect(
+      request.mock.calls.filter(([path]) => path === '/api/users/exports'),
+    ).toHaveLength(1);
+    expect(text()).toContain('Starting the export…');
+    expect(button('Starting the export…')?.disabled).toBe(true);
+
+    // Close and reopen the same setup while the POST is held.
+    button('Cancel')?.click();
+    await render();
+    expect(panel()).toBeNull();
+    store.openExport(48);
+    await render();
+    expect(text()).toContain('Starting the export…');
+    button('Export 48 users')?.click();
+    await render();
+    expect(
+      request.mock.calls.filter(([path]) => path === '/api/users/exports'),
+    ).toHaveLength(1);
+
+    release(
+      Response.json(
+        {
+          jobId: JOB,
+          displayId: 'EXP-001',
+          status: 'accepted',
+          rows: 48,
+          omittedCount: 2,
+        },
+        { status: 201 },
+      ),
+    );
+    await render();
+    await render();
+    expect(text()).toContain('EXP-001');
+    expect(text()).toContain('Ready');
+    expect(
+      request.mock.calls.filter(([path]) => path === '/api/users/exports'),
+    ).toHaveLength(1);
+  });
+
+  it('sends one POST for a fast success and a fast refusal double click', async () => {
+    const fast = setup();
+    fast.store.openExport(48);
+    await fast.render();
+    fast.button('Export 48 users')?.click();
+    fast.button('Export 48 users')?.click();
+    await fast.render();
+    expect(
+      fast.request.mock.calls.filter(([path]) => path === '/api/users/exports'),
+    ).toHaveLength(1);
+
+    const refused = setup({
+      submit: () =>
+        Response.json({ reason: 'selection-expired' }, { status: 409 }),
+    });
+    refused.store.openExport(48);
+    await refused.render();
+    refused.button('Export 48 users')?.click();
+    refused.button('Export 48 users')?.click();
+    await refused.render();
+    expect(
+      refused.request.mock.calls.filter(
+        ([path]) => path === '/api/users/exports',
+      ),
+    ).toHaveLength(1);
+    expect(refused.text()).toContain('Your selection expired.');
+  });
+
+  it('sends nothing when the selection changes during setup', async () => {
+    const { store, render, text, button, request, users } = setup();
+    store.openExport(48);
+    await render();
+    users.selectedCount.set(47);
+    users.selection.revision.update((value) => value + 1);
+    button('Export 48 users')?.click();
+    await render();
+    expect(
+      request.mock.calls.filter(([path]) => path === '/api/users/exports'),
+    ).toHaveLength(0);
+    expect(text()).toContain('Your selection expired. Select the users again.');
+  });
+
+  it('keeps focus in the dialog across start and completion and announces status (S5-F2 F7)', async () => {
+    const running = detail({
+      displayId: 'EXP-001',
+      status: 'running',
+      finishedAt: null,
+      phase: { name: 'write-rows', done: 32, total: 48 },
+      exportFile: null,
+      progress: {
+        total: 48,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 48,
+      },
+    });
+    const { store, render, panel, button } = setup({
+      details: { 'EXP-001': running },
+    });
+    store.openExport(48);
+    await render();
+    const root = panel()!;
+    const status = () =>
+      root
+        .querySelector('[role="status"]')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim() ?? '';
+    expect(status()).toBe('');
+    button('Export 48 users')?.focus();
+    button('Export 48 users')?.click();
+    await render();
+    await render();
+    expect(status()).toContain('Job EXP-001 · Running. Write rows 32 of 48');
+    expect(root.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(button('Close'));
+    // Escape reaches the document handler even when focus left the action bar.
+    document.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+    );
+    await render();
+    expect(store.open()).toBe(false);
+    expect(store.activeJobs().edit?.displayId).toBe('EXP-001');
+  });
+
+  it('announces completion with the ready status (S5-F2 F7)', async () => {
+    const { store, render, panel, button } = setup();
+    store.openExport(48);
+    await render();
+    button('Export 48 users')?.click();
+    await render();
+    await render();
+    const status = panel()
+      ?.querySelector('[role="status"]')
+      ?.textContent?.replace(/\s+/g, ' ')
+      .trim();
+    expect(status).toContain('Job EXP-001 · Completed · Ready');
+    expect(panel()?.contains(document.activeElement)).toBe(true);
   });
 });

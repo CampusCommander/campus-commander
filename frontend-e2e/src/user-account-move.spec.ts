@@ -1635,6 +1635,8 @@ test.describe('the browser states of Move to OU', () => {
       'Export',
       'Reports',
     ]);
+    // Opening the larger menu still prepares no move.
+    await expect(campus.of('prepare')).toEqual([]);
     await inspect(page, 'menu', menu);
     for (const item of await menu.getByRole('menuitem').all())
       expect(await textContrast(item)).toBeGreaterThanOrEqual(4.5);
