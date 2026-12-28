@@ -419,8 +419,8 @@ export class UsersPage implements OnInit, OnDestroy {
     this.destroyed = true;
     this.landingToken += 1;
     this.querySub?.unsubscribe();
-    // A job landing and its held read end with the page (S5-F2 F5).
-    this.userExport.abandonLanding();
+    // A job landing, the grid-start export dialog and its reads end with the page (S5-F2 F5).
+    this.userExport.leaveView();
     this.userExport.setColumnsSource(null);
     // A preview that no confirmation owns dies with the page, so its list is released (R3-B).
     this.releasePrepared();

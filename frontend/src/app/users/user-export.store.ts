@@ -150,6 +150,22 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
     if (this.landingRequest === null && this.validLanding() === null) return;
     this.landingRequest = null;
     this.validLanding.set(null);
+    this.dismissView();
+  }
+
+  /**
+   * The Users page ended: close its dialog view and fence its reads, including grid-started
+   * work. Accepted jobs stay in the tab for an explicit reopen (S5-F2 F5).
+   */
+  leaveView(): void {
+    this.landingRequest = null;
+    this.validLanding.set(null);
+    this.setup = null;
+    this.dismissView();
+  }
+
+  /** Close the shown dialog without releasing this tab's retained jobs (S5-F2 F5). */
+  private dismissView(): void {
     this.close();
     this.job.set(null);
     this.displayId.set(null);
