@@ -2242,6 +2242,90 @@ test('S2-B8: a device command reads issueCommands and a move sends its destinati
   ]);
 });
 
+test('S5-B6: a user import reads its item actions and a move sends its destination without a path', async () => {
+  const screened = [];
+  const db = happyDatabase([
+    [
+      'cc.screen_job_batch_scope(',
+      (values) => {
+        const items = JSON.parse(values[2]);
+        screened.push(...items);
+        return items.map((item) => ({ item_id: item.id, outside: true }));
+      },
+    ],
+  ]);
+  arrange(db, [READ, MANAGE]);
+  const jobId = runningJobId(1);
+  runningList = () => [
+    runningJobRow(1, { type: 'userImportApply', display_id: 'CHG-001' }),
+  ];
+  runningFiles.set(jobConfigPath(jobId), {
+    type: 'userImportApply',
+    jobId,
+    customerId: CUSTOMER,
+    batchSize: 250,
+    options: { roundSize: 250, fields: [] },
+    data: {
+      users: [
+        {
+          'user-move': {
+            row: 2,
+            primaryEmail: 'move@example.org',
+            changes: [
+              {
+                type: 'org-unit',
+                currentValue: '/Schools/Secret-0',
+                newValue: '/Schools/New',
+              },
+            ],
+          },
+        },
+        {
+          'user-status': {
+            row: 3,
+            primaryEmail: 'status@example.org',
+            changes: [
+              {
+                type: 'status',
+                currentValue: 'active',
+                newValue: 'suspended',
+              },
+            ],
+          },
+        },
+      ],
+      recorded: {
+        'user-move': { orgUnitPath: '/Schools/Secret-0' },
+        'user-status': { orgUnitPath: '/Schools/Secret-1' },
+      },
+    },
+  });
+  const moved = await call(
+    'POST',
+    `/api/access/roles/${ROLE_ID}`,
+    saveRoleBody,
+  );
+  assert.equal(moved.status, 200);
+  assert.deepEqual(moved.body.runningJobs, [
+    { displayId: 'CHG-001', entity: 'user', skippedCount: 2 },
+  ]);
+  assert.deepEqual(screened, [
+    {
+      id: 'user-move',
+      entity: 'user',
+      actions: ['users:write', 'users:bulk-actions'],
+      path: '/Schools/Secret-0',
+      destination: '/Schools/New',
+    },
+    {
+      id: 'user-status',
+      entity: 'user',
+      actions: ['users:write', 'users:bulk-actions'],
+      path: '/Schools/Secret-1',
+    },
+  ]);
+});
+
 test('S2-B8: the reader opens the store on first use and retries a failed open', async () => {
   let opens = 0;
   let failOpen = true;

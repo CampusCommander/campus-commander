@@ -19,6 +19,7 @@ import {
   jobExportFileFormatSchema,
   jobExportPurposeSchema,
   userExportFileName,
+  userImportOutputsSchema,
   type DeprovisionReason,
   type DeviceExportFormat,
   type JobAction,
@@ -26,6 +27,7 @@ import {
   type JobPhase,
   type JobPhaseName,
   type JobStatus,
+  type UserImportOutputs,
 } from '@campus/application-contracts';
 import { z } from 'zod';
 import { jobVisibleSql } from './job-visibility';
@@ -178,6 +180,20 @@ export const JOB_TYPE_READS: Readonly<Record<string, JobTypeRead>> =
     // Slice 9c: the import apply type runs the steps of `deviceUpdate`, so its read entry is the
     // same single result step.
     deviceImportApply: Object.freeze({ resultStep: 'verifyApiData' }),
+    // Users S5-B6: the user validation runs the same five steps as the device validation, and the
+    // user change job runs the same steps as the device change job.
+    userImportValidate: Object.freeze({
+      resultStep: 'validateRows',
+      phases: Object.freeze({
+        readSource: 'header-check',
+        selectStale: 'refresh',
+        fetchFromApi: 'refresh',
+        updateEntityCache: 'refresh',
+        validateRows: 'compare',
+      }),
+      singleSteps: Object.freeze(['readSource']),
+    }),
+    userImportApply: Object.freeze({ resultStep: 'verifyApiData' }),
     // Audit card 14: both change report types read their counts from the readEntityChanges step.
     deviceChangeReport: Object.freeze({ resultStep: 'readEntityChanges' }),
     userChangeReport: Object.freeze({ resultStep: 'readEntityChanges' }),
@@ -722,6 +738,49 @@ export async function readExecutionImportOutputs(
 }
 
 /**
+ * Read the `outputs` block of `results.json` of one user validation execution. The shape is
+ * `userImportOutputsSchema`, whose `counts` can be null. A failed, cancelled, or needs-review
+ * execution may hold no block; a completed execution without one is a fault.
+ */
+export async function readExecutionUserImportOutputs(
+  store: Pick<JobFileStore, 'readJson'>,
+  jobId: string,
+  executionId: string,
+  status: string,
+): Promise<UserImportOutputs | null> {
+  const optional = status !== 'completed' && status !== 'completed-with-errors';
+  let document: unknown;
+  try {
+    document = await store.readJson(
+      resultsPath(jobId, executionId),
+      maximumResultsFileBytes,
+    );
+  } catch (error) {
+    if (optional && error instanceof JobFileNotFoundError) return null;
+    throw new ServiceUnavailableException(
+      { reason: 'job-store-unavailable' },
+      { cause: error },
+    );
+  }
+  if (
+    typeof document !== 'object' ||
+    document === null ||
+    Array.isArray(document)
+  )
+    throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
+  if (!Object.prototype.hasOwnProperty.call(document, 'outputs')) {
+    if (optional) return null;
+    throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
+  }
+  const block = z
+    .object({ outputs: userImportOutputsSchema })
+    .safeParse(document);
+  if (!block.success)
+    throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
+  return block.data.outputs;
+}
+
+/**
  * Attach the source type and the terminal outputs of each new-model validation row, so the Jobs
  * grid, the activity read, and the job header build the import summary without touching an old
  * detail row (slice 9b scope item 8). A read fault leaves the facts null; the list still opens.
@@ -731,7 +790,10 @@ export async function attachExecutionImportFacts(
   rows: Record<string, unknown>[],
 ): Promise<void> {
   for (const row of rows) {
-    if (row['type'] !== 'deviceImportValidate') continue;
+    const type = row['type'];
+    const device = type === 'deviceImportValidate';
+    const user = type === 'userImportValidate';
+    if (!device && !user) continue;
     try {
       const source = await readExecutionImportSource(
         store,
@@ -753,12 +815,19 @@ export async function attachExecutionImportFacts(
     )
       continue;
     try {
-      const outputs = await readExecutionImportOutputs(
-        store,
-        String(row['job_id']),
-        String(executionId),
-        status,
-      );
+      const outputs = device
+        ? await readExecutionImportOutputs(
+            store,
+            String(row['job_id']),
+            String(executionId),
+            status,
+          )
+        : await readExecutionUserImportOutputs(
+            store,
+            String(row['job_id']),
+            String(executionId),
+            status,
+          );
       if (outputs !== null) row['import_outputs'] = outputs;
     } catch {
       // A row without outputs keeps the zero summary in this answer.

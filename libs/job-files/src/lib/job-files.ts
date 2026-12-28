@@ -34,6 +34,8 @@ const REPORT_FILE = 'report.json';
 const STEP_INDEX_FILE = 'index.json';
 /** The uploaded import source of a job, under the 1 GiB cap (owner answer 1, card 9b ruling 1). */
 const UPLOAD_FILE = 'upload.csv';
+/** The change counts and names of the users of a change job (S5-B6 decision of the eng-lead). */
+const IMPORT_USERS_FILE = 'importUsers.json';
 
 /**
  * The step names of design section 7.1, including `selectStale` for the stale selection of an
@@ -98,7 +100,8 @@ export type JobFileParts =
   | { kind: 'results'; jobId: string; executionId: string }
   | { kind: 'export'; jobId: string; executionId: string }
   | { kind: 'report'; jobId: string; executionId: string }
-  | { kind: 'upload'; jobId: string };
+  | { kind: 'upload'; jobId: string }
+  | { kind: 'import-users'; jobId: string };
 
 /** The measured bytes of one written file. */
 export interface JobFileDescriptor {
@@ -245,6 +248,14 @@ export function uploadPath(jobId: string): string {
 }
 
 /**
+ * `{jobId}/importUsers.json`, the per-user change count and name of one change job. S5-B8 writes
+ * it before `jobConfig.json` and the job rows read it for their totals and pages.
+ */
+export function importUsersPath(jobId: string): string {
+  return `${identity(jobId)}/${IMPORT_USERS_FILE}`;
+}
+
+/**
  * Read one stored relative path of design section 5.1. The accepted forms are the only ones
  * that a store call accepts. Every other form throws `JobFilePathError`.
  */
@@ -271,6 +282,8 @@ export function parseJobFilePath(relative: string): JobFileParts {
     // stays refused.
     if (segments[1] === UPLOAD_FILE)
       return { kind: 'upload', jobId: identity(segments[0]) };
+    if (segments[1] === IMPORT_USERS_FILE)
+      return { kind: 'import-users', jobId: identity(segments[0]) };
     throw new JobFilePathError();
   }
   if (segments.length === 3) {

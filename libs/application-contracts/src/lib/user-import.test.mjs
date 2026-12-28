@@ -30,6 +30,7 @@ import {
   userImportExecuteRequestSchema,
   userImportJobItemSchema,
   userImportJobOptionsSchema,
+  userImportJobUsersSchema,
   userImportNotRunSchema,
   userImportOutputsSchema,
   userImportOutsideAccessText,
@@ -1527,6 +1528,54 @@ test('S5-W2a the outputs hold the counts, the refresh, the summary, and one sour
       { ...importOutputs, ...fault },
       JSON.stringify(fault).slice(0, 80),
     );
+});
+
+test('S5-B6 importUsers.json is strict and names each user once with at least one change', () => {
+  const valid = {
+    version: 1,
+    notRun: 2,
+    users: [
+      { userId: 'user-1', userName: 'Lee Tran', changes: 3 },
+      { userId: 'user-2', userName: null, changes: 1 },
+    ],
+  };
+  passes(userImportJobUsersSchema, valid);
+  refuses(
+    userImportJobUsersSchema,
+    { ...valid, extra: true },
+    'an extra root key',
+  );
+  refuses(
+    userImportJobUsersSchema,
+    { ...valid, version: 2 },
+    'another version',
+  );
+  refuses(
+    userImportJobUsersSchema,
+    { ...valid, users: [{ ...valid.users[0], changes: 0 }] },
+    'no change',
+  );
+  refuses(
+    userImportJobUsersSchema,
+    {
+      ...valid,
+      users: [valid.users[0], valid.users[0]],
+    },
+    'a repeated user',
+  );
+  refuses(
+    userImportJobUsersSchema,
+    {
+      ...valid,
+      users: [{ ...valid.users[0], values: { Year: '2026' } }],
+    },
+    'an attribute value in the file',
+  );
+  refuses(
+    userImportJobUsersSchema,
+    { ...valid, notRun: -1 },
+    'a negative notRun',
+  );
 });
 
 test('S5-W2a the split row texts and the administrator warning hold their drafted words', () => {

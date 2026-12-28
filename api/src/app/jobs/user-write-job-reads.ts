@@ -1,27 +1,39 @@
 import { z } from 'zod';
 import {
   JOB_BATCH_INPUT_MAX_BYTES,
+  USER_IMPORT_FAILED_OUTCOMES,
+  USER_IMPORT_PAGE_SIZE,
   jobAccountOutcomeSchema,
   jobBatchOutcomeSchema,
   jobFailureSchema,
   jsonDictionarySchema,
   userAccountFailureText,
   userAccountJobItemSchema,
+  userAttributeWireValue,
+  userImportChangeRowsPageSchema,
+  userImportJobItemSchema,
+  userImportJobUsersSchema,
   userPasswordResetFailureText,
   userPasswordResetOutcomeSchema,
   type JobAccountOutcome,
   type JobAccountRow,
+  type JobAccountRowView,
   type JobBatchOutcome,
+  type UserImportJobChange,
+  type UserImportJobItem,
+  type UserImportJobUsers,
   type UserPasswordResetOutcome,
 } from '@campus/application-contracts';
 import {
   batchPath,
   batchResultsPath,
+  importUsersPath,
   jobConfigPath,
   resultsPath,
   type JobFileStore,
 } from '@campus/job-files';
 import {
+  TERMINAL_EXECUTION_STATUSES,
   maximumJobConfigBytes,
   maximumResultsFileBytes,
   recordedUserSchema,
@@ -395,9 +407,12 @@ const accountJobConfigSchema = z.object({
 /** The worker writes a code on each failure entry, so an entry without one is a fault. */
 const accountFailureSchema = outcomeSchema.required({ error: true });
 
+/** The store operations that an outcome read uses. */
+type OutcomeStore = Pick<JobFileStore, 'readJson' | 'exists'>;
+
 /** The outcomes of one account result file. Its `success` list alone makes a user Succeeded. */
 async function readAccountOutcomes(
-  store: JobFileStore,
+  store: OutcomeStore,
   path: string,
   schema: typeof resultFileSchema = resultFileSchema,
 ): Promise<Map<string, UserAttributeOutcome>> {
@@ -413,7 +428,7 @@ async function readAccountOutcomes(
 
 /** The newest outcomes of one batch of a running execution, or null before its first result. */
 async function readOpenAccountOutcomes(
-  store: JobFileStore,
+  store: OutcomeStore,
   jobId: string,
   executionId: string,
   batch: number,
@@ -427,6 +442,17 @@ async function readOpenAccountOutcomes(
   return withOpenReadBack(
     await readAccountOutcomes(store, pathOf(VALUE_RECORDED_STEP)),
   );
+}
+
+/** The failure text of one outcome, from the present account texts of the contracts. */
+function failureTextOf(result: UserAttributeOutcome): string | null {
+  const { outcome, failure, googleReason } = result;
+  return failure === null
+    ? null
+    : userAccountFailureText(
+        failure,
+        outcome === 'failed' ? googleReason : null,
+      );
 }
 
 /**
@@ -465,7 +491,7 @@ export async function readUserAccountRows(
     const result = outcomes === null ? PENDING : outcomes.get(userId);
     if (result === undefined)
       throw new Error('The result file holds no entry of a user.');
-    const { outcome, failure, googleReason } = result;
+    const { outcome } = result;
     rows.push({
       operation: index + 1,
       userId,
@@ -474,13 +500,7 @@ export async function readUserAccountRows(
       currentValue: entry.before,
       newValue: entry.after,
       outcome: jobAccountOutcomeSchema.parse(outcome),
-      failureText:
-        failure === null
-          ? null
-          : userAccountFailureText(
-              failure,
-              outcome === 'failed' ? googleReason : null,
-            ),
+      failureText: failureTextOf(result),
     });
   }
   return rows;
@@ -515,4 +535,469 @@ export function userPasswordResetJobRow(stored: unknown): JobAccountRow {
     outcome: passwordResetOutcomes[outcome],
     failureText: userPasswordResetFailureText(outcome, reason),
   };
+}
+
+/** The store operations that the change row reader uses. */
+type ImportRowStore = Pick<JobFileStore, 'readJson' | 'exists'>;
+
+/** The batch row of one user import change job, as the read query of the jobs service returns it. */
+export interface UserImportBatchRow {
+  readonly step_name: 'updateApiData' | 'verifyApiData';
+  readonly batch: number;
+  readonly status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+  readonly item_count: number;
+  readonly success_count: number;
+  readonly failure_count: number;
+  readonly skipped_count: number;
+  readonly cancelled_count: number;
+  readonly unknown_count: number;
+  readonly expired_count: number;
+}
+
+const importBatchRowSchema = z.object({
+  step_name: z.enum(['updateApiData', 'verifyApiData']),
+  batch: z.coerce.number().int().min(0),
+  status: z.enum(['pending', 'running', 'succeeded', 'failed', 'cancelled']),
+  item_count: z.coerce.number().int().min(0),
+  success_count: z.coerce.number().int().min(0),
+  failure_count: z.coerce.number().int().min(0),
+  skipped_count: z.coerce.number().int().min(0),
+  cancelled_count: z.coerce.number().int().min(0),
+  unknown_count: z.coerce.number().int().min(0),
+  expired_count: z.coerce.number().int().min(0),
+});
+
+/** Parse the batch rows of one user import execution from the row shape of the database. */
+export function userImportBatchRows(
+  rows: readonly Record<string, unknown>[],
+): UserImportBatchRow[] {
+  return rows.map((row) => importBatchRowSchema.parse(row));
+}
+
+/** The SQL that reads the data and read-back batch rows of one execution. */
+export const USER_IMPORT_BATCH_ROWS_SQL =
+  'SELECT step_name,batch,status,item_count,success_count,failure_count,' +
+  'skipped_count,cancelled_count,unknown_count,expired_count ' +
+  'FROM cc.job_execution_batches ' +
+  "WHERE execution_id=$1 AND step_name IN ('updateApiData','verifyApiData') " +
+  'ORDER BY step_name,batch';
+
+/** Read the strict `importUsers.json` of one change job. A missing or invalid file throws. */
+export async function readUserImportUsers(
+  store: Pick<JobFileStore, 'readJson'>,
+  jobId: string,
+): Promise<UserImportJobUsers> {
+  return userImportJobUsersSchema.parse(
+    await store.readJson(importUsersPath(jobId), maximumJobConfigBytes),
+  );
+}
+
+const importJobConfigSchema = z.object({
+  data: z.object({ users: z.array(userImportJobItemSchema) }),
+});
+const importBatchFileSchema = z.strictObject({
+  batch: z.number().int().min(0),
+  users: z.array(userImportJobItemSchema),
+});
+type ImportJobEntry = z.infer<typeof userImportJobItemSchema>[string];
+interface ImportItem {
+  readonly userId: string;
+  readonly entry: ImportJobEntry;
+}
+function importItemOf(item: UserImportJobItem): ImportItem {
+  const [userId, entry] = singleEntry<ImportJobEntry>(item, 'import job item');
+  return { userId, entry };
+}
+
+/** The item order and change counts of the items must equal those of `importUsers.json`. */
+function checkImportItems(
+  users: UserImportJobUsers['users'],
+  items: readonly ImportItem[],
+  what: string,
+): void {
+  if (items.length !== users.length)
+    throw new Error(`The ${what} holds another item count.`);
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]!;
+    const user = users[index]!;
+    if (item.userId !== user.userId)
+      throw new Error(`The ${what} is not in the import users order.`);
+    if (item.entry.changes.length !== user.changes)
+      throw new Error(`The ${what} holds another change count.`);
+  }
+}
+
+interface ImportBatchLayout {
+  readonly updates: readonly UserImportBatchRow[];
+  readonly verifies: readonly UserImportBatchRow[];
+  readonly starts: readonly number[];
+}
+/** The contiguous batch rows of one execution, in the item order of the job. */
+function importBatchLayout(
+  batches: readonly UserImportBatchRow[],
+  userCount: number,
+): ImportBatchLayout {
+  const sorted = (
+    step: UserImportBatchRow['step_name'],
+  ): UserImportBatchRow[] =>
+    batches
+      .filter((row) => row.step_name === step)
+      .sort((left, right) => left.batch - right.batch);
+  const updates = sorted('updateApiData');
+  const verifies = sorted('verifyApiData');
+  if (updates.length === 0)
+    throw new Error('The batch rows hold no data step.');
+  const check = (rows: readonly UserImportBatchRow[]): void => {
+    rows.forEach((row, index) => {
+      if (row.batch !== index)
+        throw new Error('The batch rows are not contiguous.');
+      if (row.item_count < 1) throw new Error('The batch row holds no item.');
+    });
+  };
+  check(updates);
+  if (verifies.length > 0) {
+    check(verifies);
+    if (verifies.length !== updates.length)
+      throw new Error('The read-back batch rows hold another batch count.');
+    verifies.forEach((row, index) => {
+      if (row.item_count !== updates[index]!.item_count)
+        throw new Error('The read-back batch row holds another item count.');
+    });
+  }
+  const starts: number[] = [];
+  let total = 0;
+  for (const row of updates) {
+    starts.push(total);
+    total += row.item_count;
+  }
+  if (total !== userCount)
+    throw new Error('The batch rows do not match the import users file.');
+  return { updates, verifies, starts };
+}
+
+/** The outcomes of a terminal change job, from its `results.json` alone. */
+async function readImportTerminalOutcomes(
+  store: ImportRowStore,
+  jobId: string,
+  executionId: string,
+  users: UserImportJobUsers['users'],
+): Promise<UserAttributeOutcome[]> {
+  const outcomes = await readAccountOutcomes(
+    store,
+    resultsPath(jobId, executionId),
+    endedFileSchema(jobId, executionId),
+  );
+  return users.map((user) => {
+    const outcome = outcomes.get(user.userId);
+    if (outcome === undefined)
+      throw new Error('The result file holds no entry of a user.');
+    return outcome;
+  });
+}
+
+/**
+ * The outcomes of the users of a running change job, in item order. A batch that ended without a
+ * failure is all Succeeded without a file. A batch with a read-back result uses that file; without
+ * it the `updateApiData` file stands in and an open read-back reads Pending.
+ */
+async function readImportRunningOutcomes(
+  store: ImportRowStore,
+  jobId: string,
+  executionId: string,
+  layout: ImportBatchLayout,
+  users: UserImportJobUsers['users'],
+): Promise<UserAttributeOutcome[]> {
+  const outcomes: UserAttributeOutcome[] = [];
+  for (let index = 0; index < layout.updates.length; index += 1) {
+    const update = layout.updates[index]!;
+    const verify = layout.verifies[index];
+    const start = layout.starts[index]!;
+    const slice = users.slice(start, start + update.item_count);
+    const clean =
+      verify !== undefined &&
+      verify.status === 'succeeded' &&
+      verify.failure_count === 0 &&
+      verify.success_count === verify.item_count &&
+      verify.item_count === update.item_count;
+    if (clean) {
+      for (let at = 0; at < slice.length; at += 1) outcomes.push(SUCCEEDED);
+      continue;
+    }
+    let batchOutcomes: ReadonlyMap<string, UserAttributeOutcome> | null = null;
+    if (!(verify === undefined && update.status === 'pending')) {
+      batchOutcomes = await readOpenAccountOutcomes(
+        store,
+        jobId,
+        executionId,
+        index,
+      );
+    }
+    if (batchOutcomes === null) {
+      for (let at = 0; at < slice.length; at += 1) outcomes.push(PENDING);
+      continue;
+    }
+    if (batchOutcomes.size !== slice.length)
+      throw new Error('The result file holds another item count.');
+    for (const user of slice) {
+      const outcome = batchOutcomes.get(user.userId);
+      if (outcome === undefined)
+        throw new Error('The result file holds no entry of a user.');
+      outcomes.push(outcome);
+    }
+  }
+  return outcomes;
+}
+
+/** The executed counts and pages of one user import change job. */
+export interface UserImportChangeExecution {
+  readonly id: string;
+  readonly terminal: boolean;
+  readonly batches: readonly UserImportBatchRow[];
+}
+export interface UserImportChangeRowsInput {
+  readonly jobId: string;
+  readonly execution: UserImportChangeExecution | null;
+  readonly view: JobAccountRowView;
+  readonly page: number;
+}
+export interface UserImportExecutionCounts {
+  readonly succeeded: number;
+  readonly failed: number;
+  readonly unknown: number;
+  readonly skipped: number;
+  readonly expired: number;
+  readonly cancelled: number;
+  readonly pending: number;
+  readonly notRun: number;
+}
+
+type OutcomeCounts = Record<JobAccountOutcome | 'all', number>;
+function emptyOutcomeCounts(): OutcomeCounts {
+  return {
+    all: 0,
+    succeeded: 0,
+    failed: 0,
+    unknown: 0,
+    skipped: 0,
+    cancelled: 0,
+    pending: 0,
+  };
+}
+
+/**
+ * The page of change rows of one user import change job (S5-B6 scope item 1). It pages by change,
+ * so a user whose changes cross a page end stands on both pages with the changes of that page.
+ * Every fault of a file, every mismatch of the item order, and every user without an entry throws,
+ * and the caller answers 503.
+ */
+export async function readUserImportChangeRows(
+  store: ImportRowStore,
+  input: UserImportChangeRowsInput,
+): Promise<z.infer<typeof userImportChangeRowsPageSchema>> {
+  const users = await readUserImportUsers(store, input.jobId);
+  const execution = input.execution;
+  const hasBatches = execution !== null && execution.batches.length > 0;
+  let configItems: ImportItem[] | null = null;
+  if (!hasBatches) {
+    const config = importJobConfigSchema.parse(
+      await store.readJson(jobConfigPath(input.jobId), maximumJobConfigBytes),
+    );
+    configItems = config.data.users.map(importItemOf);
+    checkImportItems(users.users, configItems, 'job config');
+  }
+  const layout =
+    hasBatches && execution !== null
+      ? importBatchLayout(execution.batches, users.users.length)
+      : null;
+  let outcomes: UserAttributeOutcome[];
+  if (execution === null) {
+    outcomes = users.users.map(() => PENDING);
+  } else if (execution.terminal) {
+    outcomes = await readImportTerminalOutcomes(
+      store,
+      input.jobId,
+      execution.id,
+      users.users,
+    );
+  } else if (layout !== null) {
+    outcomes = await readImportRunningOutcomes(
+      store,
+      input.jobId,
+      execution.id,
+      layout,
+      users.users,
+    );
+  } else {
+    outcomes = users.users.map(() => PENDING);
+  }
+  const accountOutcomes = outcomes.map((result) =>
+    jobAccountOutcomeSchema.parse(result.outcome),
+  );
+  const userTotals = emptyOutcomeCounts();
+  const changeTotals = emptyOutcomeCounts();
+  users.users.forEach((user, index) => {
+    const outcome = accountOutcomes[index]!;
+    userTotals[outcome] += 1;
+    userTotals.all += 1;
+    changeTotals[outcome] += user.changes;
+    changeTotals.all += user.changes;
+  });
+  const entries: { index: number; start: number; end: number }[] = [];
+  let viewTotal = 0;
+  for (let index = 0; index < users.users.length; index += 1) {
+    const outcome = accountOutcomes[index]!;
+    if (
+      input.view === 'failed' &&
+      !USER_IMPORT_FAILED_OUTCOMES.includes(outcome)
+    )
+      continue;
+    const count = users.users[index]!.changes;
+    entries.push({ index, start: viewTotal, end: viewTotal + count });
+    viewTotal += count;
+  }
+  const pageCount = Math.max(1, Math.ceil(viewTotal / USER_IMPORT_PAGE_SIZE));
+  const page = Math.min(input.page, pageCount - 1);
+  const pageStart = page * USER_IMPORT_PAGE_SIZE;
+  const pageEnd = Math.min(pageStart + USER_IMPORT_PAGE_SIZE, viewTotal);
+  const pageEntries = entries.filter(
+    (entry) => entry.end > pageStart && entry.start < pageEnd,
+  );
+  const batchItems = new Map<number, readonly ImportItem[]>();
+  const itemAt = async (index: number): Promise<ImportItem> => {
+    if (layout === null) return configItems![index]!;
+    let batch = 0;
+    while (
+      batch + 1 < layout.starts.length &&
+      layout.starts[batch + 1]! <= index
+    )
+      batch += 1;
+    const cached = batchItems.get(batch);
+    if (cached !== undefined) return cached[index - layout.starts[batch]!]!;
+    const row = layout.updates[batch]!;
+    const document = importBatchFileSchema.parse(
+      await store.readJson(
+        batchPath(input.jobId, execution!.id, 'updateApiData', batch),
+        JOB_BATCH_INPUT_MAX_BYTES,
+      ),
+    );
+    if (document.batch !== batch)
+      throw new Error('The import batch file number does not match.');
+    if (document.users.length !== row.item_count)
+      throw new Error('The import batch file holds another item count.');
+    const items = document.users.map(importItemOf);
+    const start = layout.starts[batch]!;
+    checkImportItems(
+      users.users.slice(start, start + row.item_count),
+      items,
+      'import batch file',
+    );
+    batchItems.set(batch, items);
+    return items[index - start]!;
+  };
+  const rows: unknown[] = [];
+  for (const entry of pageEntries) {
+    const item = await itemAt(entry.index);
+    const start = Math.max(0, pageStart - entry.start);
+    const end = Math.min(item.entry.changes.length, pageEnd - entry.start);
+    rows.push({
+      userId: users.users[entry.index]!.userId,
+      userName: users.users[entry.index]!.userName,
+      primaryEmail: item.entry.primaryEmail,
+      row: item.entry.row,
+      outcome: accountOutcomes[entry.index]!,
+      failureText: failureTextOf(outcomes[entry.index]!),
+      changes: item.entry.changes.slice(start, end).map(importChangeValueOf),
+    });
+  }
+  return userImportChangeRowsPageSchema.parse({
+    view: input.view,
+    page,
+    pageCount,
+    total: viewTotal,
+    rows,
+    totals: { users: userTotals, changes: changeTotals },
+  });
+}
+
+function importChangeValueOf(change: UserImportJobChange): unknown {
+  if (change.type !== 'attribute') return change;
+  return { ...change, newValue: userAttributeWireValue(change.newValue) };
+}
+
+/** Read the outcomes of one user import change execution, active or in any state. */
+async function importOutcomesOfExecution(
+  source: UserImportQuerySource,
+  store: ImportRowStore,
+  jobId: string,
+  execution: { readonly id: string; readonly status: string },
+  users: UserImportJobUsers['users'],
+): Promise<UserAttributeOutcome[]> {
+  if (TERMINAL_EXECUTION_STATUSES.has(execution.status))
+    return await readImportTerminalOutcomes(store, jobId, execution.id, users);
+  const rows = (await source.query(USER_IMPORT_BATCH_ROWS_SQL, [execution.id]))
+    .rows;
+  const batches = userImportBatchRows(rows);
+  if (batches.length === 0) return users.map(() => PENDING);
+  const layout = importBatchLayout(batches, users.length);
+  return await readImportRunningOutcomes(
+    store,
+    jobId,
+    execution.id,
+    layout,
+    users,
+  );
+}
+
+/** The query handle of the executed plan counts read. */
+export interface UserImportQuerySource {
+  query(
+    text: string,
+    values?: unknown[],
+  ): Promise<{ rows: Record<string, unknown>[] }>;
+}
+
+/**
+ * The change counts of one executed user import plan by outcome (S5-B6 scope item 2). The weight
+ * of each user is its change count in `importUsers.json`; `notRun` comes from that file too.
+ */
+export async function userImportApplyExecutionCounts(
+  source: UserImportQuerySource,
+  store: ImportRowStore,
+  apply: { readonly jobId: string },
+): Promise<UserImportExecutionCounts> {
+  const users = await readUserImportUsers(store, apply.jobId);
+  const row = (
+    await source.query(
+      'SELECT execution_id,status FROM cc.job_executions WHERE job_id=$1 ORDER BY number DESC LIMIT 1',
+      [apply.jobId],
+    )
+  ).rows[0];
+  const outcomes: UserAttributeOutcome[] =
+    row === undefined
+      ? users.users.map(() => PENDING)
+      : await importOutcomesOfExecution(
+          source,
+          store,
+          apply.jobId,
+          {
+            id: String(row['execution_id']),
+            status: String(row['status']),
+          },
+          users.users,
+        );
+  const counts = {
+    succeeded: 0,
+    failed: 0,
+    unknown: 0,
+    skipped: 0,
+    expired: 0,
+    cancelled: 0,
+    pending: 0,
+    notRun: users.notRun,
+  };
+  users.users.forEach((user, index) => {
+    const outcome = jobAccountOutcomeSchema.parse(outcomes[index]!.outcome);
+    counts[outcome] += user.changes;
+  });
+  return counts;
 }
