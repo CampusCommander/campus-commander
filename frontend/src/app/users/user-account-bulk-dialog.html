@@ -263,6 +263,9 @@
                   step() === 'review' ? 'Preview rows table' : 'Results table'
                 "
                 tabindex="0"
+                (focusin)="onTableFocusIn($event)"
+                (scroll)="onTableScroll()"
+                (scrollend)="onTableScrollEnd()"
               >
                 <table
                   class="report-table bulk acct"

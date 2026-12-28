@@ -33,6 +33,11 @@ import { installLiveStreams } from './live-streams';
 import { settleMenu } from './menu-settling';
 import { clickTwice, readSession, settle, takeOver } from './page-actions';
 import { menuTextContrast, textContrast } from './ui-contrast';
+import {
+  checkTableFocus,
+  expectStackedDetailsFocus,
+  expectStackedDetailsRows,
+} from './ui-focus';
 import { textBox } from './ui-geometry';
 
 /**
@@ -2118,4 +2123,140 @@ test.describe('both themes at 1440 and at 320 pixels', () => {
     await expect(problem(dialog)).toBeVisible();
     await inspect(page, 'error-unclear', dialog);
   });
+});
+
+/** Change theme and viewport after the page has opened. */
+async function setView(
+  page: Page,
+  width: number,
+  height: number,
+  theme: 'light' | 'dark',
+): Promise<void> {
+  await page.setViewportSize({ width, height });
+  await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
+  await settle(page);
+}
+
+test.describe('S4-V1 F1 focus stays visible in the scrolling tables', () => {
+  test.describe.configure({ timeout: 120_000 });
+  const cases = [
+    { state: '03 Suspend review', action: 'Suspend', results: false },
+    { state: '05 Suspend results', action: 'Suspend', results: true },
+    {
+      state: '09 Require password change review',
+      action: 'Require password change',
+      results: false,
+    },
+  ] as const;
+  const sizes = [
+    { width: 768, height: 650 },
+    { width: 1440, height: 500 },
+  ];
+  const themes = ['light', 'dark'] as const;
+
+  for (const entry of cases)
+    for (const size of sizes)
+      for (const theme of themes)
+        test(`F1 ${entry.state} at ${size.width}x${size.height} ${theme}`, async ({
+          page,
+        }) => {
+          await openUsers(page);
+          await setView(page, size.width, size.height, theme);
+          let dialog = await review(page, entry.action);
+          if (entry.results) {
+            await confirmWith(dialog, 'SUSPEND');
+            await button(dialog, 'Suspend 20 users').click();
+            await expect(step(dialog, 'Results')).toBeVisible();
+            await settle(page);
+            dialog = page.getByRole('dialog');
+          }
+          await checkTableFocus(
+            page,
+            dialog,
+            `${entry.state} ${size.width}x${size.height} ${theme}`,
+            /^Previous (review|results) page$/,
+          );
+        });
+});
+
+test.describe('S4-V1 F4 details eye centers in stacked rows', () => {
+  test.describe.configure({ timeout: 120_000 });
+
+  for (const theme of ['light', 'dark'] as const)
+    test(`F4 stacked rows at 320x800 and wide alignment in ${theme}`, async ({
+      page,
+    }) => {
+      await openUsers(page);
+      await setView(page, 1440, 900, theme);
+      let dialog = await review(page, 'Suspend');
+      await expectStackedDetailsRows(dialog, `1440 Suspend review ${theme}`);
+
+      await setView(page, 320, 800, theme);
+      await expectStackedDetailsRows(dialog, `320 Suspend review ${theme}`);
+      await expectStackedDetailsFocus(
+        page,
+        dialog,
+        `320 Suspend review ${theme}`,
+      );
+
+      await confirmWith(dialog, 'SUSPEND');
+      await button(dialog, 'Suspend 20 users').click();
+      await expect(step(dialog, 'Results')).toBeVisible();
+      await settle(page);
+      dialog = page.getByRole('dialog');
+      await expectStackedDetailsRows(
+        dialog,
+        `320 Suspend results ${theme}`,
+        'some',
+      );
+      await expectStackedDetailsFocus(
+        page,
+        dialog,
+        `320 Suspend results ${theme}`,
+        'some',
+      );
+      await button(dialog, 'Done').click();
+      await expect(dialog).toBeHidden();
+
+      await openUsers(page);
+      await setView(page, 320, 800, theme);
+      dialog = await review(page, 'Require password change');
+      await expectStackedDetailsRows(
+        dialog,
+        `320 Require password change review ${theme}`,
+      );
+      await expectStackedDetailsFocus(
+        page,
+        dialog,
+        `320 Require password change review ${theme}`,
+      );
+      await page.keyboard.press('Escape');
+      await expect(dialog).toBeHidden();
+
+      await openUsers(page);
+      await setView(page, 320, 800, theme);
+      dialog = await review(page, 'Sign out');
+      await expectStackedDetailsRows(dialog, `320 Sign out review ${theme}`);
+      await expectStackedDetailsFocus(
+        page,
+        dialog,
+        `320 Sign out review ${theme}`,
+      );
+      await confirmWith(dialog, 'SIGN OUT');
+      await button(dialog, 'Sign out 22 users').click();
+      await expect(step(dialog, 'Results')).toBeVisible();
+      await settle(page);
+      dialog = page.getByRole('dialog');
+      await expectStackedDetailsRows(
+        dialog,
+        `320 Sign out results ${theme}`,
+        'some',
+      );
+      await expectStackedDetailsFocus(
+        page,
+        dialog,
+        `320 Sign out results ${theme}`,
+        'some',
+      );
+    });
 });
