@@ -397,11 +397,15 @@
     font-weight: 500;
   }
   .report-table.bulk .user-cell {
+    /* The stacked column label takes 14 px above the cell. Reserve 8 px below it, so the
+       3 px ring of the 24 px details link clears the label box while its 18 px eye stays
+       on the first name line (S4 F4, UI-09). */
+    padding-block-start: 8px;
     margin-block: 0;
     align-items: flex-start;
   }
   /* Center the 18 px eye on the first name line of a stacked row (S4 F4). The line box is
-     18 px, so the 24 px target moves up 3.5 px from the row top. */
+     18 px, so the 24 px target moves up 3.5 px from the row content top. */
   .report-table.bulk .user-cell .user-link,
   .report-table.bulk
     .user-cell:has(.row-warning, .row-excluded, .row-attribute)
