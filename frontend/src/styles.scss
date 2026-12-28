@@ -182,3 +182,62 @@ p {
     transition-duration: 0.01ms !important;
   }
 }
+/* S5-F2: the shared export dialog keeps the approved spacing of the user export screens
+   (N:138-151). The format reads as a plain file item, the personal data note sits 2 px
+   inset with a 16 px icon, and a phase label wraps without cutting. */
+.export-dialog .file-item.is-plain {
+  align-items: center;
+}
+.export-dialog .icon-note {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--cc-space-xs);
+  max-width: none;
+}
+.export-dialog .icon-note .material-symbols-outlined {
+  flex: none;
+  margin-block-start: 2px;
+  font-size: 16px;
+}
+.export-dialog .note {
+  max-width: none;
+}
+.export-dialog .action-note p {
+  max-width: none;
+}
+.export-dialog .file-block {
+  margin-block-start: 0;
+}
+.export-dialog .phase-label {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+.export-dialog .phase-detail {
+  white-space: nowrap;
+}
+/* S5-F2: the user Bulk Actions export rows keep a support reason at 12/16 px in the full
+   secondary color. Only the disabled label dims; a row with a reason is 64 px high. */
+.toolbar-menu .mat-mdc-menu-item:has(.user-menu-support) {
+  min-height: 64px;
+  padding-block: var(--cc-space-sm);
+}
+.toolbar-menu .user-menu-label,
+.toolbar-menu .user-menu-support {
+  display: block;
+}
+.toolbar-menu .user-menu-support {
+  color: var(--cc-text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+.toolbar-menu
+  .mat-mdc-menu-item[disabled]
+  .mat-mdc-menu-item-text:has(.user-menu-label) {
+  opacity: 1;
+}
+.toolbar-menu
+  .mat-mdc-menu-item[disabled]
+  .mat-mdc-menu-item-text
+  .user-menu-label {
+  opacity: 0.38;
+}

@@ -160,7 +160,7 @@ export function exportRefusalTextFor(
     default:
       return reason === 'nothing-selected'
         ? `The selection holds no ${noun.many}. Select the ${noun.many} again.`
-        : 'Campus Commander could not start the export. Try again.';
+        : EXPORT_START_FAILED_TEXT;
   }
 }
 
@@ -323,6 +323,13 @@ export const EXPORT_HELP_TOPIC_LABELS: Readonly<
   drive: 'Google Drive',
 });
 
+export const EXPORT_OFFLINE_TEXT =
+  'Export is unavailable while you are offline.';
+export const REPORT_OFFLINE_TEXT =
+  'Reports are unavailable while you are offline.';
+export const EXPORT_START_FAILED_TEXT =
+  'Campus Commander could not start the export. Try again.';
+
 /** The copy of one Bulk Actions entry, in the order of the built notes. */
 interface EntryCopy {
   offline: string;
@@ -334,12 +341,12 @@ interface EntryCopy {
 const ENTRY_COPY: Readonly<Record<DeviceExportEntry, EntryCopy>> =
   Object.freeze({
     export: {
-      offline: 'Export is unavailable while you are offline.',
+      offline: EXPORT_OFFLINE_TEXT,
       permission: EXPORT_PERMISSION_MESSAGE,
       needsSelection: true,
     },
     report: {
-      offline: 'Reports are unavailable while you are offline.',
+      offline: REPORT_OFFLINE_TEXT,
       permission: REPORT_PERMISSION_MESSAGE,
       needsSelection: true,
     },
