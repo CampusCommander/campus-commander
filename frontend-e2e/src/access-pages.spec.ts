@@ -5,6 +5,7 @@ import {
   type GoogleHealthCapability,
 } from '@campus/application-contracts';
 import { installLiveStreams } from './live-streams';
+import { expectFocusIndicator } from './ui-focus';
 import {
   expectSidewaysTable,
   expectStickyHeader,
@@ -1376,3 +1377,254 @@ for (const theme of ['light', 'dark'] as const) {
     expectDialogSize(threeFields, 480, 375);
   });
 }
+
+async function roleNameInset(page: Page) {
+  return page.evaluate(() => {
+    const root = document.querySelector('[role="dialog"]') as HTMLElement;
+    const body = root.querySelector('.dlg-body') as HTMLElement;
+    const label = [...body.querySelectorAll('mat-label')].find(
+      (element) => element.textContent?.trim() === 'Role name',
+    ) as HTMLElement | undefined;
+    if (!label) throw new Error('No Role name label.');
+    const labelBox = label.getBoundingClientRect();
+    const bodyBox = body.getBoundingClientRect();
+    return {
+      relativeTop: labelBox.top - bodyBox.top,
+      bodyScrollTop: body.scrollTop,
+      paddingTop: parseFloat(getComputedStyle(body).paddingTop),
+      labelHeight: labelBox.height,
+    };
+  });
+}
+
+test.describe('S4-V1 F2 role name label inset', () => {
+  for (const theme of ['light', 'dark'] as const)
+    test(`F2 Role name label sits 3.25 px inside the narrow body in ${theme}`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 320, height: 800 });
+      await openRoles(page, { theme });
+      const opener = page.getByRole('button', {
+        name: 'Open role Building Technician',
+      });
+      await opener.click();
+      await expect(dialog(page)).toBeVisible();
+      const input = dialog(page).getByLabel('Role name');
+      await expect(input).toHaveValue('Building Technician');
+      const before = await roleNameInset(page);
+      expect(before.bodyScrollTop, 'body at top').toBe(0);
+      expect(before.paddingTop, 'narrow body top padding').toBeCloseTo(4, 1);
+      expect(
+        Math.abs(before.relativeTop - 3.25),
+        'label inset before focus',
+      ).toBeLessThanOrEqual(0.05);
+      expect(before.labelHeight, 'floating label height').toBeCloseTo(12, 1);
+
+      await input.focus();
+      const focused = await roleNameInset(page);
+      expect(focused.bodyScrollTop, 'focused body at top').toBe(0);
+      expect(
+        Math.abs(focused.relativeTop - 3.25),
+        'label inset during focus',
+      ).toBeLessThanOrEqual(0.05);
+
+      await page.keyboard.press('Escape');
+      await expect(dialog(page)).toHaveCount(0);
+      await expect(opener, 'opener restored after Escape').toBeFocused();
+    });
+});
+
+interface NoteMetric {
+  rectCount: number;
+  whyHeight: number;
+  whyAlign: string;
+  lineHeight: string;
+  firstLeft: number;
+  firstCenterY: number;
+  icon: {
+    width: number;
+    height: number;
+    right: number;
+    centerY: number;
+  } | null;
+}
+
+async function roleNoteMetric(page: Page): Promise<NoteMetric> {
+  return page.evaluate(() => {
+    const root = document.querySelector('[role="dialog"]') as HTMLElement;
+    const row = [...root.querySelectorAll<HTMLElement>('.perm')].find(
+      (element) =>
+        element.querySelector('.name')?.textContent?.trim() ===
+        'User Schema Manage',
+    );
+    if (!row) throw new Error('No User Schema Manage row.');
+    const why = row.querySelector<HTMLElement>('.why');
+    if (!why) throw new Error('No User Schema Manage note.');
+    const icon = why.querySelector<HTMLElement>('.material-symbols-outlined');
+    const text = [...why.childNodes].find(
+      (node) =>
+        node.nodeType === Node.TEXT_NODE &&
+        (node.textContent ?? '').trim().length > 0,
+    );
+    const range = document.createRange();
+    range.selectNodeContents(text ?? why);
+    const rects = [...range.getClientRects()].filter(
+      (rect) => rect.width > 0 && rect.height > 0,
+    );
+    const first = rects[0];
+    if (!first) throw new Error('No text line in User Schema Manage.');
+    const whyBox = why.getBoundingClientRect();
+    const iconBox = icon?.getBoundingClientRect();
+    const style = getComputedStyle(why);
+    return {
+      rectCount: rects.length,
+      whyHeight: whyBox.height,
+      whyAlign: style.alignItems,
+      lineHeight: style.lineHeight,
+      firstLeft: first.left,
+      firstCenterY: (first.top + first.bottom) / 2,
+      icon: iconBox
+        ? {
+            width: iconBox.width,
+            height: iconBox.height,
+            right: iconBox.right,
+            centerY: (iconBox.top + iconBox.bottom) / 2,
+          }
+        : null,
+    };
+  });
+}
+
+test.describe('S4-V1 F3 role note globe alignment', () => {
+  for (const theme of ['light', 'dark'] as const)
+    test(`F3 wrapped role note globe stays on the first line in ${theme}`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 768, height: 650 });
+      await openRoles(page, { theme });
+      await openBuildingTechnician(page);
+      const wrapped = await roleNoteMetric(page);
+      expect(wrapped.rectCount, 'wrapped note lines').toBeGreaterThanOrEqual(2);
+      expect(wrapped.icon, 'globe icon exists').not.toBeNull();
+      expect(wrapped.icon!.width, 'globe width').toBeCloseTo(16, 1);
+      expect(wrapped.icon!.height, 'globe height').toBeCloseTo(16, 1);
+      expect(
+        Math.abs(wrapped.icon!.centerY - wrapped.firstCenterY),
+        'globe center against first line',
+      ).toBeLessThanOrEqual(1);
+      expect(
+        wrapped.firstLeft - wrapped.icon!.right,
+        'horizontal gap',
+      ).toBeCloseTo(4, 1);
+      expect(wrapped.whyHeight, 'two-line note height').toBeCloseTo(32, 1);
+      expect(wrapped.whyAlign, 'note alignment').toBe('flex-start');
+      expect(wrapped.lineHeight, 'note line height').toBe('16px');
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.evaluate(() => document.fonts.ready);
+      await page.waitForTimeout(100);
+      const single = await roleNoteMetric(page);
+      expect(single.rectCount, 'one-line note lines').toBe(1);
+      expect(single.whyHeight, 'one-line note height').toBeCloseTo(16, 1);
+      expect(single.icon, 'one-line globe exists').not.toBeNull();
+      expect(single.icon!.width, 'one-line globe width').toBeCloseTo(16, 1);
+      expect(single.icon!.height, 'one-line globe height').toBeCloseTo(16, 1);
+      expect(
+        Math.abs(single.icon!.centerY - single.firstCenterY),
+        'one-line globe center',
+      ).toBeLessThanOrEqual(1);
+      expect(
+        single.firstLeft - single.icon!.right,
+        'one-line horizontal gap',
+      ).toBeCloseTo(4, 1);
+    });
+});
+
+test.describe('S4-V1 F5 Role editor focus rings and labels', () => {
+  test.describe.configure({ timeout: 120_000 });
+  for (const size of [
+    { width: 1440, height: 900 },
+    { width: 768, height: 650 },
+  ])
+    for (const theme of ['light', 'dark'] as const)
+      test(`F5 Role 18 controls at ${size.width}x${size.height} ${theme}`, async ({
+        page,
+      }) => {
+        await page.setViewportSize(size);
+        await openRoles(page, { theme });
+        await openBuildingTechnician(page);
+        const editor = dialog(page);
+        await editor.locator('#role-editor-title').focus();
+        const seen: {
+          kind: string;
+          name: string;
+          checked: boolean | null;
+          disabled: boolean;
+        }[] = [];
+        let toggled = false;
+        for (let press = 0; press < 80; press += 1) {
+          await page.keyboard.press('Tab');
+          const active = await page.evaluate(() => {
+            const element = document.activeElement as HTMLElement | null;
+            return element
+              ? {
+                  tag: element.tagName,
+                  type: element.getAttribute('type') ?? '',
+                }
+              : { tag: '', type: '' };
+          });
+          if (
+            active.tag === 'INPUT' &&
+            !['checkbox', 'radio'].includes(active.type)
+          )
+            continue;
+          const result = await expectFocusIndicator(page);
+          seen.push({
+            kind: result.kind,
+            name: result.name,
+            checked: result.checked,
+            disabled: result.disabled,
+          });
+          if (
+            result.kind === 'checkbox' &&
+            !toggled &&
+            !result.checked &&
+            !result.disabled
+          ) {
+            toggled = true;
+            await page.keyboard.press('Space');
+            await page.waitForTimeout(60);
+            const after = await expectFocusIndicator(page);
+            expect(after.checked, 'toggled checkbox').toBe(true);
+            seen.push({
+              kind: after.kind,
+              name: after.name,
+              checked: after.checked,
+              disabled: after.disabled,
+            });
+            continue;
+          }
+          if (result.name === 'Save role') {
+            expect(result.disabled, 'Save role enabled').toBe(false);
+            break;
+          }
+        }
+        for (const required of ['Roles help', 'Close', 'Cancel', 'Save role'])
+          expect(
+            seen.some((entry) => entry.name === required),
+            `Role ${theme} focus reaches ${required}`,
+          ).toBe(true);
+        expect(
+          seen.some(
+            (entry) => entry.kind === 'checkbox' && entry.checked === true,
+          ),
+          'Role checked box',
+        ).toBe(true);
+        expect(
+          seen.some(
+            (entry) => entry.kind === 'checkbox' && entry.checked === false,
+          ),
+          'Role unchecked box',
+        ).toBe(true);
+      });
+});

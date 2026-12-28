@@ -17,6 +17,7 @@ import { installLiveStreams } from './live-streams';
 import { settleMenu } from './menu-settling';
 import { clickTwice, readSession, settle } from './page-actions';
 import { menuTextContrast, textContrast } from './ui-contrast';
+import { expectFocusIndicator } from './ui-focus';
 import { iconGap, textBox } from './ui-geometry';
 
 /**
@@ -3157,4 +3158,118 @@ test.describe('long labels and compact heights', () => {
       );
     });
   }
+});
+
+test.describe('S4-V1 F5 Reset dialog focus rings and labels', () => {
+  test.describe.configure({ timeout: 120_000 });
+
+  for (const theme of ['light', 'dark'] as const)
+    test(`F5 Reset 12 controls at 1440x900 ${theme}`, async ({ page }) => {
+      const fixture = newFixture();
+      await openDetails(page, fixture, 1440, theme);
+      const dialog = await resetDialog(page);
+      await dialog.locator('#reset-password-title').focus();
+      const seen: {
+        kind: string;
+        name: string;
+        checked: boolean | null;
+        disabled: boolean;
+      }[] = [];
+      let radioMoved = false;
+      let checkboxToggled = false;
+      for (let press = 0; press < 30; press += 1) {
+        await page.keyboard.press('Tab');
+        const active = await page.evaluate(() => {
+          const element = document.activeElement as HTMLElement | null;
+          return element
+            ? {
+                tag: element.tagName,
+                type: element.getAttribute('type') ?? '',
+                name:
+                  element.getAttribute('aria-label') ??
+                  (element.innerText ?? '').replace(/\s+/g, ' ').trim(),
+              }
+            : { tag: '', type: '', name: '' };
+        });
+        if (
+          active.tag === 'INPUT' &&
+          !['checkbox', 'radio'].includes(active.type)
+        )
+          continue;
+        const result = await expectFocusIndicator(page);
+        seen.push({
+          kind: result.kind,
+          name: result.name,
+          checked: result.checked,
+          disabled: result.disabled,
+        });
+        if (result.kind === 'radio' && !radioMoved) {
+          radioMoved = true;
+          await page.keyboard.press('ArrowDown');
+          await page.waitForTimeout(80);
+          const moved = await expectFocusIndicator(page);
+          expect(moved.kind, 'moved radio kind').toBe('radio');
+          expect(moved.checked, 'moved radio checked').toBe(true);
+          await page.keyboard.press('ArrowUp');
+          await page.waitForTimeout(80);
+          await expectFocusIndicator(page);
+          continue;
+        }
+        if (result.kind === 'checkbox' && !checkboxToggled) {
+          checkboxToggled = true;
+          expect(result.checked, 'default checkbox').toBe(true);
+          await page.keyboard.press('Space');
+          await page.waitForTimeout(80);
+          const unchecked = await expectFocusIndicator(page);
+          expect(unchecked.checked, 'toggled checkbox').toBe(false);
+          seen.push({
+            kind: unchecked.kind,
+            name: unchecked.name,
+            checked: unchecked.checked,
+            disabled: unchecked.disabled,
+          });
+          await page.keyboard.press('Space');
+          await page.waitForTimeout(80);
+          const checked = await expectFocusIndicator(page);
+          expect(checked.checked, 'restored checkbox').toBe(true);
+          seen.push({
+            kind: checked.kind,
+            name: checked.name,
+            checked: checked.checked,
+            disabled: checked.disabled,
+          });
+          continue;
+        }
+        if (result.name === 'Reset password') {
+          expect(result.disabled, 'Reset password enabled').toBe(false);
+          break;
+        }
+      }
+      for (const required of [
+        'Help for account actions',
+        'Close',
+        'Cancel',
+        'Reset password',
+      ])
+        expect(
+          seen.some((entry) => entry.name === required),
+          `Reset ${theme} focus reaches ${required}`,
+        ).toBe(true);
+      expect(
+        seen.some(
+          (entry) => entry.kind === 'checkbox' && entry.checked === true,
+        ),
+        'Reset checked box',
+      ).toBe(true);
+      expect(
+        seen.some(
+          (entry) => entry.kind === 'checkbox' && entry.checked === false,
+        ),
+        'Reset unchecked box',
+      ).toBe(true);
+      expect(
+        seen.some((entry) => entry.kind === 'radio'),
+        'Reset radio control',
+      ).toBe(true);
+    });
 });

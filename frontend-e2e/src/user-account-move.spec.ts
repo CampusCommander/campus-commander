@@ -31,6 +31,11 @@ import { installLiveStreams, liveStreams } from './live-streams';
 import { settleMenu } from './menu-settling';
 import { settle } from './page-actions';
 import { textContrast } from './ui-contrast';
+import {
+  checkTableFocus,
+  expectFocusIndicator,
+  expectStackedDetailsRows,
+} from './ui-focus';
 import { textBox } from './ui-geometry';
 
 /**
@@ -2894,4 +2899,115 @@ test.describe('the measures of the spacing review in Move to OU', () => {
       );
     }
   });
+});
+
+async function setMoveView(
+  page: Page,
+  width: number,
+  height: number,
+  theme: 'light' | 'dark',
+): Promise<void> {
+  await page.setViewportSize({ width, height });
+  await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
+  await settle(page);
+}
+
+test.describe('S4-V1 F1 Move review keeps focused links visible', () => {
+  test.describe.configure({ timeout: 120_000 });
+
+  for (const size of [
+    { width: 768, height: 650 },
+    { width: 1440, height: 500 },
+    { width: 320, height: 800 },
+  ])
+    for (const theme of ['light', 'dark'] as const)
+      test(`F1 Move review at ${size.width}x${size.height} ${theme}`, async ({
+        page,
+      }) => {
+        const { dialog } = await openReview(page);
+        await setMoveView(page, size.width, size.height, theme);
+        await checkTableFocus(
+          page,
+          dialog,
+          `07 Move review ${size.width}x${size.height} ${theme}`,
+          /^Previous review page$/,
+        );
+      });
+});
+
+test.describe('S4-V1 F4 Move stacked rows center the details eye', () => {
+  test.describe.configure({ timeout: 120_000 });
+
+  for (const theme of ['light', 'dark'] as const)
+    test(`F4 Move stacked rows at 320x800 and wide alignment in ${theme}`, async ({
+      page,
+    }) => {
+      const { dialog } = await openReview(page);
+      await setMoveView(page, 1440, 900, theme);
+      await expectStackedDetailsRows(
+        dialog,
+        `1440 Move review ${theme}`,
+        'both',
+      );
+      await setMoveView(page, 320, 800, theme);
+      await expectStackedDetailsRows(
+        dialog,
+        `320 Move review ${theme}`,
+        'both',
+      );
+      await confirmMove(dialog);
+      await expectStackedDetailsRows(
+        dialog,
+        `320 Move results ${theme}`,
+        'some',
+      );
+    });
+});
+
+test.describe('S4-V1 F5 Move focus rings and labels', () => {
+  test.describe.configure({ timeout: 120_000 });
+
+  for (const theme of ['light', 'dark'] as const)
+    test(`F5 Move 06 controls at 1440x900 ${theme}`, async ({ page }) => {
+      const dialog = await openMove(page);
+      await setMoveView(page, 1440, 900, theme);
+      await chooseHighSchool(dialog);
+      await dialog.locator('#account-title').focus();
+      const seen: { kind: string; name: string; disabled: boolean }[] = [];
+      for (let press = 0; press < 30; press += 1) {
+        await page.keyboard.press('Tab');
+        const active = await page.evaluate(() => {
+          const element = document.activeElement as HTMLElement | null;
+          return element
+            ? {
+                tag: element.tagName,
+                name:
+                  element.getAttribute('aria-label') ??
+                  (element.innerText ?? '').replace(/\s+/g, ' ').trim(),
+              }
+            : { tag: '', name: '' };
+        });
+        if (active.tag === 'INPUT') continue;
+        const result = await expectFocusIndicator(page);
+        seen.push({
+          kind: result.kind,
+          name: result.name,
+          disabled: result.disabled,
+        });
+        if (result.name === 'Review') {
+          expect(result.disabled, 'Review enabled').toBe(false);
+          break;
+        }
+      }
+      for (const required of [
+        'Help for account actions',
+        'Close',
+        'Cancel',
+        'Review',
+      ])
+        expect(
+          seen.some((entry) => entry.name === required),
+          `Move ${theme} focus reaches ${required}`,
+        ).toBe(true);
+    });
 });

@@ -32,6 +32,7 @@ import { installLiveStreams } from './live-streams';
 import { settleMenu } from './menu-settling';
 import { settle } from './page-actions';
 import { menuTextContrast } from './ui-contrast';
+import { expectFocusIndicator } from './ui-focus';
 import { textBox } from './ui-geometry';
 
 /**
@@ -2778,4 +2779,44 @@ test('keyboard Retry on a held result read keeps focus inside, Escape closes, an
   await expect(dialog).toBeHidden();
   expect(state.rowsReads).toBe(2);
   expect(state.jobReadsByDisplay['UAC-002']).toBe(1);
+});
+
+test.describe('S4-V1 F5 Suspend one focus rings and labels', () => {
+  test.describe.configure({ timeout: 120_000 });
+
+  for (const theme of ['light', 'dark'] as const)
+    test(`F5 Suspend one at 768x650 ${theme}`, async ({ page }) => {
+      await install(page);
+      resetState();
+      await openDetails(page, 768, theme, 650);
+      await clickAction(page, 'suspend');
+      const seen: { kind: string; name: string; disabled: boolean }[] = [];
+      for (let press = 0; press < 20; press += 1) {
+        await page.keyboard.press('Tab');
+        const tag = await page.evaluate(
+          () => document.activeElement?.tagName ?? '',
+        );
+        if (tag === 'INPUT') continue;
+        const result = await expectFocusIndicator(page);
+        seen.push({
+          kind: result.kind,
+          name: result.name,
+          disabled: result.disabled,
+        });
+        if (result.name === 'Suspend user') {
+          expect(result.disabled, 'Suspend user enabled').toBe(false);
+          break;
+        }
+      }
+      for (const required of [
+        'Help for account actions',
+        'Close',
+        'Cancel',
+        'Suspend user',
+      ])
+        expect(
+          seen.some((entry) => entry.name === required),
+          `Suspend ${theme} focus reaches ${required}`,
+        ).toBe(true);
+    });
 });
