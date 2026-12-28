@@ -143,7 +143,8 @@
         rel="noopener noreferrer"
         >{{ SHEET_OPEN_LABEL }}</a
       >
-      } } @else if (file.canDownload) { @if (!file.expired) {
+      } } @else if (file.ready && file.canDownload === true) { @if
+      (!file.expired) {
       <a mat-stroked-button [href]="file.href" download
         >{{ file.downloadLabel }}</a
       >
@@ -154,7 +155,7 @@
       } }
     </div>
   </section>
-  } @if (!isExport() && !isImport()) {
+  } @if (!isExport() && !isUserExport() && !isImport()) {
 
   <section class="counters-section" aria-labelledby="job-counts-title">
     <h2 id="job-counts-title" class="visually-hidden">Operation counts</h2>

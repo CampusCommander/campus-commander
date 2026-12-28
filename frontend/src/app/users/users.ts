@@ -14,6 +14,7 @@ import {
   viewChildren,
 } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
+import { MatDividerModule } from '@angular/material/divider';
 import { MatMenuModule } from '@angular/material/menu';
 import { MatTabsModule } from '@angular/material/tabs';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
@@ -52,6 +53,13 @@ import {
   bulkSelectionScope,
 } from './user-attribute-bulk-dialog';
 import { UserAccountBulkDialog } from './user-account-bulk-dialog';
+import { UserExportDialog } from './user-export-dialog';
+import { UserExportStore } from './user-export.store';
+import {
+  USER_EXPORT_ENTRY_LABEL,
+  USER_REPORT_ENTRY_LABEL,
+  userExportEntryNote,
+} from './user-export-messages';
 import { UserAccountConfirmationStore } from './user-account-confirmation.store';
 import {
   ACCOUNT_ACTIONS,
@@ -94,6 +102,7 @@ import { UsersStore } from './users.store';
   selector: 'app-users',
   imports: [
     MatButtonModule,
+    MatDividerModule,
     MatMenuModule,
     MatTabsModule,
     RouterLink,
@@ -101,6 +110,7 @@ import { UsersStore } from './users.store';
     UserAccountBulkDialog,
     UserAttributeBulkDialog,
     UserAttributeCategories,
+    UserExportDialog,
     UserFilter,
     UserGrid,
   ],
@@ -194,6 +204,35 @@ export class UsersPage implements OnInit, OnDestroy {
     () =>
       this.coveredHere('users:write') && this.coveredHere('users:bulk-actions'),
   );
+  /** Bulk Actions shows with Read and Bulk Actions for the connected customer (S5-F2). */
+  protected readonly canBulkMenu = computed(
+    () =>
+      this.coveredHere('users:read') && this.coveredHere('users:bulk-actions'),
+  );
+  /** The user Export and Reports dialog of this tab. */
+  private readonly userExport = inject(UserExportStore);
+  /** The ?job= value that opened the dialog, so a repeat does not reopen it. */
+  private openedJob: string | null = null;
+  /** Drops ?job= after a valid export landing closes (S5-F2). */
+  private readonly dropJob = spentParameter('job');
+  /** The disabled reasons of Export and Reports, in the built order (R6). */
+  protected readonly exportNotes = computed(() => {
+    const shared = {
+      offline: this.store.offline(),
+      canRead: this.coveredHere('users:read'),
+      canBulk: this.coveredHere('users:bulk-actions'),
+      canExport: this.coveredHere('users:export'),
+      selectionCount: this.selectedCount(),
+    };
+    return {
+      export: userExportEntryNote({ ...shared, entry: 'export' }),
+      report: userExportEntryNote({ ...shared, entry: 'report' }),
+    };
+  });
+  protected readonly exportDisabled = computed(() => ({
+    export: this.exportNotes().export !== null,
+    report: this.exportNotes().report !== null,
+  }));
   protected readonly bulkOpen = signal(false);
   protected readonly bulkMenuOpen = signal(false);
   /** The account entries of Bulk Actions, after Set attributes (S4 state 01). */
@@ -201,6 +240,8 @@ export class UsersPage implements OnInit, OnDestroy {
     action,
     label: ACCOUNT_ACTIONS[action].label,
   }));
+  protected readonly USER_EXPORT_ENTRY_LABEL = USER_EXPORT_ENTRY_LABEL;
+  protected readonly USER_REPORT_ENTRY_LABEL = USER_REPORT_ENTRY_LABEL;
   /** The account action whose dialog is open. */
   protected readonly accountAction = signal<AccountBulkAction | null>(null);
   /** The account confirmation that outlives its dialog. */
@@ -355,13 +396,22 @@ export class UsersPage implements OnInit, OnDestroy {
       if (!this.pendingView() || this.draft.counts().changes) return;
       untracked(() => this.pendingView.set(false));
     });
+    // The report request follows the mounted grid's visible columns and their order.
+    effect(() => {
+      const grid = this.grid();
+      this.userExport.setColumnsSource(
+        grid ? () => grid.reportColumns() : null,
+      );
+    });
   }
 
   ngOnInit(): void {
     void this.store.init();
     // A Fleet Status count links here with ?filters= (design section 8.4).
+    // An own export Activity row links here with ?job= (S5-F2).
     this.querySub = this.route.queryParamMap.subscribe((params) => {
       this.landDrillThrough(params.get('filters'));
+      this.landExportJob(params.get('job'));
     });
   }
 
@@ -369,6 +419,7 @@ export class UsersPage implements OnInit, OnDestroy {
     this.destroyed = true;
     this.landingToken += 1;
     this.querySub?.unsubscribe();
+    this.userExport.setColumnsSource(null);
     // A preview that no confirmation owns dies with the page, so its list is released (R3-B).
     this.releasePrepared();
     this.store.leave();
@@ -989,6 +1040,63 @@ export class UsersPage implements OnInit, OnDestroy {
     this.grid()?.endEdit();
     this.draft.revertAll();
     this.pendingView.set(false);
+  }
+
+  /** A ?job= link opens the export dialog for this person's user export (S5-F2). */
+  private landExportJob(job: string | null): void {
+    if (job === null) {
+      this.openedJob = null;
+      return;
+    }
+    if (job === this.openedJob) return;
+    this.openedJob = job;
+    this.userExport.openLanding(job);
+  }
+
+  /** The disabled reason of one user export entry, or null when it has none. */
+  protected exportNote(entry: 'export' | 'report'): string | null {
+    return this.exportNotes()[entry]?.text || null;
+  }
+
+  protected exportNoteId(entry: 'export' | 'report'): string | null {
+    return this.exportNote(entry) ? `bulk-${entry}-reason` : null;
+  }
+
+  /** The visible grid columns in grid order for a report request (S5-F2). */
+  private reportColumns() {
+    return this.grid()?.reportColumns() ?? [];
+  }
+
+  /** Export opens the user edit export, or returns to its retained job. */
+  protected openExport(): void {
+    if (
+      this.exportDisabled().export ||
+      this.store.offline() ||
+      this.selectedCount() === 0
+    )
+      return;
+    this.userExport.openExport(this.selectedCount(), this.reportColumns());
+  }
+
+  /** Reports opens the report setup with the visible grid columns. */
+  protected openReport(): void {
+    if (
+      this.exportDisabled().report ||
+      this.store.offline() ||
+      this.selectedCount() === 0
+    )
+      return;
+    this.userExport.openReport(this.selectedCount(), this.reportColumns());
+  }
+
+  /** The export dialog closed. Focus returns to Bulk Actions or the heading. */
+  protected exportClosed(): void {
+    const job = this.openedJob;
+    const valid = job !== null && this.userExport.validLanding() === job;
+    this.userExport.clearLanding();
+    if (valid) this.dropJob(job);
+    this.openedJob = null;
+    this.returnFocus(this.bulkButton);
   }
 
   /** Open the Set attributes dialog for the selection of this tab (state 08). */

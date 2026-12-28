@@ -14,6 +14,7 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import type { JobSummary } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { covered } from '../access-scope/asset-coverage';
 import {
   actionLabel,
   formatClockTime,
@@ -93,18 +94,35 @@ export class JobActivity {
   protected readonly recentLine = recentLine;
   protected readonly progressPercent = progressPercent;
   /**
-   * An export or import row returns to its dialog on the Devices page (design section 9, built
-   * behavior 5). Only the requester's own row does. Another kind of row, or another person's
-   * row, keeps the job page.
+   * An export or import row returns to its dialog: Devices on the Devices page, and a
+   * user export on the Users page when that page is accessible (S5-F2). Only the
+   * requester's own row does. Another kind of row, another person's row, or a user export
+   * without User Read keeps the job page.
    */
-  protected readonly rowLink = (job: JobSummary): string[] =>
-    this.opensDialog(job) ? ['/devices'] : ['/jobs', job.displayId];
+  protected readonly rowLink = (job: JobSummary): string[] => {
+    const destination = this.dialogDestination(job);
+    if (destination === 'users') return ['/users'];
+    if (destination === 'devices') return ['/devices'];
+    return ['/jobs', job.displayId];
+  };
   protected readonly rowQuery = (
     job: JobSummary,
   ): Record<string, string> | undefined =>
     this.opensDialog(job) ? { job: job.displayId } : undefined;
   private opensDialog(job: JobSummary): boolean {
-    return rowOpensDialog(job, this.auth.session()?.identity.id ?? null);
+    return this.dialogDestination(job) !== null;
+  }
+  private dialogDestination(job: JobSummary): 'users' | 'devices' | null {
+    const viewerId = this.auth.session()?.identity.id ?? null;
+    if (viewerId === null || job.requestedBy.id !== viewerId) return null;
+    if (
+      job.action === 'export-devices' ||
+      job.action === 'validate-device-import'
+    )
+      return 'devices';
+    if (job.action === 'export-users' && covered(this.auth, 'users:read'))
+      return 'users';
+    return null;
   }
   protected readonly formatTimestamp = formatTimestamp;
   protected readonly clockTime = formatClockTime;
@@ -183,12 +201,4 @@ export class JobActivity {
     if (!this.element.nativeElement.contains(event.target as Node))
       this.close(false);
   }
-}
-
-/** The two job kinds whose row opens the Devices dialog (design section 9, behavior 5). */
-function rowOpensDialog(job: JobSummary, viewerId: string | null): boolean {
-  if (viewerId === null || job.requestedBy.id !== viewerId) return false;
-  return (
-    job.action === 'export-devices' || job.action === 'validate-device-import'
-  );
 }

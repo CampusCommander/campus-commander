@@ -52,7 +52,12 @@ import type {
   UserOrgUnit,
   UserPage,
   UserPredicate,
+  UserReportColumn,
   UserRow,
+} from '@campus/application-contracts';
+import {
+  USER_REPORT_FIELD_IDS,
+  userReportColumnSchema,
 } from '@campus/application-contracts';
 import {
   cellOpensDialog,
@@ -104,7 +109,11 @@ import {
   type UserPendingDatasource,
 } from './user-descriptor';
 import type { EntityRowRefresh } from '../entity-kit/entity-row-refresh';
-import { attributeFor, type UserAttributeColumn } from './user-fields';
+import {
+  USER_FIELDS,
+  attributeFor,
+  type UserAttributeColumn,
+} from './user-fields';
 import {
   UserAttributeGridDraft,
   cellFor,
@@ -587,6 +596,33 @@ export class UserGrid implements OnInit {
       onOpen: (row, node) => this.openedRow(row, node),
       draft: this.draftOptions(),
     });
+  }
+
+  /**
+   * The report columns: the displayed grid columns in grid order, columns outside the
+   * viewport included, without the details, selector, and attribute category columns
+   * (design section 5, S5-F2). A grid that has not started yet answers the static
+   * columns that its default state shows. Each key is validated by the contract.
+   */
+  reportColumns(): UserReportColumn[] {
+    const reportFields = new Set<string>(USER_REPORT_FIELD_IDS);
+    const accept = (id: string): UserReportColumn | null => {
+      const parsed = userReportColumnSchema.safeParse(id);
+      return parsed.success ? parsed.data : null;
+    };
+    const state = this.api?.getColumnState();
+    if (!state)
+      return USER_FIELDS.filter(
+        (field) => !field.optional && reportFields.has(field.id),
+      ).map((field) => field.id as UserReportColumn);
+    return state
+      .filter(
+        (column) =>
+          !column.hide &&
+          (reportFields.has(column.colId) || column.colId.startsWith('attr:')),
+      )
+      .map((column) => accept(column.colId))
+      .filter((column): column is UserReportColumn => column !== null);
   }
 
   /** The signed-in person. Without one, the grid reads and writes no layout (E2). */

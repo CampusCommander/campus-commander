@@ -105,6 +105,7 @@ export const JOB_ACTIONS: readonly JobAction[] = [
   'delete-category',
   'set-attributes',
   ...ACCOUNT_JOB_ACTIONS,
+  'export-users',
 ];
 
 /** One tone per status for the chip dot and label (UI-04). */
@@ -364,7 +365,8 @@ function refreshProgress(job: JobSummary): [string, string] {
 export function progressLines(job: JobSummary): [string, string] {
   if (job.action === 'refresh-inventory') return refreshProgress(job);
   // An export counts the rows that it wrote (design section 9, state 26).
-  if (job.action === 'export-devices') return exportProgress(job);
+  if (job.action === 'export-devices' || job.action === 'export-users')
+    return exportProgress(job);
   // A validation names its phase, its refusal, or its plan (state 26, behavior 7).
   if (job.action === 'validate-device-import') return importProgress(job);
   return updateProgress(job);
@@ -650,7 +652,7 @@ export function recentLine(job: JobSummary): string {
 /** The share of a job that is complete. A job without a total has no determinate bar. */
 export function progressPercent(job: JobSummary): number | null {
   const rows =
-    job.action === 'export-devices'
+    job.action === 'export-devices' || job.action === 'export-users'
       ? exportRows(job)
       : { written: job.progress.succeeded, total: job.progress.total };
   if (rows.total === null || rows.total === 0) return null;

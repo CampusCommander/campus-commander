@@ -255,9 +255,13 @@ export class JobDetailPage implements OnChanges, OnDestroy {
   protected readonly isRefresh = computed(
     () => this.store.job()?.action === 'refresh-inventory',
   );
-  /** An export and a validation hide the counters and operation results (behavior 9). */
+  /** An export hides the counters and operation results (behavior 9). */
   protected readonly isExport = computed(
     () => this.store.job()?.action === 'export-devices',
+  );
+  /** A user export also hides the counters and operation results (S5-F2). */
+  protected readonly isUserExport = computed(
+    () => this.store.job()?.action === 'export-users',
   );
   protected readonly isImport = computed(
     () => this.store.job()?.action === 'validate-device-import',
@@ -283,13 +287,32 @@ export class JobDetailPage implements OnChanges, OnDestroy {
         href: `/api/audit/reports/${job.displayId}/file`,
         downloadLabel: 'Download report',
         canDownload: true,
+        ready: true,
       };
     }
     const file = job.exportFile;
     if (!file) return null;
+    const userExport = job.action === 'export-users';
+    // A user export file is a ready CSV with no Sheet and no expiry (S5-F2). Any other
+    // answer is invalid and gives no file link.
+    if (
+      userExport &&
+      job.status !== 'completed' &&
+      job.status !== 'completed-with-errors'
+    )
+      return null;
+    if (
+      userExport &&
+      (file.format !== 'csv' ||
+        file.sheetUrl !== null ||
+        file.expiresAt !== null)
+    )
+      return null;
     // A Sheet never expires, so it holds no expiry (Drive slice design section 1).
     const expiresAt = file.expiresAt;
     const expired = expiresAt !== null && Date.parse(expiresAt) <= this.now();
+    const ready =
+      job.status === 'completed' || job.status === 'completed-with-errors';
     return {
       name: file.name,
       glyph: file.format === 'sheet' ? 'table_chart' : 'csv',
@@ -298,6 +321,7 @@ export class JobDetailPage implements OnChanges, OnDestroy {
       facts: exportFileFactList(file).join(' · '),
       expired,
       pending: false,
+      ready,
       line:
         expiresAt === null
           ? file.format === 'sheet'
@@ -306,7 +330,9 @@ export class JobDetailPage implements OnChanges, OnDestroy {
           : expired
             ? exportExpiredText(expiresAt)
             : `Available until ${formatTimestamp(expiresAt)}`,
-      href: exportFileHref(job.displayId),
+      href: userExport
+        ? `/api/users/exports/${encodeURIComponent(job.displayId)}/file`
+        : exportFileHref(job.displayId),
       downloadLabel: 'Download CSV',
       // The server decides who gets the file. Without the right, the card shows no download.
       canDownload: file.canDownload,
