@@ -16,13 +16,6 @@
   font-weight: 500;
 }
 
-/* Keyboard focus ring on the topic toggles (S5-F2 F7). Material resets the outline.
-   The link color clears 3:1 on both the resting and selected Material toggle fills. */
-.help-topics ::ng-deep .mat-button-toggle-button:focus-visible {
-  outline: 2px solid var(--cc-text-link);
-  outline-offset: 2px;
-}
-
 .help-topics {
   margin-block-start: var(--cc-space-sm);
   --mat-button-toggle-height: 32px;
@@ -161,11 +154,4 @@
   font-family: var(--cc-font-mono, monospace);
   font-size: 11.5px;
   font-weight: 500;
-}
-
-/* At 320 px the help pane keeps the dialog's 16 px inset and fits every table (S5-F2 F8). */
-@media (max-width: 599px) {
-  .export-help {
-    padding: var(--cc-space-md) var(--cc-space-md) var(--cc-space-lg);
-  }
 }

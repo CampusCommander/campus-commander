@@ -1358,7 +1358,7 @@ test('narrow Help and file cards stay reachable without overlap in both themes (
       document.documentElement.setAttribute('data-theme', value);
     }, theme);
     await page.setViewportSize({ width: 1440, height: 900 });
-    let wide = await openExport(page, 'Export');
+    const wide = await openExport(page, 'Export');
     await page.screenshot({ path: `${shots}/09-setup-${theme}-1440.png` });
     await wide.locator('button[aria-controls="export-help"]').click();
     await page.screenshot({ path: `${shots}/10-help-${theme}-1440.png` });
