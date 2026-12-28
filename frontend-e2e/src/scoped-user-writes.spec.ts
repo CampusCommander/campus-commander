@@ -1112,14 +1112,31 @@ test('the details save keeps the record and shows the built text at a replay sco
   ]);
 });
 
-test('without coverage of User Write the grid has no Bulk Actions and no editable cell, and Edit is absent (S2-F2)', async ({
+test('without coverage of User Write the grid keeps two disabled export entries and no editable cell, and Edit is absent (S2-F2)', async ({
   page,
 }) => {
   const scenario = await world(page, { coverage: 'read-bulk' });
   await openUsers(page, scenario);
-  await expect(page.getByRole('button', { name: 'Bulk Actions' })).toHaveCount(
-    0,
-  );
+  const bulk = page.getByRole('button', { name: 'Bulk Actions' });
+  await expect(bulk).toBeVisible();
+  await bulk.click();
+  const menu = page.getByRole('menu');
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole('menuitem')).toHaveText([
+    'ExportRequires User Export',
+    'ReportsRequires User Export',
+  ]);
+  for (const item of await menu.getByRole('menuitem').all()) {
+    await expect(item).toBeDisabled();
+    await expect(item).toHaveAttribute(
+      'aria-describedby',
+      /bulk-(export|report)-reason/,
+    );
+  }
+  await page.keyboard.press('Escape');
+  await expect(
+    page.getByRole('menuitem', { name: /Set attributes|Suspend|Move to OU/ }),
+  ).toHaveCount(0);
   await showAttributes(page);
   const grade = cell(page, 'Amara Okafor', 'attr:Student.grade_level');
   await grade.dblclick();

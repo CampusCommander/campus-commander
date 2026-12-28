@@ -2124,6 +2124,47 @@ describe('cancel', () => {
     expect(question.confirmLabel).toBe('Stop the export');
   });
 
+  it('uses user copy for a user export cancel question and keeps canCancel false and true cases', () => {
+    const userJob = running({
+      displayId: 'EXP-002',
+      action: 'export-users',
+      entityType: 'user',
+      scope: { kind: 'rows', deviceCount: 48 },
+      phase: { name: 'write-rows', done: 32, total: 48 },
+      progress: progress({
+        total: 48,
+        succeeded: 32,
+        failed: 0,
+        unknown: 0,
+        pending: 16,
+      }),
+      canCancel: true,
+    });
+    const question = cancelQuestion(userJob);
+    expect(question.title).toBe('Cancel pending work on EXP-002?');
+    expect(question.paragraphs).toEqual([
+      '32 of 48 rows are written. The export stops at its next batch.',
+      'No file is written. No user changes.',
+    ]);
+    expect(question.dismissLabel).toBe('Keep export running');
+    expect(question.confirmLabel).toBe('Stop the export');
+    expect(cancelState(userJob)).toBe('request');
+
+    const waiting = {
+      ...userJob,
+      status: 'accepted' as const,
+      phase: null,
+    };
+    expect(cancelQuestion(waiting).paragraphs).toEqual([
+      'No row is written. The export ends Cancelled.',
+      'No file is written. No user changes.',
+    ]);
+    expect(cancelQuestion(waiting).dismissLabel).toBe('Keep export waiting');
+    expect(cancelState(waiting)).toBe('request');
+    expect(cancelState({ ...userJob, canCancel: false })).toBe('none');
+    expect(cancelState(waiting)).not.toBe('none');
+  });
+
   it('counts the completed write phase of an export that prepares its file', () => {
     const question = cancelQuestion(
       running({

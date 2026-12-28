@@ -1101,8 +1101,8 @@ test('B4: states 01, 02, 06, and 12 keep the approved geometry', async ({
     'User Write',
     'User Password Reset',
     'User Bulk Actions',
-    'User Schema Manage',
     'User Export',
+    'User Schema Manage',
   ]);
   await expect(
     page.locator('.perm', { hasText: 'User Password Reset' }).locator('.why'),

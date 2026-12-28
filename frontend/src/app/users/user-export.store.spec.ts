@@ -1,0 +1,1138 @@
+import { signal } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
+import { jobDetailSchema, type JobDetail } from '@campus/application-contracts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AuthStore } from '../auth.store';
+import { ConnectionStore } from '../google-connection/connection.store';
+import {
+  USER_EXPORT_CONNECTION_CHANGED_TEXT,
+  USER_EXPORT_OFFLINE_EXPORT_TEXT,
+  USER_EXPORT_OFFLINE_REPORT_TEXT,
+  USER_EXPORT_PERMISSION_DENIED_TEXT,
+  USER_EXPORT_SELECTION_EXPIRED_TEXT,
+  USER_EXPORT_UNCONFIRMED_TEXT,
+  USER_EXPORT_CATEGORY_CHANGED_TEXT,
+  userExportLimitText,
+} from './user-export-messages';
+import { UserExportStore } from './user-export.store';
+import { UsersStore } from './users.store';
+import type { UserAttributeColumn } from './user-fields';
+
+const PERSON = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const TAB = '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10';
+const THREE = ['users:read', 'users:bulk-actions', 'users:export'] as const;
+
+const gradeLevel: UserAttributeColumn = {
+  id: 'attr:Student.grade_level',
+  schemaName: 'Student',
+  fieldName: 'grade_level',
+  schemaDisplayName: 'Student information',
+  label: 'Grade level',
+  field: {
+    fieldId: 'Student.grade_level',
+    fieldName: 'grade_level',
+    displayName: 'Grade level',
+    fieldType: 'STRING',
+    multiValued: false,
+    indexed: true,
+    readAccessType: 'ALL_DOMAIN_USERS',
+    numericIndexingSpec: null,
+    holders: 1,
+  },
+};
+
+const homeroom: UserAttributeColumn = {
+  ...gradeLevel,
+  id: 'attr:School.homeroom',
+  schemaName: 'School',
+  fieldName: 'homeroom',
+  schemaDisplayName: 'School information',
+  label: 'Homeroom',
+  field: {
+    ...gradeLevel.field,
+    fieldId: 'School.homeroom',
+    fieldName: 'homeroom',
+    displayName: 'Homeroom',
+  },
+};
+
+interface DetailOptions {
+  displayId?: string;
+  action?: JobDetail['action'];
+  entityType?: JobDetail['entityType'];
+  requestedBy?: JobDetail['requestedBy'];
+  purpose?: 'edit' | 'report';
+  status?: JobDetail['status'];
+  file?: Partial<NonNullable<JobDetail['exportFile']>> | null;
+}
+
+function userJob(options: DetailOptions = {}): JobDetail {
+  const displayId = options.displayId ?? 'EXP-001';
+  const purpose = options.purpose ?? 'edit';
+  const name =
+    purpose === 'edit'
+      ? `users-for-editing-${displayId}.csv`
+      : `user-report-${displayId}.csv`;
+  return jobDetailSchema.parse({
+    jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+    displayId,
+    revision: 4,
+    action: options.action ?? 'export-users',
+    status: options.status ?? 'completed',
+    entityType: options.entityType ?? 'user',
+    scope: { kind: 'rows', deviceCount: 48 },
+    requestedBy: options.requestedBy ?? {
+      id: PERSON,
+      displayName: 'Ada Admin',
+    },
+    createdAt: '2026-12-24T12:00:00.000Z',
+    startedAt: '2026-12-24T12:00:01.000Z',
+    finishedAt: '2026-12-24T12:00:05.000Z',
+    progress: {
+      total: 48,
+      succeeded: 48,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 0,
+    },
+    cancelRequest: null,
+    failure: null,
+    confirmedBy: null,
+    previewDisplayId: null,
+    changes: null,
+    commandType: null,
+    statusAction: null,
+    deprovisionReason: null,
+    targetOrgUnitPaths: [],
+    canCancel: false,
+    correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    latestActivity: {
+      at: '2026-12-24T12:00:05.000Z',
+      failed: { count: 0, operations: [] },
+      unknown: { count: 0, operations: [] },
+    },
+    phase: null,
+    exportSummary: { purpose },
+    importSummary: null,
+    exportFile:
+      options.file === null
+        ? null
+        : {
+            name,
+            format: 'csv',
+            sizeBytes: 11400,
+            rows: 48,
+            columns: 21,
+            expiresAt: null,
+            sheetUrl: null,
+            canDownload: true,
+            ...options.file,
+          },
+    importSource: null,
+    plan: null,
+    importDisplayId: null,
+    planJobs: null,
+    executionCounts: null,
+  });
+}
+
+function setup(
+  options: {
+    actions?: readonly string[];
+    selectedCount?: number;
+    sync?: { customerId: string; generation: number } | null;
+    offline?: boolean;
+    attributes?: readonly UserAttributeColumn[];
+    respond?: (path: string, body?: unknown) => Promise<Response> | Response;
+  } = {},
+) {
+  const session = signal({
+    identity: {
+      id: PERSON,
+      displayName: 'Ada Admin',
+      permissionVersion: 1,
+      grants: (options.actions ?? THREE).map((action) => ({
+        action,
+        scope: { kind: 'platform' as const },
+      })),
+      assetCoverage: (options.actions ?? THREE).map((action) => ({
+        action,
+        coverage: 'scoped' as const,
+      })),
+    },
+    csrfToken: 'a'.repeat(64),
+  });
+  const metadata = signal({ phase: 3 });
+  const interrupted = signal(false);
+  const request = vi.fn(
+    async (path: string, body?: unknown): Promise<Response> => {
+      if (options.respond) return options.respond(path, body);
+      if (path === '/api/users/exports')
+        return Response.json(
+          {
+            jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+            displayId: 'EXP-001',
+            status: 'accepted',
+            rows: 48,
+            omittedCount: 2,
+          },
+          { status: 201 },
+        );
+      if (path === '/api/jobs/EXP-001') return Response.json(userJob());
+      return Response.json({}, { status: 404 });
+    },
+  );
+  const sync = signal(
+    options.sync === undefined
+      ? { customerId: 'C0123', generation: 1 }
+      : options.sync,
+  );
+  const offline = signal(options.offline ?? false);
+  const view = signal<{
+    predicates: readonly unknown[];
+    sort: { field: 'fullName' | 'primaryEmail'; direction: 'asc' | 'desc' };
+    selection: null;
+  }>({
+    predicates: [],
+    sort: { field: 'fullName', direction: 'asc' },
+    selection: null,
+  });
+  const attributes = signal<readonly UserAttributeColumn[]>(
+    options.attributes ?? [gradeLevel, homeroom],
+  );
+  const selectedCount = signal(options.selectedCount ?? 48);
+  const selectionRevision = signal(0);
+  const users: {
+    sync: typeof sync;
+    offline: typeof offline;
+    view: typeof view;
+    attributes: typeof attributes;
+    selectedCount: typeof selectedCount;
+    selection: { revision: typeof selectionRevision };
+    selectionTab: string;
+  } = {
+    sync,
+    offline,
+    view,
+    attributes,
+    selectedCount,
+    selection: { revision: selectionRevision },
+    selectionTab: TAB,
+  };
+  const connection = signal({ customerId: 'C0123', generation: 1 });
+  TestBed.resetTestingModule();
+  TestBed.configureTestingModule({
+    providers: [
+      {
+        provide: UsersStore,
+        useValue: users,
+      },
+      {
+        provide: AuthStore,
+        useValue: { session, metadata, interrupted, request },
+      },
+      { provide: ConnectionStore, useValue: { connection } },
+    ],
+  });
+  const store = TestBed.inject(UserExportStore);
+  TestBed.flushEffects();
+  store.eventSource = () =>
+    ({ addEventListener: () => undefined, close: () => undefined }) as never;
+  return {
+    store,
+    session,
+    metadata,
+    interrupted,
+    request,
+    sync,
+    offline,
+    view,
+    attributes,
+    selectedCount,
+    selectionRevision,
+    users,
+    connection,
+  };
+}
+
+const flush = async () => {
+  await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+};
+
+const source = (tabId = TAB) => ({
+  gridId: 'users' as const,
+  tabId,
+  sort: { field: 'fullName' as const, direction: 'asc' as const },
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  TestBed.resetTestingModule();
+});
+
+describe('the user export profile (S5-F2 scope item 2)', () => {
+  it('turns off Drive, Sheets and schedule and carries no import', () => {
+    const { store } = setup();
+    const profile = store.profile;
+    expect(profile.drive).toBe(false);
+    expect(profile.sheet).toBe(false);
+    expect(profile.schedule).toBe(false);
+    expect(profile.plainFormat).toBe(true);
+    expect(profile.fileExpires).toBe(false);
+    expect(profile.imports ?? null).toBeNull();
+    expect(profile.routes.exports).toBe('/api/users/exports');
+    expect(profile.actions.export).toBe('export-users');
+    expect(profile.help.map((topic) => topic.id)).toEqual(['export', 'report']);
+    expect(JSON.stringify(profile.help)).not.toContain('"Import"');
+  });
+
+  it('builds the exact POST body for edit and report and drops extra choices', () => {
+    const { store } = setup();
+    const profile = store.profile;
+    const edit = profile.exportRequest(source(), {
+      purpose: 'edit',
+      columns: ['fullName', 'primaryEmail'],
+      format: 'sheet',
+      schedule: { frequency: 'daily' },
+    } as never);
+    expect(edit).toStrictEqual({
+      gridId: 'users',
+      tabId: TAB,
+      purpose: 'edit',
+      sort: { field: 'fullName', direction: 'asc' },
+      columns: [],
+    });
+    const report = profile.exportRequest(
+      {
+        gridId: 'users',
+        tabId: TAB,
+        sort: { field: 'fullName', direction: 'desc' },
+      },
+      {
+        purpose: 'report',
+        columns: ['fullName', 'attr:Student.grade_level'],
+        format: 'csv',
+      } as never,
+    );
+    expect(report).toStrictEqual({
+      gridId: 'users',
+      tabId: TAB,
+      purpose: 'report',
+      sort: { field: 'fullName', direction: 'desc' },
+      columns: ['fullName', 'attr:Student.grade_level'],
+    });
+  });
+});
+
+describe('open and send coverage (behavior 1)', () => {
+  it.each(['users:read', 'users:bulk-actions', 'users:export'] as const)(
+    'opens neither purpose without coverage of %s',
+    (missing) => {
+      const { store } = setup({
+        actions: THREE.filter((action) => action !== missing),
+      });
+      store.openExport(48);
+      expect(store.open()).toBe(false);
+      store.openReport(48, ['fullName']);
+      expect(store.open()).toBe(false);
+    },
+  );
+
+  it('opens for scoped coverage without a grant and sends without User Write (U1)', async () => {
+    const { store, request } = setup({
+      actions: ['users:read', 'users:bulk-actions', 'users:export'],
+    });
+    // The grant list is empty; only coverage answers.
+    store.openReport(48, ['fullName', 'attr:Student.grade_level']);
+    expect(store.open()).toBe(true);
+    expect(store.purpose()).toBe('report');
+    expect(store.count()).toBe(48);
+    expect(store.columns()).toEqual(['fullName', 'attr:Student.grade_level']);
+    const body = store.profile.exportRequest(source(), {
+      purpose: 'report',
+      format: 'csv',
+      schedule: null,
+      columns: store.columns(),
+    });
+    expect(await store.submit(body)).toBe(true);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0]).toEqual(['/api/users/exports', body]);
+    expect(JSON.stringify(body)).not.toContain('users:write');
+  });
+
+  it('refuses to open with zero selected, offline or no connected customer', () => {
+    const zero = setup({ selectedCount: 0 });
+    zero.store.openExport(0);
+    expect(zero.store.open()).toBe(false);
+
+    const offline = setup({ offline: true });
+    offline.store.openExport(48);
+    expect(offline.store.open()).toBe(false);
+
+    const noCustomer = setup({ sync: null });
+    noCustomer.store.openExport(48);
+    expect(noCustomer.store.open()).toBe(false);
+  });
+
+  it.each(['users:read', 'users:bulk-actions', 'users:export'] as const)(
+    'sends no POST after %s is revoked while the setup is open',
+    async (missing) => {
+      const { store, session, request } = setup();
+      store.openExport(48);
+      const identity = session().identity;
+      session.set({
+        ...session()!,
+        identity: {
+          ...identity,
+          assetCoverage: identity.assetCoverage.filter(
+            (entry) => entry.action !== missing,
+          ),
+        },
+      });
+      const sent = await store.submit(
+        store.profile.exportRequest(source(), {
+          purpose: 'edit',
+          format: 'csv',
+          columns: [],
+          schedule: null,
+        }),
+      );
+      expect(sent).toBe(false);
+      expect(request).not.toHaveBeenCalled();
+      expect(store.submitError()).toBe(USER_EXPORT_PERMISSION_DENIED_TEXT);
+    },
+  );
+
+  it('sends no POST after a permission version or connection change', async () => {
+    const version = setup();
+    version.store.openExport(48);
+    version.session.set({
+      ...version.session()!,
+      identity: { ...version.session()!.identity, permissionVersion: 2 },
+    });
+    expect(
+      await version.store.submit(
+        version.store.profile.exportRequest(source(), {
+          purpose: 'edit',
+          format: 'csv',
+          schedule: null,
+          columns: [],
+        }),
+      ),
+    ).toBe(false);
+    expect(version.request).not.toHaveBeenCalled();
+
+    const connection = setup();
+    connection.store.openExport(48);
+    connection.connection.set({ customerId: 'C0123', generation: 2 });
+    expect(
+      await connection.store.submit(
+        connection.store.profile.exportRequest(source(), {
+          purpose: 'edit',
+          format: 'csv',
+          schedule: null,
+          columns: [],
+        }),
+      ),
+    ).toBe(false);
+    expect(connection.request).not.toHaveBeenCalled();
+    expect(connection.store.submitError()).toBe(
+      USER_EXPORT_CONNECTION_CHANGED_TEXT,
+    );
+  });
+
+  it('refuses an offline send with the offline reason', async () => {
+    const { store, offline, request } = setup();
+    store.openExport(48);
+    offline.set(true);
+    expect(
+      await store.submit(
+        store.profile.exportRequest(source(), {
+          purpose: 'edit',
+          format: 'csv',
+          columns: [],
+          schedule: null,
+        }),
+      ),
+    ).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+    expect(store.submitError()).toBe(USER_EXPORT_OFFLINE_EXPORT_TEXT);
+
+    const report = setup();
+    report.store.openReport(48, ['fullName']);
+    report.offline.set(true);
+    expect(
+      await report.store.submit(
+        report.store.profile.exportRequest(source(), {
+          purpose: 'report',
+          format: 'csv',
+          schedule: null,
+          columns: ['fullName'],
+        }),
+      ),
+    ).toBe(false);
+    expect(report.store.submitError()).toBe(USER_EXPORT_OFFLINE_REPORT_TEXT);
+  });
+
+  it('sends no POST when the selection, tab or sort changes during setup', async () => {
+    const selection = setup();
+    selection.store.openExport(48);
+    selection.selectedCount.set(47);
+    selection.selectionRevision.update((value) => value + 1);
+    expect(
+      await selection.store.submit(
+        selection.store.profile.exportRequest(source(), {
+          purpose: 'edit',
+          format: 'csv',
+          schedule: null,
+          columns: [],
+        }),
+      ),
+    ).toBe(false);
+    expect(selection.request).not.toHaveBeenCalled();
+    expect(selection.store.submitError()).toBe(
+      USER_EXPORT_SELECTION_EXPIRED_TEXT,
+    );
+
+    const sort = setup();
+    sort.store.openExport(48);
+    sort.view.set({
+      predicates: [],
+      sort: { field: 'fullName', direction: 'desc' },
+      selection: null,
+    });
+    expect(
+      await sort.store.submit(
+        sort.store.profile.exportRequest(
+          {
+            gridId: 'users',
+            tabId: TAB,
+            sort: { field: 'fullName', direction: 'desc' },
+          },
+          { purpose: 'edit', format: 'csv', columns: [], schedule: null },
+        ),
+      ),
+    ).toBe(false);
+    expect(sort.request).not.toHaveBeenCalled();
+
+    const tab = setup();
+    tab.store.openExport(48);
+    tab.users.selectionTab = 'other-tab';
+    expect(
+      await tab.store.submit(
+        tab.store.profile.exportRequest(source('other-tab'), {
+          purpose: 'edit',
+          format: 'csv',
+          schedule: null,
+          columns: [],
+        }),
+      ),
+    ).toBe(false);
+    expect(tab.request).not.toHaveBeenCalled();
+  });
+
+  it('sends no POST when the visible columns or attributes change', async () => {
+    let currentColumns = ['fullName', 'attr:Student.grade_level'];
+    const { store, request } = setup();
+    store.setColumnsSource(() => currentColumns as never);
+    store.openReport(48, currentColumns as never);
+    currentColumns = ['fullName'];
+    expect(
+      await store.submit(
+        store.profile.exportRequest(source(), {
+          purpose: 'report',
+          format: 'csv',
+          schedule: null,
+          columns: ['fullName', 'attr:Student.grade_level'],
+        }),
+      ),
+    ).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+    expect(store.submitError()).toBe(USER_EXPORT_CATEGORY_CHANGED_TEXT);
+
+    const moved = setup();
+    moved.store.openReport(48, ['fullName', 'attr:Student.grade_level']);
+    moved.attributes.set([homeroom]);
+    expect(
+      await moved.store.submit(
+        moved.store.profile.exportRequest(source(), {
+          purpose: 'report',
+          format: 'csv',
+          schedule: null,
+          columns: ['fullName', 'attr:Student.grade_level'],
+        }),
+      ),
+    ).toBe(false);
+    expect(moved.request).not.toHaveBeenCalled();
+    expect(moved.store.submitError()).toBe(USER_EXPORT_CATEGORY_CHANGED_TEXT);
+  });
+
+  it('refuses invalid columns, mismatched requests and stale setup before any POST', async () => {
+    const { store, request } = setup();
+    store.openReport(48, ['fullName']);
+    for (const bad of [
+      {
+        purpose: 'report' as const,
+        gridId: 'users',
+        tabId: TAB,
+        sort: { field: 'fullName', direction: 'asc' },
+        columns: [],
+      },
+      {
+        purpose: 'report' as const,
+        gridId: 'users',
+        tabId: TAB,
+        sort: { field: 'fullName', direction: 'asc' },
+        columns: ['fullName', 'fullName'],
+      },
+      {
+        purpose: 'report' as const,
+        gridId: 'users',
+        tabId: TAB,
+        sort: { field: 'fullName', direction: 'asc' },
+        columns: ['attr:Missing.value'],
+      },
+      {
+        purpose: 'report' as const,
+        gridId: 'users',
+        tabId: TAB,
+        sort: { field: 'fullName', direction: 'asc' },
+        columns: ['primaryEmail'],
+      },
+      {
+        purpose: 'report' as const,
+        gridId: 'users',
+        tabId: TAB,
+        sort: { field: 'fullName', direction: 'asc' },
+        columns: ['fullName'],
+        format: 'sheet',
+      },
+      {
+        purpose: 'edit' as const,
+        gridId: 'users',
+        tabId: TAB,
+        sort: { field: 'fullName', direction: 'asc' },
+        columns: ['fullName'],
+      },
+    ]) {
+      expect(await store.submit(bad as never)).toBe(false);
+    }
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('never sends on zero, 50,000 is allowed and 50,001 and 62,480 are refused', async () => {
+    const zero = setup({ selectedCount: 0 });
+    zero.store.openExport(0);
+    zero.selectedCount.set(48);
+    expect(
+      await zero.store.submit(
+        zero.store.profile.exportRequest(source(), {
+          purpose: 'edit',
+          format: 'csv',
+          schedule: null,
+          columns: [],
+        }),
+      ),
+    ).toBe(false);
+    expect(zero.request).not.toHaveBeenCalled();
+
+    for (const [count, allowed] of [
+      [50000, true],
+      [50001, false],
+      [62480, false],
+    ] as const) {
+      const { store, request } = setup({ selectedCount: count });
+      store.openExport(count);
+      expect(store.open()).toBe(true);
+      if (!allowed) expect(store.overLimit()).toBe(true);
+      const sent = await store.submit(
+        store.profile.exportRequest(source(), {
+          purpose: 'edit',
+          format: 'csv',
+          schedule: null,
+          columns: [],
+        }),
+      );
+      expect(sent).toBe(allowed);
+      if (allowed) {
+        expect(
+          request.mock.calls.filter(([path]) => path === '/api/users/exports'),
+        ).toHaveLength(1);
+      } else {
+        expect(request).not.toHaveBeenCalled();
+        expect(store.submitError()).toBe(userExportLimitText(count, 'edit'));
+      }
+    }
+  });
+});
+
+describe('one start (behavior 2)', () => {
+  it('holds the first send and sends one POST on a second click', async () => {
+    let release: (value: Response) => void = () => undefined;
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const { store, request } = setup({
+      respond: (path) => {
+        if (path === '/api/users/exports') return held;
+        return Response.json(userJob());
+      },
+    });
+    store.openReport(48, ['fullName']);
+    const body = store.profile.exportRequest(source(), {
+      purpose: 'report',
+      format: 'csv',
+      schedule: null,
+      columns: ['fullName'],
+    });
+    const first = store.submit(body);
+    expect(store.submitting()).toBe(true);
+    expect(await store.submit(body)).toBe(false);
+    expect(request).toHaveBeenCalledTimes(1);
+    release(
+      Response.json(
+        {
+          jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+          displayId: 'EXP-001',
+          status: 'accepted',
+          rows: 48,
+          omittedCount: 2,
+        },
+        { status: 201 },
+      ),
+    );
+    expect(await first).toBe(true);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0]).toEqual(['/api/users/exports', body]);
+    expect(request.mock.calls[1]).toEqual(['/api/jobs/EXP-001']);
+    expect(store.displayId()).toBe('EXP-001');
+    expect(store.step()).toBe('monitor');
+    expect(store.activeJobs().report?.displayId).toBe('EXP-001');
+    expect(store.activeJobs().report?.omittedCount).toBe(2);
+    expect(store.activeJobs().edit).toBeNull();
+  });
+
+  it('sends one POST for a double click with an immediate success', async () => {
+    const { store, request } = setup();
+    store.openExport(48);
+    const body = store.profile.exportRequest(source(), {
+      purpose: 'edit',
+      format: 'csv',
+      schedule: null,
+      columns: [],
+    });
+    const [first, second] = await Promise.all([
+      store.submit(body),
+      store.submit(body),
+    ]);
+    expect([first, second].filter(Boolean)).toHaveLength(1);
+    expect(
+      request.mock.calls.filter(([path]) => path === '/api/users/exports'),
+    ).toHaveLength(1);
+  });
+
+  it('sends one POST for a double click with an immediate refusal', async () => {
+    const { store, request } = setup({
+      respond: (path) =>
+        path === '/api/users/exports'
+          ? Response.json({ reason: 'selection-expired' }, { status: 409 })
+          : Response.json(userJob()),
+    });
+    store.openExport(48);
+    const body = store.profile.exportRequest(source(), {
+      purpose: 'edit',
+      format: 'csv',
+      schedule: null,
+      columns: [],
+    });
+    const first = await store.submit(body);
+    const second = await store.submit(body);
+    expect(first).toBe(false);
+    expect(second).toBe(false);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(store.submitError()).toBe(USER_EXPORT_SELECTION_EXPIRED_TEXT);
+  });
+
+  it('does not repeat an unconfirmed start after a lost answer or invalid receipt', async () => {
+    const lost = setup({
+      respond: (path) => {
+        if (path === '/api/users/exports') throw new Error('offline');
+        return Response.json(userJob());
+      },
+    });
+    lost.store.openExport(48);
+    const body = lost.store.profile.exportRequest(source(), {
+      purpose: 'edit',
+      format: 'csv',
+      schedule: null,
+      columns: [],
+    });
+    expect(await lost.store.submit(body)).toBe(false);
+    expect(lost.request).toHaveBeenCalledTimes(1);
+    expect(lost.store.submitError()).toBe(USER_EXPORT_UNCONFIRMED_TEXT);
+    // A later click with the same setup sends nothing.
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    expect(await lost.store.submit(body)).toBe(false);
+    expect(lost.request).toHaveBeenCalledTimes(1);
+
+    const invalid = setup({
+      respond: (path) =>
+        path === '/api/users/exports'
+          ? Response.json(
+              {
+                jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+                displayId: 'EXP-001',
+                status: 'accepted',
+                rows: 48,
+              },
+              { status: 201 },
+            )
+          : Response.json(userJob()),
+    });
+    invalid.store.openReport(48, ['fullName']);
+    const reportBody = invalid.store.profile.exportRequest(source(), {
+      purpose: 'report',
+      format: 'csv',
+      schedule: null,
+      columns: ['fullName'],
+    });
+    expect(await invalid.store.submit(reportBody)).toBe(false);
+    expect(invalid.request).toHaveBeenCalledTimes(1);
+    expect(invalid.store.submitError()).toBe(USER_EXPORT_UNCONFIRMED_TEXT);
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    expect(await invalid.store.submit(reportBody)).toBe(false);
+    expect(invalid.request).toHaveBeenCalledTimes(1);
+    expect(invalid.store.activeJobs().report).toBeNull();
+  });
+
+  it('keeps one retained job per purpose and Done releases only its own entry', async () => {
+    const details: Record<string, JobDetail> = {
+      'EXP-001': userJob({ displayId: 'EXP-001', purpose: 'edit' }),
+      'EXP-002': userJob({ displayId: 'EXP-002', purpose: 'report' }),
+    };
+    const { store, request } = setup({
+      respond: (path, body) => {
+        if (path === '/api/users/exports') {
+          const purpose = (body as { purpose: string }).purpose;
+          const displayId = purpose === 'edit' ? 'EXP-001' : 'EXP-002';
+          return Response.json(
+            {
+              jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+              displayId,
+              status: 'accepted',
+              rows: 48,
+              omittedCount: purpose === 'edit' ? 2 : 0,
+            },
+            { status: 201 },
+          );
+        }
+        const id = path.split('/').at(-1)!;
+        return Response.json(details[id] ?? userJob());
+      },
+    });
+    store.openExport(48);
+    expect(
+      await store.submit(
+        store.profile.exportRequest(source(), {
+          purpose: 'edit',
+          format: 'csv',
+          columns: [],
+          schedule: null,
+        }),
+      ),
+    ).toBe(true);
+    await flush();
+    store.close();
+    expect(store.activeJobs().edit?.displayId).toBe('EXP-001');
+    store.openReport(48, ['fullName']);
+    expect(
+      await store.submit(
+        store.profile.exportRequest(source(), {
+          purpose: 'report',
+          format: 'csv',
+          schedule: null,
+          columns: ['fullName'],
+        }),
+      ),
+    ).toBe(true);
+    await flush();
+    expect(store.activeJobs().edit?.displayId).toBe('EXP-001');
+    expect(store.activeJobs().report?.displayId).toBe('EXP-002');
+    store.done();
+    expect(store.activeJobs().report).toBeNull();
+    expect(store.activeJobs().edit?.displayId).toBe('EXP-001');
+    expect(
+      request.mock.calls.filter(([path]) => path === '/api/users/exports'),
+    ).toHaveLength(2);
+  });
+});
+
+describe('own job and file decision (behaviors 4 and 6)', () => {
+  it("accepts this person's user export of the expected purpose and file", async () => {
+    const { store, request } = setup();
+    store.openExport(48);
+    await store.submit(
+      store.profile.exportRequest(source(), {
+        purpose: 'edit',
+        format: 'csv',
+        columns: [],
+        schedule: null,
+      }),
+    );
+    await flush();
+    expect(store.open()).toBe(true);
+    expect(store.job()?.displayId).toBe('EXP-001');
+    expect(store.job()?.exportFile?.canDownload).toBe(true);
+    expect(request).toHaveBeenCalledWith('/api/jobs/EXP-001');
+  });
+
+  it('opens a fresh landing only after the detail passes, with the file route rule', async () => {
+    const { store } = setup({
+      respond: (path) =>
+        path === '/api/jobs/EXP-001'
+          ? Response.json(userJob({ purpose: 'report' }))
+          : Response.json({}),
+    });
+    store.openLanding('EXP-001');
+    expect(store.open()).toBe(false);
+    expect(store.job()).toBeNull();
+    await flush();
+    expect(store.open()).toBe(true);
+    expect(store.job()?.exportSummary?.purpose).toBe('report');
+    expect(store.validLanding()).toBe('EXP-001');
+  });
+
+  it('ignores a malformed or non-export landing without a read', () => {
+    const { store, request } = setup();
+    store.openLanding('not-a-job');
+    store.openLanding('UPD-001');
+    store.openLanding('EXP-');
+    expect(request).not.toHaveBeenCalled();
+    expect(store.open()).toBe(false);
+    expect(store.validLanding()).toBeNull();
+  });
+
+  it.each([
+    ['wrong display ID', userJob({ displayId: 'EXP-999' })],
+    [
+      'device action',
+      userJob({ action: 'export-devices', entityType: 'device' }),
+    ],
+    [
+      'another person',
+      userJob({
+        requestedBy: {
+          id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+          displayName: 'Other',
+        },
+      }),
+    ],
+    ['device entity', userJob({ entityType: 'device' })],
+    ['sheet format', userJob({ file: { format: 'sheet' } })],
+    [
+      'sheet link',
+      userJob({ file: { sheetUrl: 'https://example.org/sheet' } }),
+    ],
+    ['expiry', userJob({ file: { expiresAt: '2026-12-25T00:00:00.000Z' } })],
+    ['running file', userJob({ status: 'running' })],
+    ['no file', userJob({ file: null })],
+  ])(
+    'refuses a landing with %s and holds no dialog, job or link',
+    async (_, detail) => {
+      const { store } = setup({
+        respond: (path) =>
+          path.startsWith('/api/jobs/')
+            ? Response.json(detail)
+            : Response.json({}),
+      });
+      store.openLanding('EXP-001');
+      await flush();
+      if (_ === 'no file') {
+        // A job without a file at the completed status is valid facts but no file link.
+        expect(store.open()).toBe(true);
+        expect(store.job()?.exportFile).toBeNull();
+        expect(store.validLanding()).toBe('EXP-001');
+        return;
+      }
+      expect(store.open()).toBe(false);
+      expect(store.job()).toBeNull();
+      expect(store.displayId()).toBeNull();
+      expect(store.validLanding()).toBeNull();
+    },
+  );
+
+  it('refuses a fresh landing of the opposite purpose to the retained job', async () => {
+    let gets = 0;
+    const { store, request } = setup({
+      respond: (path) => {
+        if (path === '/api/users/exports')
+          return Response.json(
+            {
+              jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+              displayId: 'EXP-001',
+              status: 'accepted',
+              rows: 48,
+              omittedCount: 0,
+            },
+            { status: 201 },
+          );
+        if (path === '/api/jobs/EXP-001') {
+          gets += 1;
+          return Response.json(
+            userJob({ purpose: gets === 1 ? 'edit' : 'report' }),
+          );
+        }
+        return Response.json({}, { status: 404 });
+      },
+    });
+    store.openExport(48);
+    await store.submit(
+      store.profile.exportRequest(source(), {
+        purpose: 'edit',
+        format: 'csv',
+        columns: [],
+        schedule: null,
+      }),
+    );
+    await flush();
+    expect(store.job()?.exportSummary?.purpose).toBe('edit');
+    const calls = request.mock.calls.length;
+    // A fresh landing of EXP-001 as report cannot replace the retained edit job.
+    store.openLanding('EXP-001');
+    expect(store.job()).toBeNull();
+    await flush();
+    expect(store.open()).toBe(false);
+    expect(store.job()).toBeNull();
+    expect(store.validLanding()).toBeNull();
+    expect(request.mock.calls.length).toBe(calls + 1);
+  });
+});
+
+describe('old answers, identity and landing links (behavior 5)', () => {
+  it('ignores a held landing answer after the person or permission version changes', async () => {
+    let release: (value: Response) => void = () => undefined;
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const { store, session } = setup({
+      respond: () => held,
+    });
+    store.openLanding('EXP-001');
+    session.set({
+      ...session()!,
+      identity: { ...session()!.identity, permissionVersion: 2 },
+    });
+    TestBed.flushEffects();
+    release(Response.json(userJob()));
+    await flush();
+    expect(store.open()).toBe(false);
+    expect(store.job()).toBeNull();
+    expect(store.validLanding()).toBeNull();
+  });
+
+  it('ignores a held read of a closed dialog and accepts the later attempt only', async () => {
+    const readers: ((value: Response) => void)[] = [];
+    const { store } = setup({
+      respond: (path) => {
+        if (path !== '/api/jobs/EXP-001')
+          return Response.json(
+            {
+              jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+              displayId: 'EXP-001',
+              status: 'accepted',
+              rows: 48,
+              omittedCount: 0,
+            },
+            { status: 201 },
+          );
+        return new Promise<Response>((resolve) => readers.push(resolve));
+      },
+    });
+    store.openExport(48);
+    await store.submit(
+      store.profile.exportRequest(source(), {
+        purpose: 'edit',
+        format: 'csv',
+        columns: [],
+        schedule: null,
+      }),
+    );
+    // The first detail read is held. Close and open the retained job again.
+    expect(readers).toHaveLength(1);
+    store.close();
+    store.openExport(48);
+    expect(readers).toHaveLength(1);
+    // A late answer to the first attempt paints nothing; the queued read starts after it.
+    readers[0](Response.json(userJob({ file: { canDownload: false } })));
+    await flush();
+    expect(readers).toHaveLength(2);
+    expect(store.job()).toBeNull();
+    // The second answer paints its own facts.
+    readers[1](Response.json(userJob()));
+    await flush();
+    expect(store.job()?.displayId).toBe('EXP-001');
+    expect(store.job()?.exportFile?.canDownload).toBe(true);
+  });
+
+  it('accepts the landing again after close and a fresh openJob', async () => {
+    const { store, request } = setup({
+      respond: (path) =>
+        path === '/api/jobs/EXP-001'
+          ? Response.json(userJob())
+          : Response.json({}),
+    });
+    for (let round = 0; round < 2; round += 1) {
+      store.openLanding('EXP-001');
+      await flush();
+      expect(store.validLanding()).toBe('EXP-001');
+      expect(store.open()).toBe(true);
+      store.close();
+      store.clearLanding();
+    }
+    expect(
+      request.mock.calls.filter(([path]) => path === '/api/jobs/EXP-001'),
+    ).toHaveLength(2);
+  });
+
+  it('clears stale content and links when a read is denied', async () => {
+    let status = 200;
+    const { store } = setup({
+      respond: (path) => {
+        if (path !== '/api/jobs/EXP-001') return Response.json({});
+        return status === 200
+          ? Response.json(userJob())
+          : Response.json({}, { status: 403 });
+      },
+    });
+    store.openLanding('EXP-001');
+    await flush();
+    expect(store.job()).not.toBeNull();
+    status = 403;
+    store.openJob('EXP-001');
+    expect(store.job()).toBeNull();
+    await flush();
+    expect(store.job()).toBeNull();
+    expect(store.displayId()).toBe('EXP-001');
+    expect(store.error()).toBe('The export state is unavailable.');
+    expect(store.step()).toBe('monitor');
+  });
+
+  it('raises no dialog for a fresh landing whose read is denied', async () => {
+    const { store } = setup({
+      respond: (path) =>
+        path === '/api/jobs/EXP-001'
+          ? Response.json({}, { status: 403 })
+          : Response.json({}),
+    });
+    store.openLanding('EXP-001');
+    await flush();
+    expect(store.open()).toBe(false);
+    expect(store.job()).toBeNull();
+    expect(store.validLanding()).toBeNull();
+    expect(store.error()).toBe('The export state is unavailable.');
+  });
+});

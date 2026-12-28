@@ -419,6 +419,88 @@ it('sends only the requester own export and import rows to the dialog', async ()
   ]);
 });
 
+it('sends the requester user export to Users only with User Read and keeps device and other rows on Jobs', async () => {
+  const other = {
+    id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    displayName: 'Other Admin',
+  };
+  const finished = {
+    status: 'completed' as const,
+    finishedAt: '2026-10-19T11:58:00.000Z',
+  };
+  configure({
+    grants: ['jobs:read', 'users:read'],
+    summary: activity({
+      recent: {
+        count: 4,
+        jobs: [
+          job({
+            displayId: 'EXP-001',
+            action: 'export-devices',
+            ...finished,
+            exportSummary: { purpose: 'edit' },
+          }),
+          job({
+            displayId: 'EXP-003',
+            action: 'export-users',
+            entityType: 'user',
+            scope: { kind: 'rows', deviceCount: 48 },
+            ...finished,
+            exportSummary: { purpose: 'edit' },
+          }),
+          job({
+            displayId: 'EXP-004',
+            action: 'export-users',
+            entityType: 'user',
+            scope: { kind: 'rows', deviceCount: 48 },
+            requestedBy: other,
+            ...finished,
+            exportSummary: { purpose: 'report' },
+          }),
+        ],
+        nextExpiryAt: null,
+      },
+    }),
+  });
+  const fixture = await render();
+  await open(fixture);
+  const hrefs = [...(dialog(fixture)?.querySelectorAll('a.row') ?? [])].map(
+    (row) => row.getAttribute('href'),
+  );
+  expect(hrefs).toEqual([
+    '/devices?job=EXP-001',
+    '/users?job=EXP-003',
+    '/jobs/EXP-004',
+  ]);
+});
+
+it('keeps the requester user export on Jobs without User Read coverage', async () => {
+  configure({
+    grants: ['jobs:read'],
+    summary: activity({
+      recent: {
+        count: 1,
+        jobs: [
+          job({
+            displayId: 'EXP-005',
+            action: 'export-users',
+            entityType: 'user',
+            scope: { kind: 'rows', deviceCount: 4 },
+            status: 'completed',
+            finishedAt: '2026-10-19T11:58:00.000Z',
+            exportSummary: { purpose: 'report' },
+          }),
+        ],
+        nextExpiryAt: null,
+      },
+    }),
+  });
+  const fixture = await render();
+  await open(fixture);
+  const href = dialog(fixture)?.querySelector('a.row')?.getAttribute('href');
+  expect(href).toBe('/jobs/EXP-005');
+});
+
 it('shows a job that only skipped its items as a neutral row, beside a failed job', async () => {
   const none = {
     total: 3,

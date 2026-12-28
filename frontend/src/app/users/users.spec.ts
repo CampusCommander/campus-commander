@@ -101,6 +101,8 @@ class GridStub {
   readonly filtersChange = output<unknown>();
   readonly details = output<{ row: unknown; index: number }>();
   readonly opened = output<{ row: unknown; index: number }>();
+  /** The visible columns in grid order that a user report sends. */
+  readonly reportColumns = vi.fn(() => [] as string[]);
 }
 
 const ready = (extra: Partial<UserSyncState> = {}): UserSyncState => ({
@@ -208,6 +210,7 @@ function setup(options: {
     revision: signal(0),
     selection: {
       spec: signal(selectionSpec),
+      revision: vi.fn(() => 0),
       getSpec: vi.fn().mockResolvedValue({
         terms: [],
         added: 0,
@@ -664,7 +667,7 @@ describe('the Users page', () => {
     expect(text(fixture)).toContain('User directory status is unavailable.');
   });
 
-  it('shows Bulk Actions disabled without a hint for an operator with both grants (K27, N1)', () => {
+  it('opens Bulk Actions with no selection and disables every entry (S5-F2)', () => {
     setup({
       sync: ready(),
       page: { matching: 25, total: 25, observedAt: null },
@@ -673,14 +676,29 @@ describe('the Users page', () => {
     const fixture = render();
     const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
     expect(bulk).toBeTruthy();
-    expect(bulk.disabled).toBe(true);
-    expect(bulk.getAttribute('aria-describedby')).toBeNull();
+    expect(bulk.disabled).toBe(false);
+    bulk.click();
+    fixture.detectChanges();
+    const entries = [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        '.mat-mdc-menu-panel [mat-menu-item]',
+      ),
+    ];
+    expect(entries.map((entry) => entry.textContent?.trim())).toEqual([
+      'Set attributes',
+      'Suspend',
+      'Reactivate',
+      'Move to OU',
+      'Sign out',
+      'Require password change',
+      'ExportRequires User Export',
+      'ReportsRequires User Export',
+    ]);
+    for (const entry of entries) expect(entry.disabled).toBe(true);
     expect(
-      (fixture.nativeElement as HTMLElement).querySelector('#bulk-note'),
-    ).toBeNull();
-    expect(
-      (fixture.nativeElement as HTMLElement).querySelector('.action-note'),
-    ).toBeNull();
+      document.querySelectorAll('.mat-mdc-menu-panel .user-menu-support')
+        .length,
+    ).toBe(2);
   });
 
   it('enables Bulk Actions with a selection and drops the hint (K27)', () => {
@@ -711,7 +729,7 @@ describe('the Users page', () => {
     expect(text(fixture)).not.toContain('Set attributes');
   });
 
-  it('hides Bulk Actions without users:write (B section 11)', () => {
+  it('shows two disabled entries for Read and Bulk Actions alone (S5-F2)', () => {
     setup({
       sync: ready(),
       page: { matching: 25, total: 25, observedAt: null },
@@ -719,16 +737,69 @@ describe('the Users page', () => {
       selectedCount: 25,
     });
     const fixture = render();
-    expect(button(fixture, 'Bulk Actions')).toBeUndefined();
+    const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
+    expect(bulk.disabled).toBe(false);
+    bulk.click();
+    fixture.detectChanges();
+    const entries = [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        '.mat-mdc-menu-panel [mat-menu-item]',
+      ),
+    ];
+    expect(entries).toHaveLength(2);
+    expect(entries.map((entry) => entry.disabled)).toEqual([true, true]);
+    expect(
+      [
+        ...document.querySelectorAll('.mat-mdc-menu-panel .user-menu-label'),
+      ].map((label) => label.textContent?.trim()),
+    ).toEqual(['Export', 'Reports']);
+    expect(
+      [
+        ...document.querySelectorAll('.mat-mdc-menu-panel .user-menu-support'),
+      ].map((label) => label.textContent?.trim()),
+    ).toEqual(['Requires User Export', 'Requires User Export']);
+    for (const entry of entries) {
+      const reason = entry.getAttribute('aria-describedby');
+      expect(reason).toBeTruthy();
+      expect(document.getElementById(reason!)?.textContent?.trim()).toBe(
+        'Requires User Export',
+      );
+    }
+    expect(text(fixture)).not.toContain('Import');
+    expect(text(fixture)).not.toContain('Reset password');
+  });
+
+  it('lets an exporter without User Write open both entries and no write action (S5-F2)', () => {
+    setup({
+      sync: ready(),
+      page: { matching: 25, total: 25, observedAt: null },
+      actions: ['users:read', 'users:bulk-actions', 'users:export'],
+      selectedCount: 25,
+    });
+    const fixture = render();
+    const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
+    expect(bulk.disabled).toBe(false);
+    bulk.click();
+    fixture.detectChanges();
+    const entries = [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        '.mat-mdc-menu-panel [mat-menu-item]',
+      ),
+    ];
+    expect(entries.map((entry) => entry.textContent?.trim())).toEqual([
+      'Export',
+      'Reports',
+    ]);
+    expect(entries.map((entry) => entry.disabled)).toEqual([false, false]);
     expect(text(fixture)).not.toContain('Set attributes');
   });
 
-  it('shows Bulk Actions with coverage of users:write and users:bulk-actions and no grant (S2-F2)', () => {
+  it('shows Bulk Actions with coverage of Read and Bulk Actions and no grant (S2-F2, S5-F2)', () => {
     setup({
       sync: ready(),
       page: { matching: 25, total: 25, observedAt: null },
       grants: ['connection:diagnose'],
-      coverage: ['users:write', 'users:bulk-actions'],
+      coverage: ['users:read', 'users:write', 'users:bulk-actions'],
       selectedCount: 25,
     });
     const fixture = render();
@@ -737,16 +808,17 @@ describe('the Users page', () => {
     expect(bulk.disabled).toBe(false);
   });
 
-  it.each(['users:write', 'users:bulk-actions'] as const)(
-    'hides Bulk Actions without coverage of %s with both grants (S2-F2)',
-    (missing) => {
+  it.each([
+    ['users:read', ['users:write', 'users:bulk-actions']],
+    ['users:bulk-actions', ['users:read', 'users:write']],
+  ] as const)(
+    'hides Bulk Actions without coverage of %s (S5-F2)',
+    (missing, rest) => {
       setup({
         sync: ready(),
         page: { matching: 25, total: 25, observedAt: null },
-        grants: ['users:write', 'users:bulk-actions'],
-        coverage: ['users:write', 'users:bulk-actions'].filter(
-          (action) => action !== missing,
-        ),
+        grants: ['users:read', 'users:write', 'users:bulk-actions'],
+        coverage: [...rest],
         selectedCount: 25,
       });
       const fixture = render();
@@ -754,6 +826,32 @@ describe('the Users page', () => {
       expect(text(fixture)).not.toContain('Set attributes');
     },
   );
+
+  it('keeps Bulk Actions without write coverage and omits the six write entries (S5-F2)', () => {
+    setup({
+      sync: ready(),
+      page: { matching: 25, total: 25, observedAt: null },
+      grants: ['users:read', 'users:write', 'users:bulk-actions'],
+      coverage: ['users:read', 'users:bulk-actions'],
+      selectedCount: 25,
+    });
+    const fixture = render();
+    const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
+    expect(bulk).toBeTruthy();
+    expect(bulk.disabled).toBe(false);
+    bulk.click();
+    fixture.detectChanges();
+    const entries = [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        '.mat-mdc-menu-panel [mat-menu-item]',
+      ),
+    ];
+    expect(entries.map((entry) => entry.textContent?.trim())).toEqual([
+      'ExportRequires User Export',
+      'ReportsRequires User Export',
+    ]);
+    expect(text(fixture)).not.toContain('Set attributes');
+  });
 });
 
 const previewId = '11111111-1111-4111-8111-111111111111';
@@ -948,18 +1046,33 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
     sessionStorage.clear();
   });
 
-  it('holds the six entries in the approved order', () => {
+  it('holds the six entries in the approved order, then Export and Reports (S5-F2)', () => {
     setup(operator);
     const fixture = render();
     button(fixture, 'Bulk Actions')!.click();
     fixture.detectChanges();
-    expect(items().map(({ label }) => label)).toEqual([
+    const entries = items();
+    expect(entries.map(({ label }) => label)).toEqual([
       'Set attributes',
       'Suspend',
       'Reactivate',
       'Move to OU',
       'Sign out',
       'Require password change',
+      'ExportRequires User Export',
+      'ReportsRequires User Export',
+    ]);
+    expect(entries.slice(0, 6).map(({ item }) => item.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+    ]);
+    expect(entries.slice(6).map(({ item }) => item.disabled)).toEqual([
+      true,
+      true,
     ]);
   });
 
@@ -987,28 +1100,51 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
     expect(document.activeElement).toBe(button(fixture, 'Bulk Actions'));
   });
 
-  it('opens no menu for an empty selection', () => {
+  it('opens Bulk Actions for an empty selection with every entry disabled (S5-F2)', () => {
     setup({ ...operator, selectedCount: 0 });
     const fixture = render();
     const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
-    expect(bulk.disabled).toBe(true);
+    expect(bulk.disabled).toBe(false);
     bulk.click();
     fixture.detectChanges();
-    expect(items()).toEqual([]);
+    const entries = items();
+    expect(entries).toHaveLength(8);
+    for (const entry of entries) expect(entry.item.disabled).toBe(true);
+    expect(
+      document.querySelectorAll('.mat-mdc-menu-panel .user-menu-support')
+        .length,
+    ).toBe(2);
   });
 
-  it.each(['users:write', 'users:bulk-actions'])(
-    'offers no account action without %s',
-    (missing) => {
-      setup({
-        ...operator,
-        actions: operator.actions.filter((action) => action !== missing),
-      });
-      const fixture = render();
-      expect(button(fixture, 'Bulk Actions')).toBeUndefined();
-      expect(items()).toEqual([]);
-    },
-  );
+  it('opens Export and Reports only without users:write (S5-F2)', () => {
+    setup({
+      ...operator,
+      actions: ['users:read', 'users:bulk-actions'],
+    });
+    const fixture = render();
+    const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
+    expect(bulk).toBeTruthy();
+    expect(bulk.disabled).toBe(false);
+    bulk.click();
+    fixture.detectChanges();
+    expect(items().map(({ label }) => label)).toEqual([
+      'ExportRequires User Export',
+      'ReportsRequires User Export',
+    ]);
+    expect(items().every(({ item }) => item.disabled)).toBe(true);
+  });
+
+  it('offers no Bulk Actions without users:bulk-actions', () => {
+    setup({
+      ...operator,
+      actions: operator.actions.filter(
+        (action) => action !== 'users:bulk-actions',
+      ),
+    });
+    const fixture = render();
+    expect(button(fixture, 'Bulk Actions')).toBeUndefined();
+    expect(items()).toEqual([]);
+  });
 
   it('reads the rows on screen after the job, also after Close', async () => {
     const store = setup(operator);
@@ -1088,34 +1224,31 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
     expect(sessionStorage.getItem(storageKey)).toBeNull();
   });
 
-  it.each([
+  it('focuses the page heading when Bulk Actions is gone after Close', async () => {
+    const store = setup(operator);
+    const fixture = render();
+    await choose(fixture, 'Suspend');
     // The store starts again for another person, so the toolbar is gone.
-    [
-      'gone',
-      ({ sync, syncLoaded }: ReturnType<typeof setup>) => {
-        sync.set(null);
-        syncLoaded.set(false);
-      },
-    ],
-    // The selection of the person ended while the dialog was open.
-    [
-      'disabled',
-      ({ selectedCount }: ReturnType<typeof setup>) => selectedCount.set(0),
-    ],
-  ])(
-    'focuses the page heading when Bulk Actions is %s after Close',
-    async (_, change) => {
-      const store = setup(operator);
-      const fixture = render();
-      await choose(fixture, 'Suspend');
-      change(store);
-      dialog(fixture)!.closed.emit();
-      await settle(fixture);
-      expect(button(fixture, 'Bulk Actions')?.disabled ?? true).toBe(true);
-      expect(document.activeElement?.tagName).toBe('H1');
-      expect(document.activeElement?.textContent).toBe('Users');
-    },
-  );
+    store.sync.set(null);
+    store.syncLoaded.set(false);
+    dialog(fixture)!.closed.emit();
+    await settle(fixture);
+    expect(button(fixture, 'Bulk Actions')).toBeUndefined();
+    expect(document.activeElement?.tagName).toBe('H1');
+    expect(document.activeElement?.textContent).toBe('Users');
+  });
+
+  it('focuses Bulk Actions when the selection is empty after Close (S5-F2)', async () => {
+    const store = setup(operator);
+    const fixture = render();
+    await choose(fixture, 'Suspend');
+    store.selectedCount.set(0);
+    dialog(fixture)!.closed.emit();
+    await settle(fixture);
+    const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
+    expect(bulk.disabled).toBe(false);
+    expect(document.activeElement).toBe(bulk);
+  });
 
   it('leaves an unclear confirm to the next account action', async () => {
     sessionStorage.setItem(storageKey, record(null));

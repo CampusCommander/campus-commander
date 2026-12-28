@@ -112,27 +112,17 @@ const ITEM_PROFILE: ExportImportProfile<ItemTypes> = {
   drive: false,
   sheet: false,
   schedule: false,
-  routes: { exports: '/api/items/exports', imports: '/api/items/imports' },
+  plainFormat: false,
+  fileExpires: true,
+  routes: { exports: '/api/items/exports' },
   // The present contracts bind a file, a source, and a plan to these two job actions.
-  actions: { export: 'export-devices', validate: 'validate-device-import' },
+  actions: { export: 'export-devices' },
   answers: {
     exportReceipt: z.object({
       displayId: z.string(),
       omittedCount: z.number(),
     }),
-    importReceipt: z.object({
-      displayId: z.string(),
-      mode: deviceImportModeSchema,
-      name: z.string(),
-    }),
-    report: reportSchema,
-    cancel: planSchema,
-    execute: planSchema,
   },
-  matchHeaders: (header) =>
-    header[0] === 'Item ID'
-      ? { ok: true }
-      : { ok: false, reason: 'The file is missing the Item ID column.' },
   exportRequest: ({ tabId }, { purpose, columns }) => ({
     purpose,
     selection: tabId,
@@ -142,77 +132,17 @@ const ITEM_PROFILE: ExportImportProfile<ItemTypes> = {
     noun: ITEM,
     exportTitle: 'Export items',
     reportTitle: 'Create an item report',
-    importTitle: 'Import items',
     limit: (count) => exportLimitTextFor(ITEM, count),
     leftOut: (count) => exportOmittedTextFor(ITEM, count),
-    refreshPhase: 'Refresh stale items',
-    refresh: ({ reads }) => reportRefreshLineFor(ITEM, reads),
-    oldest: (at) => reportOldestLineFor(ITEM, at),
-    stoppedReads: (reads) => importStoppedReadsLineFor(ITEM, reads),
     exportRefusal: (status, reason) =>
       exportRefusalTextFor(ITEM, status, reason),
     exportFailure: (failure) => exportFailureTextFor(ITEM, failure),
-    uploadRefusal: (status, reason) =>
-      importUploadFailureTextFor(ITEM, status, reason),
-    validationFailure: (job) => importFailureViewFor(ITEM, job),
-    executeRefusal: (status, reason) =>
-      executeFailureTextFor('RETIRE', status, reason),
+    exportReceiptUnexpected:
+      'Campus Commander answered an unexpected export receipt. Try again.',
+    exportUnreachable:
+      'Cannot reach Campus Commander. The export did not start.',
   },
   columnLabel: (column) => `Item ${column}`,
-  identity: {
-    column: 'Item',
-    route: '/items',
-    id: (line) => line.itemId,
-    linkLabel: (line) => `Open item ${line.itemId}`,
-    name: (line) => line.name,
-    missing: () => 'No such item',
-  },
-  change: {
-    chip: () => ({ label: 'Shelf', tone: 'neutral' }),
-    values: ({ from, to }) => ({
-      current: { ...CELL, text: from, full: from },
-      next: { ...CELL, text: to, full: to },
-      note: '',
-    }),
-    cellText: (value) => value.text,
-  },
-  plan: {
-    changes: ({ moves, retired }) => moves + retired,
-    records: ({ proposed }) => proposed,
-    summary: ({ moves, retired }) => `Move ${moves} items · Retire ${retired}`,
-    job: () => 'Execute creates one item job.',
-    lines: ({ moves }) => [
-      { key: 'move', action: 'Move items', line: '', scope: `${moves} items` },
-    ],
-    oneWay: ({ retired }, lines) => [
-      {
-        key: 'retire',
-        action: 'Retire',
-        scope: `${retired} item: ${lines[0]?.name}`,
-        reason: '(Worn out)',
-        paragraphs: ['A retired item never returns.'],
-      },
-    ],
-  },
-  typedWord: {
-    needed: ({ retired }) => retired > 0,
-    label: 'Type RETIRE to confirm',
-    error: 'Type RETIRE exactly.',
-    matches: (typed) => typed.trim() === 'RETIRE',
-  },
-  results: {
-    path: ({ jobs, view, page }) =>
-      `/api/items/changes/${jobs[0]?.displayId}?view=${view}&page=${page}`,
-    answer: pageSchema,
-    operation: () => null,
-    cell: ({ failed }) => ({
-      chip: failed
-        ? { label: 'Failed', tone: 'error' }
-        : { label: 'Succeeded', tone: 'success' },
-      failure: '',
-      notes: [],
-    }),
-  },
   help: [
     {
       id: 'export',
@@ -243,6 +173,96 @@ const ITEM_PROFILE: ExportImportProfile<ItemTypes> = {
       blocks: [{ kind: 'paragraph', text: 'Item files in Google Drive.' }],
     },
   ],
+  imports: {
+    routes: { imports: '/api/items/imports' },
+    actions: { validate: 'validate-device-import' },
+    answers: {
+      importReceipt: z.object({
+        displayId: z.string(),
+        mode: deviceImportModeSchema,
+        name: z.string(),
+      }),
+      report: reportSchema,
+      cancel: planSchema,
+      execute: planSchema,
+    },
+    matchHeaders: (header) =>
+      header[0] === 'Item ID'
+        ? { ok: true }
+        : { ok: false, reason: 'The file is missing the Item ID column.' },
+    texts: {
+      importTitle: 'Import items',
+      refreshPhase: 'Refresh stale items',
+      refresh: ({ reads }) => reportRefreshLineFor(ITEM, reads),
+      oldest: (at) => reportOldestLineFor(ITEM, at),
+      stoppedReads: (reads) => importStoppedReadsLineFor(ITEM, reads),
+      uploadRefusal: (status, reason) =>
+        importUploadFailureTextFor(ITEM, status, reason),
+      validationFailure: (job) => importFailureViewFor(ITEM, job),
+      executeRefusal: (status, reason) =>
+        executeFailureTextFor('RETIRE', status, reason),
+    },
+    identity: {
+      column: 'Item',
+      route: '/items',
+      id: (line) => line.itemId,
+      linkLabel: (line) => `Open item ${line.itemId}`,
+      name: (line) => line.name,
+      missing: () => 'No such item',
+    },
+    change: {
+      chip: () => ({ label: 'Shelf', tone: 'neutral' }),
+      values: ({ from, to }) => ({
+        current: { ...CELL, text: from, full: from },
+        next: { ...CELL, text: to, full: to },
+        note: '',
+      }),
+      cellText: (value) => value.text,
+    },
+    plan: {
+      changes: ({ moves, retired }) => moves + retired,
+      records: ({ proposed }) => proposed,
+      summary: ({ moves, retired }) =>
+        `Move ${moves} items · Retire ${retired}`,
+      job: () => 'Execute creates one item job.',
+      lines: ({ moves }) => [
+        {
+          key: 'move',
+          action: 'Move items',
+          line: '',
+          scope: `${moves} items`,
+        },
+      ],
+      oneWay: ({ retired }, lines) => [
+        {
+          key: 'retire',
+          action: 'Retire',
+          scope: `${retired} item: ${lines[0]?.name}`,
+          reason: '(Worn out)',
+          paragraphs: ['A retired item never returns.'],
+        },
+      ],
+    },
+    typedWord: {
+      needed: ({ retired }) => retired > 0,
+      label: 'Type RETIRE to confirm',
+      error: 'Type RETIRE exactly.',
+      matches: (typed) => typed.trim() === 'RETIRE',
+    },
+    results: {
+      path: ({ jobs, view, page }) =>
+        `/api/items/changes/${jobs[0]?.displayId}?view=${view}&page=${page}`,
+      answer: pageSchema,
+      operation: () => null,
+      cell: ({ failed }) => ({
+        chip: failed
+          ? { label: 'Failed', tone: 'error' }
+          : { label: 'Succeeded', tone: 'success' },
+        failure: '',
+        notes: [],
+      }),
+    },
+  },
 };
 
 /** The profile of the store that the next case builds. */
@@ -849,7 +869,11 @@ describe('the shared export and import dialog with a made-up grid', () => {
 
   it('gives each device text the noun of another grid', () => {
     const texts = DEVICE_EXPORT_IMPORT_PROFILE.texts;
+    const deviceImports = DEVICE_EXPORT_IMPORT_PROFILE.imports;
     const items = ITEM_PROFILE.texts;
+    const itemImports = ITEM_PROFILE.imports;
+    if (!deviceImports || !itemImports)
+      throw new Error('The item profile keeps its import texts.');
     const statuses = [400, 401, 403, 404, 409, 413, 422, 500];
     const failures: (JobFailure | null)[] = [
       'export-too-large',
@@ -862,14 +886,20 @@ describe('the shared export and import dialog with a made-up grid', () => {
       ...[0, 1, 2, 60_000].flatMap((count) => [
         [texts.limit(count), items.limit(count)],
         [texts.leftOut(count, 'edit'), items.leftOut(count, 'edit')],
-        [texts.stoppedReads(count), items.stoppedReads(count)],
+        [
+          deviceImports.texts.stoppedReads(count),
+          itemImports.texts.stoppedReads(count),
+        ],
       ]),
       ...statuses.flatMap((status) => [
         [
           texts.exportRefusal(status, 'nothing-selected'),
           items.exportRefusal(status, 'nothing-selected'),
         ],
-        [texts.uploadRefusal(status, null), items.uploadRefusal(status, null)],
+        [
+          deviceImports.texts.uploadRefusal(status, null),
+          itemImports.texts.uploadRefusal(status, null),
+        ],
         [
           importDriveFailureText(status, null, 'items.csv'),
           importDriveFailureTextFor(ITEM, status, null, 'items.csv'),
@@ -878,11 +908,15 @@ describe('the shared export and import dialog with a made-up grid', () => {
       ...failures.flatMap((failure) => [
         [texts.exportFailure(failure), items.exportFailure(failure)],
         [
-          texts.validationFailure(importJob({ failure })).paragraphs.join(' '),
-          items.validationFailure(importJob({ failure })).paragraphs.join(' '),
+          deviceImports.texts
+            .validationFailure(importJob({ failure }))
+            .paragraphs.join(' '),
+          itemImports.texts
+            .validationFailure(importJob({ failure }))
+            .paragraphs.join(' '),
         ],
       ]),
-      [texts.oldest(null), items.oldest(null)],
+      [deviceImports.texts.oldest(null), itemImports.texts.oldest(null)],
     ];
     for (const [device, item] of pairs)
       expect(item).toBe(device.replaceAll('device', 'item'));

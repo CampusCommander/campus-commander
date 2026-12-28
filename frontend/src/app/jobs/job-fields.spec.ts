@@ -651,16 +651,19 @@ it('lists every job action in the Actions filter', () => {
     'sign-out-users',
     'require-password-change',
     'reset-password',
+    'export-users',
   ]);
-  // The six account actions close the list, in the table order of S4 design section 1.
-  expect(JOB_ACTIONS.slice(-6).map(actionLabel)).toEqual([
+  // The six account actions keep their order before the user export (S5-F2).
+  expect(JOB_ACTIONS.slice(-7).map(actionLabel)).toEqual([
     'Suspend users',
     'Reactivate users',
     'Move users',
     'Sign out users',
     'Require password change',
     'Reset password',
+    'Export users',
   ]);
+  expect(actionLabel('export-users')).toBe('Export users');
   expect(actionLabel('wipe-user-data')).toBe('Wipe user data');
   expect(actionLabel('powerwash-devices')).toBe('Powerwash devices');
   expect(actionLabel('deprovision-devices')).toBe('Deprovision devices');
