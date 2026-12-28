@@ -482,9 +482,9 @@ async function startExport(page: Page) {
     dialog.getByRole('heading', { name: 'Export devices' }),
   ).toBeVisible();
   await dialog.getByRole('button', { name: 'Export 122 devices' }).click();
-  await expect(dialog.locator('#export-dialog-sub')).toContainText(
-    `Job ${displayId}`,
-  );
+  const subtitle = dialog.locator('#export-dialog-sub');
+  await expect(subtitle).toBeVisible();
+  await expect(subtitle).toContainText(`Job ${displayId}`);
   return dialog;
 }
 
@@ -564,9 +564,9 @@ test.describe('the export omitted line', () => {
     await page.getByRole('menuitem', { name: 'Export' }).click();
     const dialog = page.getByRole('dialog');
     await dialog.getByRole('button', { name: 'Export 122 devices' }).click();
-    await expect(dialog.locator('#export-dialog-sub')).toContainText(
-      `Job ${displayId}`,
-    );
+    const subtitle = dialog.locator('#export-dialog-sub');
+    await expect(subtitle).toBeVisible();
+    await expect(subtitle).toContainText(`Job ${displayId}`);
     await expect(dialog.locator('.note')).toHaveCount(0);
   });
 

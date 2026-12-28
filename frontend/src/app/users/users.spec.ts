@@ -4062,4 +4062,110 @@ describe('the direct user export handlers and landing (S5-F2 behaviors 1 and 5)'
     expect(exportStore.validLanding()).toBeNull();
     expect(exportStore.activeJobs().edit).toBeNull();
   });
+
+  it.each(['edit', 'report'] as const)(
+    'ends a grid-started %s dialog view on page destroy and re-reads on explicit reopen (S5-F2 F5)',
+    async (purpose) => {
+      const displayId = purpose === 'report' ? 'EXP-002' : 'EXP-001';
+      const baseJob = landedJob();
+      const detailFor = (canDownload: boolean) =>
+        jobDetailSchema.parse({
+          ...baseJob,
+          displayId,
+          exportSummary: { purpose },
+          exportFile: {
+            ...baseJob.exportFile!,
+            name:
+              purpose === 'report'
+                ? `user-report-${displayId}.csv`
+                : `users-for-editing-${displayId}.csv`,
+            canDownload,
+          },
+        });
+      const first = deferred<Response>();
+      let reads = 0;
+      const request = vi.fn((path: string, body?: unknown) => {
+        if (path === '/api/users/exports') {
+          const sent = (body as { purpose: string }).purpose;
+          return Response.json(
+            {
+              jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+              displayId: sent === 'report' ? 'EXP-002' : 'EXP-001',
+              status: 'accepted',
+              rows: 48,
+              omittedCount: 2,
+            },
+            { status: 201 },
+          );
+        }
+        if (path === `/api/jobs/${displayId}`) {
+          reads += 1;
+          return reads === 1 ? first.promise : Response.json(detailFor(false));
+        }
+        return Response.json({}, { status: 404 });
+      });
+      exportSetup({ ...base, request: request as never });
+      const fixture = render();
+      const grid = vi
+        .spyOn(UserGrid.prototype, 'reportColumns')
+        .mockReturnValue(['fullName']);
+      try {
+        if (purpose === 'report') page(fixture).openReport();
+        else page(fixture).openExport();
+        const exportStore = TestBed.inject(UserExportStore);
+        expect(exportStore.open()).toBe(true);
+        const body = exportStore.profile.exportRequest(
+          {
+            gridId: 'users',
+            tabId: '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+            sort: { field: 'fullName', direction: 'asc' },
+          },
+          {
+            purpose,
+            format: 'csv',
+            schedule: null,
+            columns: purpose === 'report' ? ['fullName'] : [],
+          },
+        );
+        expect(await exportStore.submit(body)).toBe(true);
+        await flush();
+        expect(exportStore.open()).toBe(true);
+        expect(exportStore.displayId()).toBe(displayId);
+        expect(exportStore.job()).toBeNull();
+        expect(reads).toBe(1);
+
+        // Page destroy ends the grid-started view and fences the held read.
+        fixture.destroy();
+        await flush();
+        expect(exportStore.open()).toBe(false);
+        expect(exportStore.job()).toBeNull();
+        expect(exportStore.displayId()).toBeNull();
+        expect(exportStore.activeJobs()[purpose]?.displayId).toBe(displayId);
+        first.resolve(Response.json(detailFor(true)));
+        await flush();
+        expect(exportStore.open()).toBe(false);
+        expect(exportStore.job()).toBeNull();
+        expect(exportStore.displayId()).toBeNull();
+
+        // The bare page shows no dialog or link; an explicit reopen reads first.
+        const reopened = render();
+        reopened.detectChanges();
+        expect(
+          reopened.nativeElement.querySelector('[role="dialog"]'),
+        ).toBeNull();
+        expect(reopened.nativeElement.querySelector('a[download]')).toBeNull();
+        if (purpose === 'report') page(reopened).openReport();
+        else page(reopened).openExport();
+        await flush();
+        reopened.detectChanges();
+        expect(reads).toBe(2);
+        expect(exportStore.job()?.displayId).toBe(displayId);
+        expect(exportStore.job()?.exportFile?.canDownload).toBe(false);
+        expect(reopened.nativeElement.querySelector('a[download]')).toBeNull();
+        expect(posts(request)).toHaveLength(1);
+      } finally {
+        grid.mockRestore();
+      }
+    },
+  );
 });

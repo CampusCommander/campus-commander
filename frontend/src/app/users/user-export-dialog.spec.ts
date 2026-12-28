@@ -620,6 +620,65 @@ describe('UserExportDialog (behaviors 2 and 6)', () => {
     expect(text()).toContain('Your selection expired. Select the users again.');
   });
 
+  it('sends nothing when only the selection revision changes during setup', async () => {
+    const { store, render, text, button, request, users } = setup();
+    store.openExport(48);
+    await render();
+    users.selection.revision.update((value) => value + 1);
+    button('Export 48 users')?.click();
+    await render();
+    expect(
+      request.mock.calls.filter(([path]) => path === '/api/users/exports'),
+    ).toHaveLength(0);
+    expect(text()).toContain('Your selection expired. Select the users again.');
+  });
+
+  it.each(['edit', 'report'] as const)(
+    'sends nothing and shows the offline reason for a %s setup when offline',
+    async (purpose) => {
+      const { store, render, text, button, request, users } = setup();
+      store.setColumnsSource(() => ['fullName'] as never);
+      if (purpose === 'report') store.openReport(48, ['fullName']);
+      else store.openExport(48);
+      await render();
+      users.offline.set(true);
+      button(
+        purpose === 'report' ? 'Create report' : 'Export 48 users',
+      )?.click();
+      await render();
+      expect(
+        request.mock.calls.filter(([path]) => path === '/api/users/exports'),
+      ).toHaveLength(0);
+      expect(text()).toContain(
+        purpose === 'report'
+          ? 'Reports are unavailable while you are offline.'
+          : 'Export is unavailable while you are offline.',
+      );
+    },
+  );
+
+  it.each(['edit', 'report'] as const)(
+    'sends nothing and shows the expired selection reason for a %s setup when the selection empties',
+    async (purpose) => {
+      const { store, render, text, button, request, users } = setup();
+      store.setColumnsSource(() => ['fullName'] as never);
+      if (purpose === 'report') store.openReport(48, ['fullName']);
+      else store.openExport(48);
+      await render();
+      users.selectedCount.set(0);
+      button(
+        purpose === 'report' ? 'Create report' : 'Export 48 users',
+      )?.click();
+      await render();
+      expect(
+        request.mock.calls.filter(([path]) => path === '/api/users/exports'),
+      ).toHaveLength(0);
+      expect(text()).toContain(
+        'Your selection expired. Select the users again.',
+      );
+    },
+  );
+
   it('keeps focus in the dialog across start and completion and announces status (S5-F2 F7)', async () => {
     const running = detail({
       displayId: 'EXP-001',

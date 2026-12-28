@@ -188,11 +188,18 @@ class ExportCampus {
   cancelRequests: string[] = [];
   exportPosts: { body: unknown; tabId: string; purpose: string }[] = [];
   jobReads = 0;
+  /** Browser downloads, one entry per download event; never merged. */
+  downloads: string[] = [];
+  /** Intercepted file requests, one entry per route hit; never merged. */
   fileRequests: string[] = [];
-  recordFile(path: string): void {
-    if (this.fileRequests.at(-1) !== path) this.fileRequests.push(path);
+  recordDownload(path: string): void {
+    this.downloads.push(path);
+  }
+  recordFileRequest(path: string): void {
+    this.fileRequests.push(path);
   }
   editReady = false;
+  editCanDownload: boolean | undefined = true;
   reportReady = true;
   reportCanDownload: boolean | undefined = true;
   refuseNext = false;
@@ -203,6 +210,7 @@ class ExportCampus {
   answerMode: 'normal' | '403' | 'missing' | 'string' = 'normal';
   reportCancelRequested = false;
   jobs: JobSummary[] = [];
+  activityRunning: JobSummary[] = [];
 
   session = () => ({
     identity: {
@@ -396,7 +404,7 @@ class ExportCampus {
               displayId: 'EXP-001',
               purpose: 'edit',
               ready: this.editReady,
-              canDownload: true,
+              canDownload: this.editCanDownload,
             })
           : this.reportDetail();
       if (this.answerMode === 'missing' && base.exportFile) {
@@ -428,7 +436,7 @@ class ExportCampus {
         observedAt: at(0),
       });
     if (path === '/api/users/exports/EXP-001/file') {
-      this.recordFile(path);
+      this.recordFileRequest(path);
       return route.fulfill({
         status: 200,
         headers: {
@@ -440,7 +448,7 @@ class ExportCampus {
       });
     }
     if (path === '/api/users/exports/EXP-002/file') {
-      this.recordFile(path);
+      this.recordFileRequest(path);
       return route.fulfill({
         status: 200,
         headers: {
@@ -456,7 +464,10 @@ class ExportCampus {
     if (path === '/api/google-connection/health') return json({ health: null });
     if (path === '/api/jobs/activity')
       return json({
-        running: { count: 0, jobs: [] },
+        running: {
+          count: this.activityRunning.length,
+          jobs: this.activityRunning,
+        },
         waiting: { count: 0, jobs: [] },
         recent: { count: 0, jobs: [], nextExpiryAt: null },
         attention: false,
@@ -538,12 +549,7 @@ async function openUsers(page: Page, campus = new ExportCampus()) {
   await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
   await installLiveStreams(page);
   page.on('download', (download) => {
-    campus.recordFile(new URL(download.url()).pathname);
-  });
-  page.on('request', (request) => {
-    const path = new URL(request.url()).pathname;
-    if (/^\/api\/users\/exports\/[^/]+\/file$/.test(path))
-      campus.recordFile(path);
+    campus.recordDownload(new URL(download.url()).pathname);
   });
   await page.route('**/api/**', (route) => campus.answer(route));
   await page.goto('/users');
@@ -553,11 +559,19 @@ async function openUsers(page: Page, campus = new ExportCampus()) {
   return campus;
 }
 
-async function selectAll(page: Page): Promise<void> {
+async function selectAll(page: Page): Promise<string> {
+  const op = page.waitForRequest(
+    (request) =>
+      new URL(request.url()).pathname === '/api/users/selection/ops' &&
+      request.method() === 'POST',
+  );
   await page.locator('.lgr-ssrm-selection-footer__select-all').click();
   await expect(
     page.getByRole('button', { name: 'Show All Selected (6)' }),
   ).toBeVisible();
+  const body = (await op).postDataJSON() as { tabId?: unknown };
+  expect(typeof body.tabId).toBe('string');
+  return body.tabId as string;
 }
 
 async function openMenu(page: Page): Promise<Locator> {
@@ -585,7 +599,7 @@ test('an exporter without User Write sends one edit POST, closes without cancel,
   page,
 }) => {
   const campus = await openUsers(page);
-  await selectAll(page);
+  const tabId = await selectAll(page);
   const panel = await openExport(page, 'Export');
   await expect(
     panel.getByRole('heading', { name: 'Export users', level: 2 }),
@@ -621,12 +635,13 @@ test('an exporter without User Write sends one edit POST, closes without cancel,
   expect(campus.exportPosts).toHaveLength(1);
   expect(campus.exportPosts[0]!.body).toStrictEqual({
     gridId: 'users',
-    tabId: campus.exportPosts[0]!.tabId,
+    tabId: tabId,
     purpose: 'edit',
     sort: { field: 'fullName', direction: 'asc' },
     columns: [],
   });
-  expect(campus.exportPosts[0]!.tabId).toMatch(
+  expect(campus.exportPosts[0]!.tabId).toBe(tabId);
+  expect(tabId).toMatch(
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
   );
   expect(campus.driveReads).toBe(0);
@@ -673,7 +688,7 @@ test('a report sends the visible grid columns in order, shows the pending no-fil
 }) => {
   const campus = await openUsers(page);
   campus.reportCanDownload = false;
-  await selectAll(page);
+  const tabId = await selectAll(page);
   const panel = await openExport(page, 'Reports');
   await expect(
     panel.getByRole('heading', { name: 'Create a report', level: 2 }),
@@ -699,7 +714,7 @@ test('a report sends the visible grid columns in order, shows the pending no-fil
   expect(campus.exportPosts).toHaveLength(1);
   expect(campus.exportPosts[0]!.body).toStrictEqual({
     gridId: 'users',
-    tabId: campus.exportPosts[0]!.tabId,
+    tabId: tabId,
     purpose: 'report',
     sort: { field: 'fullName', direction: 'asc' },
     columns: [
@@ -897,7 +912,7 @@ test('report columns follow the displayed order after a pinned column move (S5-F
 
   const displayed = await displayedHeaderKeys(page);
   expect(displayed.slice(0, 2)).toEqual(['fullName', 'primaryEmail']);
-  await selectAll(page);
+  const tabId = await selectAll(page);
   const panel = await openExport(page, 'Reports');
   await expect(panel.locator('.col-chips li')).toHaveText([
     'Name',
@@ -912,7 +927,7 @@ test('report columns follow the displayed order after a pinned column move (S5-F
   expect(campus.exportPosts).toHaveLength(1);
   expect(campus.exportPosts[0]!.body).toStrictEqual({
     gridId: 'users',
-    tabId: campus.exportPosts[0]!.tabId,
+    tabId: tabId,
     purpose: 'report',
     sort: { field: 'fullName', direction: 'asc' },
     columns: [
@@ -930,7 +945,7 @@ test('two independent Users tabs send their own tab ID, sort direction and displ
   page,
 }) => {
   const campus = await openUsers(page);
-  await selectAll(page);
+  const firstTab = await selectAll(page);
   const nameHeader = page.locator('.ag-header-cell[col-id="fullName"]');
   await nameHeader.click();
   if ((await nameHeader.getAttribute('aria-sort')) !== 'descending')
@@ -944,7 +959,7 @@ test('two independent Users tabs send their own tab ID, sort direction and displ
   const secondPage = await page.context().newPage();
   try {
     await openUsers(secondPage, campus);
-    await selectAll(secondPage);
+    const secondTab = await selectAll(secondPage);
     const secondDisplayed = await displayedHeaderKeys(secondPage);
     const secondPanel = await openExport(secondPage, 'Reports');
     await expect(secondPanel.locator('.col-chips li')).toHaveText([
@@ -959,17 +974,19 @@ test('two independent Users tabs send their own tab ID, sort direction and displ
     await expect(secondPanel).toContainText('Completed');
     expect(campus.exportPosts).toHaveLength(2);
     const [first, second] = campus.exportPosts;
-    expect(first!.tabId).not.toBe(second!.tabId);
+    expect(firstTab).not.toBe(secondTab);
+    expect(first!.tabId).toBe(firstTab);
+    expect(second!.tabId).toBe(secondTab);
     expect(first!.body).toStrictEqual({
       gridId: 'users',
-      tabId: first!.tabId,
+      tabId: firstTab,
       purpose: 'report',
       sort: { field: 'fullName', direction: 'desc' },
       columns: firstDisplayed,
     });
     expect(second!.body).toStrictEqual({
       gridId: 'users',
-      tabId: second!.tabId,
+      tabId: secondTab,
       purpose: 'report',
       sort: { field: 'fullName', direction: 'asc' },
       columns: secondDisplayed,
@@ -1104,7 +1121,7 @@ test('offline disables both Export entries with their own reasons and reconnect 
   expect(campus.exportPosts).toEqual([]);
 });
 
-test('Jobs shows the user CSV route only with canDownload true, keeps facts on false, and drops the link on a denied refresh (S5-F2 F1, F6)', async ({
+test('Jobs shows the user CSV route only with canDownload true, counts two allowed clicks separately from denials, and drops the link on a denied or missing refresh (S5-F2 F1, F6)', async ({
   page,
 }) => {
   const campus = new ExportCampus();
@@ -1119,14 +1136,27 @@ test('Jobs shows the user CSV route only with canDownload true, keeps facts on f
   let link = fileCard.locator('a[download]');
   await expect(link).toHaveAttribute('href', '/api/users/exports/EXP-002/file');
   await expect(link).toHaveText('Download CSV');
+  expect(campus.downloads).toEqual([]);
   expect(campus.fileRequests).toEqual([]);
-  const downloadPromise = page.waitForEvent('download');
-  await link.click();
-  const download = await downloadPromise;
-  expect(new URL(download.url()).pathname).toBe(
+  const downloadOnce = async () => {
+    const wait = page.waitForEvent('download');
+    await link.click();
+    const download = await wait;
+    expect(new URL(download.url()).pathname).toBe(
+      '/api/users/exports/EXP-002/file',
+    );
+  };
+  // Two allowed clicks on the same file count twice as downloads. Chromium's
+  // download handling bypasses page.route here, so intercepted requests stay empty.
+  await downloadOnce();
+  await downloadOnce();
+  expect(campus.downloads).toEqual([
     '/api/users/exports/EXP-002/file',
-  );
-  expect(campus.fileRequests).toEqual(['/api/users/exports/EXP-002/file']);
+    '/api/users/exports/EXP-002/file',
+  ]);
+  expect(campus.fileRequests).toEqual([]);
+  const downloadsAfterAllowed = campus.downloads.length;
+  const requestsAfterAllowed = campus.fileRequests.length;
 
   // The same ready file with canDownload false keeps the facts and removes the link.
   campus.reportCanDownload = false;
@@ -1137,7 +1167,8 @@ test('Jobs shows the user CSV route only with canDownload true, keeps facts on f
   await expect(fileCard.locator('a[href]')).toHaveCount(0);
   await expect(fileCard).not.toContainText('Download');
   await expect(fileCard).not.toContainText('mandatory');
-  expect(campus.fileRequests).toHaveLength(1);
+  expect(campus.downloads).toHaveLength(downloadsAfterAllowed);
+  expect(campus.fileRequests).toHaveLength(requestsAfterAllowed);
 
   // A denied in-place refresh removes the earlier link and keeps the facts.
   campus.reportCanDownload = true;
@@ -1156,13 +1187,25 @@ test('Jobs shows the user CSV route only with canDownload true, keeps facts on f
   await expect(fileCard.locator('a[href]')).toHaveCount(0);
   await expect(fileCard).toContainText('user-report-EXP-002.csv');
   await expect(fileCard).toContainText('Ready');
-  expect(campus.fileRequests).toHaveLength(1);
+  expect(campus.downloads).toHaveLength(downloadsAfterAllowed);
+  expect(campus.fileRequests).toHaveLength(requestsAfterAllowed);
 
-  // A missing flag gives no link.
+  // A missing flag gives no link. Wait for the detail answer before checking.
   campus.answerMode = 'missing';
+  const missingDetail = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === '/api/jobs/EXP-002' &&
+      response.request().method() === 'GET',
+  );
   await page.reload();
+  await missingDetail;
   await expect(page.locator('.file-card a[href]')).toHaveCount(0);
-  expect(campus.fileRequests).toHaveLength(1);
+  await expect(
+    page.locator('a[href="/api/users/exports/EXP-002/file"]'),
+  ).toHaveCount(0);
+  await expect(page.getByText('Download CSV')).toHaveCount(0);
+  expect(campus.downloads).toHaveLength(downloadsAfterAllowed);
+  expect(campus.fileRequests).toHaveLength(requestsAfterAllowed);
 });
 
 test('Jobs lists a user export, opens its detail and cancels through the Jobs flow', async ({
@@ -1266,21 +1309,15 @@ test('keyboard focus stays in the dialog across start and Ready, announces statu
   await expect(dialog(page)).toHaveCount(0);
   expect(campus.exportPosts).toHaveLength(1);
 
-  // Reopen, focus Close, and move to Ready through the live event.
+  // Reopen, focus the running footer Close, and move to Ready through the live event.
   const reopened = await openExport(page, 'Export');
   await expect(reopened).toContainText('Running');
   await liveStreams(page).waitForOpen('/api/events');
-  await page.keyboard.press('Tab');
-  await page.keyboard.press('Tab');
-  expect(
-    await reopened.evaluate((element) =>
-      element.contains(document.activeElement),
-    ),
-  ).toBe(true);
   const close = reopened
-    .locator('.export-tools')
+    .locator('.export-actions')
     .getByRole('button', { name: 'Close', exact: true });
   await close.focus();
+  await expect(close).toBeFocused();
   await expectFocusIndicator(page);
   campus.editReady = true;
   await liveStreams(page).send('/api/events', 'job-changed', {
@@ -1291,6 +1328,7 @@ test('keyboard focus stays in the dialog across start and Ready, announces statu
     requestedBy: PERSON.id,
   });
   await expect(reopened).toContainText('Ready');
+  // The footer control disappears at Ready: focus must stay in the dialog immediately.
   expect(
     await reopened.evaluate((element) =>
       element.contains(document.activeElement),
@@ -1300,7 +1338,13 @@ test('keyboard focus stays in the dialog across start and Ready, announces statu
   expect(status).toContain('Job EXP-001');
   expect(status).toContain('Ready');
   await page.screenshot({ path: `${shots}/08-edit-ready-1440.png` });
-  // The ready controls keep a visible focus outline and keep focus inside.
+  // Escape works immediately after the live transition.
+  await page.keyboard.press('Escape');
+  await expect(dialog(page)).toHaveCount(0);
+
+  // Reopen the ready job and check every ready control keeps a visible focus outline.
+  const ready = await openExport(page, 'Export');
+  await expect(ready).toContainText('Ready');
   let sawDownload = false;
   let sawDone = false;
   for (let index = 0; index < 12 && (!sawDownload || !sawDone); index += 1) {
@@ -1329,7 +1373,7 @@ test('keyboard focus stays in the dialog across start and Ready, announces statu
   }
   expect(sawDownload).toBe(true);
   expect(sawDone).toBe(true);
-  await expect(reopened.locator('.file-name')).toHaveAttribute(
+  await expect(ready.locator('.file-name')).toHaveAttribute(
     'title',
     'users-for-editing-EXP-001.csv',
   );
@@ -1423,49 +1467,490 @@ test('narrow Help and file cards stay reachable without overlap in both themes (
     await page.setViewportSize({ width: 1440, height: 900 });
   }
 
-  // The narrow Jobs file card keeps the complete filename and separates Ready from Download.
+  // The narrow Jobs file cards keep both complete filenames and separate Ready from Download.
   campus.reportReady = true;
   campus.reportCanDownload = true;
-  await page.goto('/jobs/EXP-002');
-  await expect(page.locator('.file-card')).toContainText(
-    'user-report-EXP-002.csv',
-  );
-  await page.screenshot({ path: `${shots}/14-jobs-ready-light-1440.png` });
-  for (const theme of ['light', 'dark'] as const) {
-    await page.evaluate((value) => {
-      document.documentElement.setAttribute('data-theme', value);
-    }, theme);
-    await page.setViewportSize({ width: 320, height: 800 });
-    await page.screenshot({ path: `${shots}/15-jobs-ready-${theme}-320.png` });
-    const card = page.locator('.file-card');
-    const name = card.locator('.file-name');
-    const ready = card.locator('.status-chip');
-    const link = card.locator('a[download]');
-    await expect(link).toBeVisible();
-    await expect(name).toHaveAttribute('title', 'user-report-EXP-002.csv');
-    const [nameBox, readyBox, linkBox] = await Promise.all([
-      name.boundingBox(),
-      ready.boundingBox(),
-      link.boundingBox(),
-    ]);
-    expect(nameBox).not.toBeNull();
-    expect(nameBox!.width).toBeGreaterThan(0);
-    const overlaps = (
-      first: { x: number; y: number; width: number; height: number },
-      second: { x: number; y: number; width: number; height: number },
-    ) =>
-      first.x < second.x + second.width &&
-      second.x < first.x + first.width &&
-      first.y < second.y + second.height &&
-      second.y < first.y + first.height;
-    expect(overlaps(nameBox!, readyBox!)).toBe(false);
-    expect(overlaps(readyBox!, linkBox!)).toBe(false);
-    expect(overlaps(nameBox!, linkBox!)).toBe(false);
-    expect(await centerHits(link)).toBe(true);
-    expect(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth <= window.innerWidth,
-      ),
-    ).toBe(true);
+  campus.editReady = true;
+  campus.editCanDownload = true;
+  const textRects = (scope: Locator, wanted: string) =>
+    scope.evaluate((element, text) => {
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      let node: Node | null = walker.nextNode();
+      while (node) {
+        const value = node.textContent ?? '';
+        const index = value.indexOf(text);
+        if (index !== -1) {
+          const range = document.createRange();
+          range.setStart(node, index);
+          range.setEnd(node, index + text.length);
+          return Array.from(range.getClientRects()).map((rect) => ({
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+          }));
+        }
+        node = walker.nextNode();
+      }
+      return [];
+    }, wanted);
+  const overlaps = (
+    first: { x: number; y: number; width: number; height: number },
+    second: { x: number; y: number; width: number; height: number },
+  ) =>
+    first.x < second.x + second.width &&
+    second.x < first.x + first.width &&
+    first.y < second.y + second.height &&
+    second.y < first.y + first.height;
+  for (const [displayId, filename] of [
+    ['EXP-002', 'user-report-EXP-002.csv'],
+    ['EXP-001', 'users-for-editing-EXP-001.csv'],
+  ] as const) {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`/jobs/${displayId}`);
+    await expect(page.locator('.file-card')).toContainText(filename);
+    await page.screenshot({
+      path: `${shots}/14-jobs-ready-light-${displayId}-1440.png`,
+    });
+    for (const theme of ['light', 'dark'] as const) {
+      await page.evaluate((value) => {
+        document.documentElement.setAttribute('data-theme', value);
+      }, theme);
+      await page.setViewportSize({ width: 320, height: 800 });
+      await page.screenshot({
+        path: `${shots}/15-jobs-ready-${theme}-${displayId}-320.png`,
+      });
+      const card = page.locator('.file-card');
+      const name = card.locator('.file-name');
+      const ready = card.locator('.status-chip');
+      const link = card.locator('a[download]');
+      await expect(link).toBeVisible();
+      await expect(name).toHaveText(filename);
+      await expect(name).toHaveAttribute('title', filename);
+      const [nameRects, readyRects, linkRects] = await Promise.all([
+        textRects(name, filename),
+        textRects(ready, 'Ready'),
+        textRects(link, 'Download CSV'),
+      ]);
+      for (const rects of [nameRects, readyRects, linkRects]) {
+        expect(rects.length).toBeGreaterThan(0);
+        for (const rect of rects) {
+          expect(rect.width).toBeGreaterThan(0);
+          expect(rect.height).toBeGreaterThan(0);
+        }
+      }
+      for (const [left, right] of [
+        [nameRects, readyRects],
+        [readyRects, linkRects],
+        [nameRects, linkRects],
+      ] as const) {
+        for (const first of left)
+          for (const second of right)
+            expect(overlaps(first, second)).toBe(false);
+      }
+      // Scroll the link into view before checking its hit target.
+      await link.scrollIntoViewIfNeeded();
+      expect(await centerHits(link)).toBe(true);
+      expect(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= window.innerWidth,
+        ),
+      ).toBe(true);
+    }
   }
+});
+
+async function startGridJobWithDetailGate(
+  page: Page,
+  purpose: 'edit' | 'report',
+  holdCalls: readonly number[] = [1],
+) {
+  const displayId = purpose === 'report' ? 'EXP-002' : 'EXP-001';
+  const state = { calls: 0, held: new Map<number, Route>() };
+  await page.route('**/api/**', (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path !== `/api/jobs/${displayId}` || route.request().method() !== 'GET')
+      return route.fallback();
+    state.calls += 1;
+    if (holdCalls.includes(state.calls)) {
+      state.held.set(state.calls, route);
+      return;
+    }
+    return route.fulfill({
+      json: detail({ displayId, purpose, ready: true, canDownload: false }),
+    });
+  });
+  await selectAll(page);
+  const panel = await openExport(
+    page,
+    purpose === 'report' ? 'Reports' : 'Export',
+  );
+  await button(
+    panel,
+    purpose === 'report' ? 'Create report' : 'Export 6 users',
+  ).click();
+  await expect(panel.getByRole('link', { name: displayId })).toHaveAttribute(
+    'href',
+    `/jobs/${displayId}`,
+  );
+  await expect.poll(() => state.held.has(1)).toBe(true);
+  return { displayId, state, panel };
+}
+
+for (const purpose of ['edit', 'report'] as const) {
+  test(`bare Users after the grid-started ${purpose} job shows no dialog or href and does not revalidate (S5-F2 F5)`, async ({
+    page,
+  }) => {
+    const campus = await openUsers(page);
+    const { displayId, state, panel } = await startGridJobWithDetailGate(
+      page,
+      purpose,
+    );
+    const filename =
+      purpose === 'report'
+        ? `user-report-${displayId}.csv`
+        : `users-for-editing-${displayId}.csv`;
+    const href = `/api/users/exports/${displayId}/file`;
+
+    // Follow the real dialog job link to Jobs; its own read answers canDownload false.
+    await panel.getByRole('link', { name: displayId }).click();
+    await expect(page).toHaveURL(new RegExp(`/jobs/${displayId}$`));
+    const fileCard = page.locator('.file-card');
+    await expect(fileCard).toContainText(filename);
+    await expect(fileCard).toContainText('Ready');
+    await expect(fileCard.locator('a[href]')).toHaveCount(0);
+    expect(state.calls).toBe(2);
+
+    // Release the earlier Users read with canDownload true, then navigate to bare Users.
+    await state.held.get(1)!.fulfill({
+      json: detail({ displayId, purpose, ready: true, canDownload: true }),
+    });
+    await page.getByRole('link', { name: 'Users', exact: true }).click();
+    await expect(page).toHaveURL(/\/users$/);
+    await expect(
+      page.getByRole('gridcell', { name: 'Aaliyah Brooks', exact: true }),
+    ).toBeVisible();
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(page.locator('a[download]')).toHaveCount(0);
+    await expect(page.locator(`a[href="${href}"]`)).toHaveCount(0);
+    expect(state.calls).toBe(2);
+    await page.waitForTimeout(200);
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(page.locator(`a[href="${href}"]`)).toHaveCount(0);
+    expect(state.calls).toBe(2);
+    await page.screenshot({
+      path: `${shots}/16-bare-users-after-return-${purpose}.png`,
+    });
+
+    // Explicit reopen reads the current detail (false) before showing a job or link.
+    const reopened = await openExport(
+      page,
+      purpose === 'report' ? 'Reports' : 'Export',
+    );
+    await expect.poll(() => state.calls).toBe(3);
+    await expect(reopened).toContainText('Ready');
+    await expect(reopened).toContainText(filename);
+    await expect(reopened.locator('a[download]')).toHaveCount(0);
+    await expect(page.locator(`a[href="${href}"]`)).toHaveCount(0);
+    expect(campus.exportPosts).toHaveLength(1);
+    expect(campus.downloads).toEqual([]);
+    expect(campus.fileRequests).toEqual([]);
+  });
+
+  test(`Back to bare Users before the held ${purpose} detail answers opens no dialog and reopens through a current read (S5-F2 F5)`, async ({
+    page,
+  }) => {
+    const campus = await openUsers(page);
+    const { displayId, state, panel } = await startGridJobWithDetailGate(
+      page,
+      purpose,
+      [1, 3],
+    );
+    const filename =
+      purpose === 'report'
+        ? `user-report-${displayId}.csv`
+        : `users-for-editing-${displayId}.csv`;
+    const href = `/api/users/exports/${displayId}/file`;
+
+    await panel.getByRole('link', { name: displayId }).click();
+    await expect(page).toHaveURL(new RegExp(`/jobs/${displayId}$`));
+    await expect(page.locator('.file-card')).toContainText(filename);
+    await expect(page.locator('.file-card a[href]')).toHaveCount(0);
+    expect(state.calls).toBe(2);
+
+    // Back before the older Users answer arrives: no dialog and no late link.
+    await page.goBack();
+    await expect(page).toHaveURL(/\/users$/);
+    await expect(
+      page.getByRole('gridcell', { name: 'Aaliyah Brooks', exact: true }),
+    ).toBeVisible();
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(page.locator('a[download]')).toHaveCount(0);
+    await expect(page.locator(`a[href="${href}"]`)).toHaveCount(0);
+    expect(state.calls).toBe(2);
+
+    // Explicit reopen while the old read is pending shows a loading view and no link.
+    const reopened = await openExport(
+      page,
+      purpose === 'report' ? 'Reports' : 'Export',
+    );
+    await expect(reopened).toBeVisible();
+    await expect(reopened.locator('a[download]')).toHaveCount(0);
+    await expect(page.locator(`a[href="${href}"]`)).toHaveCount(0);
+    expect(state.calls).toBe(2);
+
+    // The stale true answer is ignored; the queued current read is issued instead.
+    await state.held.get(1)!.fulfill({
+      json: detail({ displayId, purpose, ready: true, canDownload: true }),
+    });
+    await expect.poll(() => state.calls).toBe(3);
+    await expect.poll(() => state.held.has(3)).toBe(true);
+    await expect(reopened.locator('a[download]')).toHaveCount(0);
+    await expect(page.locator(`a[href="${href}"]`)).toHaveCount(0);
+    await expect(reopened).not.toContainText(filename);
+
+    // The current read answers false: facts with no link.
+    await state.held.get(3)!.fulfill({
+      json: detail({ displayId, purpose, ready: true, canDownload: false }),
+    });
+    await expect(reopened).toContainText('Ready');
+    await expect(reopened).toContainText(filename);
+    await expect(reopened.locator('a[download]')).toHaveCount(0);
+    await expect(page.locator(`a[href="${href}"]`)).toHaveCount(0);
+    expect(campus.exportPosts).toHaveLength(1);
+    expect(campus.downloads).toEqual([]);
+    expect(campus.fileRequests).toEqual([]);
+  });
+
+  test(`an already Ready grid-started ${purpose} job does not reappear on bare Users after leaving and returning (S5-F2 F5)`, async ({
+    page,
+  }) => {
+    const campus = new ExportCampus();
+    campus.editReady = true;
+    campus.reportReady = true;
+    await openUsers(page, campus);
+    const displayId = purpose === 'report' ? 'EXP-002' : 'EXP-001';
+    const filename =
+      purpose === 'report'
+        ? `user-report-${displayId}.csv`
+        : `users-for-editing-${displayId}.csv`;
+    const href = `/api/users/exports/${displayId}/file`;
+    await selectAll(page);
+    const panel = await openExport(
+      page,
+      purpose === 'report' ? 'Reports' : 'Export',
+    );
+    await button(
+      panel,
+      purpose === 'report' ? 'Create report' : 'Export 6 users',
+    ).click();
+    await expect(panel).toContainText('Ready');
+    await expect(panel.locator(`a[href="${href}"]`)).toBeVisible();
+    expect(campus.jobReads).toBe(1);
+
+    // Jobs answers false for the same ready file.
+    campus.editCanDownload = false;
+    campus.reportCanDownload = false;
+    await panel.getByRole('link', { name: displayId }).click();
+    await expect(page).toHaveURL(new RegExp(`/jobs/${displayId}$`));
+    const fileCard = page.locator('.file-card');
+    await expect(fileCard).toContainText(filename);
+    await expect(fileCard).toContainText('Ready');
+    await expect(fileCard.locator('a[href]')).toHaveCount(0);
+    expect(campus.jobReads).toBe(2);
+
+    // Bare Users after return shows no dialog or link and does not revalidate.
+    await page.getByRole('link', { name: 'Users', exact: true }).click();
+    await expect(page).toHaveURL(/\/users$/);
+    await expect(
+      page.getByRole('gridcell', { name: 'Aaliyah Brooks', exact: true }),
+    ).toBeVisible();
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(page.locator('a[download]')).toHaveCount(0);
+    await expect(page.locator(`a[href="${href}"]`)).toHaveCount(0);
+    expect(campus.jobReads).toBe(2);
+    await page.waitForTimeout(150);
+    await expect(dialog(page)).toHaveCount(0);
+    expect(campus.jobReads).toBe(2);
+
+    // Explicit reopen reads current detail; false removes the old link.
+    const reopened = await openExport(
+      page,
+      purpose === 'report' ? 'Reports' : 'Export',
+    );
+    await expect(reopened).toContainText('Ready');
+    await expect(reopened).toContainText(filename);
+    await expect(reopened.locator('a[download]')).toHaveCount(0);
+    await expect(page.locator(`a[href="${href}"]`)).toHaveCount(0);
+    expect(campus.jobReads).toBe(3);
+    expect(campus.exportPosts).toHaveLength(1);
+    expect(campus.downloads).toEqual([]);
+    expect(campus.fileRequests).toEqual([]);
+  });
+
+  test(`header X and explicit reopen keep one held ${purpose} start and resume its accepted job (S5-F2 F4, F5)`, async ({
+    page,
+  }) => {
+    const campus = await openUsers(page);
+    const displayId = purpose === 'report' ? 'EXP-002' : 'EXP-001';
+    const posts = { calls: 0, held: null as Route | null };
+    await page.route('**/api/**', (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (
+        path === '/api/users/exports' &&
+        route.request().method() === 'POST'
+      ) {
+        posts.calls += 1;
+        if (posts.calls === 1) {
+          posts.held = route;
+          return;
+        }
+      }
+      return route.fallback();
+    });
+    await selectAll(page);
+    const panel = await openExport(
+      page,
+      purpose === 'report' ? 'Reports' : 'Export',
+    );
+    await button(
+      panel,
+      purpose === 'report' ? 'Create report' : 'Export 6 users',
+    ).click();
+    await expect.poll(() => posts.held !== null).toBe(true);
+    await expect(panel).toContainText('Starting the export…');
+
+    // Real header X click while the start is held.
+    await panel
+      .locator('.export-tools')
+      .getByRole('button', { name: 'Close', exact: true })
+      .click();
+    await expect(dialog(page)).toHaveCount(0);
+    expect(posts.calls).toBe(1);
+
+    // Reopen while the POST is held: the same start resumes, disabled, with no second POST.
+    const reopened = await openExport(
+      page,
+      purpose === 'report' ? 'Reports' : 'Export',
+    );
+    await expect(reopened).toContainText('Starting the export…');
+    const primary = reopened.locator('.export-actions button[mat-flat-button]');
+    await expect(primary).toHaveText('Starting the export…');
+    await expect(primary).toBeDisabled();
+    await page.waitForTimeout(900);
+    expect(posts.calls).toBe(1);
+
+    // Releasing the single POST moves to its job.
+    await posts.held!.fallback();
+    await expect(
+      reopened.getByRole('link', { name: displayId }),
+    ).toHaveAttribute('href', `/jobs/${displayId}`);
+    expect(posts.calls).toBe(1);
+    expect(campus.exportPosts).toHaveLength(1);
+    expect(campus.downloads).toEqual([]);
+    expect(campus.fileRequests).toEqual([]);
+    expect(campus.cancelRequests).toEqual([]);
+  });
+}
+
+test('a bell job link lands on Users, Back clears the view and Forward reads current detail before a link (S5-F2 F5)', async ({
+  page,
+}) => {
+  const campus = new ExportCampus();
+  campus.grants = [...campus.grants, 'jobs:read'];
+  campus.activityRunning = [
+    summaryOf(detail({ displayId: 'EXP-001', purpose: 'edit', ready: false })),
+  ];
+  campus.editReady = true;
+  campus.editCanDownload = true;
+  await openUsers(page, campus);
+  const reads = { calls: 0, held: null as Route | null };
+  let holdNext = false;
+  await page.route('**/api/**', (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path !== '/api/jobs/EXP-001' || route.request().method() !== 'GET')
+      return route.fallback();
+    reads.calls += 1;
+    if (holdNext) {
+      holdNext = false;
+      reads.held = route;
+      return;
+    }
+    return route.fallback();
+  });
+  await page.getByRole('button', { name: /^Activity:/ }).click();
+  const row = page.locator('a.row[href="/users?job=EXP-001"]');
+  await expect(row).toHaveCount(1);
+  await expect(row).toContainText('Export users');
+  await row.click();
+  await expect(page).toHaveURL(/\/users\?job=EXP-001$/);
+  const panel = dialog(page);
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText('Ready');
+  const link = panel.locator('a[href="/api/users/exports/EXP-001/file"]');
+  await expect(link).toBeVisible();
+  expect(reads.calls).toBe(1);
+
+  // Back clears the landing view; bare Users shows no dialog or link.
+  await page.goBack();
+  await expect(page).toHaveURL(/\/users$/);
+  await expect(
+    page.getByRole('gridcell', { name: 'Aaliyah Brooks', exact: true }),
+  ).toBeVisible();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(page.locator('a[download]')).toHaveCount(0);
+  await expect(
+    page.locator('a[href="/api/users/exports/EXP-001/file"]'),
+  ).toHaveCount(0);
+  expect(reads.calls).toBe(1);
+
+  // Forward holds its read; no dialog or link until the current detail answers.
+  holdNext = true;
+  campus.editCanDownload = false;
+  await page.goForward();
+  await expect(page).toHaveURL(/\/users\?job=EXP-001$/);
+  await expect.poll(() => reads.calls).toBe(2);
+  await expect.poll(() => reads.held !== null).toBe(true);
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(page.locator('a[download]')).toHaveCount(0);
+  await expect(
+    page.locator('a[href="/api/users/exports/EXP-001/file"]'),
+  ).toHaveCount(0);
+  await reads.held!.fulfill({
+    json: detail({
+      displayId: 'EXP-001',
+      purpose: 'edit',
+      ready: true,
+      canDownload: false,
+    }),
+  });
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText('Ready');
+  await expect(panel).toContainText('users-for-editing-EXP-001.csv');
+  await expect(panel.locator('a[download]')).toHaveCount(0);
+  await expect(
+    page.locator('a[href="/api/users/exports/EXP-001/file"]'),
+  ).toHaveCount(0);
+
+  // Closing the landed job removes only its own query.
+  await button(panel, 'Done').click();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(page).toHaveURL(/\/users$/);
+});
+
+test('closing a landed job keeps other Users query parameters (S5-F2 F5)', async ({
+  page,
+}) => {
+  const campus = await openUsers(page);
+  campus.editReady = true;
+  await page.goto('/users?keep=1&job=EXP-001');
+  await expect(
+    page.getByRole('gridcell', { name: 'Aaliyah Brooks', exact: true }),
+  ).toBeVisible();
+  const panel = dialog(page);
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText('Ready');
+  await button(panel, 'Done').click();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(page).toHaveURL(/\/users\?keep=1$/);
 });
