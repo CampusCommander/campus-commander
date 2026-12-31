@@ -507,6 +507,7 @@ const DEVICE_IMPORT_REFUSALS_BY_CODE: Readonly<
   'unterminated-quote': 'unterminated-quote',
   'malformed-quote': 'malformed-quote',
   'cell-too-long': 'cell-too-long',
+  'record-too-long': 'record-too-long',
   'too-many-rows': 'too-many-rows',
   'header-refused': 'header-refused',
   'drive-source-unavailable': 'drive-source-unavailable',
