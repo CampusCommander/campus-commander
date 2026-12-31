@@ -366,10 +366,9 @@ export async function qualifyUserImportRoutes({
       principalVersions(database),
     ),
   );
-  let origin;
-  let edge;
+  let origin = '';
   await app.listen(0, '127.0.0.1');
-  edge = http.createServer((request, response) => {
+  const edge = http.createServer((request, response) => {
     const url = new URL(
       `http://127.0.0.1:${app.getHttpServer().address().port}`,
     );

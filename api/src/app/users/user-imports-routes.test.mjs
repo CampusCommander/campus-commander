@@ -1351,23 +1351,25 @@ test('S5-B7 report the 51 rows of state 13 give 14 changes on 10 users with page
   const rows = [];
   let row = 2;
   // 30 unchanged rows with no changes.
-  for (let index = 0; index < 30; index += 1)
-    (rows.push({
+  for (let index = 0; index < 30; index += 1) {
+    rows.push({
       kind: 'unchanged',
       row: row,
       userId: `unchanged-${row}`,
       changes: [],
-    }),
-      (row += 1));
+    });
+    row += 1;
+  }
   // 3 no-change rows.
-  for (let index = 0; index < 3; index += 1)
-    (rows.push({
+  for (let index = 0; index < 3; index += 1) {
+    rows.push({
       kind: 'no-change',
       row: row,
       userId: `nochange-${row}`,
       changes: [],
-    }),
-      (row += 1));
+    });
+    row += 1;
+  }
   // 10 proposed users with 14 changes; user 9 straddles the first page of 10 entries.
   const amounts = [1, 1, 1, 1, 1, 2, 1, 1, 2, 3];
   for (let index = 0; index < amounts.length; index += 1) {

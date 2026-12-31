@@ -1366,7 +1366,7 @@ export class UserImports {
       kindAt: (UserEditCellKind | undefined)[];
     } | null = null;
     const rejected = this.rejectedEntries(jobId, executionId, index);
-    let next = await rejected.next();
+    const next = await rejected.next();
     const rows: { row: number; cells: string[] }[] = [];
     const take = (record: CsvRecord): void => {
       if (mapping === null) {
