@@ -14,8 +14,10 @@ import { fileURLToPath } from 'node:url';
 import { format, inspect } from 'node:util';
 import pg from 'pg';
 import {
+  CSV_MAX_RECORD_CELLS,
   createCsvReader,
   createCsvWriter,
+  deviceImportRefusalText,
   ENTITY_INFLIGHT_SECONDS,
   entityEventsChannel,
   entityKey,
@@ -1665,7 +1667,7 @@ test('S5-W2a batches a repeat of split keeps each present file and gives the sam
   );
 });
 
-test('S5-W2a batches the byte limit ends a batch and a larger single row is a batch of its own', async () => {
+test('S5-W2a batches the byte limit ends a batch and refuses a row past the record limit', async () => {
   const oneHundred = Array.from({ length: 100 }, (_, index) =>
     field(`F_${index + 1}`, 'STRING', { displayName: `F_${index + 1}` }),
   );
@@ -1710,7 +1712,7 @@ test('S5-W2a batches the byte limit ends a batch and a larger single row is a ba
     [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(idOf),
   );
 
-  // A row above the limit is a batch of its own, and each batch passes the limit with one row.
+  // A row of 11 categories of 100 fields holds 6,600,000 characters, past the record limit.
   const manyCategories = Array.from({ length: 11 }, (_, index) =>
     category(
       `Big_${index + 1}`,
@@ -1727,19 +1729,17 @@ test('S5-W2a batches the byte limit ends a batch and a larger single row is a ba
     mode: 'sync-all-rows',
     batchSize: 1_000,
   });
-  assert.equal((await large.readSource()).outcome, 'succeeded');
-  const largeSplit = await large.split();
-  assert.deepEqual(largeSplit.batches, [0, 1]);
-  for (const number of [0, 1]) {
-    const file = await large.batchFile(number);
-    assert.equal(file.users.length, 1);
-    assert.equal(
-      byteLength(file) > USER_IMPORT_BATCH_MAX_BYTES,
-      true,
-      `Batch ${number} holds one row above the byte limit.`,
-    );
-    assert.deepEqual(Object.keys(file.users[0])[0], idOf(number + 1));
-  }
+  assert.deepEqual(await large.readSource(), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  const refused = await large.stepFile(READ_SOURCE);
+  assert.equal(refused.success.length, 0);
+  assert.equal(refused.failure.length, 1);
+  const refusal = refused.failure[0]['upload.csv'];
+  assert.equal(refusal.code, 'record-too-long');
+  assert.equal(refusal.text, deviceImportRefusalText('record-too-long'));
 });
 
 /**
@@ -4569,4 +4569,39 @@ test('S5-W2b state 24 refusals give each cell its column, value, and text', asyn
       text: 'Bus holds Yes or No.',
     },
   ]);
+});
+
+test('csv-bounds: a user validation refuses a record past the record limit', async () => {
+  const columns = userEditColumns([studentData]);
+  const header = columns.map((column) => column.header);
+  const longRow = Array.from(
+    { length: CSV_MAX_RECORD_CELLS + 1 },
+    () => 'a',
+  ).join(',');
+  const file = csvOf([header]) + `${longRow}\n`;
+  const run = await startImport({
+    production: true,
+    file,
+    fileCategories: [studentData],
+    mode: 'sync-all-rows',
+  });
+  const read = await run.readSource();
+  assert.deepEqual(read, {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  const source = await run.stepFile(READ_SOURCE);
+  assert.equal(source.success.length, 0);
+  assert.equal(source.failure.length, 1);
+  const refusal = source.failure[0]['upload.csv'];
+  assert.equal(refusal.code, 'record-too-long');
+  assert.equal(refusal.text, deviceImportRefusalText('record-too-long'));
+  await run.finalize();
+  const results = await run.results();
+  const outputs = userImportOutputsSchema.parse(results.outputs);
+  assert.deepEqual(outputs.refusal, {
+    code: 'record-too-long',
+    text: deviceImportRefusalText('record-too-long'),
+  });
 });

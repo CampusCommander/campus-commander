@@ -8,7 +8,9 @@ import {
   untracked,
 } from '@angular/core';
 import {
+  CsvError,
   createCsvReader,
+  deviceImportRefusalText,
   googleDriveAccessSchema,
   googleDriveCauseSchema,
   googleDriveImportReceiptSchema,
@@ -969,8 +971,19 @@ export abstract class ExportImportStore<
       });
       return;
     }
-    const records = createCsvReader().push(text);
-    this.applyDriveHeader(file, records.length > 0 ? records[0].cells : []);
+    let header: readonly string[];
+    try {
+      const records = createCsvReader().push(text);
+      header = records.length > 0 ? records[0].cells : [];
+    } catch (error) {
+      this.driveFile.set({
+        ...file,
+        check: 'refused',
+        refusal: csvReadRefusal(error),
+      });
+      return;
+    }
+    this.applyDriveHeader(file, header);
   }
 
   /** The shared header verdict of a Sheet tab and a Drive CSV file. */
@@ -1454,12 +1467,12 @@ export abstract class ExportImportStore<
               columns: header.length,
             },
       );
-    } catch {
+    } catch (error) {
       if (current())
         this.importFile.set({
           ...base,
           check: 'refused',
-          refusal: IMPORT_READ_FAILURE,
+          refusal: csvReadRefusal(error),
         });
     } finally {
       if (current()) this.readingFile.set(false);
@@ -3090,6 +3103,16 @@ const UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
  * and the 5 s that the publish relay holds a status change (finding 7).
  */
 const MONITOR_READ_MS = 5000;
+
+/**
+ * A CSV fault of the header sample answers its refusal sentence. A genuine read or decode fault
+ * keeps the generic read refusal and stays distinct from it.
+ */
+function csvReadRefusal(error: unknown): string {
+  return error instanceof CsvError
+    ? deviceImportRefusalText(error.code)
+    : IMPORT_READ_FAILURE;
+}
 
 /**
  * The header row of the first 64 KiB of a file (design section 9, states 09 and 10). The sample

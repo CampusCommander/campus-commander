@@ -4,7 +4,9 @@ import { MatTooltip } from '@angular/material/tooltip';
 import { By } from '@angular/platform-browser';
 import { provideRouter } from '@angular/router';
 import {
+  CSV_MAX_RECORD_CELLS,
   DEVICE_EDIT_TEMPLATE_HEADERS,
+  deviceImportRefusalText,
   type JobDetail,
 } from '@campus/application-contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,6 +16,8 @@ import { DeviceExportImportStore } from './device-export-import.store';
 import { GoogleDrivePicker } from './google-drive-picker';
 import { GoogleDriveRead } from './google-drive-read';
 import {
+  IMPORT_NOT_UTF8_REFUSAL,
+  IMPORT_READ_FAILURE,
   importDriveFailureText,
   driveNamedSentence,
   importRefusalParagraphs,
@@ -412,6 +416,69 @@ describe('Drive import', () => {
       'CSV file',
     );
     expect(panel()?.querySelector('mat-select')).toBeNull();
+  });
+
+  it('csv-bounds: refuses a long row at Drive CSV selection with the row-limit text', async () => {
+    const longBytes = new TextEncoder().encode(
+      `${header.join(',')}\r\n${','.repeat(CSV_MAX_RECORD_CELLS)}\r\n`,
+    );
+    const { store, render, panel } = setup({
+      picker: async () => csvDocument,
+      fileHead: async () => longBytes,
+    });
+    store.openImport();
+    await render();
+    store.setImportSource('drive');
+    await store.openDrivePicker();
+    await render();
+    const refusal = deviceImportRefusalText('record-too-long');
+    expect(store.driveFile()?.check).toBe('refused');
+    expect(store.driveFile()?.refusal).toBe(refusal);
+    expect(store.importReady()).toBe(false);
+    expect(panel()?.textContent).toContain(refusal);
+    expect(panel()?.textContent).not.toContain('Cannot read this file.');
+  });
+
+  it('csv-bounds: refuses a long row at Drive CSV recheck with the row-limit text', async () => {
+    const longBytes = new TextEncoder().encode(
+      `${header.join(',')}\r\n${','.repeat(CSV_MAX_RECORD_CELLS)}\r\n`,
+    );
+    const { store, render, read } = setup({
+      picker: async () => csvDocument,
+    });
+    store.openImport();
+    await render();
+    store.setImportSource('drive');
+    await store.openDrivePicker();
+    expect(store.driveFile()?.check).toBe('passed');
+    read.fileHead.mockResolvedValueOnce(longBytes);
+    store.setImportMode('sync-all-rows');
+    await render();
+    await render();
+    expect(store.driveFile()?.check).toBe('refused');
+    expect(store.driveFile()?.refusal).toBe(
+      deviceImportRefusalText('record-too-long'),
+    );
+    expect(store.importReady()).toBe(false);
+  });
+
+  it('csv-bounds: keeps a UTF-8 refusal and a read failure distinct from the row limit in Drive', async () => {
+    const { store, render, read } = setup({
+      picker: async () => csvDocument,
+    });
+    store.openImport();
+    await render();
+    store.setImportSource('drive');
+    read.fileHead.mockResolvedValueOnce(new Uint8Array([0xff, 0xfe, 0x00]));
+    await store.openDrivePicker();
+    await render();
+    expect(store.driveFile()?.check).toBe('refused');
+    expect(store.driveFile()?.refusal).toBe(IMPORT_NOT_UTF8_REFUSAL);
+    read.fileHead.mockRejectedValueOnce(new Error('read failed'));
+    await store.openDrivePicker();
+    await render();
+    expect(store.driveFile()?.check).toBe('refused');
+    expect(store.driveFile()?.refusal).toBe(IMPORT_READ_FAILURE);
   });
 
   it('refuses a header that does not match the template (state 10)', async () => {

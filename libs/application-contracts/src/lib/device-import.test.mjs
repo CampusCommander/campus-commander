@@ -39,6 +39,8 @@ import {
 import {
   CSV_ERROR_CODES,
   CSV_MAX_CELL_LENGTH,
+  CSV_MAX_RECORD_CELLS,
+  CSV_MAX_RECORD_LENGTH,
   createCsvReader,
 } from './csv.ts';
 
@@ -489,6 +491,7 @@ test('each refusal code answers the text of states 13, 23, and 26', () => {
     'unterminated-quote',
     'malformed-quote',
     'cell-too-long',
+    'record-too-long',
     'too-many-rows',
     'header-refused',
     'drive-source-unavailable',
@@ -504,6 +507,7 @@ test('each refusal code answers the text of states 13, 23, and 26', () => {
       'unterminated-quote',
       'malformed-quote',
       'cell-too-long',
+      'record-too-long',
       'too-many-rows',
     ].map((refusal) => deviceImportRefusalText(refusal)),
     [
@@ -512,6 +516,7 @@ test('each refusal code answers the text of states 13, 23, and 26', () => {
       'The file ends inside a quoted cell. Correct the file and import it again.',
       'A cell holds a misplaced quote. Correct the file and import it again.',
       'A cell holds more than 16,384 characters.',
+      'A row holds more than 2,097,152 characters or more than 16,384 columns. Shorten the row and import the file again.',
       'A file holds at most 50,000 rows.',
     ],
   );
@@ -567,6 +572,16 @@ test('each refusal code answers the text of states 13, 23, and 26', () => {
   );
   assert.equal(DEVICE_IMPORT_ROW_LIMIT, 50000);
   assert.equal(deviceImportRefusalSchema.safeParse('disk-full').success, false);
+});
+
+test('csv-bounds: the record refusal names both record limits', () => {
+  assert.equal(CSV_MAX_RECORD_LENGTH, 2_097_152);
+  assert.equal(CSV_MAX_RECORD_CELLS, 16_384);
+  assert.equal(DEVICE_IMPORT_REFUSALS.includes('record-too-long'), true);
+  assert.equal(
+    deviceImportRefusalText('record-too-long'),
+    'A row holds more than 2,097,152 characters or more than 16,384 columns. Shorten the row and import the file again.',
+  );
 });
 
 test('each rejected row reason and each warning names the rule of the design', () => {

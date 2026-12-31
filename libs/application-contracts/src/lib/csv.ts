@@ -4,8 +4,8 @@
  *
  * This module holds no I/O and no device rule. The worker streams a stored file through the
  * reader, and the export streams records out of the writer. The reader refuses a file that the
- * contract cannot read: an open quote, a misplaced quote, a ragged record, or a cell past the
- * cell limit.
+ * contract cannot read: an open quote, a misplaced quote, a ragged record, or a cell or record
+ * past its limit.
  */
 
 /** The byte order mark of an exported file (section 6.4). */
@@ -18,13 +18,21 @@ export const CSV_RECORD_END = '\r\n';
  * points, as the device field limits count them. */
 export const CSV_MAX_CELL_LENGTH = 16384;
 
-/** The four faults that stop a file before any row check (section 9.2). A quote outside its
+/**
+ * The record limits of a file (section 9.2). The length counts the UTF-16 units of the cells of one
+ * record, without its quotes and commas. A record past either limit refuses the file.
+ */
+export const CSV_MAX_RECORD_LENGTH = 2_097_152;
+export const CSV_MAX_RECORD_CELLS = 16_384;
+
+/** The faults that stop a file before any row check (section 9.2). A quote outside its
  * RFC 4180 place refuses the file, so a malformed cell never turns into another writable value. */
 export const CSV_ERROR_CODES = [
   'unterminated-quote',
   'malformed-quote',
   'ragged-record',
   'cell-too-long',
+  'record-too-long',
 ] as const;
 export type CsvErrorCode = (typeof CSV_ERROR_CODES)[number];
 
@@ -79,6 +87,7 @@ export function createCsvReader(): CsvReader {
   let cells: string[] = [];
   let field = '';
   let fieldLength = 0;
+  let recordLength = 0;
   let recordStarted = false;
   let quoted = false;
   let quoteClosed = false;
@@ -100,6 +109,7 @@ export function createCsvReader(): CsvReader {
     const record: CsvRecord = { line: recordLine, row: recordRow, cells };
     const blank = record.cells.every((cell) => cell.trim() === '');
     cells = [];
+    recordLength = 0;
     recordStarted = false;
     quoted = false;
     quoteClosed = false;
@@ -120,6 +130,20 @@ export function createCsvReader(): CsvReader {
     if (fieldLength > CSV_MAX_CELL_LENGTH) throw new CsvError('cell-too-long');
   }
 
+  function appendFieldCharacter(char: string): void {
+    field += char;
+    recordLength += 1;
+    if (recordLength > CSV_MAX_RECORD_LENGTH)
+      throw new CsvError('record-too-long');
+  }
+
+  function endFieldAtComma(): void {
+    endField();
+    if (cells.length + 1 > CSV_MAX_RECORD_CELLS)
+      throw new CsvError('record-too-long');
+    startRecord();
+  }
+
   function read(text: string, out: CsvRecord[]): void {
     for (let index = 0; index < text.length; index += 1) {
       const char = text[index];
@@ -136,7 +160,7 @@ export function createCsvReader(): CsvReader {
           continue;
         }
         if (char === '\n') line += 1;
-        field += char;
+        appendFieldCharacter(char);
         // A low surrogate closes the pair that its high surrogate opened.
         if (code < LOW_SURROGATE_FIRST || code > 0xdfff) countCell();
         continue;
@@ -144,15 +168,14 @@ export function createCsvReader(): CsvReader {
       if (quoteClosed) {
         if (char === '"') {
           // A doubled quote is one literal quote inside the quoted cell.
-          field += '"';
+          appendFieldCharacter('"');
           quoted = true;
           quoteClosed = false;
           countCell();
           continue;
         }
         if (char === ',') {
-          endField();
-          startRecord();
+          endFieldAtComma();
           continue;
         }
         if (char === '\r' || char === '\n') {
@@ -163,8 +186,7 @@ export function createCsvReader(): CsvReader {
         }
       }
       if (char === ',') {
-        endField();
-        startRecord();
+        endFieldAtComma();
         continue;
       }
       if (char === '\r' || char === '\n') {
@@ -181,7 +203,7 @@ export function createCsvReader(): CsvReader {
         continue;
       }
       startRecord();
-      field += char;
+      appendFieldCharacter(char);
       if (code < LOW_SURROGATE_FIRST || code > 0xdfff) countCell();
     }
   }
@@ -205,6 +227,14 @@ export function createCsvReader(): CsvReader {
         }
       }
       read(text, out);
+      if (pending !== '' && !quoteClosed) {
+        // The held half pair belongs to the record that the chunk left open, so a unit past
+        // its record or cell limit refuses in this push, not in the next one.
+        if (recordLength + 1 > CSV_MAX_RECORD_LENGTH)
+          throw new CsvError('record-too-long');
+        if (fieldLength + 1 > CSV_MAX_CELL_LENGTH)
+          throw new CsvError('cell-too-long');
+      }
       return out;
     },
     end(): CsvRecord[] {

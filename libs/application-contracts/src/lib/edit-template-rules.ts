@@ -65,12 +65,73 @@ export function editStartsFormula(part: string): boolean {
  */
 const OPENS_QUOTE = /(?:;|[\n\r](?:[^\n\r]*[,\t])?)"*$/;
 
+/** A UTF-16 code unit that JavaScript reads as whitespace. */
+function isWhitespaceCode(code: number): boolean {
+  return (
+    (code >= 0x09 && code <= 0x0d) ||
+    code === 0x20 ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
+/** The last code point before `end`, as the `u` flag of a pattern reads it. */
+function lastCodePointBefore(text: string, end: number): string {
+  if (end <= 0) return '';
+  const low = text.charCodeAt(end - 1);
+  if (low >= 0xdc00 && low <= 0xdfff && end >= 2) {
+    const high = text.charCodeAt(end - 2);
+    if (high >= 0xd800 && high <= 0xdbff) return text.slice(end - 2, end);
+  }
+  return text.slice(end - 1, end);
+}
+
+/** A last code point that can complete a formula behind a sign. */
+const RUNS_ON_END = /^[^\p{L}\p{M}\d).\s;]$/u;
+
 /**
  * A last part that starts with a sign and ends with an operator. A split at `;` does not end a cell at
  * the comma, so the next cell of the row completes the formula: `x, y;+` and `&CONCAT(A:A);y, z` give
  * `+","&CONCAT(A:A)`. Behind a letter, a digit, or a bracket the quote of the cell ends each formula.
+ *
+ * The old backtracking pattern of this rule read a cell of line ends in quadratic time. This test
+ * gives the same answer for every text and reads the cell a fixed number of times.
  */
-const RUNS_ON = /[;\n\r][\s"']*[+-](?:[^;\n\r]*[^\p{L}\p{M}\d).\s;])?\s*$/u;
+export function editRunsOn(cell: string): boolean {
+  let end = cell.length;
+  while (end > 0 && isWhitespaceCode(cell.charCodeAt(end - 1))) end -= 1;
+  let lastBad = -1;
+  for (let index = end - 1; index >= 0; index -= 1) {
+    const code = cell.charCodeAt(index);
+    if (code === 0x3b || code === 0x0a || code === 0x0d) {
+      lastBad = index;
+      break;
+    }
+  }
+  const lastChar = lastCodePointBefore(cell, end);
+  const lastAccepted = lastChar !== '' && RUNS_ON_END.test(lastChar);
+  let prefixReady = false;
+  for (let index = 0; index < cell.length; index += 1) {
+    const code = cell.charCodeAt(index);
+    if (
+      (code === 0x2b || code === 0x2d) &&
+      prefixReady &&
+      (end === index + 1 || (lastBad < index + 1 && lastAccepted))
+    )
+      return true;
+    if (code === 0x3b || code === 0x0a || code === 0x0d) prefixReady = true;
+    else if (code !== 0x22 && code !== 0x27 && !isWhitespaceCode(code))
+      prefixReady = false;
+  }
+  return false;
+}
 
 /** A number with a space between two digits. No program reads it as the start of a formula. */
 const SPACED_NUMBER = /^[\s"']*[+-][\d().+/-]*\d\s+\d/;
@@ -96,7 +157,7 @@ export function editLineStart(line: string): string {
 export function editSplitRuns(cell: string): boolean {
   return (
     OPENS_QUOTE.test(cell) ||
-    RUNS_ON.test(cell) ||
+    editRunsOn(cell) ||
     cell.split(';').slice(1).some(editStartsFormula)
   );
 }
