@@ -5,6 +5,7 @@ import { csvRecordText } from './csv.ts';
 import * as device from './device-edit-template.ts';
 import * as rules from './edit-template-rules.ts';
 import { joinsNextRow, ordinaryTexts } from './spreadsheet.fixture.mjs';
+import * as user from './user-edit-template.ts';
 
 const columns = [
   { key: 'id', header: 'Row ID' },
@@ -236,4 +237,124 @@ test('a later line starts a formula up to its first semicolon, also across a com
   // A space in another place ends no number.
   for (const line of ['+ 1,5&A2', '+1 ,5&A2', '+1 (5),5&A2', '+x 1 5&A2'])
     assert.equal(rules.editLineStart(line), line);
+});
+
+/** The old backtracking pattern of RUNS_ON, kept only to prove the linear test gives its answers. */
+const OLD_RUNS_ON = /[;\n\r][\s"']*[+-](?:[^;\n\r]*[^\p{L}\p{M}\d).\s;])?\s*$/u;
+const RUNS_ON_ALPHABET = [
+  ';',
+  '\n',
+  '\r',
+  ' ',
+  '\t',
+  '"',
+  "'",
+  '+',
+  '-',
+  'a',
+  '1',
+  ')',
+  '.',
+  ',',
+];
+const RUNS_ON_MAX_LENGTH = 6;
+
+test('csv-bounds: the linear RUNS_ON test gives the old answer for every text of length 0 to 6', () => {
+  let count = 0;
+  const visit = (text, remaining) => {
+    count += 1;
+    if (rules.editRunsOn(text) !== OLD_RUNS_ON.test(text))
+      assert.fail(
+        `old ${OLD_RUNS_ON.test(text)} new ${rules.editRunsOn(text)} for ${JSON.stringify(text)}`,
+      );
+    if (remaining === 0) return;
+    for (const char of RUNS_ON_ALPHABET) visit(text + char, remaining - 1);
+  };
+  visit('', RUNS_ON_MAX_LENGTH);
+  assert.equal(count, 8108731);
+});
+
+test('csv-bounds: the linear RUNS_ON test gives the old answer for 20,000 seeded texts with Unicode', () => {
+  let state = 0x9e3779b9;
+  const next = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let value = state;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+  const specials = ['é', '学', '\u0301', '\u00a0', '😀'];
+  const pool = [
+    ...RUNS_ON_ALPHABET,
+    ...specials,
+    'Z',
+    '0',
+    '(',
+    '!',
+    '\u2028',
+    '\u3000',
+    '\ufeff',
+  ];
+  for (let index = 0; index < 20_000; index += 1) {
+    const length = Math.floor(next() * 24);
+    let text = specials[index % specials.length];
+    for (let unit = 0; unit < length; unit += 1)
+      text += pool[Math.floor(next() * pool.length)];
+    if (rules.editRunsOn(text) !== OLD_RUNS_ON.test(text))
+      assert.fail(
+        `old ${OLD_RUNS_ON.test(text)} new ${rules.editRunsOn(text)} for ${JSON.stringify(text)}`,
+      );
+  }
+});
+
+const GUARD_CELL_LENGTH = 16_384;
+const RUNS_ON_SHAPES = [
+  ['line feeds', '\n'],
+  ['carriage returns', '\r'],
+  ['CRLF', '\r\n'],
+  ['line feed and space', '\n '],
+  ['spaces', ' '],
+  ['tabs', '\t'],
+  ['quotes', '"'],
+  ['semicolons', ';'],
+  ['semicolon plus', ';+'],
+  ['plus', '+'],
+  ['comma and line feed', ',\n'],
+];
+
+const guardCell = (unit, prefix, suffix) => {
+  const room = GUARD_CELL_LENGTH - prefix.length - suffix.length;
+  const body = unit.repeat(Math.ceil(room / unit.length)).slice(0, room);
+  return `${prefix}${body}${suffix}`;
+};
+
+const bestOfFiveMs = (run) => {
+  let best = Number.POSITIVE_INFINITY;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const start = performance.now();
+    run();
+    const elapsed = performance.now() - start;
+    if (elapsed < best) best = elapsed;
+  }
+  return best;
+};
+
+test('csv-bounds: the cell guard answers each 16,384-character cell in less than 20 ms', () => {
+  for (const [name, unit] of RUNS_ON_SHAPES) {
+    for (const suffix of ['', 'a']) {
+      for (const prefix of ['', ';+']) {
+        const cell = guardCell(unit, prefix, suffix);
+        assert.equal(cell.length, GUARD_CELL_LENGTH);
+        const label = `${name} suffix=${suffix === '' ? '-' : 'a'} prefix=${prefix === '' ? '-' : ';+'}`;
+        const guard = bestOfFiveMs(() => user.userEditGuardCell(cell));
+        const escape = bestOfFiveMs(() => device.deviceEditEscapeCell(cell));
+        const split = bestOfFiveMs(() => rules.editSplitRuns(cell));
+        const report = bestOfFiveMs(() => device.deviceReportFileValue(cell));
+        assert.ok(guard < 20, `userEditGuardCell ${label} ${guard} ms`);
+        assert.ok(escape < 20, `deviceEditEscapeCell ${label} ${escape} ms`);
+        assert.ok(split < 20, `editSplitRuns ${label} ${split} ms`);
+        assert.ok(report < 20, `deviceReportFileValue ${label} ${report} ms`);
+      }
+    }
+  }
 });
