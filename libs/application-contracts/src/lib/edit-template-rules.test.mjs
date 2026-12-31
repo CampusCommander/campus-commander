@@ -350,7 +350,10 @@ test('csv-bounds: the cell guard reads a cell of 131,072 characters in linear ti
         assert.ok(guard < 2_000, `userEditGuardCell ${label} ${guard} ms`);
         assert.ok(escape < 2_000, `deviceEditEscapeCell ${label} ${escape} ms`);
         assert.ok(split < 2_000, `editSplitRuns ${label} ${split} ms`);
-        assert.ok(report < 2_000, `deviceReportFileValue ${label} ${report} ms`);
+        assert.ok(
+          report < 2_000,
+          `deviceReportFileValue ${label} ${report} ms`,
+        );
       }
     }
   }
