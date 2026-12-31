@@ -1,6 +1,6 @@
 # Current work
 
-**Not in production.** On 2026-12-22 the owner directed: "Again I want it recorded THIS IS NOT IN PRODUCTION ANYWHERE. We can change anything in any order. We do not have to worry about customer impact of changes yet." Updated: 2026-12-24. The active workflow is [Users S4 account actions (G19)](#active-workflow-users-s4-account-actions-g19).
+**Not in production.** On 2026-12-22 the owner directed: "Again I want it recorded THIS IS NOT IN PRODUCTION ANYWHERE. We can change anything in any order. We do not have to worry about customer impact of changes yet." Updated: 2026-12-30. The active workflow is [Users S5 user export and import (G19)](#active-workflow-users-s5-user-export-and-import-g19).
 The [feature map](feature-map.md) holds the status of every feature area and the v0 scope.
 
 ## Authorized now
@@ -989,7 +989,7 @@ These items follow separately:
 - Cancelled and unknown results count as failed on the Jobs list, in the bell, and in Audit.
 - Reconcile on an own job without Job Read is allowed. It is not built yet.
 
-## Active workflow: Users S4 account actions (G19)
+## Users S4 account actions (signed off 2026-12-30)
 
 Users S4 account actions (G19) is the next v0 area after OrgUnit-scoped access S2 and S3. The [feature map](feature-map.md#v0-order) holds the order of the later v0 areas.
 
@@ -999,6 +999,17 @@ The [S4 section](workflows/user-management.md#slice-s4-account-actions) of the r
 
 On 2026-12-23 the owner approved the S4 screens, states 01 to 20. Owner, in the main chat: "I accept all recommendations".
 The S4 build started. The [notes](ui/designs/2026-12-23-user-account-actions-notes.md) hold the states and the build rulings.
+
+### Users S4 sign-off — 2026-12-30
+
+On 2026-12-30 the eng-lead offered three numbered choices in the main chat, after the rehearsal. The choices are eng-lead wording. Choice 1 was: "Accept as built, including the wording (my recommendation)."
+Owner, in the main chat: "1", which chose choice 1. The [S4 sign-off section](workflows/user-management.md#s4-sign-off--2026-12-30) of the record holds the choices, the accepted behaviors, the evidence, and the open live check.
+
+No live check covers a Google administrator role that a person holds through a group. The mock test refuses the reset. Prove this case before live password resets.
+
+## Active workflow: Users S5 user export and import (G19)
+
+Users S5 user export and import (G19) is the next v0 area after Users S4 account actions. The [feature map](feature-map.md#v0-order) holds the order of the later v0 areas.
 
 On 2026-12-24 the owner answered the four questions about Users S5 export and import.
 Owner, in the main chat: "A for all, BUT we WILL want to create new users, one at a time, or by import in the future. That is intended work."
@@ -1010,3 +1021,6 @@ The S5 build started. The [notes](ui/designs/2026-12-24-user-export-import-notes
 
 The same answer allows a test with made-up files only. The question was: "Can a test open Excel and LibreOffice in the background on your PC, using only made-up files? I recommend yes."
 The answer covers no live Google call and no new live scope.
+
+Earlier on 2026-12-30 the owner chose the answer "Drop the shared test environment. Rehearse both on the stock mock stack, then sign-offs, then Import." This is eng-lead wording.
+Export and Reports are on `main` (PR #609) and their rehearsal runs. Import follows after the owner signs off Export and Reports.

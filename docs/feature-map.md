@@ -1,6 +1,6 @@
 # Feature map
 
-Updated: 2026-12-24. The eng-lead updates this page at each owner sign-off and at each change of the active workflow.
+Updated: 2026-12-30. The eng-lead updates this page at each owner sign-off and at each change of the active workflow.
 
 This page shows status only. Workflow records define behavior. [current-work.md](current-work.md) names the active workflow.
 
@@ -35,13 +35,13 @@ Live write verification is not a v0 item, and risk DEVICE-01 stays open (`docs/s
 
 On 2026-12-17 the eng-lead asked: "what order should the six v0 areas follow after Audit?"
 The owner chose answer A. Owner, in the main chat: "A".
-Audit (G23) and OrgUnit-scoped access S2 and S3 (G03) came first. The owner signed off both ([Audit](workflows/audit.md#owner-sign-off--2026-12-21), [OrgUnit-scoped access](workflows/ou-scoped-access.md#s2-and-s3-sign-off--2026-12-24)). Answer A sets this order for the remaining v0 areas:
 
-1. Users S4 account actions (G19). This is the active workflow.
-2. Users S5 user export and import (G19). Users S4 and S5 reuse the built device patterns.
-3. OU management: create, rename, move, delete (G20).
-4. Groups and memberships (G21). Its specification is partial.
-5. Add a platform user and invitations (G01, G02). It needs a resolved workflow first: the built invitation workflow is disputed.
+Audit (G23) and OrgUnit-scoped access S2 and S3 (G03) came first. The owner signed off both ([Audit](workflows/audit.md#owner-sign-off--2026-12-21), [OrgUnit-scoped access](workflows/ou-scoped-access.md#s2-and-s3-sign-off--2026-12-24)). Users S4 account actions (G19) came next, and the owner signed it off on 2026-12-30 ([S4 sign-off](workflows/user-management.md#s4-sign-off--2026-12-30)). Answer A sets this order for the remaining v0 areas:
+
+1. Users S5 user export and import (G19). This is the active workflow. Users S4 and S5 reuse the built device patterns.
+2. OU management: create, rename, move, delete (G20).
+3. Groups and memberships (G21). Its specification is partial.
+4. Add a platform user and invitations (G01, G02). It needs a resolved workflow first: the built invitation workflow is disputed.
 
 ## Status
 
@@ -67,7 +67,7 @@ The v0 column marks the open areas in the v0 scope of 2026-12-16.
 | Google Drive export and import slice (G16)                                                               | Signed off 2026-12-19 | No  | [batch-update-export-import.md](workflows/batch-update-export-import.md)                           | Built in PRs #189 to #200 and #203 to #207. The live Picker import and a live Google Sheet export wait for a later owner session.                                         |
 | Job execution redesign (G17)                                                                             | Signed off 2026-12-19 | No  | [job-execution-technical-design.md](research/job-execution-technical-design.md#14-delivery-slices) | Follow-ups FU-1 to FU-5 sit in the backlog. Defaults D-2 and D-3 name the known items ([sign-off](current-work.md#jobs-drive-slice-and-entity-kit-sign-off--2026-12-19)). |
 | Audit records and entity history (G23)                                                                   | Signed off 2026-12-21 | No  | [audit.md](workflows/audit.md#owner-sign-off--2026-12-21)                                          | The Audit page has no browser page cache. Card `t_3b55b5b4` is parked to move the Jobs list to the AG Grid server-side row model.                                         |
-| Users S4 account actions (G19)                                                                           | In build              | Yes | [user-management.md](workflows/user-management.md)                                                 | The approved [screens](ui/designs/2026-12-23-user-account-actions-notes.md), states 01 to 20 ([answers](workflows/user-management.md#owner-answers-2026-12-23)).          |
+| Users S4 account actions (G19)                                                                           | Signed off 2026-12-30 | No  | [user-management.md](workflows/user-management.md#s4-sign-off--2026-12-30)                         | Open live check: a Google administrator role that a person holds through a group. The mock test refuses the reset. Prove this case before live password resets.           |
 | Users S5 user export and import (G19)                                                                    | In build              | Yes | [user-management.md](workflows/user-management.md)                                                 | The approved [screens](ui/designs/2026-12-24-user-export-import-notes.md), states 01 to 30 ([answers](workflows/user-management.md#owner-answers-2026-12-24)).            |
 | Create Google users: one at a time and by import (G19)                                                   | Not started           | No  | [user-management.md](workflows/user-management.md#later-create-google-users)                       | The owner named it intended work on 2026-12-24. Its place in the order is not set.                                                                                        |
 | OU management: create, rename, move, delete (G20)                                                        | Not started           | Yes | [workflow-gaps.md](workflow-gaps.md)                                                               | Design create, rename, move, delete, destination selection, and counts.                                                                                                   |
