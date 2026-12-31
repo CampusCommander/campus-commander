@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -56,6 +56,7 @@ import {
   userImportJobTypes,
   userImportParts,
   USER_IMPORT_BATCH_MAX_BYTES,
+  USER_IMPORT_VALIDATE_CONCURRENCY,
 } from './user-import-steps.ts';
 import {
   libreOfficeRecord,
@@ -4569,6 +4570,90 @@ test('S5-W2b state 24 refusals give each cell its column, value, and text', asyn
       text: 'Bus holds Yes or No.',
     },
   ]);
+});
+
+test('S5-B7 registration the worker registers the user import validation type and no change type', async () => {
+  const source = await readFile(
+    new URL('./google-connection.ts', import.meta.url),
+    'utf8',
+  );
+  const frame = source.slice(
+    source.indexOf('private stepFrame()'),
+    source.indexOf('async runJobStep('),
+  );
+  assert.ok(frame.length > 0, 'The step frame source was located.');
+  const deviceAt = frame.indexOf('importJobType({');
+  const importAt = frame.indexOf('...userImportJobTypes({');
+  assert.ok(
+    deviceAt > -1,
+    'The device validation type registers in the frame.',
+  );
+  assert.ok(
+    importAt > deviceAt,
+    'The user import validation type registers after the device validation type.',
+  );
+  const call =
+    /defineJobTypes\(\s*\.\.\.userImportJobTypes\(\{([\s\S]*?)\}\),\s*\);/.exec(
+      frame,
+    );
+  assert.ok(call, 'The frame registers userImportJobTypes in defineJobTypes.');
+  const wiring = call[1];
+  assert.match(wiring, /database: this\.importDatabase\(pool\)/);
+  assert.match(wiring, /reader: new GoogleUserReader\(\)/);
+  assert.match(wiring, /cache:/);
+  assert.match(wiring, /cipher:/);
+  assert.equal(
+    /drive\s*:/.test(wiring),
+    false,
+    'The validation type passes no Drive client (R23).',
+  );
+  assert.equal(source.includes('userImportApply'), false);
+  assert.equal(source.includes('userImportApplyJobTypes'), false);
+  const steps = await readFile(
+    new URL('./user-import-steps.ts', import.meta.url),
+    'utf8',
+  );
+  assert.equal(steps.includes('userImportApply'), false);
+});
+
+test('S5-B7 batchConcurrency three batch calls run two at a time', async () => {
+  assert.equal(USER_IMPORT_VALIDATE_CONCURRENCY, 2);
+  const run = await startImport({
+    production: true,
+    file: candidateFile(3),
+    fileCategories: [roomCategory()],
+    mode: 'sync-all-rows',
+    batchSize: 1,
+    users: [1, 2, 3].map((number) => freshUser(number)),
+  });
+  assert.equal((await run.readSource()).outcome, 'succeeded');
+  const split = await run.split();
+  assert.deepEqual(split.batches, [0, 1, 2]);
+  let active = 0;
+  let mostActive = 0;
+  let entered = 0;
+  let holding = true;
+  const gates = [];
+  run.state.at = async (name) => {
+    if (name !== 'user_stale') return;
+    entered += 1;
+    active += 1;
+    mostActive = Math.max(mostActive, active);
+    if (holding) await new Promise((resolve) => gates.push(resolve));
+    active -= 1;
+  };
+  const calls = split.batches.map((number) => run.batch('selectStale', number));
+  const deadline = Date.now() + 1000;
+  while (entered < 2 && Date.now() < deadline)
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  const whileHolding = entered;
+  holding = false;
+  for (const release of gates) release();
+  const answers = await Promise.all(calls);
+  assert.equal(whileHolding, 2, 'Two batch calls run at a time.');
+  assert.equal(mostActive, 2, 'No third batch call enters while two run.');
+  assert.equal(entered, 3, 'Every batch call ran.');
+  for (const answer of answers) assert.equal(answer.outcome, 'succeeded');
 });
 
 test('csv-bounds: a user validation refuses a record past the record limit', async () => {
