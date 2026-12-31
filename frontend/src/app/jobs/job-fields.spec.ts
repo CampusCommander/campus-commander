@@ -1359,6 +1359,33 @@ describe('progressLines of a validation job', () => {
     ).toEqual(['0 rows checked', 'A row is too long']);
   });
 
+  it('csv-bounds: names the long-record refusal of a failed user validation', () => {
+    const refused = {
+      status: 'failed' as const,
+      scope: { kind: 'rows' as const, deviceCount: 0 },
+      importSummary: {
+        mode: 'sync-changes' as const,
+        planState: null,
+        proposed: 0,
+        rejected: 0,
+        refusal: 'record-too-long',
+      },
+    };
+    expect(progressLines(imp(refused))).toEqual([
+      '0 rows checked',
+      'A row is too long',
+    ]);
+    expect(
+      progressLines(
+        summary({
+          ...refused,
+          action: 'validate-user-import',
+          entityType: 'user',
+        }),
+      ),
+    ).toEqual(['0 rows checked', 'A row is too long']);
+  });
+
   it('counts the refresh reads of a cancelled validation and states that no report exists', () => {
     expect(
       progressLines(

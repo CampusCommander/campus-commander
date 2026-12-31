@@ -367,8 +367,15 @@ export function progressLines(job: JobSummary): [string, string] {
   // An export counts the rows that it wrote (design section 9, state 26).
   if (job.action === 'export-devices' || job.action === 'export-users')
     return exportProgress(job);
-  // A validation names its phase, its refusal, or its plan (state 26, behavior 7).
+  // A validation names its phase, its refusal, or its plan (state 26, behavior 7). A refused
+  // user validation carries the same refusal code and shows the same refusal label.
   if (job.action === 'validate-device-import') return importProgress(job);
+  if (
+    job.action === 'validate-user-import' &&
+    (job.status === 'failed' || job.status === 'needs-review') &&
+    job.importSummary !== null
+  )
+    return importProgress(job);
   return updateProgress(job);
 }
 
