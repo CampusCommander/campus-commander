@@ -53,6 +53,7 @@ import {
   jobCounters,
   latestActivityLine,
   openAccountCounters,
+  openUserImportCounters,
   operationChip,
   operationLabel,
   operationNumber,
@@ -64,12 +65,16 @@ import {
   requestedText,
   rowFailureText,
   scopeHeading,
+  userImportPlanLine,
+  userImportSourceLine,
   withAccountTotals,
   type CancelQuestion,
   type JobCounter,
 } from './job-detail-fields';
 import { JobDetailStore, OPERATIONS_PAGE_SIZE } from './job-detail.store';
+import { userImportProgress } from './job-fields';
 import {
+  ALL_CHANGES_LABEL,
   ALL_ROWS_LABEL,
   CATEGORY_PAGE_SIZE,
   FAILED_ROWS_LABEL,
@@ -77,17 +82,20 @@ import {
   NO_CATEGORY_CHANGES,
   RESULTS_VIEW_LABEL,
   RESULT_ROWS_UNAVAILABLE,
+  USER_IMPORT_PAGE_SIZE,
   VALUE_PAGE_SIZE,
   accountColumns,
   accountResultRow,
   categoryResultRow,
   categoryRowsFooter,
+  userImportResultRows,
   valueEmptyText,
   valueResultRow,
   valueRowsFooter,
   valueRowsShowAttribute,
   type AccountResultRow,
   type CategoryResultRow,
+  type UserImportResultRow,
   type ValueResultRow,
 } from './job-result-fields';
 import { JobCancelDialog } from './job-cancel-dialog';
@@ -111,10 +119,15 @@ export class JobDetailPage implements OnChanges, OnDestroy {
   /** The job and person whose data the open panel belongs to. */
   private shownJobId: string | null = null;
   private shownIdentity: string | null = null;
-  /** The clock that flips a ready file to Expired at its deadline (UI-08). */
-  private readonly now = expiryClock(
-    () => this.store.job()?.exportFile?.expiresAt ?? null,
-  );
+  /** The clock that flips a ready file or an open plan to Expired at its deadline (UI-08). */
+  private readonly now = expiryClock(() => {
+    const job = this.store.job();
+    const fileExpiry = job?.exportFile?.expiresAt ?? null;
+    if (fileExpiry) return fileExpiry;
+    return job?.action === 'validate-user-import' && job.plan?.state === 'open'
+      ? job.plan.expiresAt
+      : null;
+  });
 
   constructor() {
     // Another job or another person must not show the previous failure panel.
@@ -221,9 +234,39 @@ export class JobDetailPage implements OnChanges, OnDestroy {
     const job = this.store.job();
     return job ? importPlanLine(job) : null;
   });
+  /** The import line of a user change job: a link to its validation job (S5-F3b scope 6). */
+  protected readonly importLink = computed(() => {
+    const job = this.store.job();
+    if (!job || job.action !== 'apply-user-import') return null;
+    const label = importPlanLine(job);
+    return job.importDisplayId && label
+      ? { id: job.importDisplayId, label }
+      : null;
+  });
+  /** The mode and file name line of a user validation identity card (S5-F3b scope 4). */
+  protected readonly userImportSource = computed(() => {
+    const job = this.store.job();
+    return job ? userImportSourceLine(job) : null;
+  });
+  /** The plan line of a user validation identity card; an expired open plan reads Plan expired. */
+  protected readonly userImportPlan = computed(() => {
+    const job = this.store.job();
+    return job ? userImportPlanLine(job, this.now()) : null;
+  });
+  /** The change job link of a user validation, from its planJobs (S5-F3b scope 4). */
+  protected readonly userImportChanges = computed(() => {
+    const job = this.store.job();
+    if (!job || job.action !== 'validate-user-import') return null;
+    const planJob = job.planJobs?.[0] ?? null;
+    return planJob
+      ? { id: planJob.displayId, label: `Changes ${planJob.displayId}` }
+      : null;
+  });
   protected readonly counters = computed<readonly JobCounter[]>(() => {
     const job = this.store.job();
     if (!job) return [];
+    if (this.isUserImport() && !this.store.userImportTotals())
+      return openUserImportCounters(job);
     const counted = this.countedJob();
     return counted ? jobCounters(counted) : openAccountCounters(job);
   });
@@ -263,8 +306,19 @@ export class JobDetailPage implements OnChanges, OnDestroy {
   protected readonly isUserExport = computed(
     () => this.store.job()?.action === 'export-users',
   );
-  protected readonly isImport = computed(
-    () => this.store.job()?.action === 'validate-device-import',
+  /**
+   * An import validation of a user file hides the counters and the results table, as a device
+   * validation does. A user change job shows the change table.
+   */
+  protected readonly isImport = computed(() => {
+    const action = this.store.job()?.action;
+    return (
+      action === 'validate-device-import' || action === 'validate-user-import'
+    );
+  });
+  /** A user import change job (S5-F3b). The action decides, never the CHG prefix. */
+  protected readonly isUserImport = computed(
+    () => this.store.job()?.action === 'apply-user-import',
   );
   /** The File card of a finished export, or the report download of a report job (Eng-lead ruling 1). */
   protected readonly SHEET_SAVED_LINE = SHEET_SAVED_LINE;
@@ -345,9 +399,19 @@ export class JobDetailPage implements OnChanges, OnDestroy {
     };
   });
   protected readonly activity = computed(() => {
+    const job = this.store.job();
     const counted = this.countedJob();
-    if (counted) return latestActivityLine(counted);
-    return this.store.job() ? this.accountWait() : '';
+    if (!counted) return job ? this.accountWait() : '';
+    // The plan line flips with the page clock, so Latest activity reads the same state.
+    if (
+      job?.action === 'validate-user-import' &&
+      job.importSummary?.planState === 'open' &&
+      this.userImportPlan() === 'Plan expired'
+    ) {
+      const [first] = userImportProgress(counted);
+      return `${formatTime(counted.latestActivity.at)} · ${first}. Plan expired.`;
+    }
+    return latestActivityLine(counted);
   });
   protected readonly footer = computed(() => {
     const job = this.store.job();
@@ -367,7 +431,7 @@ export class JobDetailPage implements OnChanges, OnDestroy {
   protected readonly pagingNoun = computed(() =>
     this.resultKind() === 'category'
       ? 'changes'
-      : this.isValue() || this.isAccount()
+      : this.isValue() || this.isAccount() || this.isUserImport()
         ? 'results'
         : 'operations',
   );
@@ -384,9 +448,16 @@ export class JobDetailPage implements OnChanges, OnDestroy {
    */
   private readonly countedJob = computed(() => {
     const job = this.store.job();
-    if (!job || !this.isAccount()) return job;
-    const totals = this.store.accountTotals();
-    return totals && withAccountTotals(job, totals);
+    if (!job) return job;
+    if (this.isAccount()) {
+      const totals = this.store.accountTotals();
+      return totals && withAccountTotals(job, totals);
+    }
+    if (this.isUserImport()) {
+      const totals = this.store.userImportTotals();
+      return totals && withAccountTotals(job, totals.users);
+    }
+    return job;
   });
   /** The category result table of CA state 07, with the built change chips. */
   protected readonly categoryRows = computed<readonly CategoryResultRow[]>(() =>
@@ -403,20 +474,50 @@ export class JobDetailPage implements OnChanges, OnDestroy {
       total: this.store.categoryTotal(),
     }),
   );
-  /** The two views of the value results (UM state 10) and the account results (S4 state 05). */
-  protected readonly views = [
-    { value: 'all' as const, label: ALL_ROWS_LABEL },
+  /** The two views of the value, account, and user import results. */
+  protected readonly views = computed(() => [
+    {
+      value: 'all' as const,
+      label: this.isUserImport() ? ALL_CHANGES_LABEL : ALL_ROWS_LABEL,
+    },
     { value: 'failed' as const, label: FAILED_ROWS_LABEL },
-  ];
+  ]);
   protected readonly resultsViewLabel = RESULTS_VIEW_LABEL;
   protected readonly attributeView = computed(() => this.store.attributeView());
-  /** The server totals of both views, or null before the first rows of an account job. */
+  /** The server totals of both views, or null before the first rows of an account or user job. */
   protected readonly resultTotals = computed(() =>
     this.isAccount()
       ? this.store.accountTotals()
-      : this.store.attributeTotals(),
+      : this.isValue()
+        ? this.store.attributeTotals()
+        : null,
   );
+  /** The counts of the two tabs: changes of the user import, rows of the other tables. */
+  protected readonly viewCounts = computed(() => {
+    if (this.isUserImport()) {
+      const totals = this.store.userImportTotals();
+      return totals
+        ? {
+            all: totals.changes.all,
+            failed: totals.changes.failed + totals.changes.unknown,
+          }
+        : null;
+    }
+    return this.resultTotals();
+  });
   protected readonly resultFooter = computed(() => {
+    if (this.isUserImport()) {
+      const totals = this.viewCounts();
+      if (!totals) return '';
+      return valueRowsFooter({
+        pageIndex: this.store.shownIndex(),
+        pageSize: USER_IMPORT_PAGE_SIZE,
+        shown: this.store
+          .userImportRows()
+          .reduce((sum, row) => sum + row.changes.length, 0),
+        total: totals[this.store.attributeView()],
+      });
+    }
     const totals = this.resultTotals();
     if (!totals) return '';
     const rows = this.isAccount()
@@ -429,6 +530,10 @@ export class JobDetailPage implements OnChanges, OnDestroy {
       total: totals[this.store.attributeView()],
     });
   });
+  /** The change lines of the user import result table (S5-F3b scope 6). */
+  protected readonly userImportRows = computed<readonly UserImportResultRow[]>(
+    () => userImportResultRows(this.store.userImportRows()),
+  );
   /** The value result table of UM state 10. */
   protected readonly valueRows = computed<readonly ValueResultRow[]>(() =>
     this.store.attributeRows().map((row) => valueResultRow(row)),
@@ -455,9 +560,10 @@ export class JobDetailPage implements OnChanges, OnDestroy {
   /** The line of an account table without rows. Only a server total of 0 calls a view empty. */
   protected readonly accountMessage = computed(() => {
     const view = this.store.attributeView();
-    return this.store.accountTotals()?.[view] === 0
-      ? valueEmptyText(view)
-      : this.accountWait();
+    const count = this.isUserImport()
+      ? this.viewCounts()?.[view]
+      : this.store.accountTotals()?.[view];
+    return count === 0 ? valueEmptyText(view) : this.accountWait();
   });
 
   ngOnChanges(changes: SimpleChanges): void {

@@ -83,7 +83,19 @@
     <p class="identity-meta">{{ identity() }}</p>
     @if (reason(); as reason) {
     <p class="identity-meta">{{ reason }}</p>
-    } @if (importPlan(); as plan) {
+    } @if (userImportSource(); as line) {
+    <p class="identity-meta">{{ line }}</p>
+    } @if (userImportPlan(); as line) {
+    <p class="identity-meta">{{ line }}</p>
+    } @if (userImportChanges(); as link) {
+    <p class="identity-meta">
+      <a [routerLink]="['/jobs', link.id]">{{ link.label }}</a>
+    </p>
+    } @if (importLink(); as link) {
+    <p class="identity-meta">
+      <a [routerLink]="['/jobs', link.id]">{{ link.label }}</a>
+    </p>
+    } @else if (importPlan(); as plan) {
     <p class="identity-meta">{{ plan }}</p>
     } @if (cancelIdentity(); as cancel) {
     <p class="identity-meta">{{ cancel }}</p>
@@ -176,8 +188,8 @@
   <section class="operations" aria-labelledby="operations-title">
     <div class="operations-head">
       <h2 id="operations-title">
-        {{ isCategory() ? 'Changes' : isValue() || isAccount() ? 'Results' :
-        'Operation results' }}
+        {{ isCategory() ? 'Changes' : isValue() || isAccount() || isUserImport()
+        ? 'Results' : 'Operation results' }}
       </h2>
       <div class="operations-actions">
         @if (resultKind() === 'device' && (store.attention() || attention() >
@@ -349,7 +361,7 @@
         </div>
       </footer>
     </div>
-    } @else if (isValue() || isAccount()) {
+    } @else if (isValue() || isAccount() || isUserImport()) {
     <div class="result-region">
       <div class="result-views">
         <nav
@@ -358,7 +370,7 @@
           [tabPanel]="resultPanel"
           [attr.aria-label]="resultsViewLabel"
         >
-          @for (view of views; track view.value) {
+          @for (view of views(); track view.value) {
           <button
             mat-tab-link
             type="button"
@@ -368,8 +380,8 @@
             {{ view.label }}
             <span
               class="tab-count"
-              [class.tone-error]="view.value === 'failed' && (resultTotals()?.failed ?? 0) > 0"
-              >{{ resultTotals()?.[view.value] ?? '—' }}</span
+              [class.tone-error]="view.value === 'failed' && (viewCounts()?.failed ?? 0) > 0"
+              >{{ viewCounts()?.[view.value] ?? '—' }}</span
             >
           </button>
           }
@@ -454,6 +466,106 @@
               } @empty {
               <tr class="message-row">
                 <td [attr.colspan]="accountColumns() ? 5 : 3">
+                  <div class="grid-message" role="status">
+                    <p>{{ accountMessage() }}</p>
+                  </div>
+                </td>
+              </tr>
+              }
+            </tbody>
+          </table>
+        </div>
+        } @else if (isUserImport()) {
+        <div
+          class="table-scroll"
+          tabindex="0"
+          role="region"
+          aria-label="User import results table"
+          [attr.aria-busy]="store.reading()"
+        >
+          <table
+            class="operations-table result-table value-table user-import-table"
+          >
+            <caption class="visually-hidden">
+              {{ actionLabel(job.action) }} results for job {{ job.displayId }}
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">User</th>
+                <th scope="col">Primary email</th>
+                <th scope="col">Change</th>
+                <th scope="col">Current value</th>
+                <th scope="col">New value</th>
+                <th scope="col">Outcome</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (row of userImportRows(); track row.key) {
+              <tr>
+                <td class="wrap-value">
+                  @if (row.first) {
+                  <span class="user-cell">
+                    @if (canOpenUsers()) {
+                    <a
+                      class="details"
+                      [routerLink]="['/users', row.row.userId]"
+                      [attr.aria-label]="'Open details for ' + row.user"
+                    >
+                      <span class="material-symbols-outlined" aria-hidden="true"
+                        >visibility</span
+                      >
+                    </a>
+                    }
+                    <span class="user-text">{{ row.user }}</span>
+                  </span>
+                  }
+                </td>
+                <td class="wrap-value">
+                  @if (row.first) {{{ row.row.primaryEmail }}}
+                </td>
+                <td>
+                  <span [class]="'change-chip tone-' + row.tone">
+                    <span class="dot" aria-hidden="true"></span>
+                    <span class="change-text">
+                      {{ row.label }} @if (row.attributeKey) {
+                      <span class="change-key">{{ row.attributeKey }}</span>
+                      }
+                    </span>
+                  </span>
+                </td>
+                <td
+                  class="wrap-value val-current"
+                  [class.not-set]="row.currentUnset"
+                >
+                  @for (part of row.current; track $index) {{{ part }}@if
+                  (!$last) {<wbr />}}
+                </td>
+                <td class="wrap-value">
+                  <span class="val-new">
+                    <span class="material-symbols-outlined" aria-hidden="true"
+                      >arrow_forward</span
+                    >
+                    <span [class.not-set]="row.nextUnset"
+                      >@for (part of row.next; track $index) {{{ part }}@if
+                      (!$last) {<wbr />}}</span
+                    >
+                  </span>
+                </td>
+                <td class="outcome-cell">
+                  <span [class]="'status-chip small tone-' + row.outcomeTone">
+                    <span class="dot" aria-hidden="true"></span>
+                    {{ row.outcome }}
+                  </span>
+                  @if (row.note) {
+                  <span [class]="'outcome-note tone-' + row.noteTone"
+                    >{{ row.note }}</span
+                  >
+                  }
+                </td>
+              </tr>
+              } @empty {
+              <tr class="message-row">
+                <td colspan="6">
                   <div class="grid-message" role="status">
                     <p>{{ accountMessage() }}</p>
                   </div>

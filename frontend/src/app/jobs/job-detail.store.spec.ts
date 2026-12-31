@@ -3,6 +3,8 @@ import { TestBed } from '@angular/core/testing';
 import {
   jobAccountRowsPageSchema,
   jobDetailSchema,
+  userImportChangeRowsPageSchema,
+  userImportChangeRowsQuerySchema,
   type JobAccountRow,
   type JobAccountRowsPage,
   type JobAttributeRow,
@@ -10,6 +12,8 @@ import {
   type JobDetail,
   type JobOperation,
   type JobOperationsPage,
+  type UserImportChangeRow,
+  type UserImportChangeRowsPage,
 } from '@campus/application-contracts';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { AuthStore } from '../auth.store';
@@ -1784,6 +1788,507 @@ describe('account jobs', () => {
     expect(store.accountRows()).toEqual([]);
     expect(store.accountTotals()).toBeNull();
     expect(store.attributeView()).toBe('all');
+  });
+});
+
+describe('user import jobs', () => {
+  const paths = (requestMock: { mock: { calls: unknown[][] } }) =>
+    requestMock.mock.calls.map(([path]) => path);
+  const zeros = {
+    total: 20,
+    succeeded: 8,
+    failed: 1,
+    unknown: 1,
+    skipped: 0,
+    expired: 0,
+    cancelled: 0,
+    pending: 10,
+  };
+  const baseTotals = {
+    users: {
+      all: 10,
+      succeeded: 8,
+      failed: 1,
+      unknown: 1,
+      skipped: 0,
+      cancelled: 0,
+      pending: 0,
+    },
+    changes: {
+      all: 14,
+      succeeded: 11,
+      failed: 2,
+      unknown: 1,
+      skipped: 0,
+      cancelled: 0,
+      pending: 0,
+    },
+  };
+  const changeRow = (
+    overrides: Partial<UserImportChangeRow> = {},
+  ): UserImportChangeRow => ({
+    row: 2,
+    userId: 'synthetic-user-1',
+    userName: 'Avery Chen',
+    primaryEmail: 'avery@example.org',
+    outcome: 'succeeded',
+    failureText: null,
+    changes: [
+      { type: 'status', currentValue: 'active', newValue: 'suspended' },
+    ],
+    ...overrides,
+  });
+  const importPage = (
+    overrides: Partial<UserImportChangeRowsPage> = {},
+  ): UserImportChangeRowsPage =>
+    userImportChangeRowsPageSchema.parse({
+      view: 'all',
+      page: 0,
+      pageCount: 2,
+      total: 14,
+      rows: [changeRow()],
+      totals: baseTotals,
+      ...overrides,
+    });
+  const failedPage = (
+    overrides: Partial<UserImportChangeRowsPage> = {},
+  ): UserImportChangeRowsPage =>
+    userImportChangeRowsPageSchema.parse({
+      view: 'failed',
+      page: 0,
+      pageCount: 1,
+      total: 3,
+      rows: [changeRow({ outcome: 'failed', failureText: 'Google refused.' })],
+      totals: baseTotals,
+      ...overrides,
+    });
+  const importDetail = (overrides: Partial<JobDetail> = {}): JobDetail =>
+    jobDetailSchema.parse(
+      detail({
+        displayId: 'IMP-001',
+        action: 'validate-user-import',
+        entityType: 'user',
+        scope: { kind: 'rows', deviceCount: 12 },
+        changes: null,
+        confirmedBy: null,
+        previewDisplayId: null,
+        targetOrgUnitPaths: null,
+        progress: {
+          total: 12,
+          succeeded: 8,
+          failed: 4,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 0,
+        },
+        phase: null,
+        importSummary: {
+          mode: 'sync-changes',
+          planState: 'open',
+          proposed: 4,
+          rejected: 0,
+          refusal: null,
+        },
+        importSource: {
+          name: 'users.csv',
+          sourceType: 'csv',
+          sizeBytes: 1024,
+          rowsRead: 12,
+          candidateRows: 4,
+          tabTitle: null,
+          refusalText: null,
+        },
+        plan: {
+          planId: '11111111-1111-4111-8111-111111111111',
+          revision: 1,
+          state: 'open',
+          expiresAt: '2099-10-20T10:36:00.000Z',
+          changedBy: null,
+          changedAt: null,
+        },
+        importDisplayId: null,
+        planJobs: null,
+        executionCounts: null,
+        ...overrides,
+      }),
+    );
+  const changeDetail = (overrides: Partial<JobDetail> = {}): JobDetail =>
+    jobDetailSchema.parse(
+      detail({
+        displayId: 'CHG-001',
+        action: 'apply-user-import',
+        entityType: 'user',
+        scope: { kind: 'devices', deviceCount: 20 },
+        changes: null,
+        confirmedBy: null,
+        previewDisplayId: null,
+        targetOrgUnitPaths: ['/School A'],
+        progress: zeros,
+        phase: null,
+        importSummary: null,
+        importSource: null,
+        plan: null,
+        importDisplayId: 'IMP-001',
+        planJobs: null,
+        executionCounts: null,
+        canCancel: true,
+        ...overrides,
+      }),
+    );
+
+  it('validation rows: a user validation sends no rows request and no operations request', async () => {
+    const { store, requestMock } = setup(async (path) =>
+      path.includes('/IMP-001')
+        ? Response.json(importDetail())
+        : Response.json(importDetail()),
+    );
+    await store.init('IMP-001');
+    await store.refresh();
+    store.next();
+    expect(paths(requestMock)).toEqual([
+      '/api/jobs/IMP-001',
+      '/api/jobs/IMP-001',
+    ]);
+    for (const path of paths(requestMock)) {
+      expect(path).not.toContain('/user-import-rows');
+      expect(path).not.toContain('/operations');
+      expect(path).not.toContain('/attribute-rows');
+      expect(path).not.toContain('/account-rows');
+    }
+    expect(store.resultKind()).toBe('user-import');
+    expect(store.operations()).toEqual([]);
+    expect(store.userImportRows()).toEqual([]);
+    expect(store.job()?.displayId).toBe('IMP-001');
+  });
+
+  it('rows query: sends view and page alone, with no limit or cursor', async () => {
+    const { store, requestMock } = setup(async (path) => {
+      if (!path.includes('/user-import-rows'))
+        return Response.json(changeDetail());
+      return path.includes('view=failed')
+        ? Response.json(failedPage())
+        : Response.json(importPage());
+    });
+    await store.init('CHG-001');
+    expect(paths(requestMock)).toEqual([
+      '/api/jobs/CHG-001',
+      '/api/jobs/CHG-001/user-import-rows?view=all&page=0',
+    ]);
+    expect(store.resultKind()).toBe('user-import');
+    expect(store.job()?.displayId).toBe('CHG-001');
+    expect(store.userImportRows()).toEqual([changeRow()]);
+    expect(store.userImportTotals()).toEqual(baseTotals);
+    expect(store.userImportPageCount()).toBe(2);
+    expect(store.hasNext()).toBe(true);
+    expect(store.hasPrevious()).toBe(false);
+    expect(store.operationsError()).toBe('');
+
+    const query = new URL(paths(requestMock)[1] as string, 'http://x')
+      .searchParams;
+    expect([...query.keys()].sort()).toEqual(['page', 'view']);
+    expect(query.get('view')).toBe('all');
+    expect(query.get('page')).toBe('0');
+    expect(
+      userImportChangeRowsQuerySchema.parse({
+        view: query.get('view'),
+        page: Number(query.get('page')),
+      }),
+    ).toEqual({ view: 'all', page: 0 });
+    expect(
+      userImportChangeRowsQuerySchema.safeParse({
+        view: 'all',
+        page: 0,
+        limit: '10',
+      }).success,
+    ).toBe(false);
+    expect(
+      userImportChangeRowsQuerySchema.safeParse({
+        view: 'all',
+        page: 0,
+        cursor: '10',
+      }).success,
+    ).toBe(false);
+
+    requestMock.mockClear();
+    store.setAttributeView('failed');
+    expect(store.userImportRows()).toEqual([]);
+    expect(store.userImportTotals()).toEqual(baseTotals);
+    expect(store.shownIndex()).toBe(0);
+    await vi.waitFor(() =>
+      expect(store.userImportRows()).toEqual([
+        changeRow({ outcome: 'failed', failureText: 'Google refused.' }),
+      ]),
+    );
+    expect(paths(requestMock)).toEqual([
+      '/api/jobs/CHG-001',
+      '/api/jobs/CHG-001/user-import-rows?view=failed&page=0',
+    ]);
+  });
+
+  it('rows answer: paints an answer only for the requested view', async () => {
+    let wrong = true;
+    const { store, requestMock } = setup(async (path) => {
+      if (!path.includes('/user-import-rows'))
+        return Response.json(changeDetail());
+      return Response.json(wrong ? failedPage() : importPage());
+    });
+    await store.init('CHG-001');
+    expect(paths(requestMock)[1]).toBe(
+      '/api/jobs/CHG-001/user-import-rows?view=all&page=0',
+    );
+    expect(store.userImportRows()).toEqual([]);
+    expect(store.userImportTotals()).toBeNull();
+    expect(store.operationsError()).toBe('Result rows are unavailable.');
+    expect(store.job()?.displayId).toBe('CHG-001');
+
+    wrong = false;
+    await store.refresh();
+    expect(store.userImportRows()).toEqual([changeRow()]);
+    expect(store.userImportTotals()).toEqual(baseTotals);
+    expect(store.operationsError()).toBe('');
+  });
+
+  it('rows answer: strips an answer of the other view when the view changed', async () => {
+    const rows: ((response: Response) => void)[] = [];
+    const { store } = setup(async (path) => {
+      if (path.includes('/user-import-rows'))
+        return new Promise<Response>((resolve) => rows.push(resolve));
+      return Response.json(changeDetail());
+    });
+    void store.init('CHG-001');
+    await vi.waitFor(() => expect(rows).toHaveLength(1));
+    store.setAttributeView('failed');
+    // The held answer is the All view, while the page now requests Failed.
+    rows[0](Response.json(importPage()));
+    await vi.waitFor(() => expect(rows).toHaveLength(2));
+    expect(store.userImportRows()).toEqual([]);
+    expect(store.userImportTotals()).toBeNull();
+    expect(store.operationsError()).toBe('');
+    rows[1](Response.json(failedPage()));
+    await vi.waitFor(() =>
+      expect(store.userImportRows()).toEqual([
+        changeRow({ outcome: 'failed', failureText: 'Google refused.' }),
+      ]),
+    );
+    expect(store.operationsError()).toBe('');
+  });
+
+  it('rows answer: shows the page that the server answers, even past the end', async () => {
+    let call = 0;
+    const { store, requestMock } = setup(async (path) => {
+      if (!path.includes('/user-import-rows'))
+        return Response.json(changeDetail());
+      call++;
+      if (call === 1) return Response.json(importPage({ pageCount: 3 }));
+      if (call === 2)
+        // The request names page 1, past the new end. The server answers page 0.
+        return Response.json(
+          importPage({ page: 0, pageCount: 1, rows: [changeRow({ row: 9 })] }),
+        );
+      return Response.json(
+        importPage({ page: 1, pageCount: 2, rows: [changeRow({ row: 11 })] }),
+      );
+    });
+    await store.init('CHG-001');
+    expect(store.hasNext()).toBe(true);
+    requestMock.mockClear();
+    store.next();
+    await vi.waitFor(() => expect(store.userImportPageCount()).toBe(1));
+    expect(paths(requestMock)).toEqual([
+      '/api/jobs/CHG-001',
+      '/api/jobs/CHG-001/user-import-rows?view=all&page=1',
+    ]);
+    expect(store.shownIndex()).toBe(0);
+    expect(store.pageIndex()).toBe(0);
+    expect(store.hasNext()).toBe(false);
+    expect(store.hasPrevious()).toBe(false);
+    expect(store.userImportRows().map(({ row }) => row)).toEqual([9]);
+    await vi.waitFor(() => expect(store.reading()).toBe(false));
+  });
+
+  it('rows answer: keeps the last totals with the error line after a failed read', async () => {
+    let fail: 'none' | '503' | 'expired' = 'none';
+    const { store } = setup(async (path) => {
+      if (!path.includes('/user-import-rows'))
+        return Response.json(changeDetail());
+      if (fail === '503') return new Response(null, { status: 503 });
+      if (fail === 'expired') {
+        const raw = JSON.parse(JSON.stringify(importPage()));
+        raw.rows[0].outcome = 'expired';
+        return Response.json(raw);
+      }
+      return Response.json(importPage());
+    });
+    await store.init('CHG-001');
+    fail = '503';
+    await store.refresh();
+    expect(store.job()?.displayId).toBe('CHG-001');
+    expect(store.operationsError()).toBe('Result rows are unavailable.');
+    expect(store.userImportRows()).toEqual([changeRow()]);
+    expect(store.userImportTotals()).toEqual(baseTotals);
+
+    // An expired outcome is no row outcome; it paints nothing and reads as unavailable.
+    fail = 'expired';
+    await store.refresh();
+    expect(store.operationsError()).toBe('Result rows are unavailable.');
+    expect(store.userImportRows()).toEqual([changeRow()]);
+    expect(store.userImportTotals()).toEqual(baseTotals);
+  });
+
+  it('treats a 404 of the user change rows as a lost job with no retry', async () => {
+    let lost = false;
+    const { store, requestMock } = setup(async (path) => {
+      if (!path.includes('/user-import-rows'))
+        return Response.json(changeDetail());
+      return lost
+        ? Response.json({ reason: 'job-not-found' }, { status: 404 })
+        : Response.json(importPage());
+    });
+    await store.init('CHG-001');
+    expect(store.userImportRows()).toHaveLength(1);
+    lost = true;
+    await store.refresh();
+    expect(store.missing()).toBe(true);
+    expect(store.job()).toBeNull();
+    expect(store.userImportRows()).toEqual([]);
+    expect(store.userImportTotals()).toBeNull();
+    expect(store.userImportPageCount()).toBe(1);
+    expect(store.operationsError()).toBe('');
+    const reads = requestMock.mock.calls.length;
+    await flush();
+    expect(requestMock).toHaveBeenCalledTimes(reads);
+  });
+
+  const holdImportRows = () => {
+    const rows: ((response: Response) => void)[] = [];
+    const answer = async (path: string) => {
+      if (path.includes('/user-import-rows'))
+        return new Promise<Response>((resolve) => rows.push(resolve));
+      const displayId = path.split('/')[3];
+      return Response.json(changeDetail({ displayId }));
+    };
+    return { ...setup(answer), rows };
+  };
+
+  it('rows answer: drops a late answer after a new view', async () => {
+    const { store, rows } = holdImportRows();
+    void store.init('CHG-001');
+    await vi.waitFor(() => expect(rows).toHaveLength(1));
+    store.setAttributeView('failed');
+    rows[0](Response.json(importPage()));
+    await vi.waitFor(() => expect(rows).toHaveLength(2));
+    expect(store.userImportRows()).toEqual([]);
+    expect(store.userImportTotals()).toBeNull();
+    rows[1](Response.json(failedPage()));
+    await vi.waitFor(() =>
+      expect(store.userImportRows()).toEqual([
+        changeRow({ outcome: 'failed', failureText: 'Google refused.' }),
+      ]),
+    );
+  });
+
+  it('rows answer: drops a late page 1 answer after a return to page 0', async () => {
+    const { store, rows } = holdImportRows();
+    void store.init('CHG-001');
+    await vi.waitFor(() => expect(rows).toHaveLength(1));
+    rows[0](Response.json(importPage()));
+    await vi.waitFor(() => expect(store.hasNext()).toBe(true));
+    await vi.waitFor(() => expect(store.reading()).toBe(false));
+    store.next();
+    await vi.waitFor(() => expect(rows).toHaveLength(2));
+    (store as unknown as { go(index: number): void }).go(0);
+    rows[1](
+      Response.json(importPage({ page: 1, rows: [changeRow({ row: 11 })] })),
+    );
+    await vi.waitFor(() => expect(rows).toHaveLength(3));
+    expect(store.userImportRows().map(({ row }) => row)).toEqual([2]);
+    expect(store.shownIndex()).toBe(0);
+    rows[2](
+      Response.json(importPage({ page: 0, rows: [changeRow({ row: 12 })] })),
+    );
+    await vi.waitFor(() =>
+      expect(store.userImportRows().map(({ row }) => row)).toEqual([12]),
+    );
+    expect(store.shownIndex()).toBe(0);
+  });
+
+  it('rows answer: drops a late answer after another job opens', async () => {
+    const { store, rows } = holdImportRows();
+    void store.init('CHG-001');
+    await vi.waitFor(() => expect(rows).toHaveLength(1));
+    void store.init('CHG-002');
+    rows[0](Response.json(importPage()));
+    await vi.waitFor(() => expect(rows).toHaveLength(2));
+    expect(store.job()?.displayId).toBe('CHG-002');
+    expect(store.userImportRows()).toEqual([]);
+    expect(store.userImportTotals()).toBeNull();
+  });
+
+  it('rows answer: drops a late answer after another person signs in', async () => {
+    const rows: ((response: Response) => void)[] = [];
+    const session = signal<ReturnType<typeof sessionFor> | null>(
+      sessionFor(person.id),
+    );
+    const withSession = setup(
+      async (path: string) =>
+        path.includes('/user-import-rows')
+          ? new Promise<Response>((resolve) => rows.push(resolve))
+          : Response.json(changeDetail()),
+      session,
+    );
+    void withSession.store.init('CHG-001');
+    await vi.waitFor(() => expect(rows).toHaveLength(1));
+    session.set(sessionFor('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'));
+    TestBed.tick();
+    rows[0](Response.json(importPage()));
+    await vi.waitFor(() => expect(rows).toHaveLength(2));
+    expect(withSession.store.userImportRows()).toEqual([]);
+    expect(withSession.store.userImportTotals()).toBeNull();
+  });
+
+  it('names the user change table by the display ID before the first answer', () => {
+    const { store } = setup(() => new Promise<Response>(() => undefined));
+    void store.init('CHG-001');
+    expect(store.job()).toBeNull();
+    expect(store.resultKind()).toBe('device');
+    expect(store.userImportTotals()).toBeNull();
+  });
+
+  it('gives the user import actions the change table by action, not by prefix', async () => {
+    const { store } = setup();
+    store.job.set(importDetail());
+    expect(store.resultKind()).toBe('user-import');
+    store.job.set(changeDetail());
+    expect(store.resultKind()).toBe('user-import');
+    // A device import with the same CHG prefix keeps the device table.
+    store.job.set(
+      jobDetailSchema.parse(
+        detail({
+          displayId: 'CHG-001',
+          action: 'apply-device-import',
+          changes: null,
+        }),
+      ),
+    );
+    expect(store.resultKind()).toBe('device');
+    store.job.set(
+      jobDetailSchema.parse(
+        detail({
+          displayId: 'IMP-001',
+          action: 'validate-device-import',
+          importSummary: {
+            mode: 'sync-changes',
+            planState: null,
+            proposed: 0,
+            rejected: 0,
+            refusal: null,
+          },
+        }),
+      ),
+    );
+    expect(store.resultKind()).toBe('device');
   });
 });
 

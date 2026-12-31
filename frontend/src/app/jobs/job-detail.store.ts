@@ -12,6 +12,7 @@ import {
   jobDetailSchema,
   jobEventSchema,
   jobOperationsPageSchema,
+  userImportChangeRowsPageSchema,
   type JobAccountRow,
   type JobAccountRowsPage,
   type JobAttributeRow,
@@ -20,6 +21,8 @@ import {
   type JobCategoryRow,
   type JobDetail,
   type JobOperation,
+  type UserImportChangeRow,
+  type UserImportChangeRowsPage,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import {
@@ -70,6 +73,14 @@ export class JobDetailStore {
   readonly accountRows = signal<readonly JobAccountRow[]>([]);
   /** The server totals of the whole account job, or null before its first rows. */
   readonly accountTotals = signal<AccountTotals | null>(null);
+  /** The page of the user import change results (S5-F3b), or empty for another job. */
+  readonly userImportRows = signal<readonly UserImportChangeRow[]>([]);
+  /** The server user and change totals of a user import change job, or null before its first page. */
+  readonly userImportTotals = signal<UserImportChangeRowsPage['totals'] | null>(
+    null,
+  );
+  /** The number of pages of the current user import view. */
+  readonly userImportPageCount = signal(1);
   /** The view of the value or account results that the next read asks for (UM composition 11). */
   readonly attributeView = signal<JobAttributeRowView>('all');
   /** The table that replaces the device operation table. */
@@ -84,6 +95,10 @@ export class JobDetailStore {
       return 'category';
     if (action === 'set-attributes') return 'value';
     if (job && isAccountJob(job)) return 'account';
+    // The two user import actions decide the table. A device job of the same IMP or CHG
+    // prefix keeps the device operation table (S5-F3b scope 1).
+    if (action === 'validate-user-import' || action === 'apply-user-import')
+      return 'user-import';
     if (action) return 'device';
     // The display ID names the table before the first answer arrives.
     return jobResultKind(this.displayId() ?? '');
@@ -114,7 +129,11 @@ export class JobDetailStore {
   readonly navigating = signal(false);
   private readonly cursors = signal<readonly (string | null)[]>([null]);
   readonly hasPrevious = computed(() => this.shownIndex() > 0);
-  readonly hasNext = computed(() => !!this.nextCursor());
+  readonly hasNext = computed(() =>
+    this.resultKind() === 'user-import'
+      ? this.shownIndex() < this.userImportPageCount() - 1
+      : !!this.nextCursor(),
+  );
   /** Operations with a Reconcile request after a 202 answer (design 2.6). */
   readonly reconciling = signal<ReadonlySet<string>>(new Set());
   readonly reconcileError = signal('');
@@ -230,6 +249,12 @@ export class JobDetailStore {
 
   next(): void {
     if (this.reading() || this.navigating()) return;
+    if (this.resultKind() === 'user-import') {
+      const index = this.shownIndex() + 1;
+      if (index >= this.userImportPageCount()) return;
+      this.go(index);
+      return;
+    }
     const cursor = this.nextCursor();
     if (!cursor) return;
     // Navigation starts at the shown page, so a failed read never stacks a cursor twice.
@@ -247,6 +272,8 @@ export class JobDetailStore {
     this.queryRevision++;
     this.attributeRows.set([]);
     this.accountRows.set([]);
+    this.userImportRows.set([]);
+    this.userImportPageCount.set(1);
     this.nextCursor.set(null);
     this.operationsError.set('');
     this.pageIndex.set(0);
@@ -456,6 +483,9 @@ export class JobDetailStore {
     this.attributeTotals.set({ all: 0, failed: 0 });
     this.accountRows.set([]);
     this.accountTotals.set(null);
+    this.userImportRows.set([]);
+    this.userImportTotals.set(null);
+    this.userImportPageCount.set(1);
     this.attributeView.set('all');
     this.nextCursor.set(null);
     this.loading.set(true);
@@ -594,6 +624,26 @@ export class JobDetailStore {
         this.settled(generation);
         return [{ jobId: detail.data.jobId, revision: detail.data.revision }];
       }
+      if (kind === 'user-import') {
+        if (detail.data.action === 'validate-user-import') {
+          // A validation has no rows table and no operations page (S5-F3b scope 4).
+          this.operations.set([]);
+          this.userImportRows.set([]);
+          this.shownIndex.set(index);
+          this.settled(generation);
+          return [{ jobId: detail.data.jobId, revision: detail.data.revision }];
+        }
+        const loaded = await this.readUserImportPage(
+          path,
+          index,
+          generation,
+          current,
+        );
+        if (!current()) return [];
+        if (loaded === 'lost') return [];
+        if (loaded === 'failed') return null;
+        return [{ jobId: detail.data.jobId, revision: detail.data.revision }];
+      }
       if (kind === 'value' || kind === 'account') {
         const loaded = await this.readResultPage(
           kind,
@@ -650,6 +700,54 @@ export class JobDetailStore {
       this.reading.set(false);
       if (revision === this.queryRevision) this.navigating.set(false);
     }
+  }
+
+  /** Read one page of the user import change rows for its view (S5-F3b scope 6). */
+  private async readUserImportPage(
+    path: string,
+    index: number,
+    generation: number,
+    current: () => boolean,
+  ): Promise<'loaded' | 'failed' | 'lost'> {
+    const view = this.attributeView();
+    // The route schema is strict: only view and page travel.
+    const params = new URLSearchParams();
+    params.set('view', view);
+    params.set('page', String(index));
+    let page: Response;
+    try {
+      page = await this.auth.request(
+        `${path}/user-import-rows?${params.toString()}`,
+      );
+    } catch {
+      if (!current()) return 'failed';
+      this.operationsFailed(true);
+      return 'failed';
+    }
+    if (!current()) return 'failed';
+    if (page.status === 404) {
+      this.missingJob();
+      return 'lost';
+    }
+    if (!page.ok) {
+      this.operationsFailed(false);
+      return 'failed';
+    }
+    const body: unknown = await page.json().catch(() => null);
+    if (!current()) return 'failed';
+    const parsed = userImportChangeRowsPageSchema.safeParse(body);
+    // An answer of another view never paints over the requested one.
+    if (!parsed.success || parsed.data.view !== view) {
+      this.operationsFailed(false);
+      return 'failed';
+    }
+    this.userImportRows.set(parsed.data.rows);
+    this.userImportTotals.set(parsed.data.totals);
+    this.userImportPageCount.set(parsed.data.pageCount);
+    this.shownIndex.set(parsed.data.page);
+    this.pageIndex.set(parsed.data.page);
+    this.settled(generation);
+    return 'loaded';
   }
 
   /** Read one page of the value (UM state 10) or account results with its server totals. */
@@ -745,6 +843,9 @@ export class JobDetailStore {
     this.attributeTotals.set({ all: 0, failed: 0 });
     this.accountRows.set([]);
     this.accountTotals.set(null);
+    this.userImportRows.set([]);
+    this.userImportTotals.set(null);
+    this.userImportPageCount.set(1);
     this.nextCursor.set(null);
     this.loading.set(false);
     this.loaded.set(false);

@@ -28,6 +28,23 @@
 .result-table.value-table th:nth-child(6) {
   width: 8%;
 }
+/* Six columns of one change row. The Outcome column fits the longest chip. */
+.result-table.value-table.user-import-table th:nth-child(1) {
+  width: 15%;
+}
+.result-table.value-table.user-import-table th:nth-child(2) {
+  width: 20%;
+}
+.result-table.value-table.user-import-table th:nth-child(3),
+.result-table.value-table.user-import-table th:nth-child(4) {
+  width: 16%;
+}
+.result-table.value-table.user-import-table th:nth-child(5) {
+  width: 17%;
+}
+.result-table.value-table.user-import-table th:nth-child(6) {
+  width: 16%;
+}
 /* Three columns without values. The Outcome column fits a 320 px window. */
 .value-table.no-values {
   min-width: 640px;
@@ -105,6 +122,12 @@
   min-width: 0;
   padding-inline: var(--cc-space-lg);
 }
+/* Material clears the global focus outline on a tab link. Keyboard focus draws the
+   shared ring, as the export dialog does for its tabs (S5-F2 F7). */
+.result-tabs .mat-mdc-tab-link:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 2px;
+}
 .tab-count {
   display: inline-flex;
   align-items: center;
@@ -177,4 +200,18 @@
   color: var(--cc-text-secondary);
   font-style: italic;
   font-weight: 400;
+}
+
+/* A second attribute of one user with the same label names its category under the label. */
+.value-table .change-chip .change-text {
+  display: inline-flex;
+  flex-direction: column;
+  min-width: 0;
+  white-space: normal;
+}
+.value-table .change-chip .change-key {
+  color: var(--cc-text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
 }
