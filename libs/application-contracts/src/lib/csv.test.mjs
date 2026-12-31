@@ -333,6 +333,87 @@ test('csv-bounds: the record limits start again for each record', () => {
   assert.equal(cellReader.push(`${manyCells}\n${manyCells}\n`).length, 2);
 });
 
+test('csv-bounds: push refuses the first excess UTF-16 unit at the end of a chunk', () => {
+  const cell = 'x'.repeat(CSV_MAX_CELL_LENGTH);
+  const high = '\uD83D';
+  const low = '\uDE00';
+  const emoji = `${high}${low}`;
+  const full = Array.from(
+    { length: CSV_MAX_RECORD_LENGTH / CSV_MAX_CELL_LENGTH },
+    () => `${cell},`,
+  ).join('');
+  const unquoted = `${full},,,${high}`;
+  const quoted = `${full},,"${high}`;
+  for (const [label, text] of [
+    ['unquoted', unquoted],
+    ['quoted', quoted],
+  ]) {
+    assert.equal(text.length % 7, 0, `${label} length`);
+    // The last seven-unit chunk ends on the high half of a pair, at unit 2,097,153.
+    assert.equal(faultBeforeEnd(text, 7), 'record-too-long', `${label} 7`);
+    assert.equal(faultBeforeEnd(text, null), 'record-too-long', `${label} all`);
+  }
+  // Zero, one, and two units left before the record limit, in both quotation states.
+  const lead = Array.from(
+    { length: CSV_MAX_RECORD_LENGTH / CSV_MAX_CELL_LENGTH - 1 },
+    () => cell,
+  ).join(',');
+  for (const quotedField of [false, true]) {
+    for (const left of [0, 1, 2]) {
+      const tail = 'y'.repeat(CSV_MAX_CELL_LENGTH - left);
+      const prefix = quotedField
+        ? `${lead},"${tail}${high}`
+        : `${lead},${tail}${high}`;
+      const reader = createCsvReader();
+      const label = `${quotedField ? 'quoted' : 'unquoted'} ${left} left`;
+      if (left === 0) {
+        assert.throws(
+          () => reader.push(prefix),
+          (error) =>
+            error instanceof CsvError && error.code === 'record-too-long',
+          label,
+        );
+        continue;
+      }
+      assert.deepEqual(reader.push(prefix), [], label);
+      if (left === 1) {
+        // The high half fills the record, so the low half is the first excess unit.
+        assert.throws(
+          () => reader.push(low),
+          (error) =>
+            error instanceof CsvError && error.code === 'record-too-long',
+          label,
+        );
+        continue;
+      }
+      // Two units left: the pair fits and stays whole.
+      assert.deepEqual(reader.push(low), [], label);
+      const records = [
+        ...reader.push(quotedField ? '"\n' : '\n'),
+        ...reader.end(),
+      ];
+      assert.equal(records.length, 1, label);
+      const last = records[0].cells.at(-1);
+      assert.ok(last.endsWith(emoji), label);
+      assert.equal(last.length, tail.length + 2, label);
+    }
+  }
+  // The cell limit keeps counting code points across a split pair.
+  const nearCell = `${'z'.repeat(CSV_MAX_CELL_LENGTH - 1)}${high}`;
+  const cellReader = createCsvReader();
+  assert.deepEqual(cellReader.push(nearCell), []);
+  const cellRecords = [...cellReader.push(`${low}\n`), ...cellReader.end()];
+  assert.equal(cellRecords.length, 1);
+  assert.equal(
+    cellRecords[0].cells[0],
+    `${'z'.repeat(CSV_MAX_CELL_LENGTH - 1)}${emoji}`,
+  );
+  assert.throws(
+    () => createCsvReader().push(`${'z'.repeat(CSV_MAX_CELL_LENGTH)}${high}`),
+    (error) => error instanceof CsvError && error.code === 'cell-too-long',
+  );
+});
+
 test('csv-bounds: a 256 MB process reads 100,000 long cells as record-too-long and a 2,000,000-character record passes', () => {
   const register = fileURLToPath(
     new URL('../../test-register.mjs', import.meta.url),

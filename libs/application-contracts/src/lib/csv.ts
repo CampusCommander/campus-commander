@@ -227,6 +227,14 @@ export function createCsvReader(): CsvReader {
         }
       }
       read(text, out);
+      if (pending !== '' && !quoteClosed) {
+        // The held half pair belongs to the record that the chunk left open, so a unit past
+        // its record or cell limit refuses in this push, not in the next one.
+        if (recordLength + 1 > CSV_MAX_RECORD_LENGTH)
+          throw new CsvError('record-too-long');
+        if (fieldLength + 1 > CSV_MAX_CELL_LENGTH)
+          throw new CsvError('cell-too-long');
+      }
       return out;
     },
     end(): CsvRecord[] {
