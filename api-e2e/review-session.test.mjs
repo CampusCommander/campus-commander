@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { deploymentConfigSchema } from '../dist/deployment/lib/deployment.js';
-import { reviewSessionKeys } from './review-session.mjs';
+import { reviewSessionKeys, sessionNeedsRenewal } from './review-session.mjs';
 
 const applicationAuth = deploymentConfigSchema.shape.applicationAuth;
 const requiredKeys = {
@@ -67,3 +67,26 @@ for (const {
     assert.equal(config.sessionIdleSeconds, idle);
   });
 }
+
+const now = Date.now();
+const at = (seconds) => new Date(now + seconds * 1000).toISOString();
+
+test('a session with more than 30 seconds left does not renew', () => {
+  assert.equal(sessionNeedsRenewal(at(31), now), false);
+});
+
+test('a session with less than 30 seconds left renews', () => {
+  assert.equal(sessionNeedsRenewal(at(29), now), true);
+});
+
+test('a session with exactly 30 seconds left does not renew', () => {
+  assert.equal(sessionNeedsRenewal(at(30), now), false);
+});
+
+test('an ended session renews', () => {
+  assert.equal(sessionNeedsRenewal(at(-1), now), true);
+});
+
+test('a session without a readable expiry renews', () => {
+  assert.equal(sessionNeedsRenewal(undefined, now), true);
+});

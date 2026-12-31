@@ -9,6 +9,7 @@ import { MOCK_SCOPES, mockExitedError } from './admin-sdk-mock-fixture.mjs';
 import { GOOGLE_SETUP_SCOPES } from '../libs/application-contracts/src/lib/google-capabilities.ts';
 import { qualifyDeviceWritesOnMock } from './device-write-mock.mjs';
 import { qualifyDeviceWriteScopeOnMock } from './device-write-scope-mock.mjs';
+import { sessionNeedsRenewal } from './review-session.mjs';
 import { qualifyUserAccountsOnMock } from './user-account-mock.mjs';
 import { qualifyPasswordSearchOnMock } from './user-password-search-mock.mjs';
 import { qualifyUserExportOnMock } from './user-export-mock.mjs';
@@ -293,9 +294,25 @@ async function runAdminSdkMockIntegration({
   const check = () => watch?.assertRunning();
   check();
   let cookie = await reviewSignIn({ request, ca, publicOrigin });
-  // The idle window slides on every request. An expired session signs in again,
-  // and every sign-in also replaces the CSRF token the callers send.
+  // The idle window slides on every request. A session inside its last 30
+  // seconds signs in again before the next call, so a helper call never races
+  // the absolute lifetime. Every sign-in also replaces the CSRF token the
+  // callers send.
   let active;
+  let earlyRenewals = 0;
+  const readSession = async () => {
+    const response = await request(`${publicOrigin}/api/auth/session`, {
+      ca,
+      cookie,
+    });
+    assert.equal(response.status, 200, response.text);
+    active = JSON.parse(response.text);
+    return active;
+  };
+  const signInAgain = async () => {
+    cookie = await reviewSignIn({ request, ca, publicOrigin });
+    return readSession();
+  };
   const session = async () => {
     check();
     const response = await request(`${publicOrigin}/api/auth/session`, {
@@ -303,16 +320,13 @@ async function runAdminSdkMockIntegration({
       cookie,
     });
     if (response.status === 401) {
-      cookie = await reviewSignIn({ request, ca, publicOrigin });
-      active = JSON.parse(
-        (await request(`${publicOrigin}/api/auth/session`, { ca, cookie }))
-          .text,
-      );
-      return active;
+      return signInAgain();
     }
     assert.equal(response.status, 200, response.text);
     active = JSON.parse(response.text);
-    return active;
+    if (!sessionNeedsRenewal(active.expiresAt)) return active;
+    earlyRenewals += 1;
+    return signInAgain();
   };
   active = await session();
   const headers = () => ({
@@ -2219,6 +2233,7 @@ async function runAdminSdkMockIntegration({
     session,
     groupRoleUserIds,
   });
+  process.stdout.write(`Session renewals before expiry: ${earlyRenewals}\n`);
 
   const quota = await mock.quota();
   const record = {
