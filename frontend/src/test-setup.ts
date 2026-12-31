@@ -5,7 +5,7 @@ import { vi } from 'vitest';
  * stop the test process for that long. The wait then gives up without another look, although
  * the state that it waits for is there.
  *
- * The limit is below the 5,000 ms of a whole test, so a failed wait still names its assertion.
+ * The limit is below the 20,000 ms test timeout, so a failed wait still names its assertion.
  * It is not room for a delay of the app: a test drives such a delay with the fake clock.
  */
 const WAIT_LIMIT_MS = 4_000;
