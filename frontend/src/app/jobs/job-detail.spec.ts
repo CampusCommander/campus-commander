@@ -26,6 +26,7 @@ import {
   type AccountTotals,
 } from './job-detail-fields';
 import { JobDetailStore } from './job-detail.store';
+import { isUserImportAction } from './job-result-fields';
 import { ACCOUNT_JOB_ACTIONS, formatTimestamp } from './job-fields';
 
 const person = {
@@ -584,8 +585,7 @@ function setup(options: SetupOptions = {}) {
       if (action === 'set-attributes') return 'value' as const;
       if (action && ACCOUNT_JOB_ACTIONS.includes(action))
         return 'account' as const;
-      if (action === 'validate-user-import' || action === 'apply-user-import')
-        return 'user-import' as const;
+      if (isUserImportAction(action)) return 'user-import' as const;
       return 'device' as const;
     }),
     categoryRows: signal<readonly JobCategoryRow[]>(options.categoryRows ?? []),

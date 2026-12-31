@@ -48,6 +48,13 @@ export function jobResultKind(displayId: string): JobResultKind {
   return 'device';
 }
 
+/** The two user import actions decide the change table, never the IMP or CHG prefix. */
+export function isUserImportAction(
+  action: JobAction | null | undefined,
+): boolean {
+  return action === 'validate-user-import' || action === 'apply-user-import';
+}
+
 /** Rows per page of the category table. The built page shows six operations a page. */
 export const CATEGORY_PAGE_SIZE = 6;
 /** The ten rows of the approved value results page (UM state 10). */

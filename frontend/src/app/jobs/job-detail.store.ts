@@ -33,6 +33,7 @@ import {
 import {
   CATEGORY_PAGE_SIZE,
   VALUE_PAGE_SIZE,
+  isUserImportAction,
   jobResultKind,
   type JobResultKind,
 } from './job-result-fields';
@@ -97,8 +98,7 @@ export class JobDetailStore {
     if (job && isAccountJob(job)) return 'account';
     // The two user import actions decide the table. A device job of the same IMP or CHG
     // prefix keeps the device operation table (S5-F3b scope 1).
-    if (action === 'validate-user-import' || action === 'apply-user-import')
-      return 'user-import';
+    if (isUserImportAction(action)) return 'user-import';
     if (action) return 'device';
     // The display ID names the table before the first answer arrives.
     return jobResultKind(this.displayId() ?? '');
