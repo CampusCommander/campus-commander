@@ -1,6 +1,6 @@
 # Feature map
 
-Updated: 2026-12-30. The eng-lead updates this page at each owner sign-off and at each change of the active workflow.
+Updated: 2026-12-31. The eng-lead updates this page at each owner sign-off and at each change of the active workflow.
 
 This page shows status only. Workflow records define behavior. [current-work.md](current-work.md) names the active workflow.
 
@@ -38,7 +38,7 @@ The owner chose answer A. Owner, in the main chat: "A".
 
 Audit (G23) and OrgUnit-scoped access S2 and S3 (G03) came first. The owner signed off both ([Audit](workflows/audit.md#owner-sign-off--2026-12-21), [OrgUnit-scoped access](workflows/ou-scoped-access.md#s2-and-s3-sign-off--2026-12-24)). Users S4 account actions (G19) came next, and the owner signed it off on 2026-12-30 ([S4 sign-off](workflows/user-management.md#s4-sign-off--2026-12-30)). Answer A sets this order for the remaining v0 areas:
 
-1. Users S5 user export and import (G19). This is the active workflow. Users S4 and S5 reuse the built device patterns.
+1. Users S5 user export and import (G19). This is the active workflow. Export and Reports [signed off 2026-12-31](workflows/user-management.md#s5-export-and-reports-sign-off--2026-12-31). Import is in build. Users S4 and S5 reuse the built device patterns.
 2. OU management: create, rename, move, delete (G20).
 3. Groups and memberships (G21). Its specification is partial.
 4. Add a platform user and invitations (G01, G02). It needs a resolved workflow first: the built invitation workflow is disputed.
@@ -68,7 +68,7 @@ The v0 column marks the open areas in the v0 scope of 2026-12-16.
 | Job execution redesign (G17)                                                                             | Signed off 2026-12-19 | No  | [job-execution-technical-design.md](research/job-execution-technical-design.md#14-delivery-slices) | Follow-ups FU-1 to FU-5 sit in the backlog. Defaults D-2 and D-3 name the known items ([sign-off](current-work.md#jobs-drive-slice-and-entity-kit-sign-off--2026-12-19)). |
 | Audit records and entity history (G23)                                                                   | Signed off 2026-12-21 | No  | [audit.md](workflows/audit.md#owner-sign-off--2026-12-21)                                          | The Audit page has no browser page cache. Card `t_3b55b5b4` is parked to move the Jobs list to the AG Grid server-side row model.                                         |
 | Users S4 account actions (G19)                                                                           | Signed off 2026-12-30 | No  | [user-management.md](workflows/user-management.md#s4-sign-off--2026-12-30)                         | Open live check: a Google administrator role that a person holds through a group. The mock test refuses the reset. Prove this case before live password resets.           |
-| Users S5 user export and import (G19)                                                                    | In build              | Yes | [user-management.md](workflows/user-management.md)                                                 | The approved [screens](ui/designs/2026-12-24-user-export-import-notes.md), states 01 to 30 ([answers](workflows/user-management.md#owner-answers-2026-12-24)).            |
+| Users S5 user export and import (G19)                                                                    | In build              | Yes | [user-management.md](workflows/user-management.md)                                                 | Import is in build. Export and Reports [signed off 2026-12-31](workflows/user-management.md#s5-export-and-reports-sign-off--2026-12-31).                                  |
 | Create Google users: one at a time and by import (G19)                                                   | Not started           | No  | [user-management.md](workflows/user-management.md#later-create-google-users)                       | The owner named it intended work on 2026-12-24. Its place in the order is not set.                                                                                        |
 | OU management: create, rename, move, delete (G20)                                                        | Not started           | Yes | [workflow-gaps.md](workflow-gaps.md)                                                               | Design create, rename, move, delete, destination selection, and counts.                                                                                                   |
 | Groups and memberships (G21)                                                                             | Not started           | Yes | [workflow-gaps.md](workflow-gaps.md)                                                               | Partial specification. Also gates the Fleet Status FS4 memberships slice.                                                                                                 |
