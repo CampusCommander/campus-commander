@@ -4421,10 +4421,12 @@ describe('user import jobs', () => {
         },
       }),
     );
-    const devicePage = setup({
+    const deviceValidationSetup = setup({
       job: deviceValidation,
       grants: ['jobs:read'],
-    }).element;
+    });
+    const devicePage = deviceValidationSetup.element;
+    expect(deviceValidationSetup.store.resultKind()).toBe('device');
     expect(devicePage.querySelector('h1')?.textContent?.trim()).toBe(
       'Validate device import',
     );
@@ -4476,11 +4478,13 @@ describe('user import jobs', () => {
         },
       }),
     );
-    const deviceChangePage = setup({
+    const deviceChangeSetup = setup({
       job: deviceChange,
       grants: ['jobs:read'],
       operations: [],
-    }).element;
+    });
+    const deviceChangePage = deviceChangeSetup.element;
+    expect(deviceChangeSetup.store.resultKind()).toBe('device');
     expect(deviceChangePage.querySelector('.result-views')).toBeNull();
     expect(
       deviceChangePage.querySelector(
