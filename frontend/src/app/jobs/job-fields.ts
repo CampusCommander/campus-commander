@@ -561,15 +561,6 @@ export function importRefusalLabel(summary: JobImportSummary | null): string {
   return IMPORT_REFUSAL_LABELS[refusal] ?? refusal;
 }
 
-/** The short grid or page line of a refused user validation. A code without a label reads Validation failed. */
-export function userImportRefusalLabel(
-  summary: JobImportSummary | null,
-): string {
-  const refusal = summary?.refusal ?? null;
-  if (!refusal) return 'Validation failed';
-  return IMPORT_REFUSAL_LABELS[refusal] ?? 'Validation failed';
-}
-
 /** The short failure of an export row (design section 9, state 26). */
 export function exportFailureLabel(failure: JobFailure | null): string {
   switch (failure) {
