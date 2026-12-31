@@ -1,6 +1,6 @@
 # Google users and custom attributes
 
-Status: slice S1 signed off on 2026-11-18, slice S2 signed off on 2026-11-24, and slice S3 signed off on 2026-11-28. The live read-only check stays open. On 2026-12-23 the owner started the design and mockups of slice S4. The S4 screens are approved, and the S4 build started. On 2026-12-24 the owner approved the S5 screens, and the S5 build started ([S5](#slice-s5-export-and-import)).
+Status: slice S1 signed off on 2026-11-18, slice S2 signed off on 2026-11-24, slice S3 signed off on 2026-11-28, and slice S4 signed off on 2026-12-30 ([S4 sign-off](#s4-sign-off--2026-12-30)). The live read-only check stays open. On 2026-12-24 the owner approved the S5 screens, and the S5 build started ([S5](#slice-s5-export-and-import)). Export and Reports are on `main` (PR #609) and their rehearsal runs. Import follows after the owner signs off Export and Reports.
 On 2026-11-16 the owner answered questions U1 to U7 and approved the screens. The [design addendum](../superpowers/specs/2026-11-16-user-management-design.md) holds the card plan.
 
 On 2026-11-01 the owner started this workflow, development order step 6 (gap G19). Owner, in the main chat:
@@ -189,6 +189,41 @@ Completion runs on admin-sdk-mock:
 5. A person without User Password Reset cannot reset, on the screen or through the API. A Google administrator is refused.
 6. The Audit page shows each action with the person, the user, and the result.
 
+### S4 sign-off — 2026-12-30
+
+On 2026-12-30 the owner signed off Users S4 account actions. The eng-lead offered three numbered choices in the main chat, after the rehearsal. The choices are eng-lead wording:
+
+1. "Accept as built, including the wording (my recommendation)." Owner, in the main chat: "1". This is the whole owner text.
+2. "Change something first: tell me which item or string."
+3. "Try it first: I'll tell you when the stack is free, because the Export rehearsal is using Docker now."
+
+The answer chose choice 1.
+
+The same message named four behaviors, and the answer accepts them:
+
+- An open Users list keeps moved users, and its old count, until the next refresh or filter change. Devices works the same way.
+- Sign out and Require password change do not exclude archived users.
+- A result can read Unknown. Google can show a change late, so Campus Commander reads a Suspend, a Reactivate, or a Move again for up to 90 seconds before it reports success.
+- These screens had no approved picture: the account job page, the Reactivate and Sign out reviews and results, the one-user dialogs of Move, Sign out, and Require password change, the error steps, the Failed reset, and the role editor on a narrow screen.
+
+The answer accepts 103 drafted strings beside the 66 strings that the owner approved with the screens on 2026-12-23.
+
+Earlier on 2026-12-30 the owner chose the answer "Drop the shared test environment. Rehearse both on the stock mock stack, then sign-offs, then Import." This is eng-lead wording.
+
+Evidence:
+
+- Build PRs: #534, #536, #541, #544, #545, #546, #550, #554, #555, #559, #563, #567, #576, #585, #588, #590, #592, #593, #598, #604, #607, and #608. PR #530 holds the design.
+- Live checks on the test user of the owner: PRs #565 and #571. The [credential record](../portfolio/phase-3-google-credentials.md) holds the results. No sign-out job ran against Google.
+- QA rehearsal `t_a2e5b3e0` ran at `6c3e0687` on admin-sdk-mock 0.7.0, tier `small`. It walked the six [completion steps](#s4-completion-steps) and established no product failure.
+
+Not verified:
+
+- No live check covers a Google administrator role that a person holds through a group. The mock test refuses the reset. Prove this case before live password resets.
+- The rehearsal did not observe an Unknown reset, and it did not send direct API requests as a person without the permission. Automated tests cover both areas.
+- The rehearsal did not search Jobs and Audit for the literal password. The earlier search of 17 sources in PR #590 found none.
+- The rehearsal did not read the details page of the two users that stayed suspended. The grid, the API, and the job rows showed the status.
+- The rehearsal used Chromium only.
+
 ## Slice S5: export and import
 
 S5 adds Export, Reports, and Import to Bulk Actions in the Users grid. The first version uses CSV files.
@@ -320,7 +355,7 @@ The notes of [S4](../ui/designs/2026-12-23-user-account-actions-notes.md) and [S
 
 ## Exclusions and later slices
 
-- Later slices: S4 account actions, which now includes Reset password for one user, and S5 export and import. Each gets its own design addendum and screens (baseline section 6).
+- Later slice: S5 export and import, with its design addendum and screens (baseline section 6).
 - Later work: user creation, one user at a time and by import ([Later: create Google users](#later-create-google-users)).
 - Excluded: user deletion, bulk password reset, sending or printing a password, licenses, alias editing, group membership (G21), admin roles, Classroom, and platform access.
 
@@ -338,6 +373,7 @@ Each slice completes when the owner sees it work on admin-sdk-mock and its live 
 1. S1: browse users, filter on an attribute, select users, refresh, and open the details of one user. The owner signed off S1 on 2026-11-18.
 2. S2: create, edit, and delete a category, and see each result in the dialog. The owner signed off S2 on 2026-11-24.
 3. S3: set values on one user, in the grid, and through Bulk Actions, Set attributes, and see each outcome. The owner signed off S3 on 2026-11-28.
-4. Live read-only check: `users.list` and `schemas.list` on the owner's domain.
+4. S4: the six [S4 completion steps](#s4-completion-steps) pass on admin-sdk-mock. The owner signed off S4 on 2026-12-30.
+5. Live read-only check: `users.list` and `schemas.list` on the owner's domain.
 
 The owner signs off each slice. Passing tests approve no screen.
