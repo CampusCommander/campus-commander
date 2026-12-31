@@ -1888,6 +1888,34 @@ describe('the approved Import composition', () => {
     ).toBe('The validation stopped before it finished. Import the file again.');
   });
 
+  it('csv-bounds: names the long-record refusal from its code', () => {
+    expect(
+      importFailureText(
+        importDetail({
+          status: 'failed',
+          importSummary: {
+            mode: 'sync-changes',
+            planState: null,
+            proposed: 0,
+            rejected: 0,
+            refusal: 'record-too-long',
+          },
+          importSource: {
+            name: 'devices.csv',
+            sourceType: 'csv',
+            sizeBytes: 7_936,
+            rowsRead: 0,
+            candidateRows: 0,
+            tabTitle: null,
+            refusalText: null,
+          },
+        }),
+      ),
+    ).toBe(
+      'A row holds more than 2,097,152 characters or more than 16,384 columns. Shorten the row and import the file again.',
+    );
+  });
+
   it('lists the field limits of the import template in the help (R12)', async () => {
     const { render, store, text } = setup({ detail: importDetail() });
     store.openImport();

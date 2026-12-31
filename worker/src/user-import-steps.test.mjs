@@ -14,8 +14,10 @@ import { fileURLToPath } from 'node:url';
 import { format, inspect } from 'node:util';
 import pg from 'pg';
 import {
+  CSV_MAX_RECORD_CELLS,
   createCsvReader,
   createCsvWriter,
+  deviceImportRefusalText,
   ENTITY_INFLIGHT_SECONDS,
   entityEventsChannel,
   entityKey,
@@ -4569,4 +4571,39 @@ test('S5-W2b state 24 refusals give each cell its column, value, and text', asyn
       text: 'Bus holds Yes or No.',
     },
   ]);
+});
+
+test('csv-bounds: a user validation refuses a record past the record limit', async () => {
+  const columns = userEditColumns([studentData]);
+  const header = columns.map((column) => column.header);
+  const longRow = Array.from(
+    { length: CSV_MAX_RECORD_CELLS + 1 },
+    () => 'a',
+  ).join(',');
+  const file = csvOf([header]) + `${longRow}\n`;
+  const run = await startImport({
+    production: true,
+    file,
+    fileCategories: [studentData],
+    mode: 'sync-all-rows',
+  });
+  const read = await run.readSource();
+  assert.deepEqual(read, {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  const source = await run.stepFile(READ_SOURCE);
+  assert.equal(source.success.length, 0);
+  assert.equal(source.failure.length, 1);
+  const refusal = source.failure[0]['upload.csv'];
+  assert.equal(refusal.code, 'record-too-long');
+  assert.equal(refusal.text, deviceImportRefusalText('record-too-long'));
+  await run.finalize();
+  const results = await run.results();
+  const outputs = userImportOutputsSchema.parse(results.outputs);
+  assert.deepEqual(outputs.refusal, {
+    code: 'record-too-long',
+    text: deviceImportRefusalText('record-too-long'),
+  });
 });

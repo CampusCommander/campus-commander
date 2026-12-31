@@ -15,7 +15,11 @@ import {
   DEVICE_EDIT_UNKNOWN_HEADER_WARNING_MAX_LENGTH,
   deviceImportModeSchema,
 } from './device-edit-template';
-import { CSV_MAX_CELL_LENGTH } from './csv';
+import {
+  CSV_MAX_CELL_LENGTH,
+  CSV_MAX_RECORD_CELLS,
+  CSV_MAX_RECORD_LENGTH,
+} from './csv';
 import {
   jobDisplayIdSchema,
   jobImportPlanSchema,
@@ -62,6 +66,7 @@ export const DEVICE_IMPORT_REFUSALS = [
   'unterminated-quote',
   'malformed-quote',
   'cell-too-long',
+  'record-too-long',
   'too-many-rows',
   'header-refused',
   'drive-source-unavailable',
@@ -95,6 +100,12 @@ export function deviceImportRefusalText(
       return `A cell holds more than ${CSV_MAX_CELL_LENGTH.toLocaleString(
         'en-US',
       )} characters.`;
+    case 'record-too-long':
+      return `A row holds more than ${CSV_MAX_RECORD_LENGTH.toLocaleString(
+        'en-US',
+      )} characters or more than ${CSV_MAX_RECORD_CELLS.toLocaleString(
+        'en-US',
+      )} columns. Shorten the row and import the file again.`;
     case 'too-many-rows':
       return `A file holds at most ${DEVICE_IMPORT_ROW_LIMIT.toLocaleString(
         'en-US',

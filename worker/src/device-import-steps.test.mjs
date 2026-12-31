@@ -1148,6 +1148,53 @@ test('R3: CSV parser refusals answer the refusal code and text, and a valid file
   }
 });
 
+test('csv-bounds: a device validation refuses a record past the record limit', async () => {
+  const writer = createCsvWriter();
+  const headerText = writer.start() + writer.row(header);
+  const longCell = 'x'.repeat(16384);
+  const overLength = [...Array.from({ length: 128 }, () => longCell), 'y'].join(
+    ',',
+  );
+  const overCells = Array.from({ length: 16_385 }, () => 'a').join(',');
+  const cases = [
+    { name: 'length after header', text: `${headerText}${overLength}\n` },
+    { name: 'cells after header', text: `${headerText}${overCells}\n` },
+    { name: 'header record', text: `${overCells}\n` },
+  ];
+  for (const entry of cases) {
+    const dir = await mkdtemp(join(tmpdir(), 'cc-import-'));
+    try {
+      const store = await run(dir);
+      await store.write(
+        uploadPath(jobId),
+        [Buffer.from(entry.text, 'utf8')],
+        8 << 20,
+      );
+      const definition = type({ database: database() });
+      const answer = await definition.handlers.readSource.run(
+        context({
+          mode: 'sync-changes',
+          statusPermissions: [],
+          source: { type: 'csv', name: 'a.csv' },
+        }),
+        filesOf(store),
+      );
+      assert.equal(answer.success.length, 0, entry.name);
+      assert.equal(answer.failure.length, 1, entry.name);
+      const refusal = answer.failure[0][IMPORT_FILE_NAME];
+      assert.equal(refusal.error, 'record-too-long', entry.name);
+      assert.equal(refusal.code, 'record-too-long', entry.name);
+      assert.equal(
+        refusal.text,
+        deviceImportRefusalText('record-too-long'),
+        entry.name,
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
 test('R10: a 6,000-candidate source with 16,384-NUL cells streams bounded chunks', async () => {
   const writer = createCsvWriter();
   const headerLine = writer.start() + writer.row(header);

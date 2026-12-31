@@ -469,6 +469,8 @@ export function importRefusalLabel(summary: JobImportSummary | null): string {
       return 'A misplaced quote';
     case 'cell-too-long':
       return 'A cell is too long';
+    case 'record-too-long':
+      return 'A row is too long';
     case 'too-many-rows':
       return 'Too many rows';
     case 'header-refused':
