@@ -817,7 +817,7 @@ export async function qualifyUserImportRoutes({
       assert.match(file.headers['content-type'], /text\/csv/);
       assert.equal(
         file.headers['content-disposition'],
-        'attachment; filename="user-import-IMP-002-rejected.csv"',
+        `attachment; filename="user-import-${mainDisplayId}-rejected.csv"`,
       );
       const cells = recordsOf(file.text);
       same(
