@@ -307,7 +307,7 @@ test('csv-bounds: the linear RUNS_ON test gives the old answer for 20,000 seeded
   }
 });
 
-const GUARD_CELL_LENGTH = 16_384;
+const GUARD_CELL_LENGTH = 131_072;
 const RUNS_ON_SHAPES = [
   ['line feeds', '\n'],
   ['carriage returns', '\r'],
@@ -328,32 +328,29 @@ const guardCell = (unit, prefix, suffix) => {
   return `${prefix}${body}${suffix}`;
 };
 
-const bestOfFiveMs = (run) => {
-  let best = Number.POSITIVE_INFINITY;
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const start = performance.now();
-    run();
-    const elapsed = performance.now() - start;
-    if (elapsed < best) best = elapsed;
-  }
-  return best;
+const timedMs = (run) => {
+  const start = performance.now();
+  run();
+  return performance.now() - start;
 };
 
-test('csv-bounds: the cell guard answers each 16,384-character cell in less than 20 ms', () => {
+test('csv-bounds: the cell guard reads a cell of 131,072 characters in linear time', () => {
+  // A 131,072-character cell makes the old pattern take more than 4,700 ms on this PC.
+  // The 2,000 ms limit separates the old pattern from the linear guard on slow and fast machines.
   for (const [name, unit] of RUNS_ON_SHAPES) {
     for (const suffix of ['', 'a']) {
       for (const prefix of ['', ';+']) {
         const cell = guardCell(unit, prefix, suffix);
         assert.equal(cell.length, GUARD_CELL_LENGTH);
         const label = `${name} suffix=${suffix === '' ? '-' : 'a'} prefix=${prefix === '' ? '-' : ';+'}`;
-        const guard = bestOfFiveMs(() => user.userEditGuardCell(cell));
-        const escape = bestOfFiveMs(() => device.deviceEditEscapeCell(cell));
-        const split = bestOfFiveMs(() => rules.editSplitRuns(cell));
-        const report = bestOfFiveMs(() => device.deviceReportFileValue(cell));
-        assert.ok(guard < 20, `userEditGuardCell ${label} ${guard} ms`);
-        assert.ok(escape < 20, `deviceEditEscapeCell ${label} ${escape} ms`);
-        assert.ok(split < 20, `editSplitRuns ${label} ${split} ms`);
-        assert.ok(report < 20, `deviceReportFileValue ${label} ${report} ms`);
+        const guard = timedMs(() => user.userEditGuardCell(cell));
+        const escape = timedMs(() => device.deviceEditEscapeCell(cell));
+        const split = timedMs(() => rules.editSplitRuns(cell));
+        const report = timedMs(() => device.deviceReportFileValue(cell));
+        assert.ok(guard < 2_000, `userEditGuardCell ${label} ${guard} ms`);
+        assert.ok(escape < 2_000, `deviceEditEscapeCell ${label} ${escape} ms`);
+        assert.ok(split < 2_000, `editSplitRuns ${label} ${split} ms`);
+        assert.ok(report < 2_000, `deviceReportFileValue ${label} ${report} ms`);
       }
     }
   }
