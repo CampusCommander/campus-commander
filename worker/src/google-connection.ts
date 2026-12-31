@@ -45,6 +45,7 @@ import {
 } from './device-export-steps';
 import { userExportJobTypes } from './user-export-steps';
 import { importJobType } from './device-import-steps';
+import { userImportJobTypes } from './user-import-steps';
 import { importApplyJobType } from './device-import-apply-steps';
 import type { DeviceSyncDatabase } from './device-sync';
 
@@ -306,6 +307,24 @@ export class GoogleWorker {
           orgUnits: importDeviceReader,
           drive: (credential, subject, runSignal) =>
             personDriveClient(credential, subject, runSignal),
+        }),
+      );
+      // The user import validation type registers directly after the device validation type
+      // (S5-B7, user export and import design section 4). It passes no Drive client (R23).
+      defineJobTypes(
+        ...userImportJobTypes({
+          database: this.importDatabase(pool),
+          cipher: {
+            open: (...args) => this.resources().cipher.open(...args),
+          },
+          reader: new GoogleUserReader(),
+          cache: (() => {
+            try {
+              return this.cache();
+            } catch {
+              return noEntityCache;
+            }
+          })(),
         }),
       );
       // The import apply type of the new model (slice 9c scope item 2). It reuses the shared

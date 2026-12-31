@@ -416,6 +416,12 @@ async function planBatches(context: JobPlanContext): Promise<JobBatchPlan> {
 /** The type key of the user import validation. S5-B7 registers it. */
 export const USER_IMPORT_VALIDATE_TYPE = 'userImportValidate';
 
+/**
+ * The batch calls of one validation that run at one time (design section 12, S5-B7). One batch
+ * file ends at 16 MiB, so the worker holds two of them at one time.
+ */
+export const USER_IMPORT_VALIDATE_CONCURRENCY = 2;
+
 /** One candidate per batch, as S5-W2a plans it. */
 const SELECT_STALE = 'selectStale';
 const FETCH_FROM_API = 'fetchFromApi';
@@ -1574,6 +1580,7 @@ export function userImportJobTypes(
     {
       type: USER_IMPORT_VALIDATE_TYPE,
       dataKey: 'users',
+      batchConcurrency: USER_IMPORT_VALIDATE_CONCURRENCY,
       itemActions: null,
       before: [READ_SOURCE],
       steps: [SELECT_STALE, FETCH_FROM_API, UPDATE_ENTITY_CACHE, VALIDATE_ROWS],

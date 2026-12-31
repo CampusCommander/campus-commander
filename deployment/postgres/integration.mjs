@@ -69,6 +69,7 @@ import { qualifyJobSchedules } from './job-schedules.integration.mjs';
 import { qualifyImportValidationJobs } from './import-validation-jobs.integration.mjs';
 import { qualifyImportApplyJobs } from './import-apply-jobs.integration.mjs';
 import { qualifyUserImportValidationJobs } from './user-import-validation-jobs.integration.mjs';
+import { qualifyUserImportRoutes } from './user-import-routes.integration.mjs';
 import { qualifyUserImportApplyJobs } from './user-import-apply-jobs.integration.mjs';
 import { qualifyEntityHeld } from './entity-held.integration.mjs';
 import { qualifyEntityJobIndex } from './entity-job-index.integration.mjs';
@@ -1208,6 +1209,16 @@ try {
   );
   results.push(
     ...(await qualifyUserImportApplyJobs({
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
+    })),
+  );
+  // Users S5-B7: the import routes without Execute, over the edge and PostgreSQL.
+  results.push(
+    ...(await qualifyUserImportRoutes({
+      runtime,
       migrator: migrators[0],
       connect,
       close,
