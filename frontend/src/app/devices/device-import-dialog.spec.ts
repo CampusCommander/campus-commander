@@ -2,7 +2,9 @@ import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import {
+  CSV_MAX_RECORD_CELLS,
   DEVICE_EDIT_TEMPLATE_HEADERS,
+  deviceImportRefusalText,
   type JobDetail,
 } from '@campus/application-contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,7 +12,13 @@ import { AuthStore } from '../auth.store';
 import { LiveFeeds, type LiveFeedHandlers } from '../jobs/live-feeds';
 import { DeviceExportImportDialog } from './device-export-import-dialog';
 import { DeviceExportImportStore } from './device-export-import.store';
-import { importFailureText, importPhases } from './device-import-messages';
+import {
+  IMPORT_HEADER_SAMPLE_BYTES,
+  IMPORT_NOT_UTF8_REFUSAL,
+  IMPORT_READ_FAILURE,
+  importFailureText,
+  importPhases,
+} from './device-import-messages';
 
 /**
  * The unit-test DOM has no `Blob.arrayBuffer`, and every browser that runs the app has one. The
@@ -399,6 +407,48 @@ describe('the Import step of the dialog', () => {
     expect(
       calls.filter((call) => call.path.startsWith('/api/devices/imports')),
     ).toHaveLength(0);
+  });
+
+  it('csv-bounds: refuses a long row at local selection with the row-limit text', async () => {
+    const { render, text, button, store } = setup({ detail: importDetail() });
+    store.openImport();
+    await render();
+    const longRow = `${goodHeader}${','.repeat(CSV_MAX_RECORD_CELLS)}\r\n`;
+    const file = new File([longRow], 'devices.csv', { type: 'text/csv' });
+    expect(file.size).toBeLessThan(IMPORT_HEADER_SAMPLE_BYTES);
+    await store.chooseImportFile(file);
+    await render();
+    const refusal = deviceImportRefusalText('record-too-long');
+    expect(store.importFile()?.check).toBe('refused');
+    expect(store.importFile()?.refusal).toBe(refusal);
+    expect(text()).toContain(refusal);
+    expect(text()).not.toContain('Cannot read this file.');
+    expect(store.importReady()).toBe(false);
+    expect(button('Start validation')?.hasAttribute('disabled')).toBe(true);
+  });
+
+  it('csv-bounds: keeps a UTF-8 refusal and a read failure distinct from the row limit', async () => {
+    const { render, text, store } = setup({ detail: importDetail() });
+    store.openImport();
+    await render();
+    await store.chooseImportFile(
+      new File([new Uint8Array([0xff, 0xfe, 0x00])], 'binary.csv', {
+        type: 'text/csv',
+      }),
+    );
+    await render();
+    expect(store.importFile()?.refusal).toBe(IMPORT_NOT_UTF8_REFUSAL);
+    expect(text()).toContain(IMPORT_NOT_UTF8_REFUSAL);
+    const unreadable = new File([csv(goodHeader)], 'unreadable.csv', {
+      type: 'text/csv',
+    });
+    vi.spyOn(unreadable, 'slice').mockReturnValue({
+      arrayBuffer: () => Promise.reject(new Error('read failed')),
+    } as unknown as Blob);
+    await store.chooseImportFile(unreadable);
+    await render();
+    expect(store.importFile()?.refusal).toBe(IMPORT_READ_FAILURE);
+    expect(text()).toContain(IMPORT_READ_FAILURE);
   });
 
   it('uploads the raw file as text/csv and follows the phases and counters', async () => {
