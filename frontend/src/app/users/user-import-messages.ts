@@ -205,9 +205,13 @@ export function userImportUploadRefusal(
 
 export function userImportReportRefusal(
   status: number,
-  _reason: string | null,
+  reason: string | null,
 ): string | null {
-  return status === 403 ? USER_IMPORT_REPORT_FORBIDDEN_TEXT : null;
+  if (status === 403) return USER_IMPORT_REPORT_FORBIDDEN_TEXT;
+  // The report is not ready while validation still runs (409 report-not-ready).
+  if (status === 409 && reason === 'report-not-ready')
+    return 'The report is unavailable. Try again.';
+  return null;
 }
 
 /** Validate again: the reason before the status (409 validation-running, 410 expired). */
@@ -227,6 +231,8 @@ export function userImportExecuteRefusal(
   status: number,
   reason: string | null,
 ): string {
+  if (reason === 'nothing-to-run')
+    return 'Nothing is left to run. The plan stays open.';
   if (reason === 'category-changed') return USER_IMPORT_CATEGORY_CHANGED_TEXT;
   if (status === 413) return USER_IMPORT_TOO_LARGE_TEXT;
   if (status >= 500) return USER_IMPORT_UNCERTAIN_EXECUTE_TEXT;

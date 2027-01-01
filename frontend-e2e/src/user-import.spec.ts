@@ -133,62 +133,88 @@ const reportBody = (
   view: string,
   planState: 'open' | 'expired' = 'open',
   moveOnly = false,
-) => ({
-  jobId: IMP_JOB,
-  displayId: 'IMP-001',
-  view,
-  page: 0,
-  pageCount: 1,
-  total: view === 'proposed' ? 1 : 0,
-  rows:
+  long = false,
+) => {
+  const rows =
     view === 'proposed'
-      ? [
-          {
-            row: 2,
-            userId: '110000000000000000001',
-            userName: 'Aaliyah Brooks',
-            primaryEmail: 'aaliyah.brooks@example.org',
-            googleRole: null,
+      ? long
+        ? Array.from({ length: 10 }, (_, index) => ({
+            row: index + 2,
+            userId: `1100000000000000000${String(index + 1).padStart(2, '0')}`,
+            userName: `Example User ${index + 1}`,
+            primaryEmail: `example.user${index + 1}@example.org`,
+            googleRole: index < 2 ? 'super' : null,
             changes: [
-              moveOnly
-                ? {
-                    type: 'org-unit',
-                    currentValue: '/Students/High School',
-                    newValue: '/Staff/District Office',
-                  }
-                : {
-                    type: 'status',
-                    currentValue: 'active',
-                    newValue: 'suspended',
-                  },
+              {
+                type: 'status',
+                currentValue: 'active',
+                newValue: 'suspended',
+              },
             ],
             reasons: [],
             warnings: [],
             notRun: null,
-          },
-        ]
-      : [],
-  counts: {
-    rows: 1,
-    unchanged: 0,
-    noChangeNeeded: 0,
-    proposed: 1,
-    rejected: 0,
-  },
-  refresh: { staleUsersRead: 0, oldestObservedAt: null },
-  summary: {
-    changes: 1,
-    attributeChanges: 0,
-    attributeUsers: 0,
-    moves: moveOnly ? 1 : 0,
-    reactivations: 0,
-    suspensions: moveOnly ? 0 : 1,
-    googleAdministrators: 0,
-    suspendedAdministrators: 0,
-    suspendedNames: moveOnly ? [] : ['Aaliyah Brooks'],
-  },
-  plan: plan(planState),
-});
+          }))
+        : [
+            {
+              row: 2,
+              userId: '110000000000000000001',
+              userName: 'Aaliyah Brooks',
+              primaryEmail: 'aaliyah.brooks@example.org',
+              googleRole: null,
+              changes: [
+                moveOnly
+                  ? {
+                      type: 'org-unit',
+                      currentValue: '/Students/High School',
+                      newValue: '/Staff/District Office',
+                    }
+                  : {
+                      type: 'status',
+                      currentValue: 'active',
+                      newValue: 'suspended',
+                    },
+              ],
+              reasons: [],
+              warnings: [],
+              notRun: null,
+            },
+          ]
+      : [];
+  return {
+    jobId: IMP_JOB,
+    displayId: 'IMP-001',
+    view,
+    page: 0,
+    pageCount: long ? 2 : 1,
+    total: view === 'proposed' ? (long ? 14 : rows.length) : 0,
+    rows,
+    counts: {
+      rows: long ? 60 : 1,
+      unchanged: long ? 46 : 0,
+      noChangeNeeded: 0,
+      proposed: long ? 14 : rows.length,
+      rejected: 0,
+    },
+    refresh: long
+      ? { staleUsersRead: 4, oldestObservedAt: at(-30) }
+      : { staleUsersRead: 0, oldestObservedAt: null },
+    summary: {
+      changes: long ? 14 : rows.length,
+      attributeChanges: 0,
+      attributeUsers: 0,
+      moves: moveOnly ? 1 : 0,
+      reactivations: 0,
+      suspensions: moveOnly ? 0 : long ? 14 : rows.length,
+      googleAdministrators: long ? 2 : 0,
+      suspendedAdministrators: long ? 1 : 0,
+      suspendedNames: moveOnly
+        ? []
+        : rows.slice(0, 5).map((row) => row.userName),
+    },
+    plan: plan(planState),
+  };
+};
 
 const totals = () => ({
   all: 1,
@@ -221,6 +247,7 @@ class ImportCampus {
   stopped = false;
   expired = false;
   moveOnly = false;
+  longReport = false;
   uploadRefusal = false;
   executeRefusal = false;
   cancelRefusal = false;
@@ -469,6 +496,7 @@ class ImportCampus {
           url.searchParams.get('view') ?? 'proposed',
           this.expired ? 'expired' : 'open',
           this.moveOnly,
+          this.longReport,
         ),
       );
     }
@@ -549,11 +577,12 @@ async function openImport(
   page: Page,
   campus = new ImportCampus(),
   keyboard = false,
+  scheme: 'light' | 'dark' = 'light',
 ) {
   await page.clock.setFixedTime(
     new Date(Date.parse('2026-11-01T14:42:00.000Z')),
   );
-  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
+  await page.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
   await installLiveStreams(page);
   await page.route('**/api/**', (route) => campus.answer(route));
   await page.goto('/users');
@@ -897,4 +926,72 @@ test('a held Execute answer after Close does not reopen the dialog or open resul
   await expect(page.getByRole('menu')).toBeVisible();
   await expect(dialog(page)).toHaveCount(0);
   expect(campus.resultsReads).toBe(0);
+});
+
+test('a 14-change review and its results keep rows and eye links operable at 1440x500 in both themes (finding E)', async ({
+  page,
+}) => {
+  for (const scheme of ['light', 'dark'] as const) {
+    await page.setViewportSize({ width: 1440, height: 500 });
+    const campus = new ImportCampus();
+    campus.longReport = true;
+    const { panel } = await openImport(page, campus, false, scheme);
+    await chooseAndValidate(panel, campus);
+    await expect(
+      panel.getByRole('tab', { name: /^Proposed changes/ }),
+    ).toBeVisible();
+    await expect(panel.locator('.admin-notice')).toBeVisible();
+    await expect(panel.locator('.admin-notice')).toContainText(
+      '2 proposed users are Google administrators',
+    );
+    await expect(panel.locator('.meta-line')).toBeVisible();
+    const eyeLinks = panel.locator('.report-table tbody a.device-link');
+    await expect(eyeLinks).toHaveCount(10);
+    const hitLink = async (index: number) => {
+      const link = eyeLinks.nth(index);
+      await link.scrollIntoViewIfNeeded();
+      await expect(link).toBeVisible();
+      const box = await link.boundingBox();
+      if (!box) throw new Error('The eye link has no box.');
+      const hit = await page.evaluate(
+        ({ x, y }) => {
+          const element = document.elementFromPoint(x, y);
+          return {
+            link: Boolean(element?.closest('a.device-link')),
+            tag: element?.tagName ?? '',
+          };
+        },
+        { x: box.x + box.width / 2, y: box.y + box.height / 2 },
+      );
+      expect(hit.link, `${scheme} index ${index} hit ${hit.tag}`).toBe(true);
+    };
+    await hitLink(0);
+    await hitLink(9);
+    const execute = button(panel, /^Execute 14 changes/);
+    await expect(execute).toBeEnabled();
+    await execute.click();
+    const confirm = panel.locator('.step.confirm');
+    await expect(confirm).toBeVisible();
+    await panel.getByLabel('Type SUSPEND to confirm').fill('SUSPEND');
+    const confirmButton = button(panel, /^Execute 14 changes/);
+    await expect(confirmButton).toBeEnabled();
+    await confirmButton.click();
+    await expect(
+      panel.getByRole('tab', { name: /^All changes/ }),
+    ).toBeVisible();
+    await expect.poll(() => campus.resultsReads).toBeGreaterThan(0);
+    const resultLinks = panel.locator('.report-table tbody a.device-link');
+    await expect(resultLinks.first()).toBeVisible();
+    const resultBox = await resultLinks.first().boundingBox();
+    if (!resultBox) throw new Error('The result eye link has no box.');
+    const resultHit = await page.evaluate(
+      ({ x, y }) =>
+        Boolean(document.elementFromPoint(x, y)?.closest('a.device-link')),
+      {
+        x: resultBox.x + resultBox.width / 2,
+        y: resultBox.y + resultBox.height / 2,
+      },
+    );
+    expect(resultHit, scheme).toBe(true);
+  }
 });

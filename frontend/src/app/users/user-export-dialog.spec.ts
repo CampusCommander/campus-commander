@@ -208,10 +208,15 @@ function setup(
     details?: Record<string, JobDetail>;
     submit?: (body: unknown) => Promise<Response> | Response;
     importDetail?: JobDetail;
-    importReport?: (view: string, page: number) => unknown;
+    importReport?: (view: string, page: number) => unknown | Response;
     importResults?: (view: string) => unknown;
+    importCancel?: () => Response;
     importExecute?: () => Response;
     importRevalidate?: () => Response;
+    respond?: (
+      path: string,
+      body?: unknown,
+    ) => Response | Promise<Response> | undefined;
   } = {},
 ) {
   const actions = options.actions ?? [
@@ -238,6 +243,10 @@ function setup(
   const metadata = signal({ phase: 3 });
   const interrupted = signal(false);
   const request = vi.fn(async (path: string, body?: unknown) => {
+    if (options.respond) {
+      const answer = options.respond(path, body);
+      if (answer) return await answer;
+    }
     if (path === '/api/users/exports') {
       if (options.submit) return options.submit(body);
       const purpose = (body as { purpose: string }).purpose;
@@ -270,12 +279,14 @@ function setup(
       const url = new URL(path, 'http://x');
       const view = url.searchParams.get('view') ?? 'proposed';
       const page = Number(url.searchParams.get('page') ?? '0');
-      return Response.json(
-        options.importReport?.(view, page) ?? importReport(view),
-      );
+      const answer = options.importReport?.(view, page) ?? importReport(view);
+      if (answer instanceof Response) return answer;
+      return Response.json(answer);
     }
-    if (path === '/api/users/imports/IMP-001/cancel')
+    if (path === '/api/users/imports/IMP-001/cancel') {
+      if (options.importCancel) return options.importCancel();
       return Response.json({ plan: { ...importPlan(), state: 'cancelled' } });
+    }
     if (path === '/api/users/imports/IMP-001/revalidate') {
       if (options.importRevalidate) return options.importRevalidate();
       return Response.json(
@@ -1587,5 +1598,365 @@ describe('UserImportDialog (S5-F3)', () => {
         `${notRun}/${total}`,
       ).toBe(false);
     }
+  });
+
+  it('disables Cancel import and Execute during a held job-changed refresh in review and confirm (finding C)', async () => {
+    let release: (value: Response) => void = () => undefined;
+    let hold = false;
+    const connected = (options: Parameters<typeof setup>[0]) =>
+      setup({
+        actions: IMPORT_ACTIONS,
+        ...options,
+        respond: (path) => {
+          if (path === '/api/jobs/IMP-001' && hold) {
+            return new Promise<Response>((resolve) => {
+              release = resolve;
+            });
+          }
+          return undefined;
+        },
+      });
+
+    const emitRefresh = (store: UserExportStore, revision: number) =>
+      (
+        store as unknown as {
+          onEvent: (data: string) => void;
+        }
+      ).onEvent(
+        JSON.stringify({
+          type: 'job-changed',
+          jobId: JOB,
+          displayId: 'IMP-001',
+          revision,
+          requestedBy: PERSON,
+        }),
+      );
+
+    // Review step: an event refresh disables Cancel import and Execute while its read is held.
+    const review = connected({});
+    review.store.openLanding('IMP-001');
+    await settle(review.render, 6);
+    expect(review.button('Cancel import')?.disabled).toBe(false);
+    expect(review.button('Execute 1 change')?.disabled).toBe(false);
+    hold = true;
+    emitRefresh(review.store, 5);
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    await settle(review.render, 4);
+    expect(review.store.detailRefreshing()).toBe(true);
+    expect(review.button('Cancel import')?.disabled).toBe(true);
+    expect(review.button('Execute 1 change')?.disabled).toBe(true);
+    release(Response.json(importDetail({ revision: 5 })));
+    await settle(review.render, 6);
+    expect(review.store.detailRefreshing()).toBe(false);
+    expect(review.button('Cancel import')?.disabled).toBe(false);
+    expect(review.button('Execute 1 change')?.disabled).toBe(false);
+    hold = false;
+
+    // Confirm step: Execute stays disabled during an event refresh.
+    const confirm = connected({});
+    confirm.store.openLanding('IMP-001');
+    await settle(confirm.render, 6);
+    confirm.button('Execute 1 change')?.click();
+    await settle(confirm.render, 4);
+    expect(confirm.store.step()).toBe('confirm');
+    const input = confirm.panel()?.querySelector<HTMLInputElement>('input');
+    if (!input) throw new Error('No confirm phrase input.');
+    input.value = 'SUSPEND';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await settle(confirm.render, 4);
+    expect(confirm.button('Execute 1 change')?.disabled).toBe(false);
+    hold = true;
+    emitRefresh(confirm.store, 5);
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    await settle(confirm.render, 4);
+    expect(confirm.store.detailRefreshing()).toBe(true);
+    expect(confirm.button('Execute 1 change')?.disabled).toBe(true);
+    release(Response.json(importDetail({ revision: 5 })));
+    await settle(confirm.render, 6);
+    expect(confirm.store.detailRefreshing()).toBe(false);
+    expect(confirm.store.step()).toBe('confirm');
+    expect(confirm.button('Execute 1 change')?.disabled).toBe(false);
+  });
+
+  it('reconciles the Cancel import refusal plan in the rendered review (finding D)', async () => {
+    for (const kind of ['expired', 'cancelled'] as const) {
+      let plan: {
+        planId: string;
+        revision: number;
+        state: 'open' | 'executed' | 'cancelled' | 'expired';
+        expiresAt: string;
+        changedBy: { id: string; displayName: string } | null;
+        changedAt: string | null;
+      } = importPlan();
+      const { store, render, panel, button, text } = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (path) => {
+          if (path === '/api/jobs/IMP-001')
+            return Response.json(importDetail({ plan }));
+          if (path.startsWith('/api/users/imports/IMP-001/report')) {
+            const url = new URL(path, 'http://x');
+            const view = url.searchParams.get('view') ?? 'proposed';
+            return Response.json({ ...importReport(view), plan });
+          }
+          if (path === '/api/users/imports/IMP-001/cancel') {
+            plan =
+              kind === 'expired'
+                ? { ...importPlan(), revision: 2, state: 'expired' }
+                : {
+                    ...importPlan(),
+                    revision: 2,
+                    state: 'cancelled',
+                    changedBy: {
+                      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+                      displayName: 'Ada Admin',
+                    },
+                    changedAt: new Date().toISOString(),
+                  };
+            return Response.json(
+              {
+                reason: kind === 'expired' ? 'plan-expired' : 'plan-conflict',
+                plan,
+              },
+              { status: kind === 'expired' ? 410 : 409 },
+            );
+          }
+          return undefined;
+        },
+      });
+      store.openLanding('IMP-001');
+      await settle(render, 8);
+      button('Cancel import')?.click();
+      await settle(render, 8);
+      const chip = panel()?.querySelector('[data-plan]');
+      expect(chip?.getAttribute('data-plan'), kind).toBe(kind);
+      expect(button('Cancel import'), kind).toBeUndefined();
+      if (kind === 'expired') {
+        expect(button('Validate again')?.disabled ?? true, kind).toBe(false);
+        expect(text(), kind).toContain('The plan expired. Validate again.');
+        expect(button('Execute 1 change')?.disabled ?? true, kind).toBe(true);
+      } else {
+        expect(button('Import again'), kind).toBeTruthy();
+        expect(button('Validate again'), kind).toBeUndefined();
+      }
+    }
+  });
+
+  it('gives a current refusal precedence to source-expired and shows one scope notice (finding D)', async () => {
+    const sourceExpired = () =>
+      new Response(JSON.stringify({ reason: 'source-expired' }), {
+        status: 410,
+      });
+    const scopeReport = () =>
+      new Response(JSON.stringify({ reason: 'scope-changed' }), {
+        status: 409,
+      });
+
+    // Report 409 scope-changed: all three views render one notice, then source-expired wins.
+    const reportScoped = setup({
+      actions: IMPORT_ACTIONS,
+      importReport: () => scopeReport(),
+      importRevalidate: sourceExpired,
+    });
+    reportScoped.store.openLanding('IMP-001');
+    await settle(reportScoped.render, 10);
+    const alerts = [
+      ...(reportScoped.panel()?.querySelectorAll('[role="alert"]') ?? []),
+    ].filter((element) =>
+      element.textContent?.includes(
+        'Your access changed after this check. Check the file again.',
+      ),
+    );
+    expect(alerts).toHaveLength(1);
+    expect(reportScoped.button('Validate again')?.disabled ?? true).toBe(false);
+    reportScoped.button('Validate again')?.click();
+    await settle(reportScoped.render, 8);
+    expect(reportScoped.text()).toContain(
+      'The uploaded file is no longer available. Import the file again.',
+    );
+    expect(reportScoped.button('Import again'), 'report').toBeTruthy();
+    expect(reportScoped.button('Validate again'), 'report').toBeUndefined();
+
+    // Execute 409 scope-changed and category-changed: source-expired wins after Validate again.
+    for (const reason of ['scope-changed', 'category-changed'] as const) {
+      const executed = setup({
+        actions: IMPORT_ACTIONS,
+        importExecute: () =>
+          new Response(JSON.stringify({ reason }), { status: 409 }),
+        importRevalidate: sourceExpired,
+      });
+      executed.store.openLanding('IMP-001');
+      await settle(executed.render, 8);
+      executed.button('Execute 1 change')?.click();
+      await settle(executed.render, 4);
+      const input = executed.panel()?.querySelector<HTMLInputElement>('input');
+      if (!input) throw new Error('No confirm phrase input.');
+      input.value = 'SUSPEND';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await settle(executed.render, 4);
+      executed.button('Execute 1 change')?.click();
+      await settle(executed.render, 8);
+      expect(executed.store.executeScopeChanged(), reason).toBe(true);
+      expect(executed.button('Validate again')?.disabled ?? true, reason).toBe(
+        false,
+      );
+      executed.button('Validate again')?.click();
+      await settle(executed.render, 8);
+      expect(executed.text(), reason).toContain(
+        'The uploaded file is no longer available. Import the file again.',
+      );
+      expect(executed.button('Import again'), reason).toBeTruthy();
+      expect(executed.button('Validate again'), reason).toBeUndefined();
+    }
+  });
+
+  it('renders no rows, links or plan buttons during a held reread and shows failed read notices (finding F)', async () => {
+    let hold = false;
+    let release: (value: Response) => void = () => undefined;
+    const prior = importDetail();
+    const { store, render, panel, button, text } = setup({
+      actions: IMPORT_ACTIONS,
+      respond: (path) => {
+        if (path === '/api/jobs/IMP-001' && hold) {
+          return new Promise<Response>((resolve) => {
+            release = resolve;
+          });
+        }
+        return undefined;
+      },
+    });
+    store.openLanding('IMP-001');
+    await settle(render, 8);
+    expect(button('Cancel import')?.disabled).toBe(false);
+    expect(panel()?.querySelector('.report-table tbody tr')).not.toBeNull();
+    // Close and reopen while the current detail read is held.
+    hold = true;
+    store.close();
+    await render();
+    expect(store.open()).toBe(false);
+    store.openImport();
+    await settle(render, 6);
+    expect(store.open()).toBe(true);
+    expect(text()).not.toContain('Aaron Whitfield');
+    expect(panel()?.querySelector('.report-table tbody tr')).toBeNull();
+    expect(panel()?.querySelector('.report-table a[href]')).toBeNull();
+    expect(button('Cancel import')).toBeUndefined();
+    expect(button('Execute 1 change')).toBeUndefined();
+    release(Response.json(prior));
+    await settle(render, 8);
+    expect(panel()?.querySelector('.report-table tbody tr')).not.toBeNull();
+    expect(button('Cancel import')?.disabled).toBe(false);
+    expect(button('Execute 1 change')?.disabled).toBe(false);
+
+    // Failed rereads show their sentence and hide plan buttons and links.
+    for (const testCase of [
+      { name: 'network', answer: () => Promise.reject(new Error('offline')) },
+      {
+        name: '403',
+        answer: () => Response.json({ reason: 'forbidden' }, { status: 403 }),
+      },
+      {
+        name: '404',
+        answer: () =>
+          Response.json({ reason: 'job-not-found' }, { status: 404 }),
+      },
+      {
+        name: 'scope',
+        answer: () =>
+          Response.json({ reason: 'scope-changed' }, { status: 409 }),
+      },
+    ] as const) {
+      let failing = false;
+      const failed = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (path) => {
+          if (failing && path === '/api/jobs/IMP-001') {
+            return testCase.answer() as Response | Promise<Response>;
+          }
+          return undefined;
+        },
+      });
+      failed.store.openLanding('IMP-001');
+      await settle(failed.render, 8);
+      expect(failed.button('Cancel import')?.disabled, testCase.name).toBe(
+        false,
+      );
+      failing = true;
+      failed.store.openLanding('IMP-001');
+      await settle(failed.render, 8);
+      expect(failed.panel(), testCase.name).not.toBeNull();
+      const planActions = [
+        ...(failed.panel()?.querySelectorAll<HTMLButtonElement>('button') ??
+          []),
+      ].filter((candidate) =>
+        [
+          'Cancel import',
+          'Execute 1 change',
+          'Validate again',
+          'Import again',
+        ].includes(candidate.textContent?.replace(/\s+/g, ' ').trim() ?? ''),
+      );
+      for (const action of planActions) {
+        expect(action.disabled, `${testCase.name} ${action.textContent}`).toBe(
+          true,
+        );
+      }
+      const downloadLinks = [
+        ...(failed.panel()?.querySelectorAll('a,button') ?? []),
+      ].filter((element) =>
+        element.textContent?.includes('Download rejected rows'),
+      );
+      expect(downloadLinks, testCase.name).toHaveLength(0);
+      expect(
+        failed.text().includes('The import state is unavailable.') ||
+          failed
+            .text()
+            .includes(
+              'Cannot reach Campus Commander. The import state may be out of date.',
+            ) ||
+          failed.text().includes('Your access changed'),
+        testCase.name,
+      ).toBe(true);
+    }
+  });
+
+  it('keeps the plan open and shows sentences for report-not-ready and nothing-to-run (finding F)', async () => {
+    // report-not-ready replaces the report with the sentence and hides plan buttons.
+    const ready = setup({
+      actions: IMPORT_ACTIONS,
+      importReport: () =>
+        new Response(
+          JSON.stringify({ reason: 'report-not-ready', status: 'running' }),
+          { status: 409 },
+        ),
+    });
+    ready.store.openLanding('IMP-001');
+    await settle(ready.render, 10);
+    expect(ready.text()).toContain('The report is unavailable. Try again.');
+    expect(ready.button('Cancel import')).toBeUndefined();
+    expect(ready.button('Execute 1 change')).toBeUndefined();
+
+    const nothing = setup({
+      actions: IMPORT_ACTIONS,
+      importExecute: () =>
+        new Response(JSON.stringify({ reason: 'nothing-to-run' }), {
+          status: 409,
+        }),
+    });
+    nothing.store.openLanding('IMP-001');
+    await settle(nothing.render, 8);
+    nothing.button('Execute 1 change')?.click();
+    await settle(nothing.render, 4);
+    const input = nothing.panel()?.querySelector<HTMLInputElement>('input');
+    if (!input) throw new Error('No confirm phrase input.');
+    input.value = 'SUSPEND';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await settle(nothing.render, 4);
+    nothing.button('Execute 1 change')?.click();
+    await settle(nothing.render, 8);
+    expect(nothing.text()).toContain(
+      'Nothing is left to run. The plan stays open.',
+    );
+    expect(nothing.store.plan()?.state).toBe('open');
+    expect(nothing.button('Back to review')).toBeTruthy();
   });
 });

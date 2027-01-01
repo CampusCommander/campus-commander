@@ -1477,13 +1477,15 @@
         <span>{{ planView().line }}</span>
         @if (actionError(); as error) {
         <span class="error" role="alert">{{ error }}</span>
+        } @else if (executeError(); as error) {
+        <span class="error" role="alert">{{ error }}</span>
         } @else if ((executeScopeChanged() || planView().state === 'open' ||
         planView().state === 'expired' || planView().state === 'source-expired')
         && reportBlocked(); as reason) {
         <span class="error" role="alert">{{ reason }}</span>
         }
       </div>
-      @if (executeScopeChanged()) {
+      @if (executeScopeChanged() && planView().state !== 'source-expired') {
       <button
         mat-stroked-button
         type="button"

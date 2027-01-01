@@ -535,6 +535,16 @@ describe('user import messages', () => {
       USER_IMPORT_REPORT_FORBIDDEN_TEXT,
     );
     expect(userImportReportRefusal(409, 'scope-changed')).toBeNull();
+    expect(userImportReportRefusal(409, 'report-not-ready')).toBe(
+      'The report is unavailable. Try again.',
+    );
+    expect(userImportReportRefusal(500, 'report-not-ready')).toBeNull();
+    expect(userImportExecuteRefusal(409, 'nothing-to-run')).toBe(
+      'Nothing is left to run. The plan stays open.',
+    );
+    expect(userImportExecuteRefusal(410, 'nothing-to-run')).toBe(
+      'Nothing is left to run. The plan stays open.',
+    );
     expect(userImportRevalidateRefusal(409, 'validation-running')).toBe(
       USER_IMPORT_REVALIDATE_RUNNING_TEXT,
     );

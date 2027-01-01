@@ -640,6 +640,7 @@ export class ExportImportDialog {
     () =>
       this.store.loading() ||
       this.store.importReading() ||
+      this.store.detailRefreshing() ||
       this.store.reportLoading() ||
       this.store.resultsLoading() ||
       this.store.actionBusy() ||
@@ -654,6 +655,8 @@ export class ExportImportDialog {
   protected readonly canOpenConfirm = computed(
     () =>
       this.store.detailFresh() &&
+      !this.store.executeUncertain() &&
+      !this.store.executeOutcomePending() &&
       !this.reportBusy() &&
       this.executeBlocked() === null,
   );
@@ -1050,6 +1053,7 @@ export class ExportImportDialog {
       !this.store.sourceExpired() &&
       !this.store.executeBusy() &&
       !this.store.executeUncertain() &&
+      !this.store.executeOutcomePending() &&
       this.executeBlocked() === null &&
       unexpired &&
       (!this.needsPhrase() || this.phraseOk())
