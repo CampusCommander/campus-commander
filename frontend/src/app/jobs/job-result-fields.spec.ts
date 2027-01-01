@@ -817,6 +817,29 @@ describe('user import result rows', () => {
     expect(distinct.map((line) => line.attributeKey)).toEqual([null, null]);
   });
 
+  it('keeps the category on both sides of a page edge for two equal labels', () => {
+    const first = changeRow([attribute('attr:school.room', 'Room', '1', '2')], {
+      row: 2,
+    });
+    const second = changeRow(
+      [attribute('attr:district.room', 'Room', '3', '4')],
+      { row: 2 },
+    );
+    const pageOne = userImportResultRows([first], { page: 0, pageCount: 2 });
+    const pageTwo = userImportResultRows([second], { page: 1, pageCount: 2 });
+    expect(pageOne.map((line) => line.attributeKey)).toEqual(['school']);
+    expect(pageTwo.map((line) => line.attributeKey)).toEqual(['district']);
+    // Returning to the first page rebuilds the same page and keeps its hint.
+    expect(
+      userImportResultRows([first], { page: 0, pageCount: 2 })[0].attributeKey,
+    ).toBe('school');
+    // A single page has no split edge, so a unique label keeps no category.
+    expect(
+      userImportResultRows([first], { page: 0, pageCount: 1 })[0].attributeKey,
+    ).toBeNull();
+    expect(userImportResultRows([first])[0].attributeKey).toBeNull();
+  });
+
   it('keeps the first line of a user repeated when a page holds their later change', () => {
     const page = pageOf([
       changeRow([attribute('attr:school.room', 'Room', '1', '2')], { row: 9 }),

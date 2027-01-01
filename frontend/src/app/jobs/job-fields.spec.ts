@@ -1759,17 +1759,28 @@ describe('user import progress', () => {
       expect(lines.join(' ')).not.toContain(code);
     }
     // An unknown code or a stored sentence reads Validation failed and never leaks it.
-    for (const raw of ['not-a-real-code', 'Checksum column missing']) {
+    for (const raw of [
+      'not-a-real-code',
+      'Checksum column missing',
+      'constructor',
+    ]) {
       const lines = progressLines(failed(raw));
       expect(lines).toEqual(['0 rows checked', 'Validation failed']);
       expect(lines.join(' ')).not.toContain(raw);
     }
+    expect(recentLine(failed('constructor'))).toBe(
+      'Failed · 0 rows checked · Validation failed',
+    );
   });
 
   it('import progress: shows the failure label without a refusal code, else Validation failed', () => {
     expect(progressLines(failed(null, 'storage-unavailable'))).toEqual([
       '0 rows checked',
       'Storage unavailable',
+    ]);
+    expect(progressLines(failed(null, 'inventory-unavailable'))).toEqual([
+      '0 rows checked',
+      'Inventory unavailable',
     ]);
     expect(progressLines(failed(null, 'permission-changed'))).toEqual([
       '0 rows checked',
@@ -1779,15 +1790,58 @@ describe('user import progress', () => {
       '0 rows checked',
       'Connection changed',
     ]);
+    expect(progressLines(failed(null, 'drive-unavailable'))).toEqual([
+      '0 rows checked',
+      'Drive unavailable',
+    ]);
     expect(progressLines(failed(null, null, null))).toEqual([
       '0 rows checked',
       'Validation failed',
     ]);
-    // A failure code without a built short label reads Validation failed.
-    expect(progressLines(failed(null, 'not-found'))).toEqual([
-      '0 rows checked',
-      'Validation failed',
-    ]);
+    // Export-only copy and codes without a built short label read Validation failed.
+    for (const failure of [
+      'not-found',
+      'interrupted',
+      'export-too-large',
+      'sheet-write-failed',
+    ] as const) {
+      expect(progressLines(failed(null, failure))).toEqual([
+        '0 rows checked',
+        'Validation failed',
+      ]);
+      expect(recentLine(failed(null, failure))).toBe(
+        'Failed · 0 rows checked · Validation failed',
+      );
+    }
+    expect(progressLines(failed(null, 'interrupted')).join(' ')).not.toContain(
+      'export',
+    );
+    expect(
+      progressLines(failed(null, 'export-too-large')).join(' '),
+    ).not.toContain('Export');
+  });
+
+  it('import progress: keeps the base device labels and fallback for a device validation', () => {
+    for (const [refusal, expected] of [
+      ['source-expired', 'source-expired'],
+      ['constructor', 'constructor'],
+      ['unreadable-file', 'File is not UTF-8'],
+    ] as const) {
+      const device = jobSummarySchema.parse(
+        summary({
+          action: 'validate-device-import',
+          displayId: 'IMP-001',
+          entityType: 'device',
+          status: 'failed',
+          scope: { kind: 'rows', deviceCount: 0 },
+          progress: zeros,
+          importSummary: { ...baseSummary, refusal },
+        }),
+      );
+      expect(progressLines(device)).toEqual(['0 rows checked', expected]);
+      expect(recentLine(device)).toBe(`Failed · 0 rows checked · ${expected}`);
+      expect(recentLine(device)).not.toContain('function');
+    }
   });
 
   it('import progress: cancels with stale users read or checked rows and No report', () => {
@@ -1827,9 +1881,40 @@ describe('user import progress', () => {
     expect(
       progressLines(userChange({ status: 'running', phase: null })),
     ).toEqual(['8 of 20 complete', '10 pending · 2 failed']);
-    expect(progressLines(userChange({ status: 'completed' }))).toEqual([
-      '20 of 20 complete',
-      'All updates confirmed',
+    // A completed job confirms only when every update succeeded.
+    expect(
+      progressLines(
+        userChange({
+          status: 'completed',
+          progress: {
+            ...zeros,
+            total: 20,
+            succeeded: 20,
+            pending: 0,
+          },
+        }),
+      ),
+    ).toEqual(['20 of 20 complete', 'All updates confirmed']);
+    // A job with an unknown result needs review and keeps its counts apart.
+    expect(
+      progressLines(
+        userChange({
+          status: 'needs-review',
+          progress: {
+            ...zeros,
+            total: 8,
+            succeeded: 4,
+            failed: 1,
+            unknown: 1,
+            skipped: 1,
+            cancelled: 1,
+            pending: 0,
+          },
+        }),
+      ),
+    ).toEqual([
+      '4 succeeded',
+      '1 failed · 1 unknown · 1 skipped · 1 cancelled',
     ]);
   });
 
@@ -1849,6 +1934,70 @@ describe('user import progress', () => {
     expect(
       progressLines(userImp({ displayId: 'IMP-001', status: 'running' })),
     ).toEqual(['In progress', 'Header check']);
+  });
+
+  it('import progress: keeps device and user import jobs of one requester on their own lines', () => {
+    const requester = summary().requestedBy;
+    const deviceValidation = jobSummarySchema.parse(
+      summary({
+        action: 'validate-device-import',
+        displayId: 'IMP-002',
+        entityType: 'device',
+        status: 'failed',
+        requestedBy: requester,
+        scope: { kind: 'rows', deviceCount: 48 },
+        progress: zeros,
+        importSummary: { ...baseSummary, refusal: 'source-expired' },
+      }),
+    );
+    const userValidation = userImp({
+      displayId: 'IMP-003',
+      status: 'failed',
+      requestedBy: requester,
+      scope: { kind: 'rows', deviceCount: 0 },
+      progress: zeros,
+      importSummary: { ...baseSummary, refusal: 'source-expired' },
+    });
+    expect(progressLines(deviceValidation)).toEqual([
+      '48 rows checked',
+      'source-expired',
+    ]);
+    expect(progressLines(userValidation)).toEqual([
+      '0 rows checked',
+      'File no longer available',
+    ]);
+    expect(recentLine(deviceValidation)).toBe(
+      'Failed · 48 rows checked · source-expired',
+    );
+    expect(recentLine(userValidation)).toBe(
+      'Failed · 0 rows checked · File no longer available',
+    );
+
+    const deviceChange = jobSummarySchema.parse(
+      summary({
+        action: 'apply-device-import',
+        displayId: 'CHG-002',
+        entityType: 'device',
+        status: 'running',
+        requestedBy: requester,
+        scope: { kind: 'devices', deviceCount: 48 },
+        progress: {
+          ...zeros,
+          total: 48,
+          succeeded: 8,
+          pending: 40,
+        },
+      }),
+    );
+    const userChangeJob = userChange({ requestedBy: requester });
+    expect(progressLines(deviceChange)).toEqual([
+      '8 of 48 complete',
+      '40 pending',
+    ]);
+    expect(progressLines(userChangeJob)).toEqual([
+      '8 of 20 complete',
+      '10 pending · 2 failed',
+    ]);
   });
 });
 

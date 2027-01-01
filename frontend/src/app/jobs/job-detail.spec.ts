@@ -546,6 +546,8 @@ interface SetupOptions {
   reconcileError?: string;
   notice?: string;
   grants?: string[];
+  identityId?: string;
+  assetCoverage?: Array<{ action: string; coverage: 'all' | 'scoped' }>;
   phase?: number;
   categoryRows?: JobCategoryRow[];
   categoryTotal?: number;
@@ -641,12 +643,14 @@ function setup(options: SetupOptions = {}) {
   }));
   const session = signal({
     identity: {
-      id: person.id,
+      id: options.identityId ?? person.id,
       grants,
-      assetCoverage: grants.map((grant) => ({
-        action: grant.action,
-        coverage: 'all' as const,
-      })),
+      assetCoverage:
+        options.assetCoverage ??
+        grants.map((grant) => ({
+          action: grant.action,
+          coverage: 'all' as const,
+        })),
     },
   });
   TestBed.resetTestingModule();
@@ -3605,6 +3609,7 @@ describe('user import jobs', () => {
     ['rows-too-large', 'Rows too large'],
     ['source-expired', 'File no longer available'],
     ['unknown-refusal-code-x', 'Validation failed'],
+    ['constructor', 'Validation failed'],
   ] as const)(
     'shows the short label of refusal %s on the IMP page and never the raw code',
     (code, label) => {
@@ -3637,7 +3642,13 @@ describe('user import jobs', () => {
     [null, 'Validation failed'],
     ['storage-unavailable', 'Storage unavailable'],
     ['inventory-unavailable', 'Inventory unavailable'],
+    ['permission-changed', 'Permission changed'],
+    ['connection-changed', 'Connection changed'],
+    ['drive-unavailable', 'Drive unavailable'],
     ['key-unavailable', 'Validation failed'],
+    ['interrupted', 'Validation failed'],
+    ['export-too-large', 'Validation failed'],
+    ['sheet-write-failed', 'Validation failed'],
   ] as const)(
     'shows the failure label without a refusal code: %s',
     (failure, label) => {
@@ -3662,6 +3673,9 @@ describe('user import jobs', () => {
         `${formatTime(at)} · 0 rows checked. ${label}.`,
       );
       expect(text(element)).not.toContain('No update needed');
+      expect(text(element)).not.toContain('The export stopped');
+      expect(text(element)).not.toContain('Export too large');
+      expect(text(element)).not.toContain('Sheet write failed');
     },
   );
 
@@ -4326,6 +4340,44 @@ describe('user import jobs', () => {
     expect(element.querySelector('b')).toBeNull();
   });
 
+  it('values: keeps the category on both sides of a page break and on return', () => {
+    const firstPage = [
+      changeRow([attribute('attr:school.room', 'Room', '1', '2')], { row: 2 }),
+    ];
+    const secondPage = [
+      changeRow([attribute('attr:district.room', 'Room', '3', '4')], {
+        row: 2,
+      }),
+    ];
+    const categoryKeys = (page: HTMLElement) =>
+      [...page.querySelectorAll('.change-chip .change-key')].map(
+        (key) => key.textContent?.trim() ?? null,
+      );
+    const { element, store, fixture } = setup({
+      job: userChange(),
+      grants: ['jobs:read'],
+      userImportRows: firstPage,
+      userImportTotals: baseTotals(),
+      shownIndex: 0,
+      hasNext: true,
+      userImportPageCount: 2,
+    });
+    expect(categoryKeys(element)).toEqual(['school']);
+    store.shownIndex.set(1);
+    store.userImportRows.set(secondPage);
+    store.hasNext.set(false);
+    store.hasPrevious.set(true);
+    fixture.detectChanges();
+    expect(categoryKeys(element)).toEqual(['district']);
+    // Back returns to the first page and its category hint stays.
+    store.shownIndex.set(0);
+    store.userImportRows.set(firstPage);
+    store.hasNext.set(true);
+    store.hasPrevious.set(false);
+    fixture.detectChanges();
+    expect(categoryKeys(element)).toEqual(['school']);
+  });
+
   it('repeats the user name, email, and eye link on a page that starts with their next change', () => {
     const changes = [
       suspend,
@@ -4508,38 +4560,123 @@ describe('user import jobs', () => {
 
   it('shows each page with the answers the jobs API gives the four persons', () => {
     const rows = [changeRow()];
-    // Requester: both pages, the change link, and no eye without User Read.
+    const reader = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const globalReader = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const auditor = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const runningValidation = () =>
+      userValidation({
+        status: 'running',
+        finishedAt: null,
+        canCancel: true,
+        progress: {
+          total: 12,
+          succeeded: 4,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 8,
+        },
+        phase: null,
+        plan: null,
+        planJobs: null,
+        importSummary: {
+          mode: 'sync-changes',
+          planState: null,
+          proposed: 0,
+          rejected: 0,
+          refusal: null,
+        },
+      });
+    const runningChange = (overrides: Partial<JobDetail> = {}) =>
+      userChange({
+        status: 'running',
+        finishedAt: null,
+        canCancel: true,
+        progress: {
+          total: 20,
+          succeeded: 7,
+          failed: 1,
+          unknown: 1,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 11,
+        },
+        ...overrides,
+      });
+    const allRead = [
+      { action: 'jobs:read', coverage: 'all' as const },
+      { action: 'users:read', coverage: 'all' as const },
+    ];
+
+    // Requester: both pages, the change link, cancel by canCancel, and the eye with User Read.
     const requesterImp = setup({
-      job: userValidation(),
-      grants: ['jobs:read'],
+      job: runningValidation(),
+      grants: ['jobs:read', 'jobs:manage', 'users:read'],
+      identityId: person.id,
+      assetCoverage: allRead,
     }).element;
     expect(requesterImp.querySelector('h1')?.textContent?.trim()).toBe(
       'Validate user import',
     );
+    expect(button(requesterImp, 'Cancel pending work')).toBeDefined();
     const requesterChg = setup({
-      job: userChange(),
-      grants: ['jobs:read'],
+      job: runningChange(),
+      grants: ['jobs:read', 'jobs:manage', 'users:read'],
+      identityId: person.id,
+      assetCoverage: allRead,
       userImportRows: rows,
       userImportTotals: baseTotals(),
     }).element;
     expect(
       anchorByText(requesterChg, 'Import IMP-001')?.getAttribute('href'),
     ).toBe('/jobs/IMP-001');
-    expect(requesterChg.querySelector('.user-cell a')).toBeNull();
+    expect(
+      link(requesterChg, 'Open details for Avery Chen')?.getAttribute('href'),
+    ).toBe('/users/synthetic-user-1');
+    expect(button(requesterChg, 'Cancel pending work')).toBeDefined();
+
+    // The same requester without User Read keeps both pages and cancel, and loses the eye.
+    const requesterNoEyeChg = setup({
+      job: runningChange(),
+      grants: ['jobs:read', 'jobs:manage'],
+      identityId: person.id,
+      assetCoverage: [
+        { action: 'jobs:read', coverage: 'all' },
+        { action: 'jobs:manage', coverage: 'all' },
+      ],
+      userImportRows: rows,
+      userImportTotals: baseTotals(),
+    }).element;
+    expect(
+      anchorByText(requesterNoEyeChg, 'Import IMP-001')?.getAttribute('href'),
+    ).toBe('/jobs/IMP-001');
+    expect(requesterNoEyeChg.querySelector('.user-cell a')).toBeNull();
+    expect(button(requesterNoEyeChg, 'Cancel pending work')).toBeDefined();
 
     // Job Read over only the target units of the CHG: the IMP answers 404 and the CHG has no link.
+    const scopedRead = [
+      { action: 'jobs:read', coverage: 'scoped' as const },
+      { action: 'users:read', coverage: 'scoped' as const },
+    ];
     const scopedImp = setup({
       job: null,
       missing: true,
       grants: ['jobs:read', 'users:read'],
+      identityId: reader,
+      assetCoverage: scopedRead,
     }).element;
     expect(text(scopedImp)).toContain('Job not found');
     expect(text(scopedImp)).toContain(
       'This job does not exist or was removed.',
     );
     const scopedChg = setup({
-      job: userChange({ importDisplayId: null }),
+      job: runningChange({ importDisplayId: null }),
       grants: ['jobs:read', 'users:read'],
+      identityId: reader,
+      assetCoverage: scopedRead,
       userImportRows: rows,
       userImportTotals: baseTotals(),
     }).element;
@@ -4549,18 +4686,33 @@ describe('user import jobs', () => {
     expect(
       link(scopedChg, 'Open details for Avery Chen')?.getAttribute('href'),
     ).toBe('/users/synthetic-user-1');
+    expect(button(scopedChg, 'Cancel pending work')).toBeDefined();
+    // The scoped person follows the server canCancel answer.
+    const scopedNoCancel = setup({
+      job: runningChange({ importDisplayId: null, canCancel: false }),
+      grants: ['jobs:read', 'users:read'],
+      identityId: reader,
+      assetCoverage: scopedRead,
+      userImportRows: rows,
+      userImportTotals: baseTotals(),
+    }).element;
+    expect(button(scopedNoCancel, 'Cancel pending work')).toBeUndefined();
 
-    // Job Read in every unit: both pages and the link.
+    // Job Read in every unit: both pages, the link, the eye, and cancel.
     const globalImp = setup({
-      job: userValidation(),
-      grants: ['jobs:read'],
+      job: runningValidation(),
+      grants: ['jobs:read', 'users:read'],
+      identityId: globalReader,
+      assetCoverage: allRead,
     }).element;
     expect(globalImp.querySelector('h1')?.textContent?.trim()).toBe(
       'Validate user import',
     );
     const globalChg = setup({
-      job: userChange(),
+      job: runningChange(),
       grants: ['jobs:read', 'users:read'],
+      identityId: globalReader,
+      assetCoverage: allRead,
       userImportRows: rows,
       userImportTotals: baseTotals(),
     }).element;
@@ -4570,18 +4722,24 @@ describe('user import jobs', () => {
     expect(
       link(globalChg, 'Open details for Avery Chen')?.getAttribute('href'),
     ).toBe('/users/synthetic-user-1');
+    expect(button(globalChg, 'Cancel pending work')).toBeDefined();
 
     // Audit alone: both pages and the link, never the cancel, and never the eye.
     const auditImp = setup({
       job: userValidation(),
-      grants: ['jobs:read', 'audit:read'],
+      grants: ['audit:read'],
+      identityId: auditor,
+      assetCoverage: [],
     }).element;
     expect(auditImp.querySelector('h1')?.textContent?.trim()).toBe(
       'Validate user import',
     );
+    expect(button(auditImp, 'Cancel pending work')).toBeUndefined();
     const auditChg = setup({
       job: userChange({ canCancel: false }),
-      grants: ['jobs:read', 'audit:read'],
+      grants: ['audit:read'],
+      identityId: auditor,
+      assetCoverage: [],
       userImportRows: rows,
       userImportTotals: baseTotals(),
     }).element;

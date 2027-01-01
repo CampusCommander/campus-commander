@@ -49,6 +49,14 @@ const reader = {
   id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
   displayName: 'Maya Chen',
 };
+const globalReader = {
+  id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+  displayName: 'Jordan Lee',
+};
+const auditor = {
+  id: 'dddddddd-dddd-4444-8ddd-dddddddddddd',
+  displayName: 'Sam Patel',
+};
 
 const suspend: UserImportChange = {
   type: 'status',
@@ -206,13 +214,16 @@ interface HeldAnswer {
 
 /** One job on the server double. A test changes a field, and the next read answers it. */
 class UserImportJob {
-  status: JobStatus = 'completed';
+  status: JobStatus;
   revision = 4;
   canCancel = false;
   cancelRequest: { at: string; by: typeof admin } | null = null;
   allPending = false;
+  allSucceeded = false;
   namePrefix = '';
-  importedDisplayId: string | null = null;
+  sourceName = 'users.csv';
+  importedDisplayId: string | null = 'IMP-001';
+  userOverride: TestUser[] | null = null;
   planState: 'open' | 'executed' | 'cancelled' | 'expired' | null = 'executed';
   readonly requests: string[] = [];
   heldRows = false;
@@ -227,14 +238,23 @@ class UserImportJob {
   ) {
     this.displayId = displayId;
     this.jobId = jobId;
+    // A mixed user change has an unknown result, so the server answers needs-review.
+    this.status = kind === 'validate' ? 'completed' : 'needs-review';
   }
 
   users(): TestUser[] {
+    if (this.userOverride)
+      return this.userOverride.map((user) => ({ ...user }));
     return baseUsers.map((user) => ({
       ...user,
       userName: `${this.namePrefix}${user.userName}`,
-      outcome: this.allPending ? 'pending' : user.outcome,
-      failureText: this.allPending ? null : user.failureText,
+      outcome: this.allPending
+        ? 'pending'
+        : this.allSucceeded
+          ? 'succeeded'
+          : user.outcome,
+      failureText:
+        this.allPending || this.allSucceeded ? null : user.failureText,
     }));
   }
 
@@ -326,27 +346,20 @@ class UserImportJob {
         cancelRequest: this.cancelRequest,
       });
     }
-    const totals = this.allPending
-      ? {
-          total: 8,
-          succeeded: 0,
-          failed: 0,
-          unknown: 0,
-          skipped: 0,
-          expired: 0,
-          cancelled: 0,
-          pending: 8,
-        }
-      : {
-          total: 8,
-          succeeded: 4,
-          failed: 1,
-          unknown: 1,
-          skipped: 1,
-          expired: 0,
-          cancelled: 1,
-          pending: 0,
-        };
+    const totals = {
+      total: 0,
+      succeeded: 0,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 0,
+    };
+    for (const user of this.users()) {
+      totals[user.outcome]++;
+      totals.total++;
+    }
     return jobSummarySchema.parse({
       jobId: this.jobId,
       displayId: this.displayId,
@@ -391,7 +404,7 @@ class UserImportJob {
         },
         exportFile: null,
         importSource: {
-          name: 'users.csv',
+          name: this.sourceName,
           sourceType: 'csv',
           sizeBytes: 1024,
           rowsRead: 12,
@@ -472,6 +485,13 @@ class UserImportJob {
           : {}),
       });
     }
+    const changeUsers = this.users();
+    const failedUsers = changeUsers.filter(
+      (user) => user.outcome === 'failed',
+    ).length;
+    const unknownUsers = changeUsers.filter(
+      (user) => user.outcome === 'unknown',
+    ).length;
     return jobDetailSchema.parse({
       ...summary,
       confirmedBy: admin,
@@ -485,13 +505,13 @@ class UserImportJob {
       correlationId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
       latestActivity: {
         at: now,
-        failed: { count: this.allPending ? 0 : 1, operations: [] },
-        unknown: { count: this.allPending ? 0 : 1, operations: [] },
+        failed: { count: failedUsers, operations: [] },
+        unknown: { count: unknownUsers, operations: [] },
       },
       exportFile: null,
       importSource: null,
       plan: null,
-      importDisplayId: this.importedDisplayId ?? 'IMP-001',
+      importDisplayId: this.importedDisplayId,
       planJobs: null,
       executionCounts: null,
     });
@@ -552,8 +572,15 @@ const changeJob = (
   jobId = '2b2b2b2b-2b2b-4b2b-8b2b-2b2b2b2b2b2b',
 ) => new UserImportJob('change', displayId, jobId);
 
+type Profile =
+  | 'requester'
+  | 'requester-no-user-read'
+  | 'scoped'
+  | 'global'
+  | 'audit';
+
 interface MockState {
-  identity: 'admin' | 'reader';
+  profile: Profile;
   requests: string[];
   listRequests: string[];
   jobs: Record<string, UserImportJob>;
@@ -562,12 +589,77 @@ interface MockState {
 
 function resetState(jobs: UserImportJob[]): MockState {
   return {
-    identity: 'admin',
+    profile: 'requester',
     requests: [],
     listRequests: [],
     jobs: Object.fromEntries(jobs.map((job) => [job.displayId, job])),
     forbidden: [],
   };
+}
+
+/** The session identity that `api/src/app/jobs/jobs.ts` admits for each person. */
+function sessionIdentity(profile: Profile) {
+  const platform = (actions: string[]) =>
+    actions.map((action) => ({ action, scope: { kind: 'platform' as const } }));
+  const preferences = { theme: 'system', navigationCollapsed: false };
+  switch (profile) {
+    case 'requester':
+      return {
+        ...admin,
+        permissionVersion: 1,
+        permissions: [],
+        grants: platform(['jobs:read', 'jobs:manage', 'users:read']),
+        assetCoverage: ['jobs:read', 'jobs:manage', 'users:read'].map(
+          (action) => ({ action, coverage: 'all' as const }),
+        ),
+        preferences,
+      };
+    case 'requester-no-user-read':
+      return {
+        ...admin,
+        permissionVersion: 1,
+        permissions: [],
+        grants: platform(['jobs:read', 'jobs:manage']),
+        assetCoverage: ['jobs:read', 'jobs:manage'].map((action) => ({
+          action,
+          coverage: 'all' as const,
+        })),
+        preferences,
+      };
+    case 'scoped':
+      return {
+        ...reader,
+        permissionVersion: 1,
+        permissions: [],
+        grants: platform(['jobs:read', 'users:read']),
+        assetCoverage: [
+          { action: 'jobs:read', coverage: 'scoped' as const },
+          { action: 'users:read', coverage: 'scoped' as const },
+        ],
+        preferences,
+      };
+    case 'global':
+      return {
+        ...globalReader,
+        permissionVersion: 1,
+        permissions: [],
+        grants: platform(['jobs:read', 'users:read']),
+        assetCoverage: ['jobs:read', 'users:read'].map((action) => ({
+          action,
+          coverage: 'all' as const,
+        })),
+        preferences,
+      };
+    case 'audit':
+      return {
+        ...auditor,
+        permissionVersion: 1,
+        permissions: [],
+        grants: platform(['audit:read']),
+        assetCoverage: [],
+        preferences,
+      };
+  }
 }
 
 /** Signs in a person and answers each Jobs route as the API does. */
@@ -599,23 +691,8 @@ async function signIn(page: Page, jobs: UserImportJob[]): Promise<MockState> {
       });
     if (path === '/api/customer') return answer({ customer: null });
     if (path === '/api/auth/session') {
-      const person = state.identity === 'admin' ? admin : reader;
-      const grants = ['jobs:read', 'users:read', 'jobs:manage'];
       return answer({
-        identity: {
-          ...person,
-          permissionVersion: 1,
-          permissions: [],
-          grants: grants.map((action) => ({
-            action,
-            scope: { kind: 'platform' },
-          })),
-          assetCoverage: grants.map((action) => ({
-            action,
-            coverage: 'all',
-          })),
-          preferences: { theme: 'light', navigationCollapsed: false },
-        },
+        identity: sessionIdentity(state.profile),
         csrfToken: 'a'.repeat(64),
         expiresAt: new Date(Date.parse(now) + 3_600_000).toISOString(),
       });
@@ -648,7 +725,16 @@ async function signIn(page: Page, jobs: UserImportJob[]): Promise<MockState> {
     const job = state.jobs[displayId];
     if (!job) return answer({ reason: 'job-not-found' }, 404);
     job.requests.push(`${part ?? 'job'}${url.search}`);
-    if (!part) return answer(job.detail());
+    if (!part) {
+      // The scoped person holds Job Read over the change job but not the validation.
+      if (job.kind === 'validate' && state.profile === 'scoped')
+        return answer({ reason: 'job-not-found' }, 404);
+      const detail = { ...job.detail() };
+      if (job.kind === 'change' && state.profile === 'scoped')
+        detail.importDisplayId = null;
+      if (state.profile === 'audit') detail.canCancel = false;
+      return answer(detail);
+    }
     if (part === 'cancel') {
       job.cancelRequest = { at: now, by: admin };
       job.revision += 1;
@@ -794,8 +880,12 @@ test('lists the IMP and CHG rows and filters by both import labels on the option
   await expect(impRow).toContainText('Plan executed');
   const chgRow = page.getByRole('row', { name: /CHG-001/ });
   await expect(chgRow).toContainText('Import changes');
-  await expect(chgRow).toContainText('8 of 8 complete');
-  await expect(chgRow).toContainText('All updates confirmed');
+  await expect(chgRow).toContainText('Needs review');
+  await expect(chgRow).toContainText('4 succeeded');
+  await expect(chgRow).toContainText(
+    '1 failed · 1 unknown · 1 skipped · 1 cancelled',
+  );
+  await expect(chgRow).not.toContainText('All updates confirmed');
   await expect(chgRow).toContainText('8 users');
   await expect(chgRow).not.toContainText('Import user changes');
   await expect(page.locator('.jobs-table')).not.toContainText(
@@ -849,6 +939,37 @@ test('lists the IMP and CHG rows and filters by both import labels on the option
   expect(chg.requests).toEqual([]);
 });
 
+test('shows a completed user change only when every update succeeded', async ({
+  page,
+}) => {
+  const chg = changeJob();
+  chg.status = 'completed';
+  chg.allSucceeded = true;
+  const state = await signIn(page, [chg]);
+  await page.goto('/jobs');
+  const row = page.getByRole('row', { name: /CHG-001/ });
+  await expect(row).toContainText('Completed');
+  await expect(row).toContainText('8 of 8 complete');
+  await expect(row).toContainText('All updates confirmed');
+  await expect(row).not.toContainText('failed');
+  await page.goto('/jobs/CHG-001');
+  await expect(table(page)).toHaveAttribute('aria-busy', 'false');
+  await expect(page.getByText('Job CHG-001 · Completed')).toBeVisible();
+  expect(await counters(page)).toEqual({
+    Succeeded: '8',
+    Failed: '0',
+    Unknown: '0',
+    Expired: '0',
+    Pending: '0',
+    Skipped: '0',
+    Cancelled: '0',
+  });
+  await expect(page.getByRole('tab')).toHaveText(['All 14', 'Failed 0']);
+  expect(state.requests.filter((line) => line.includes('/operations'))).toEqual(
+    [],
+  );
+});
+
 test('shows the IMP page with its three identity lines, contract label, and no table or counters', async ({
   page,
 }) => {
@@ -884,6 +1005,202 @@ test('shows the IMP page with its three identity lines, contract label, and no t
   expect(state.requests.filter((line) => line.includes('/operations'))).toEqual(
     [],
   );
+});
+
+test('shows both pages with the answers the API gives each of the four persons', async ({
+  page,
+}) => {
+  const imp = validationJob();
+  imp.status = 'running';
+  imp.startedAt = at(-5);
+  imp.planState = null;
+  imp.canCancel = true;
+  const chg = changeJob();
+  chg.status = 'running';
+  chg.canCancel = true;
+  chg.allPending = true;
+  const state = await signIn(page, [imp, chg]);
+
+  // The requester with User Read: both pages, the change link, the eye, and cancel.
+  state.profile = 'requester';
+  await page.goto('/jobs/IMP-001');
+  await expect(
+    page.getByRole('heading', { name: 'Validate user import', exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Cancel pending work', exact: true }),
+  ).toBeVisible();
+  await page.goto('/jobs/CHG-001');
+  await expect(table(page)).toHaveAttribute('aria-busy', 'false');
+  await expect(
+    page.getByRole('link', { name: 'Import IMP-001', exact: true }),
+  ).toHaveAttribute('href', '/jobs/IMP-001');
+  await expect(
+    page.getByRole('link', { name: 'Open details for Person 1' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Cancel pending work', exact: true }),
+  ).toBeVisible();
+
+  // The requester without User Read keeps the link and cancel, and loses the eye.
+  state.profile = 'requester-no-user-read';
+  await page.goto('/jobs/CHG-001');
+  await expect(table(page)).toHaveAttribute('aria-busy', 'false');
+  await expect(
+    page.getByRole('link', { name: 'Import IMP-001', exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('link', { name: 'Open details for Person 1' }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole('button', { name: 'Cancel pending work', exact: true }),
+  ).toBeVisible();
+
+  // Job Read over each target unit: the IMP is 404, the CHG has no link; eye and cancel stay.
+  state.profile = 'scoped';
+  await page.goto('/jobs/IMP-001');
+  await expect(page.getByText('Job not found', { exact: true })).toBeVisible();
+  await expect(
+    page.getByText('This job does not exist or was removed.', { exact: true }),
+  ).toBeVisible();
+  await page.goto('/jobs/CHG-001');
+  await expect(table(page)).toHaveAttribute('aria-busy', 'false');
+  await expect(page.locator('app-job-detail')).not.toContainText('IMP-001');
+  await expect(page.locator('app-job-detail')).not.toContainText(/validation/i);
+  await expect(
+    page.getByRole('link', { name: 'Open details for Person 1' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Cancel pending work', exact: true }),
+  ).toBeVisible();
+
+  // Job Read in every unit: both pages, the link, the eye, and cancel.
+  state.profile = 'global';
+  await page.goto('/jobs/IMP-001');
+  await expect(
+    page.getByRole('heading', { name: 'Validate user import', exact: true }),
+  ).toBeVisible();
+  await page.goto('/jobs/CHG-001');
+  await expect(table(page)).toHaveAttribute('aria-busy', 'false');
+  await expect(
+    page.getByRole('link', { name: 'Import IMP-001', exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('link', { name: 'Open details for Person 1' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Cancel pending work', exact: true }),
+  ).toBeVisible();
+
+  // Audit alone: both pages and the link, never the cancel, and never the eye.
+  state.profile = 'audit';
+  await page.goto('/jobs/IMP-001');
+  await expect(
+    page.getByRole('heading', { name: 'Validate user import', exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Cancel pending work', exact: true }),
+  ).toHaveCount(0);
+  await page.goto('/jobs/CHG-001');
+  await expect(table(page)).toHaveAttribute('aria-busy', 'false');
+  await expect(
+    page.getByRole('link', { name: 'Import IMP-001', exact: true }),
+  ).toHaveAttribute('href', '/jobs/IMP-001');
+  await expect(
+    page.getByRole('link', { name: 'Open details for Person 1' }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole('button', { name: 'Cancel pending work', exact: true }),
+  ).toHaveCount(0);
+});
+
+test('keeps the category on both sides of a page break and on return', async ({
+  page,
+}) => {
+  const chg = changeJob();
+  chg.userOverride = [
+    {
+      row: 2,
+      userId: 'synthetic-user-1',
+      userName: 'Person 1',
+      primaryEmail: 'person1@example.org',
+      outcome: 'succeeded',
+      failureText: null,
+      changes: [
+        suspend,
+        move,
+        attribute('attr:school.bus', 'Bus', false, true),
+        attribute('attr:school.grade', 'Grade', 8, 9),
+        attribute('attr:school.seat', 'Seat', null, '12'),
+      ],
+    },
+    {
+      row: 3,
+      userId: 'synthetic-user-2',
+      userName: 'Person 2',
+      primaryEmail: 'person2@example.org',
+      outcome: 'succeeded',
+      failureText: null,
+      changes: [
+        attribute('attr:school.room', 'Room', '1', '2'),
+        attribute('attr:school.tags', 'Tags', ['Band'], ['Band', 'Robotics']),
+        attribute('attr:school.meta', 'Meta', 'a', 'b'),
+        attribute('attr:school.club', 'Club', 'x', 'y'),
+      ],
+    },
+    {
+      row: 4,
+      userId: 'synthetic-user-3',
+      userName: 'Person 3',
+      primaryEmail: 'person3@example.org',
+      outcome: 'succeeded',
+      failureText: null,
+      changes: [
+        attribute('attr:school.room', 'Room', '204', null),
+        attribute('attr:district.room', 'Room', 'A', 'B'),
+      ],
+    },
+  ];
+  await signIn(page, [chg]);
+  await page.goto('/jobs/CHG-001');
+  await expect(table(page)).toHaveAttribute('aria-busy', 'false');
+  await expect(footer(page)).toHaveText('1–10 of 11 changes');
+  const pageOneChips = await rowsOf(page)
+    .locator('.change-chip')
+    .allInnerTexts();
+  expect(pageOneChips.at(-1)?.replace(/\s+/g, ' ').trim()).toBe('Room school');
+  await expect.poll(() => chg.requests.length).toBe(4);
+  expect(chg.requests).toEqual([
+    'job',
+    'user-import-rows?view=all&page=0',
+    'job',
+    'user-import-rows?view=all&page=0',
+  ]);
+
+  await page.getByRole('button', { name: 'Next results page' }).click();
+  await expect(footer(page)).toHaveText('11–11 of 11 changes');
+  await expect(rowsOf(page)).toHaveCount(1);
+  await expect(rowsOf(page).first().locator('td').nth(0)).toContainText(
+    'Person 3',
+  );
+  const pageTwoChip = rowsOf(page).locator('.change-chip').first();
+  await expect(pageTwoChip).toContainText('Room');
+  await expect(pageTwoChip.locator('.change-key')).toHaveText('district');
+  expect(chg.requests.slice(4)).toEqual([
+    'job',
+    'user-import-rows?view=all&page=1',
+  ]);
+
+  await page.getByRole('button', { name: 'Previous results page' }).click();
+  await expect(footer(page)).toHaveText('1–10 of 11 changes');
+  const returnedChips = await rowsOf(page)
+    .locator('.change-chip')
+    .allInnerTexts();
+  expect(returnedChips.at(-1)?.replace(/\s+/g, ' ').trim()).toBe('Room school');
+  expect(chg.requests.slice(6)).toEqual([
+    'job',
+    'user-import-rows?view=all&page=0',
+  ]);
 });
 
 test('shows the CHG page with its counters, tabs, footer, rows, and both pages', async ({
@@ -945,7 +1262,7 @@ test('shows the CHG page with its counters, tabs, footer, rows, and both pages',
     'Reactivate',
     'Grade',
     'Seat',
-    'Room',
+    'Room school',
   ]);
   await expect(rowsOf(page).nth(4)).toContainText('Google refused the change.');
   await expect(rowsOf(page).nth(8)).toContainText(
@@ -1129,7 +1446,7 @@ test('a held rows answer does not paint over another person', async ({
   chg.heldRows = false;
   await expect.poll(() => chg.heldAnswers.length).toBe(1);
   // Another person signs in.
-  state.identity = 'reader';
+  state.profile = 'scoped';
   chg.namePrefix = 'New ';
   await page
     .getByRole('button', { name: 'District Admin', exact: true })
@@ -1367,7 +1684,7 @@ test('spacing and contrast hold on the list row, filter, and both pages in light
   const chg = changeJob();
   await signIn(page, [imp, chg]);
   for (const colorScheme of ['light', 'dark'] as const) {
-    await page.emulateMedia({ colorScheme });
+    await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
     for (const [width, height] of [
       [1440, 900],
       [320, 800],
@@ -1376,6 +1693,7 @@ test('spacing and contrast hold on the list row, filter, and both pages in light
       await page.setViewportSize({ width, height });
       await page.goto('/jobs');
       await expect(page.locator('.jobs-table tbody tr')).toHaveCount(2);
+      await expectEffectiveTheme(page, colorScheme);
       await page.evaluate(() => document.fonts.ready);
       await page.screenshot({
         path: join(shots, `list-${colorScheme}-${width}x${height}.png`),
@@ -1437,6 +1755,7 @@ test('spacing and contrast hold on the list row, filter, and both pages in light
         }),
       ).toBeVisible();
       await expect.poll(() => imp.requests.length).toBeGreaterThanOrEqual(2);
+      await expectEffectiveTheme(page, colorScheme);
       await page.evaluate(() => document.fonts.ready);
       await page.screenshot({
         path: join(shots, `imp-${colorScheme}-${width}x${height}.png`),
@@ -1452,6 +1771,7 @@ test('spacing and contrast hold on the list row, filter, and both pages in light
 
       await page.goto('/jobs/CHG-001');
       await expect(table(page)).toHaveAttribute('aria-busy', 'false');
+      await expectEffectiveTheme(page, colorScheme);
       await page.evaluate(() => document.fonts.ready);
       await page.screenshot({
         path: join(shots, `chg-${colorScheme}-${width}x${height}.png`),
@@ -1482,8 +1802,10 @@ test('spacing and contrast hold on the list row, filter, and both pages in light
     }
   }
   await page.setViewportSize({ width: 320, height: 800 });
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
   await page.goto('/jobs/CHG-001');
   await expect(table(page)).toHaveAttribute('aria-busy', 'false');
+  await expectEffectiveTheme(page, 'light');
   await expectSidewaysTable(
     page,
     'User import results table',
@@ -1491,27 +1813,187 @@ test('spacing and contrast hold on the list row, filter, and both pages in light
     async () => undefined,
     page.getByRole('tab', { name: /^All/ }),
   );
-  await page.getByRole('tab', { name: /^Failed/ }).focus();
-  await expectFocusIndicator(page);
-  await page.emulateMedia({ colorScheme: 'dark' });
-  await page.getByRole('tab', { name: /^Failed/ }).focus();
-  await expectFocusIndicator(page);
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+    await page.getByRole('tab', { name: /^Failed/ }).focus();
+    await expectEffectiveTheme(page, colorScheme);
+    await expectFocusIndicator(page);
+  }
 });
 
+test('long source names and long attribute categories stay inside their containers', async ({
+  page,
+}) => {
+  const imp = validationJob();
+  const chg = changeJob();
+  chg.userOverride = [
+    {
+      row: 2,
+      userId: 'synthetic-user-1',
+      userName: 'Person 1',
+      primaryEmail: 'person1@example.org',
+      outcome: 'succeeded',
+      failureText: null,
+      changes: [
+        attribute(
+          'attr:SchoolTransportationAssignments.locker',
+          'Locker',
+          'A1',
+          'B2',
+        ),
+        attribute(
+          'attr:DistrictTransportationAssignments.locker',
+          'Locker',
+          'C3',
+          'D4',
+        ),
+      ],
+    },
+  ];
+  await signIn(page, [imp, chg]);
+  const longName = `${'f'.repeat(251)}.csv`;
+  const shortName =
+    'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.csv';
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+    for (const [width, height] of [
+      [1440, 900],
+      [320, 800],
+      [1440, 500],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await page.goto('/jobs/CHG-001');
+      await expect(table(page)).toHaveAttribute('aria-busy', 'false');
+      await expectEffectiveTheme(page, colorScheme);
+      await page.evaluate(() => document.fonts.ready);
+      await expectSurfaceLayout(page, page.locator('app-job-detail'));
+      const categoryBoxes = await page
+        .locator('.user-import-table .change-chip .change-key')
+        .evaluateAll((keys) =>
+          keys.map((key) => {
+            const box = key.getBoundingClientRect();
+            const cell = key.closest('td')!.getBoundingClientRect();
+            return {
+              text: key.textContent?.trim() ?? '',
+              inside: box.left >= cell.left - 1 && box.right <= cell.right + 1,
+            };
+          }),
+        );
+      expect(categoryBoxes).toHaveLength(2);
+      for (const entry of categoryBoxes)
+        expect(entry.inside, entry.text).toBe(true);
+      await page.screenshot({
+        path: join(
+          shots,
+          `long-category-${colorScheme}-${width}x${height}.png`,
+        ),
+        fullPage: true,
+        animations: 'disabled',
+      });
+
+      for (const [label, name] of [
+        ['255', longName],
+        ['64', shortName],
+      ] as const) {
+        imp.sourceName = name;
+        await page.goto('/jobs/IMP-001');
+        await expect(
+          page.getByRole('heading', {
+            name: 'Validate user import',
+            exact: true,
+          }),
+        ).toBeVisible();
+        await expectEffectiveTheme(page, colorScheme);
+        await page.evaluate(() => document.fonts.ready);
+        await expectSurfaceLayout(page, page.locator('app-job-detail'));
+        const inside = await page
+          .locator('.user-import-source')
+          .evaluate((source) => {
+            const box = source.getBoundingClientRect();
+            const card = source
+              .closest('.identity.card')!
+              .getBoundingClientRect();
+            return {
+              right: card.right - box.right,
+              scroll: source.scrollWidth - source.clientWidth,
+            };
+          });
+        expect(inside.right, `${label} name card edge`).toBeGreaterThanOrEqual(
+          0,
+        );
+        expect(inside.scroll, `${label} name overflow`).toBeLessThanOrEqual(1);
+        await page.screenshot({
+          path: join(
+            shots,
+            `long-name-${label}-${colorScheme}-${width}x${height}.png`,
+          ),
+          fullPage: true,
+          animations: 'disabled',
+        });
+      }
+    }
+  }
+});
+
+async function expectEffectiveTheme(
+  page: Page,
+  scheme: 'light' | 'dark',
+): Promise<void> {
+  const palette =
+    scheme === 'dark'
+      ? { token: '#1e1e1e', app: 'rgb(18, 18, 18)', card: 'rgb(30, 30, 30)' }
+      : {
+          token: '#ffffff',
+          app: 'rgb(248, 250, 252)',
+          card: 'rgb(255, 255, 255)',
+        };
+  await expect
+    .poll(() =>
+      page.evaluate(() => document.documentElement.dataset['theme'] ?? ''),
+    )
+    .toBe('system');
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        getComputedStyle(document.documentElement)
+          .getPropertyValue('--cc-surface-card')
+          .trim(),
+      ),
+    )
+    .toBe(palette.token);
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => getComputedStyle(document.documentElement).backgroundColor,
+      ),
+    )
+    .toBe(palette.app);
+  const card = page.locator('.card').first();
+  if (await card.count())
+    await expect
+      .poll(() => card.evaluate((el) => getComputedStyle(el).backgroundColor))
+      .toBe(palette.card);
+}
+
 async function capture(page: Page, name: string) {
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
+  await expectEffectiveTheme(page, 'light');
   await page.evaluate(() => document.fonts.ready);
   await page.screenshot({
     path: join(shots, `${name}-light.png`),
     fullPage: true,
     animations: 'disabled',
   });
-  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+  await expectEffectiveTheme(page, 'dark');
+  await page.evaluate(() => document.fonts.ready);
   await page.screenshot({
     path: join(shots, `${name}-dark.png`),
     fullPage: true,
     animations: 'disabled',
   });
-  await page.emulateMedia({ colorScheme: 'light' });
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
+  await expectEffectiveTheme(page, 'light');
 }
 
 async function expectSurfaceLayout(
