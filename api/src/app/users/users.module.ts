@@ -8,11 +8,14 @@ import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseModule } from '../database/database.module';
 import { DatabaseService } from '../database/database.service';
 import { exportFiles } from '../devices/device-exports';
+import { importFiles } from '../devices/device-imports';
 import { JobStartModule } from '../jobs/job-start.module';
 import { JobStart } from '../jobs/job-start';
 import { OrchestrationModule } from '../orchestration/orchestration.module';
 import { UserExportsController } from './user-exports.controller';
 import { UserExports } from './user-exports';
+import { UserImportsController } from './user-imports.controller';
+import { UserImports } from './user-imports';
 import { UserPasswordResets } from './user-password-resets';
 import { UserPasswordResetsController } from './user-password-resets.controller';
 import { UserPreviewFiles } from './user-preview-files';
@@ -31,6 +34,7 @@ import { UsersService } from './users.service';
   controllers: [
     UsersController,
     UserExportsController,
+    UserImportsController,
     UserPasswordResetsController,
   ],
   providers: [
@@ -66,6 +70,26 @@ import { UsersService } from './users.service';
         UsersService,
         ConfigurationService,
       ],
+    },
+    {
+      // The user import routes write and read the job folder and start their flow through the job
+      // start seam. The factory only holds the location, so the store opens on first use and the
+      // built API starts with no deployment configuration (as on Devices).
+      provide: UserImports,
+      useFactory: (
+        database: DatabaseService,
+        jobStart: JobStart,
+        configuration: ConfigurationService,
+      ) =>
+        new UserImports(
+          database,
+          importFiles(
+            configuration.deployment?.artifacts.location ?? '',
+            (location) => createJobFileStore({ location }),
+          ),
+          jobStart,
+        ),
+      inject: [DatabaseService, JobStart, ConfigurationService],
     },
     {
       provide: UserPasswordResets,

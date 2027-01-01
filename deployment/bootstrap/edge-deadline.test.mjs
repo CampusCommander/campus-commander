@@ -279,7 +279,7 @@ test('the ten-second body deadline covers unfinished GET, HEAD, and POST input',
       // A GET on the upload path is not an upload. It keeps the ordinary deadline.
       send(fixture.port, fixture.cert, {
         method: 'GET',
-        path: `${importUploadPath}?mode=sync-changes&name=devices-2026-10-29.csv`,
+        path: `${importUploadPath[0]}?mode=sync-changes&name=devices-2026-10-29.csv`,
         headers: { 'content-length': 2 },
         body: 'x',
       }),
@@ -405,7 +405,7 @@ test('the long body deadline applies only to POST on the exact upload path', asy
     answer: (request, response) => {
       if (
         request.method === 'POST' &&
-        request.url.startsWith(importUploadPath)
+        request.url.startsWith(importUploadPath[0])
       ) {
         request.on('data', () => undefined);
         request.on('end', () => response.end('api'));
@@ -423,20 +423,20 @@ test('the long body deadline applies only to POST on the exact upload path', asy
     const [upload, get, head, ordinary, early] = await Promise.all([
       // The upload finishes its body after the ordinary deadline, before the long one.
       sendSlowBody(fixture.port, fixture.cert, {
-        path: `${importUploadPath}?mode=sync-changes&name=devices-2026-10-29.csv`,
+        path: `${importUploadPath[0]}?mode=sync-changes&name=devices-2026-10-29.csv`,
         size: 20,
         first: 2,
         ms: 600,
       }),
       send(fixture.port, fixture.cert, {
         method: 'GET',
-        path: `${importUploadPath}?mode=sync-changes&name=devices-2026-10-29.csv`,
+        path: `${importUploadPath[0]}?mode=sync-changes&name=devices-2026-10-29.csv`,
         headers: { 'content-length': 2 },
         body: 'x',
       }),
       send(fixture.port, fixture.cert, {
         method: 'HEAD',
-        path: importUploadPath,
+        path: importUploadPath[0],
         headers: { 'content-length': 2 },
         body: 'x',
       }),
@@ -500,18 +500,22 @@ test('the listener carries the thirty-minute upload deadline and keeps the base 
   }
   // The path rule names both the method and the exact path.
   const deadlines = { request: 7, importUpload: 11 };
-  assert.equal(requestDeadline('POST', importUploadPath, deadlines), 11);
+  assert.equal(requestDeadline('POST', importUploadPath[0], deadlines), 11);
   assert.equal(
-    requestDeadline('POST', `${importUploadPath}?mode=a&name=b`, deadlines),
+    requestDeadline('POST', `${importUploadPath[0]}?mode=a&name=b`, deadlines),
     11,
   );
-  assert.equal(requestDeadline('GET', importUploadPath, deadlines), 7);
+  assert.equal(requestDeadline('GET', importUploadPath[0], deadlines), 7);
   assert.equal(
-    requestDeadline('HEAD', `${importUploadPath}?mode=a`, deadlines),
+    requestDeadline('HEAD', `${importUploadPath[0]}?mode=a`, deadlines),
     7,
   );
   assert.equal(
-    requestDeadline('POST', `${importUploadPath}/IMP-001/execute`, deadlines),
+    requestDeadline(
+      'POST',
+      `${importUploadPath[0]}/IMP-001/execute`,
+      deadlines,
+    ),
     7,
   );
   assert.equal(requestDeadline('POST', '/api/devices/exports', deadlines), 7);

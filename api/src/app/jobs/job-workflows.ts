@@ -14,6 +14,7 @@ import { directorySyncWorkflows } from './directory-sync-workflows';
 import { deviceSyncWorkflows } from '../devices/device-sync-workflows';
 import { deviceWriteWorkflows } from '../devices/device-write-workflows';
 import { userExportWorkflows } from '../users/user-export-workflows';
+import { userImportWorkflows } from '../users/user-import-workflows';
 import { userSyncWorkflows } from '../users/user-sync-workflows';
 import { userWriteWorkflows } from '../users/user-write-workflows';
 
@@ -45,6 +46,7 @@ defineJobWorkflows([
   ...directorySyncWorkflows,
   ...userWriteWorkflows,
   ...userExportWorkflows,
+  ...userImportWorkflows,
   ...deviceWriteWorkflows,
   ...auditReportWorkflows,
   // The two full syncs ride the same generic execution flow (slice 7b, ruling 2).

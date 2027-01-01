@@ -184,6 +184,7 @@ test('the production registry holds the sync, export, value, directory sync, and
       ['userAttributeUpdate', 'job_execution_poll'],
       ['userAccountAction', 'job_execution_poll'],
       ['userExport', 'job_execution'],
+      ['userImportValidate', 'job_execution'],
       ['deviceUpdate', 'job_execution'],
       ['deviceStatus', 'job_execution'],
       ['deviceCommand', 'job_execution_poll'],
@@ -207,6 +208,24 @@ test('S5-B5 workflow the user export workflow is job_execution', async () => {
     'The user export workflow module holds one workflow.',
   );
   assert.equal(registry.JOB_WORKFLOWS.get('userExport'), 'job_execution');
+});
+
+test('S5-B7 workflow the user import validation workflow is job_execution and no change type is registered', async () => {
+  const { userImportWorkflows } = await import(
+    '../users/user-import-workflows.ts'
+  );
+  assert.ok(
+    isDeepStrictEqual(
+      [...userImportWorkflows],
+      [['userImportValidate', 'job_execution']],
+    ),
+    'The user import workflow module holds one validation workflow.',
+  );
+  assert.equal(
+    registry.JOB_WORKFLOWS.get('userImportValidate'),
+    'job_execution',
+  );
+  assert.equal(registry.JOB_WORKFLOWS.has('userImportApply'), false);
 });
 
 test('A8: JobStart.create uses a chosen job ID and otherwise generates one', async () => {
@@ -284,6 +303,7 @@ test('G17: the entity refresh, the Access follow-up, and the report start call J
       relative.endsWith('jobs/directory-sync.ts') ||
       relative.endsWith('devices/devices.service.ts') ||
       relative.endsWith('devices/device-imports.ts') ||
+      relative.endsWith('users/user-imports.ts') ||
       relative.endsWith('users/users.service.ts') ||
       relative.endsWith('audit/audit-reports.ts');
     assert.equal(
@@ -316,6 +336,7 @@ test('G17: the entity refresh, the Access follow-up, and the report start call J
     'app/jobs/jobs.module.ts',
     'app/users/user-account-previews.ts',
     'app/users/user-exports.ts',
+    'app/users/user-imports.ts',
     'app/users/users.module.ts',
     'app/users/users.service.ts',
   ]);
