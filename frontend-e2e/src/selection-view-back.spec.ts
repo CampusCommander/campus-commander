@@ -127,21 +127,34 @@ class Server {
   private expiredAt: string | null = null;
   private readonly holds = new Map<
     string,
-    { begin: () => void; gate: Promise<'answer' | 'fail'> }
+    {
+      begin: () => void;
+      wait: () => Promise<'answer' | 'fail'>;
+    }
   >();
 
   constructor(private readonly grid: Grid) {}
 
-  /** Holds every request of one path until the returned event releases them. */
+  /**
+   * Holds the requests of one path until the returned event releases them. Requests
+   * that arrive after the release answer as usual.
+   */
   hold(path: string): Hold {
     let begin: () => void = () => undefined;
     const started = new Promise<void>((resolve) => (begin = resolve));
-    let release: (result: 'answer' | 'fail') => void = () => undefined;
-    const gate = new Promise<'answer' | 'fail'>(
-      (resolve) => (release = resolve),
-    );
-    this.holds.set(path, { begin, gate });
-    return { started, release };
+    const waiters: Array<(result: 'answer' | 'fail') => void> = [];
+    const release = (result: 'answer' | 'fail') => {
+      this.holds.delete(path);
+      for (const resolve of waiters.splice(0)) resolve(result);
+    };
+    this.holds.set(path, {
+      begin,
+      wait: () => new Promise((resolve) => waiters.push(resolve)),
+    });
+    return {
+      started,
+      release: (result = 'answer') => release(result),
+    };
   }
 
   /** The person leaves the selection behind, as an ended selection would. */
@@ -197,7 +210,7 @@ class Server {
     const hold = this.holds.get(path);
     if (hold) {
       hold.begin();
-      if ((await hold.gate) === 'fail') throw new SelectionReadFailure();
+      if ((await hold.wait()) === 'fail') throw new SelectionReadFailure();
     }
     if (path === '/selection/ops')
       for (const op of body.ops as Op[]) this.apply(op);
@@ -440,5 +453,112 @@ for (const grid of [devices, users])
       expect(await sawRowText(page)).toBe(false);
       expect(server.queries.length).toBeGreaterThan(0);
       expect(server.queries.every((body) => body?.selection)).toBe(true);
+    });
+
+    test('enters Show All Selected when the selection spec arrives before the selection answer', async ({
+      page,
+    }) => {
+      const server = await open(page, grid);
+      await openSelectedRowDetails(page, grid, server);
+      await watchForRowText(page, grid.text(2));
+      server.queries.length = 0;
+      const specBefore = server.fulfilled['/selection'] ?? 0;
+      const hold = server.hold('/selection/resolve');
+
+      await backLink(page, grid).click();
+      await hold.started;
+      await expect
+        .poll(() => server.fulfilled['/selection'] ?? 0)
+        .toBeGreaterThan(specBefore);
+      hold.release('answer');
+
+      await expect(button(page, 'Show All Records')).toBeVisible();
+      await expect(total(page, 1)).toBeVisible();
+      await expect(cell(page, grid, 1)).toBeVisible();
+      await expect(cell(page, grid, 2)).toHaveCount(0);
+      expect(await sawRowText(page)).toBe(false);
+      expect(server.queries.length).toBeGreaterThan(0);
+      expect(server.queries.every((body) => body?.selection)).toBe(true);
+    });
+
+    test('shows all records after Back when the selection is empty', async ({
+      page,
+    }) => {
+      const server = await open(page, grid);
+      await openSelectedRowDetails(page, grid, server);
+      server.clearSelection();
+      server.queries.length = 0;
+      const queryBefore = server.fulfilled['/query'] ?? 0;
+      const hold = server.hold('/selection');
+
+      await backLink(page, grid).click();
+      await hold.started;
+      // The grid reads the selected view (no row yet) while the spec is unknown.
+      await expect
+        .poll(() => server.fulfilled['/query'] ?? 0)
+        .toBeGreaterThan(queryBefore);
+      expect(server.queries.every((body) => body?.selection)).toBe(true);
+      hold.release('answer');
+
+      await expect(cell(page, grid, 1)).toBeVisible();
+      await expect(cell(page, grid, 2)).toBeVisible();
+      await expect(button(page, 'Show All Selected (0)')).toBeVisible();
+      await expect(button(page, 'Show All Records')).toHaveCount(0);
+      await expect(total(page, 0)).toBeVisible();
+    });
+
+    test('shows all records after Back when the selection is expired', async ({
+      page,
+    }) => {
+      const server = await open(page, grid);
+      await openSelectedRowDetails(page, grid, server);
+      server.expireSelection();
+      server.queries.length = 0;
+      const queryBefore = server.fulfilled['/query'] ?? 0;
+      const hold = server.hold('/selection');
+
+      await backLink(page, grid).click();
+      await hold.started;
+      await expect
+        .poll(() => server.fulfilled['/query'] ?? 0)
+        .toBeGreaterThan(queryBefore);
+      expect(server.queries.every((body) => body?.selection)).toBe(true);
+      hold.release('answer');
+
+      await expect(cell(page, grid, 1)).toBeVisible();
+      await expect(cell(page, grid, 2)).toBeVisible();
+      await expect(button(page, 'Show All Selected (0)')).toBeVisible();
+      await expect(button(page, 'Show All Records')).toHaveCount(0);
+      await expect(total(page, 0)).toBeVisible();
+    });
+
+    test('shows all records after Back when the selection spec read fails', async ({
+      page,
+    }) => {
+      const server = await open(page, grid);
+      await openSelectedRowDetails(page, grid, server);
+      server.queries.length = 0;
+      const specBefore = server.fulfilled['/selection'] ?? 0;
+      const hold = server.hold('/selection');
+
+      await backLink(page, grid).click();
+      await hold.started;
+      await expect(
+        page.getByText('Total Selected: …', { exact: true }),
+      ).toBeVisible();
+      await expect(cell(page, grid, 1)).toBeVisible();
+      await expect(cell(page, grid, 2)).toHaveCount(0);
+
+      hold.release('fail');
+
+      await expect(cell(page, grid, 2)).toBeVisible();
+      // The grid's own all-records query reads the spec again. The wait ended on the
+      // failed read, so that later spec does not reopen Show All Selected.
+      await expect
+        .poll(() => server.fulfilled['/selection'] ?? 0)
+        .toBeGreaterThan(specBefore);
+      await expect(button(page, 'Show All Records')).toHaveCount(0);
+      await expect(cell(page, grid, 1)).toBeVisible();
+      await expect(cell(page, grid, 2)).toBeVisible();
     });
   });
