@@ -306,7 +306,8 @@ export function executionPhase(
   if (
     input.action !== 'export-devices' &&
     input.action !== 'export-users' &&
-    input.action !== 'validate-device-import'
+    input.action !== 'validate-device-import' &&
+    input.action !== 'validate-user-import'
   )
     return null;
   const phases = input.type === null ? undefined : reads[input.type]?.phases;
@@ -326,7 +327,11 @@ export function executionPhase(
   // The refresh phase of a validation job reports one resumable step across the stale check and
   // the Google read: done counts the devices of finished fetchFromApi batches, and total stays
   // unknown until selectStale ends (scope item 8).
-  if (input.action === 'validate-device-import' && name === 'refresh') {
+  if (
+    (input.action === 'validate-device-import' ||
+      input.action === 'validate-user-import') &&
+    name === 'refresh'
+  ) {
     const selectStale = input.steps.find(
       (entry) => entry.step_name === 'selectStale',
     );

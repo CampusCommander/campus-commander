@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import http from 'node:http';
 import { createRequire } from 'node:module';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import 'reflect-metadata';
 import { isDeepStrictEqual } from 'node:util';
 import {
   JOB_BATCH_INPUT_MAX_BYTES,
+  USER_IMPORT_CONFIRM_PHRASE,
   createCsvReader,
   createCsvWriter,
   userAttributeCategoriesSchema,
@@ -19,7 +20,11 @@ import {
   userImportJobOptionsSchema,
 } from '@campus/application-contracts';
 import {
+  batchPath,
+  batchResultsPath,
   createJobFileStore,
+  importNotRunPath,
+  importUsersPath,
   jobConfigPath,
   resultsPath,
   uploadPath,
@@ -27,6 +32,9 @@ import {
 import { proxyApplication } from '../bootstrap/application-edge.mjs';
 import { JobStepFrame } from '../../worker/src/job-steps.ts';
 import { userImportJobTypes } from '../../worker/src/user-import-steps.ts';
+import { userImportApplyJobTypes } from '../../worker/src/user-import-apply-job-types.ts';
+import * as batchDouble from '../../libs/google-connection/src/lib/batch-fake.mjs';
+import { accountDirectory } from '../../worker/src/user-account-job.fixture.mjs';
 import { clearAccessRows } from './access-cleanup.mjs';
 import { clearJobs } from './job-cleanup.mjs';
 
@@ -73,6 +81,7 @@ export async function qualifyUserImportRoutes({
     { Jobs },
     { UserImports },
     { UserImportsController },
+    { UserImportExecute },
     { UsersService },
     { JOB_WORKFLOWS },
     { OrchestrationStartError },
@@ -91,6 +100,7 @@ export async function qualifyUserImportRoutes({
     import(`${api}/jobs/jobs.ts`),
     import(`${api}/users/user-imports.ts`),
     import(`${api}/users/user-imports.controller.ts`),
+    import(`${api}/users/user-import-execute.ts`),
     import(`${api}/users/users.service.ts`),
     import(`${api}/jobs/job-workflows.ts`),
     import(`${api}/orchestration/orchestration-start-error.ts`),
@@ -115,6 +125,28 @@ export async function qualifyUserImportRoutes({
     'SELECT customer_id AS customer,active,generation FROM cc.google_connection WHERE singleton',
   );
   const { customer } = connection;
+  const b8Credential = await adminRow(
+    `SELECT g.id AS credential,g.envelope,g.delegated_subject
+       FROM cc.google_connection c JOIN cc.google_credentials g ON g.id=c.credential_id
+      WHERE c.singleton`,
+  );
+  const b8Envelope = {
+    format: 1,
+    keyId: 'fixture-key',
+    iv: '0123456789abcdef',
+    tag: '0123456789abcdefghijkl',
+    ciphertext: 'Zml4dHVyZQ',
+  };
+  if (b8Credential?.envelope === null)
+    await admin(
+      'UPDATE cc.google_credentials SET envelope=$2::jsonb WHERE id=$1',
+      [b8Credential.credential, JSON.stringify(b8Envelope)],
+    );
+  if (b8Credential?.delegated_subject === null)
+    await admin(
+      'UPDATE cc.google_credentials SET delegated_subject=$2 WHERE id=$1',
+      [b8Credential.credential, 'fixture@example.org'],
+    );
   const numbers = await admin(
     `SELECT format('%I.%I',schemaname,sequencename) AS name,last_value AS last FROM pg_sequences
       WHERE schemaname='cc' AND sequencename LIKE 'job\\_number\\_%'`,
@@ -254,12 +286,36 @@ export async function qualifyUserImportRoutes({
 
   const artifactDir = await mkdtemp(join(tmpdir(), 'cc-uri-'));
   const jobStore = await createJobFileStore({ location: artifactDir });
+  const storeFault = { match: null };
+  const storeProxy = {
+    write: async (path, source, maxBytes) => {
+      if (storeFault.match !== null && storeFault.match(path)) {
+        storeFault.match = null;
+        throw new Error('fixture jobConfig write fault');
+      }
+      return await jobStore.write(path, source, maxBytes);
+    },
+    writeJson: async (path, value, maxBytes) => {
+      if (storeFault.match !== null && storeFault.match(path)) {
+        storeFault.match = null;
+        throw new Error('fixture jobConfig write fault');
+      }
+      return await jobStore.writeJson(path, value, maxBytes);
+    },
+    openRead: async (path) => await jobStore.openRead(path),
+    readJson: async (path, maxBytes) => await jobStore.readJson(path, maxBytes),
+    exists: async (path) => await jobStore.exists(path),
+  };
   const files = importFiles(artifactDir, (location) =>
     createJobFileStore({ location }),
   );
   const starts = [];
+  const startAttempts = [];
+  const startFault = { before: null };
   const orchestration = {
     startJobExecution: async (input) => {
+      startAttempts.push(input);
+      if (startFault.before !== null) await startFault.before(input);
       starts.push(input);
       return `ur-kestra-${randomUUID()}`;
     },
@@ -270,6 +326,7 @@ export async function qualifyUserImportRoutes({
     location: artifactDir,
     installerBatchConcurrency: 5,
     workflows: JOB_WORKFLOWS,
+    store: async () => storeProxy,
   });
   const {
     host,
@@ -285,6 +342,7 @@ export async function qualifyUserImportRoutes({
     password,
     database: name,
     max: 4,
+    application_name: 'ur-race-api',
   });
   pool.on('error', () => undefined);
   const database = new DatabaseService({ deployment: undefined });
@@ -318,6 +376,9 @@ export async function qualifyUserImportRoutes({
   const importsService = new UserImports(database, files, jobStart, () =>
     Date.now(),
   );
+  const executeService = new UserImportExecute(database, jobStart, files, {
+    clock: () => Date.now(),
+  });
   const devices = {
     sync: async () => ({ customerId: customer }),
     readScope: async () => ({ coverage: 'all' }),
@@ -332,7 +393,10 @@ export async function qualifyUserImportRoutes({
   const deviceExecute = {};
   class ConfigurationServiceToken {}
   for (const [tokens, target] of [
-    [[UsersService, UserImports, AuthService], UserImportsController],
+    [
+      [UsersService, UserImports, UserImportExecute, AuthService],
+      UserImportsController,
+    ],
     [
       [
         DevicesService,
@@ -351,6 +415,7 @@ export async function qualifyUserImportRoutes({
     providers: [
       { provide: UsersService, useValue: usersService },
       { provide: UserImports, useValue: importsService },
+      { provide: UserImportExecute, useValue: executeService },
       { provide: DevicesService, useValue: devices },
       { provide: DeviceImportsService, useValue: deviceImports },
       { provide: DeviceImportExecuteService, useValue: deviceExecute },
@@ -433,6 +498,10 @@ export async function qualifyUserImportRoutes({
     call(caller, 'POST', `users/imports/${displayId}/cancel`, body);
   const revalidate = (caller, displayId, body = {}) =>
     call(caller, 'POST', `users/imports/${displayId}/revalidate`, body);
+  const execute = (caller, displayId, body) =>
+    call(caller, 'POST', `users/imports/${displayId}/execute`, body);
+  const deviceExecuteCall = (caller, displayId, body) =>
+    call(caller, 'POST', `devices/imports/${displayId}/execute`, body);
   const deviceReport = (caller, displayId) =>
     call(caller, 'GET', `devices/imports/${displayId}/report`);
   const deviceFile = (caller, displayId) =>
@@ -499,7 +568,7 @@ export async function qualifyUserImportRoutes({
     },
   );
   const noop = async () => undefined;
-  const runFlow = async (jobId) => {
+  const runFlow = async (jobId, options = {}) => {
     const db = frameDatabase();
     const definition = userImportJobTypes({
       database: db,
@@ -550,40 +619,42 @@ export async function qualifyUserImportRoutes({
       },
       signal,
     );
-    const split = await frame.run(
-      {
-        step: 'split',
-        customerId: customer,
-        jobId,
-        executionId: begun.executionId,
-      },
-      signal,
-    );
-    for (const batch of split.batches)
-      for (const step of split.steps)
+    if (!options.stopAfterSource) {
+      const split = await frame.run(
+        {
+          step: 'split',
+          customerId: customer,
+          jobId,
+          executionId: begun.executionId,
+        },
+        signal,
+      );
+      for (const batch of split.batches)
+        for (const step of split.steps)
+          await frame.run(
+            {
+              step,
+              customerId: customer,
+              jobId,
+              executionId: begun.executionId,
+              batch,
+              attempt: 0,
+            },
+            signal,
+          );
+      for (const step of split.after)
         await frame.run(
           {
             step,
             customerId: customer,
             jobId,
             executionId: begun.executionId,
-            batch,
+            batch: 0,
             attempt: 0,
           },
           signal,
         );
-    for (const step of split.after)
-      await frame.run(
-        {
-          step,
-          customerId: customer,
-          jobId,
-          executionId: begun.executionId,
-          batch: 0,
-          attempt: 0,
-        },
-        signal,
-      );
+    }
     await frame.run(
       {
         step: 'finalize',
@@ -604,6 +675,184 @@ export async function qualifyUserImportRoutes({
     );
   const jobOf = async (jobId) =>
     await adminRow('SELECT * FROM cc.jobs WHERE job_id=$1', [jobId]);
+  const newCategory = async (label, fields) => {
+    const schemaId = `ur-b8-${label}-${randomUUID().slice(0, 8)}`;
+    const schemaName = `URB8${label}${tag}`;
+    const rows = fields.map((field, index) => ({
+      fieldId: `fld-${schemaId}-${index}`,
+      fieldName: field.fieldName,
+      displayName: field.displayName ?? field.fieldName,
+      fieldType: field.fieldType ?? 'STRING',
+      multiValued: field.multiValued ?? false,
+      indexed: true,
+      readAccessType: 'ADMINS_AND_SELF',
+      numericIndexingSpec: null,
+      holders: 0,
+    }));
+    const etag = `"ur-b8-${label}-${tag}"`;
+    made.categories.push(schemaId);
+    await admin(
+      `INSERT INTO cc.user_attribute_categories(customer_id,schema_id,schema_name,display_name,
+        etag,fields,read_at)
+       VALUES($1,$2,$3,$4,$5,$6::jsonb,
+         (SELECT read_at FROM cc.user_attribute_category_state WHERE customer_id=$1))`,
+      [
+        customer,
+        schemaId,
+        schemaName,
+        `UR B8 ${label}`,
+        etag,
+        JSON.stringify(rows),
+      ],
+    );
+    return {
+      schemaId,
+      schemaName,
+      displayName: `UR B8 ${label}`,
+      etag,
+      fields: rows,
+      holders: 0,
+      readAt: null,
+    };
+  };
+  /** The real worker frame, job type, and Google writer against one directory double. */
+  const runApplyFlow = async (jobId, directory) => {
+    const clock = directory.clock;
+    const correlationId = randomUUID();
+    const db = frameDatabase();
+    const [definition] = userImportApplyJobTypes({
+      database: db,
+      credential: {
+        open: async () => ({
+          subject: 'connection@example.org',
+          serviceAccount: {
+            client_email: 'fixture@project.iam.gserviceaccount.com',
+            private_key: 'synthetic-private-key',
+            private_key_id: 'fixture',
+          },
+        }),
+      },
+      writer: directory.writer,
+      reader: directory.writer,
+      cache: { increment: noop, publish: noop },
+      now: () => new Date(clock.time),
+    });
+    assert.ok(definition, 'The worker registers userImportApply.');
+    const frame = new JobStepFrame({
+      database: db,
+      store: jobStore,
+      types: new Map([[definition.type, definition]]),
+      now: () => new Date(clock.time),
+    });
+    const call = (step, extra) =>
+      frame.run(
+        { step, customerId: customer, jobId, correlationId, ...extra },
+        AbortSignal.timeout(60_000),
+      );
+    const begun = await call('begin', {
+      kestraExecutionId: `ur-apply-${randomUUID()}`,
+    });
+    const split = await call('split', { executionId: begun.executionId });
+    for (const batch of split.batches)
+      await call('updateApiData', {
+        executionId: begun.executionId,
+        batch,
+        attempt: 0,
+      });
+    let round = 0;
+    for (;;) {
+      const answer = await call('verifyApiData', {
+        executionId: begun.executionId,
+        round,
+        attempt: 0,
+      });
+      round += 1;
+      if (answer.done) break;
+      clock.time += answer.waitSeconds * 1000;
+    }
+    const finalize = await call('finalize', {
+      executionId: begun.executionId,
+    });
+    return { executionId: begun.executionId, split, finalize, round };
+  };
+  const makeDirectory = (ids, stateById, hooks = {}) => {
+    const directory = accountDirectory(batchDouble, ids, {
+      orgUnitPath: inside,
+      ...hooks,
+    });
+    for (const [id, state] of Object.entries(stateById)) {
+      const user = directory.users.get(id);
+      assert.ok(user, `The directory holds ${id}.`);
+      user.orgUnitPath = state.orgUnitPath ?? inside;
+      user.suspended = state.suspended ?? false;
+      if (state.customSchemas !== undefined)
+        user.customSchemas = structuredClone(state.customSchemas);
+    }
+    return directory;
+  };
+  const jobDetail = async (who, displayId) =>
+    await jobsPage.detail(
+      { identity: { id: who.id, permissionVersion: 1 } },
+      customer,
+      displayId,
+    );
+  const rowsOf = async (who, displayId, view = 'all', page = 1) =>
+    await jobsPage.userImportRows(
+      { identity: { id: who.id, permissionVersion: 1 } },
+      customer,
+      displayId,
+      { view, page },
+    );
+  /** Upload, validate, and return the open plan of one row. */
+  const planFor = async (actor, name, options = {}) => {
+    const user = await addUser({
+      full_name: name,
+      ...(options.user ?? {}),
+    });
+    const row = options.row
+      ? options.row(user)
+      : {
+          userId: user,
+          name,
+          email: `${user}@example.org`,
+          path: options.path ?? inside,
+          ...(options.newStatus === undefined
+            ? { newStatus: 'SUSPENDED' }
+            : options.newStatus === null
+              ? {}
+              : { newStatus: options.newStatus }),
+        };
+    const csv = options.categories
+      ? await csvWith([row], options.categories)
+      : await csvFor([row]);
+    const uploaded = await upload(actor, csv);
+    assert.equal(uploaded.status, 201, uploaded.text);
+    await runFlow(uploaded.answer.jobId);
+    const proposed = await report(actor, uploaded.answer.displayId, 'proposed');
+    assert.equal(proposed.status, 200, proposed.text);
+    assert.ok(proposed.answer.plan, 'The validation holds a plan.');
+    return {
+      user,
+      jobId: uploaded.answer.jobId,
+      displayId: uploaded.answer.displayId,
+      plan: proposed.answer.plan,
+    };
+  };
+  const linkedApplyJobs = async (planJobId, activeOnly = true) =>
+    await admin(
+      `SELECT j.job_id,j.display_id,j.status,j.deleted_at
+         FROM cc.jobs j JOIN cc.import_plans p ON p.apply_job_id=j.job_id
+        WHERE p.job_id=$1${activeOnly ? ' AND p.deleted_at IS NULL AND j.deleted_at IS NULL' : ''}`,
+      [planJobId],
+    );
+  const applyJobCount = async (who) =>
+    (
+      await adminRow(
+        `SELECT count(*)::int AS n FROM cc.jobs
+          WHERE requested_by=$1 AND type='userImportApply'`,
+        [who.id],
+      )
+    ).n;
   const statsOf = async (who) => ({
     jobs: (
       await adminRow(
@@ -632,17 +881,18 @@ export async function qualifyUserImportRoutes({
       .sort();
 
   /** Build a CSV with fixed headers and checksums. */
-  const csvFor = async (rows) => {
+  const csvWith = async (rows, categories = []) => {
     const writer = createCsvWriter();
-    const columns = userEditColumns([]);
+    const columns = userEditColumns(categories);
     let text = writer.start() + writer.row(columns.map(({ header }) => header));
     for (const input of rows) {
       const alternate = input.newStatus === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
+      const attributes = Object.entries(input.attributes ?? {});
       const checksum = await userEditRowChecksum({
         userId: userEditUserIdCell(input.userId),
         newStatus: alternate,
         orgUnitPath: input.path ?? '',
-        attributes: [],
+        attributes,
       });
       const values = {
         userId: userEditUserIdCell(input.userId),
@@ -652,11 +902,13 @@ export async function qualifyUserImportRoutes({
         newStatus: input.newStatus ?? '',
         orgUnitPath: input.path ?? '',
         checksum,
+        ...Object.fromEntries(attributes),
       };
       text += writer.row(columns.map(({ key }) => values[key] ?? ''));
     }
     return text;
   };
+  const csvFor = (rows) => csvWith(rows);
   const check = async (name, body) => {
     try {
       await body();
@@ -684,6 +936,7 @@ export async function qualifyUserImportRoutes({
   let mainDisplayId;
   let csvMain;
   let deviceActor;
+  let b8;
 
   try {
     await admin('UPDATE cc.google_connection SET active=true WHERE singleton');
@@ -2606,7 +2859,7 @@ export async function qualifyUserImportRoutes({
       }
     });
 
-    await check('S5-B7 no write and no Execute', async () => {
+    await check('S5-B7 no write for the validation alone', async () => {
       // A synthetic stale in-scope user makes the Google double take one positive read.
       const staleUser = await addUser({ org_unit_path: inside });
       await admin(
@@ -2648,31 +2901,6 @@ export async function qualifyUserImportRoutes({
         false,
         'The staff user stays unread.',
       );
-      const execute = await call(
-        A,
-        'POST',
-        `users/imports/${mainDisplayId}/execute`,
-        { planId: mainExecution, planRevision: 1 },
-      );
-      assert.equal(execute.status, 404, execute.text);
-      const apiOrigin = `http://127.0.0.1:${app.getHttpServer().address().port}`;
-      const direct = await fetch(
-        `${apiOrigin}/api/users/imports/${mainDisplayId}/execute`,
-        {
-          method: 'POST',
-          headers: {
-            ...A.headers,
-            origin,
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify({
-            planId: mainExecution,
-            planRevision: 1,
-          }),
-        },
-      );
-      const directText = await direct.text();
-      assert.equal(direct.status, 404, `Direct API Execute: ${directText}`);
       const source = await import('node:fs/promises').then((m) =>
         m.readFile(
           new URL('../../api/src/app/users/user-imports.ts', import.meta.url),
@@ -2685,6 +2913,21 @@ export async function qualifyUserImportRoutes({
         'userImportApply',
       ])
         assert.equal(source.includes(name), false, name);
+      const executeSource = await import('node:fs/promises').then((m) =>
+        m.readFile(
+          new URL(
+            '../../api/src/app/users/user-import-execute.ts',
+            import.meta.url,
+          ),
+          'utf8',
+        ),
+      );
+      for (const name of [
+        'cc.lock_import_plan',
+        'cc.execute_import_plan',
+        'userImportApply',
+      ])
+        assert.equal(executeSource.includes(name), true, name);
     });
 
     await check('S5-B7 two requests', async () => {
@@ -2772,6 +3015,3320 @@ export async function qualifyUserImportRoutes({
       );
       assert.equal(starts.at(-1).jobId, repeats[0].answer.jobId);
     });
+
+    await check(
+      'S5-B8 execute through the edge runs one job and pages its not-run rows',
+      async () => {
+        const first = await addUser();
+        const second = await addUser();
+        const csv = await csvFor([
+          {
+            userId: first,
+            name: 'Exec One',
+            email: 'exec1@example.org',
+            path: inside,
+            newStatus: 'SUSPENDED',
+          },
+          {
+            userId: second,
+            name: 'Exec Two',
+            email: 'exec2@example.org',
+            path: inside,
+            newStatus: 'SUSPENDED',
+          },
+        ]);
+        const uploaded = await upload(A, csv);
+        assert.equal(uploaded.status, 201, uploaded.text);
+        const validationJob = uploaded.answer.jobId;
+        const displayId = uploaded.answer.displayId;
+        await runFlow(validationJob);
+        const proposed = await report(A, displayId, 'proposed');
+        assert.equal(proposed.status, 200, proposed.text);
+        const plan = proposed.answer.plan;
+        assert.ok(plan, 'The validation holds a plan.');
+        assert.equal(proposed.answer.counts.proposed, 2);
+        assert.equal(proposed.answer.summary.suspensions, 2);
+        const body = {
+          planId: plan.planId,
+          planRevision: plan.revision,
+          typedPhrase: 'SUSPEND',
+        };
+        const startsBefore = starts.length;
+        const wrongWord = await execute(A, displayId, {
+          ...body,
+          typedPhrase: 'suspend',
+        });
+        assert.equal(wrongWord.status, 422, wrongWord.text);
+        assert.equal(starts.length, startsBefore);
+        const otherG = await execute(G, displayId, body);
+        assert.equal(otherG.status, 404, otherG.text);
+        const otherWrong = await execute(G, displayId, {
+          ...body,
+          typedPhrase: 'wrong',
+        });
+        assert.equal(otherWrong.status, 404, otherWrong.text);
+        const missingBulk = await person({
+          roles: [{ actions: ['users:read', 'users:write'], paths: [inside] }],
+        });
+        const refusedBulk = await execute(missingBulk, displayId, body);
+        assert.equal(refusedBulk.status, 403, refusedBulk.text);
+        assert.equal(starts.length, startsBefore);
+        const deviceDisplayId = deviceJob.display_id;
+        const cross = await person({
+          roles: [
+            {
+              actions: [
+                'users:read',
+                'users:write',
+                'users:bulk-actions',
+                'devices:read',
+                'devices:write',
+                'devices:bulk-actions',
+              ],
+              paths: [inside],
+            },
+          ],
+        });
+        const userOnDevice = await deviceExecuteCall(cross, displayId, body);
+        assert.ok(userOnDevice.status === 404, userOnDevice.text);
+        const deviceOnUser = await execute(A, deviceDisplayId, body);
+        assert.equal(deviceOnUser.status, 404, deviceOnUser.text);
+        // Between validation and execution one user changes its unit and must drop out.
+        await admin('UPDATE cc.users SET org_unit_path=$1 WHERE user_id=$2', [
+          staff,
+          second,
+        ]);
+        const answered = await execute(A, displayId, body);
+        assert.equal(answered.status, 200, answered.text);
+        assert.equal(answered.answer.receipt.action, 'apply-user-import');
+        assert.equal(answered.answer.receipt.status, 'accepted');
+        assert.equal(answered.answer.receipt.userCount, 1);
+        assert.equal(answered.answer.notRunCount, 1);
+        assert.match(answered.answer.receipt.displayId, /^CHG-/);
+        assert.equal(answered.answer.plan.state, 'executed');
+        assert.equal(answered.answer.plan.revision, 2);
+        assert.equal(starts.length, startsBefore + 1);
+        const changeJob = answered.answer.receipt.jobId;
+        assert.equal(starts.at(-1).jobId, changeJob);
+        assert.equal(await jobStore.exists(importUsersPath(changeJob)), true);
+        assert.equal(await jobStore.exists(importNotRunPath(changeJob)), true);
+        const changeRow = await jobOf(changeJob);
+        assert.equal(changeRow.requested_by, A.id);
+        assert.equal(changeRow.type, 'userImportApply');
+        assert.equal(changeRow.action, 'apply-user-import');
+        const again = await execute(A, displayId, body);
+        assert.equal(again.status, 200, again.text);
+        same(again.answer, answered.answer, 'The stored receipt is equal.');
+        assert.equal(starts.length, startsBefore + 1);
+        const notRun = await report(A, displayId, 'not-run');
+        assert.equal(notRun.status, 200, notRun.text);
+        assert.equal(notRun.answer.total, 1);
+        assert.equal(notRun.answer.rows.length, 1);
+        assert.equal(notRun.answer.rows[0].userId, second);
+        assert.equal(
+          notRun.answer.rows[0].notRun?.reason,
+          'changed-after-validation',
+        );
+        assert.equal(
+          JSON.stringify(notRun.answer).includes(
+            answered.answer.receipt.displayId,
+          ),
+          false,
+        );
+      },
+    );
+
+    await check(
+      'S5-B8 apply through the edge writes each user once and reconciles the job, rows, and not-run counts',
+      async () => {
+        const cat = await newCategory('A', [
+          { fieldName: 'Club', multiValued: true },
+          { fieldName: 'Room' },
+        ]);
+        const target = `${inside}/Next`;
+        units[target] = `ur-${randomUUID().slice(0, 12)}`;
+        made.units.push(units[target]);
+        await admin(
+          `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,name) VALUES($1,$2,$3,'UR')`,
+          [customer, units[target], target],
+        );
+        const actor = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write', 'users:bulk-actions'],
+              paths: [inside, target],
+            },
+          ],
+        });
+        const suspendUser = await addUser({ full_name: 'Sus Pend' });
+        const reactivateUser = await addUser({
+          suspended: true,
+          full_name: 'Re Activate',
+        });
+        const moveUser = await addUser({ full_name: 'Move Me' });
+        const listUser = await addUser({
+          full_name: 'List Me',
+          custom_schemas: {
+            [cat.schemaName]: { Club: ['Chess', 'Art'], Room: 'R1' },
+          },
+        });
+        const clearUser = await addUser({
+          full_name: 'Clear Me',
+          custom_schemas: { [cat.schemaName]: { Room: 'R4' } },
+        });
+        const dropUser = await addUser({ full_name: 'Drop Me' });
+        const csv = await csvWith(
+          [
+            {
+              userId: suspendUser,
+              name: 'Sus Pend',
+              email: `${suspendUser}@example.org`,
+              path: inside,
+              newStatus: 'SUSPENDED',
+            },
+            {
+              userId: reactivateUser,
+              name: 'Re Activate',
+              email: `${reactivateUser}@example.org`,
+              path: inside,
+              status: 'SUSPENDED',
+              newStatus: 'ACTIVE',
+            },
+            {
+              userId: moveUser,
+              name: 'Move Me',
+              email: `${moveUser}@example.org`,
+              path: target,
+            },
+            {
+              userId: listUser,
+              name: 'List Me',
+              email: `${listUser}@example.org`,
+              path: inside,
+              attributes: { [`${cat.schemaName}.Club`]: 'Robotics\nChess' },
+            },
+            {
+              userId: clearUser,
+              name: 'Clear Me',
+              email: `${clearUser}@example.org`,
+              path: inside,
+              attributes: { [`${cat.schemaName}.Room`]: '[clear]' },
+            },
+            {
+              userId: dropUser,
+              name: 'Drop Me',
+              email: `${dropUser}@example.org`,
+              path: inside,
+              newStatus: 'SUSPENDED',
+            },
+          ],
+          [cat],
+        );
+        const uploaded = await upload(actor, csv);
+        assert.equal(uploaded.status, 201, uploaded.text);
+        const validationJob = uploaded.answer.jobId;
+        const displayId = uploaded.answer.displayId;
+        await runFlow(validationJob);
+        const proposed = await report(actor, displayId, 'proposed');
+        assert.equal(proposed.status, 200, proposed.text);
+        const plan = proposed.answer.plan;
+        assert.ok(plan, 'The validation holds an open plan.');
+        assert.equal(proposed.answer.counts.proposed, 6);
+        assert.ok(proposed.answer.summary.suspensions > 0);
+        // Move one validated row out of scope before Execute: its row does not run.
+        await admin(
+          'UPDATE cc.users SET org_unit_path=$1 WHERE customer_id=$2 AND user_id=$3',
+          [staff, customer, dropUser],
+        );
+        const body = {
+          planId: plan.planId,
+          planRevision: plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        };
+        const startsBefore = starts.length;
+        const answered = await execute(actor, displayId, body);
+        assert.equal(answered.status, 200, answered.text);
+        assert.equal(answered.answer.receipt.action, 'apply-user-import');
+        assert.equal(answered.answer.receipt.status, 'accepted');
+        assert.equal(answered.answer.receipt.userCount, 5);
+        assert.equal(answered.answer.notRunCount, 1);
+        assert.equal(starts.length, startsBefore + 1);
+        const changeJob = answered.answer.receipt.jobId;
+        const changeRow = await jobOf(changeJob);
+        assert.equal(changeRow.type, 'userImportApply');
+        assert.equal(changeRow.action, 'apply-user-import');
+        assert.equal(changeRow.requested_by, actor.id);
+        const config = await configOf(changeJob);
+        assert.equal(config.type, 'userImportApply');
+        assert.equal(config.data.users.length, 5);
+        const importUsers = await jobStore.readJson(
+          importUsersPath(changeJob),
+          JOB_BATCH_INPUT_MAX_BYTES,
+        );
+        assert.equal(importUsers.users.length, 5);
+        assert.equal(importUsers.notRun, 1);
+        const importNotRun = await jobStore.readJson(
+          importNotRunPath(changeJob),
+          JOB_BATCH_INPUT_MAX_BYTES,
+        );
+        same(
+          importNotRun.rows,
+          [{ batch: 0, row: 7, reason: 'changed-after-validation' }],
+          'The not-run file names only the dropped row.',
+        );
+        assert.equal(JSON.stringify(importNotRun).includes(dropUser), false);
+        assert.equal(
+          config.data.users.some((item) => dropUser in item),
+          false,
+        );
+
+        const directory = makeDirectory(
+          [suspendUser, reactivateUser, moveUser, listUser, clearUser],
+          {
+            [suspendUser]: { orgUnitPath: inside, suspended: false },
+            [reactivateUser]: { orgUnitPath: inside, suspended: true },
+            [moveUser]: { orgUnitPath: inside, suspended: false },
+            [listUser]: {
+              orgUnitPath: inside,
+              suspended: false,
+              customSchemas: {
+                [cat.schemaName]: { Club: ['Chess', 'Art'], Room: 'R1' },
+              },
+            },
+            [clearUser]: {
+              orgUnitPath: inside,
+              suspended: false,
+              customSchemas: { [cat.schemaName]: { Room: 'R4' } },
+            },
+          },
+        );
+        const applied = await runApplyFlow(changeJob, directory);
+        const appliedResults =
+          applied.finalize.failureCount > 0
+            ? await jobStore
+                .readJson(
+                  batchResultsPath(
+                    changeJob,
+                    applied.executionId,
+                    'updateApiData',
+                    0,
+                  ),
+                  JOB_BATCH_INPUT_MAX_BYTES,
+                )
+                .catch(() => null)
+            : null;
+        assert.equal(
+          applied.finalize.status,
+          'completed',
+          JSON.stringify(appliedResults).slice(0, 2500),
+        );
+        assert.equal(applied.finalize.successCount, 5);
+        assert.equal(applied.finalize.failureCount, 0);
+        const writes = directory.writes();
+        assert.equal(writes.length, 5, JSON.stringify(writes));
+        const writeOf = new Map(writes.map((part) => [part.key, part]));
+        assert.equal(writeOf.size, 5, 'One write per user.');
+        same(writeOf.get(suspendUser).method, 'PATCH');
+        same(
+          writeOf.get(suspendUser).path,
+          `/admin/directory/v1/users/${suspendUser}`,
+        );
+        same(writeOf.get(suspendUser).body, { suspended: true });
+        same(writeOf.get(reactivateUser).body, { suspended: false });
+        same(writeOf.get(moveUser).body, { orgUnitPath: target });
+        same(writeOf.get(listUser).body, {
+          customSchemas: {
+            [cat.schemaName]: { Club: [{ value: 'Robotics' }, 'Chess'] },
+          },
+        });
+        same(writeOf.get(clearUser).method, 'PUT');
+        same(writeOf.get(clearUser).body, {
+          customSchemas: { [cat.schemaName]: { Room: null } },
+        });
+
+        const rowsPage = await rowsOf(actor, changeRow.display_id);
+        assert.equal(rowsPage.view, 'all');
+        assert.equal(rowsPage.total, 5);
+        assert.equal(rowsPage.totals.users.all, 5);
+        assert.equal(rowsPage.totals.users.succeeded, 5);
+        assert.equal(rowsPage.totals.changes.all, 5);
+        assert.equal(rowsPage.totals.changes.succeeded, 5);
+        assert.equal(rowsPage.rows.length, 5);
+        same(
+          rowsPage.rows.map((row) => row.userId).sort(),
+          [suspendUser, reactivateUser, moveUser, listUser, clearUser].sort(),
+        );
+        const detail = await jobDetail(actor, displayId);
+        assert.equal(detail.plan.state, 'executed');
+        assert.equal(detail.planJobs.length, 1);
+        assert.equal(detail.planJobs[0].displayId, changeRow.display_id);
+        assert.equal(detail.executionCounts.succeeded, 5);
+        assert.equal(detail.executionCounts.notRun, 1);
+        const changeDetail = await jobDetail(actor, changeRow.display_id);
+        assert.equal(changeDetail.action, 'apply-user-import');
+        assert.equal(changeDetail.importDisplayId, displayId);
+        assert.equal(JSON.stringify(changeDetail).includes('notRun'), false);
+        const notRunView = await report(actor, displayId, 'not-run');
+        assert.equal(notRunView.status, 200, notRunView.text);
+        assert.equal(notRunView.answer.total, 1);
+        assert.equal(notRunView.answer.rows.length, 1);
+        assert.equal(notRunView.answer.rows[0].userId, dropUser);
+        assert.equal(
+          notRunView.answer.rows[0].notRun?.reason,
+          'changed-after-validation',
+        );
+        // The database rows carry the applied values.
+        const stored = await adminRow(
+          'SELECT suspended, org_unit_path, custom_schemas FROM cc.users WHERE user_id=$1',
+          [listUser],
+        );
+        same(stored.custom_schemas[cat.schemaName].Club, [
+          { value: 'Robotics' },
+          'Chess',
+        ]);
+        const clearedRow = await adminRow(
+          'SELECT custom_schemas FROM cc.users WHERE user_id=$1',
+          [clearUser],
+        );
+        assert.equal(
+          clearedRow.custom_schemas[cat.schemaName]?.Room,
+          undefined,
+        );
+        const movedRow = await adminRow(
+          'SELECT org_unit_path FROM cc.users WHERE user_id=$1',
+          [moveUser],
+        );
+        assert.equal(movedRow.org_unit_path, target);
+        b8 = {
+          cat,
+          target,
+          actor,
+          displayId,
+          validationJob,
+          changeJob,
+          changeDisplayId: changeRow.display_id,
+          suspendUser,
+          reactivateUser,
+          moveUser,
+          listUser,
+          clearUser,
+          dropUser,
+        };
+      },
+    );
+
+    await check(
+      'S5-B8 compare drops changed, in-place, mixed, moved, removed, and archived rows and refuses a changed category',
+      async () => {
+        const catUsed = await newCategory('C', [
+          { fieldName: 'Room' },
+          { fieldName: 'Site' },
+        ]);
+        const catUnused = await newCategory('U', [{ fieldName: 'Other' }]);
+        const target = `${inside}/Cmp`;
+        units[target] = `ur-${randomUUID().slice(0, 12)}`;
+        made.units.push(units[target]);
+        await admin(
+          `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,name) VALUES($1,$2,$3,'UR')`,
+          [customer, units[target], target],
+        );
+        const actor = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write', 'users:bulk-actions'],
+              paths: [inside, staff, target],
+            },
+          ],
+        });
+        const schemasOf = (value) =>
+          JSON.stringify({ [catUsed.schemaName]: value });
+        const changedField = await addUser({
+          full_name: 'Changed Field',
+          custom_schemas: { [catUsed.schemaName]: { Room: 'R1' } },
+        });
+        const valueInPlace = await addUser({
+          full_name: 'Value In Place',
+          custom_schemas: { [catUsed.schemaName]: { Room: 'P1' } },
+        });
+        const mixed = await addUser({
+          full_name: 'Mixed Row',
+          custom_schemas: {
+            [catUsed.schemaName]: { Room: 'M1', Site: 'S1' },
+          },
+        });
+        const moved = await addUser({ full_name: 'Moved Row' });
+        const removed = await addUser({ full_name: 'Removed Row' });
+        const archived = await addUser({
+          full_name: 'Archived Row',
+          archived: true,
+          custom_schemas: { [catUsed.schemaName]: { Room: 'A1' } },
+        });
+        const control = await addUser({ full_name: 'Control Row' });
+        const csv = await csvWith(
+          [
+            {
+              userId: changedField,
+              name: 'Changed Field',
+              email: `${changedField}@example.org`,
+              path: inside,
+              attributes: { [`${catUsed.schemaName}.Room`]: 'R2' },
+            },
+            {
+              userId: valueInPlace,
+              name: 'Value In Place',
+              email: `${valueInPlace}@example.org`,
+              path: inside,
+              attributes: { [`${catUsed.schemaName}.Room`]: 'P2' },
+            },
+            {
+              userId: mixed,
+              name: 'Mixed Row',
+              email: `${mixed}@example.org`,
+              path: inside,
+              attributes: {
+                [`${catUsed.schemaName}.Room`]: 'M2',
+                [`${catUsed.schemaName}.Site`]: 'S2',
+              },
+            },
+            {
+              userId: moved,
+              name: 'Moved Row',
+              email: `${moved}@example.org`,
+              path: target,
+            },
+            {
+              userId: removed,
+              name: 'Removed Row',
+              email: `${removed}@example.org`,
+              path: inside,
+              newStatus: 'SUSPENDED',
+            },
+            {
+              userId: archived,
+              name: 'Archived Row',
+              email: `${archived}@example.org`,
+              path: inside,
+              attributes: { [`${catUsed.schemaName}.Room`]: 'A2' },
+            },
+            {
+              userId: control,
+              name: 'Control Row',
+              email: `${control}@example.org`,
+              path: inside,
+              newStatus: 'SUSPENDED',
+            },
+          ],
+          [catUsed],
+        );
+        const uploaded = await upload(actor, csv);
+        assert.equal(uploaded.status, 201, uploaded.text);
+        const validationJob = uploaded.answer.jobId;
+        const displayId = uploaded.answer.displayId;
+        await runFlow(validationJob);
+        const proposed = await report(actor, displayId, 'proposed');
+        assert.equal(proposed.status, 200, proposed.text);
+        assert.equal(proposed.answer.counts.proposed, 7);
+        assert.equal(proposed.answer.summary.suspensions, 2);
+        assert.equal(proposed.answer.counts.rejected, 0);
+        const plan = proposed.answer.plan;
+        assert.ok(plan, 'The validation holds a plan.');
+        // Between validation and Execute: values change, fill, move, remove, and an unused
+        // category changes its etag.
+        await admin(
+          'UPDATE cc.users SET custom_schemas=$3::jsonb WHERE customer_id=$1 AND user_id=$2',
+          [customer, changedField, schemasOf({ Room: 'R3' })],
+        );
+        await admin(
+          'UPDATE cc.users SET custom_schemas=$3::jsonb WHERE customer_id=$1 AND user_id=$2',
+          [customer, valueInPlace, schemasOf({ Room: 'P2' })],
+        );
+        await admin(
+          'UPDATE cc.users SET custom_schemas=$3::jsonb WHERE customer_id=$1 AND user_id=$2',
+          [customer, mixed, schemasOf({ Room: 'M2', Site: 'S1' })],
+        );
+        await admin(
+          'UPDATE cc.users SET org_unit_path=$2, full_name=$3, primary_email=$4, custom_schemas=$5::jsonb WHERE customer_id=$1 AND user_id=$6',
+          [
+            customer,
+            staff,
+            'Moved Hidden Name',
+            `hidden-${moved}@example.org`,
+            schemasOf({ Room: 'MV3' }),
+            moved,
+          ],
+        );
+        await admin(
+          'UPDATE cc.users SET removed_at=clock_timestamp() WHERE customer_id=$1 AND user_id=$2',
+          [customer, removed],
+        );
+        await admin(
+          'UPDATE cc.user_attribute_categories SET etag=$3 WHERE customer_id=$1 AND schema_id=$2',
+          [customer, catUnused.schemaId, '"etag-unused-2"'],
+        );
+        const startsBefore = starts.length;
+        const filesBefore = await filesUnder();
+        const answered = await execute(actor, displayId, {
+          planId: plan.planId,
+          planRevision: plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        });
+        assert.equal(answered.status, 200, answered.text);
+        assert.equal(answered.answer.receipt.userCount, 3);
+        assert.equal(answered.answer.notRunCount, 4);
+        assert.equal(starts.length, startsBefore + 1);
+        const changeJob = answered.answer.receipt.jobId;
+        const changeRow = await jobOf(changeJob);
+        const configText = JSON.stringify(await configOf(changeJob));
+        const usersFile = await jobStore.readJson(
+          importUsersPath(changeJob),
+          JOB_BATCH_INPUT_MAX_BYTES,
+        );
+        const notRunFile = await jobStore.readJson(
+          importNotRunPath(changeJob),
+          JOB_BATCH_INPUT_MAX_BYTES,
+        );
+        assert.equal(usersFile.notRun, 5);
+        same(
+          notRunFile.rows,
+          [
+            { batch: 0, row: 2, reason: 'changed-after-validation' },
+            { batch: 0, row: 3, reason: 'no-change-needed' },
+            { batch: 0, row: 5, reason: 'changed-after-validation' },
+            { batch: 0, row: 6, reason: 'changed-after-validation' },
+          ],
+          'The not-run file names the four rows in file order.',
+        );
+        assert.equal(starts.at(-1).jobId, changeJob);
+        const serializedFiles = JSON.stringify({
+          config: configText,
+          users: usersFile,
+          notRun: notRunFile,
+        });
+        // A running user's validated value is the control for every hidden-value search.
+        assert.ok(serializedFiles.includes(control));
+        for (const hidden of [
+          staff,
+          'Moved Hidden Name',
+          `hidden-${moved}@example.org`,
+          'MV3',
+          'R3',
+        ])
+          assert.equal(
+            serializedFiles.includes(hidden),
+            false,
+            `The job files hold the hidden value ${hidden}.`,
+          );
+        assert.equal(JSON.stringify(answered.answer).includes(staff), false);
+        assert.equal(JSON.stringify(answered.answer).includes('MV3'), false);
+        const notRunView = await report(actor, displayId, 'not-run');
+        assert.equal(notRunView.status, 200, notRunView.text);
+        assert.equal(notRunView.answer.total, 4);
+        const byRow = new Map(
+          notRunView.answer.rows.map((row) => [row.row, row]),
+        );
+        same(byRow.get(2).notRun.reason, 'changed-after-validation');
+        same(byRow.get(3).notRun.reason, 'no-change-needed');
+        same(byRow.get(5).notRun.reason, 'changed-after-validation');
+        same(byRow.get(6).notRun.reason, 'changed-after-validation');
+        for (const rowNumber of [2, 5, 6]) {
+          const row = byRow.get(rowNumber);
+          same(row.reasons, [], `Row ${rowNumber} keeps no rejection reasons.`);
+          same(row.warnings, [], `Row ${rowNumber} keeps no warnings.`);
+          assert.equal(row.googleRole, null);
+          assert.equal(row.changes.length, 1);
+        }
+        same(byRow.get(5).changes[0], {
+          type: 'org-unit',
+          currentValue: inside,
+          newValue: target,
+        });
+        same(byRow.get(6).changes[0], {
+          type: 'status',
+          currentValue: 'active',
+          newValue: 'suspended',
+        });
+        same(byRow.get(2).changes[0], {
+          type: 'attribute',
+          attribute: `attr:${catUsed.schemaName}.Room`,
+          label: 'Room',
+          currentValue: 'R1',
+          newValue: 'R2',
+        });
+        const notRunText = JSON.stringify(notRunView.answer);
+        for (const hidden of [
+          staff,
+          'Moved Hidden Name',
+          `hidden-${moved}@example.org`,
+          'MV3',
+          'R3',
+        ])
+          assert.equal(
+            notRunText.includes(hidden),
+            false,
+            `The not-run view holds the hidden value ${hidden}.`,
+          );
+
+        // The three open changes reach Google alone.
+        const directory = makeDirectory([mixed, archived, control], {
+          [mixed]: {
+            orgUnitPath: inside,
+            suspended: false,
+            customSchemas: {
+              [catUsed.schemaName]: { Room: 'M2', Site: 'S1' },
+            },
+          },
+          [archived]: {
+            orgUnitPath: inside,
+            suspended: true,
+            customSchemas: { [catUsed.schemaName]: { Room: 'A1' } },
+          },
+          [control]: { orgUnitPath: inside, suspended: false },
+        });
+        const applied = await runApplyFlow(changeJob, directory);
+        assert.equal(applied.finalize.status, 'completed');
+        assert.equal(applied.finalize.successCount, 3);
+        assert.equal(applied.finalize.failureCount, 0);
+        const writes = directory.writes();
+        assert.equal(writes.length, 3);
+        const writeOf = new Map(writes.map((part) => [part.key, part]));
+        same(writeOf.get(mixed).body, {
+          customSchemas: { [catUsed.schemaName]: { Site: 'S2' } },
+        });
+        same(writeOf.get(archived).body, {
+          customSchemas: { [catUsed.schemaName]: { Room: 'A2' } },
+        });
+        same(writeOf.get(control).body, { suspended: true });
+        const rowsPage = await rowsOf(actor, changeRow.display_id);
+        assert.equal(rowsPage.totals.users.succeeded, 3);
+        assert.equal(rowsPage.totals.changes.succeeded, 3);
+
+        // A changed used category refuses Execute before any file or job row.
+        const categoryUser = await addUser({
+          full_name: 'Category Row',
+          custom_schemas: { [catUsed.schemaName]: { Room: 'K1' } },
+        });
+        const categoryCsv = await csvWith(
+          [
+            {
+              userId: categoryUser,
+              name: 'Category Row',
+              email: `${categoryUser}@example.org`,
+              path: inside,
+              attributes: { [`${catUsed.schemaName}.Room`]: 'K2' },
+            },
+          ],
+          [catUsed],
+        );
+        const categoryUpload = await upload(actor, categoryCsv);
+        assert.equal(categoryUpload.status, 201, categoryUpload.text);
+        await runFlow(categoryUpload.answer.jobId);
+        const categoryProposed = await report(
+          actor,
+          categoryUpload.answer.displayId,
+          'proposed',
+        );
+        assert.equal(categoryProposed.status, 200, categoryProposed.text);
+        await admin(
+          'UPDATE cc.user_attribute_categories SET etag=$3 WHERE customer_id=$1 AND schema_id=$2',
+          [customer, catUsed.schemaId, '"etag-used-2"'],
+        );
+        const filesBeforeRefusal = await filesUnder();
+        const startsBeforeRefusal = starts.length;
+        const refused = await execute(actor, categoryUpload.answer.displayId, {
+          planId: categoryProposed.answer.plan.planId,
+          planRevision: categoryProposed.answer.plan.revision,
+          typedPhrase: null,
+        });
+        assert.equal(refused.status, 409, refused.text);
+        assert.equal(refused.answer.reason, 'category-changed');
+        same(
+          await filesUnder(),
+          filesBeforeRefusal,
+          'A changed category writes no file.',
+        );
+        assert.equal(starts.length, startsBeforeRefusal);
+        const stillOpen = await report(
+          actor,
+          categoryUpload.answer.displayId,
+          'proposed',
+        );
+        assert.equal(stillOpen.status, 200, stillOpen.text);
+        assert.equal(stillOpen.answer.plan.state, 'open');
+        assert.equal(stillOpen.answer.plan.revision, 1);
+
+        // A category cache write that commits between the compare and the write transaction
+        // still refuses Execute: the category test runs under the category lock.
+        await admin(
+          'UPDATE cc.user_attribute_categories SET etag=$3 WHERE customer_id=$1 AND schema_id=$2',
+          [customer, catUsed.schemaId, catUsed.etag],
+        );
+        const lockUser = await addUser({
+          full_name: 'Lock Row',
+          custom_schemas: { [catUsed.schemaName]: { Room: 'L1' } },
+        });
+        const lockCsv = await csvWith(
+          [
+            {
+              userId: lockUser,
+              name: 'Lock Row',
+              email: `${lockUser}@example.org`,
+              path: inside,
+              attributes: { [`${catUsed.schemaName}.Room`]: 'L2' },
+            },
+          ],
+          [catUsed],
+        );
+        const lockUpload = await upload(actor, lockCsv);
+        assert.equal(lockUpload.status, 201, lockUpload.text);
+        await runFlow(lockUpload.answer.jobId);
+        const lockProposed = await report(
+          actor,
+          lockUpload.answer.displayId,
+          'proposed',
+        );
+        assert.equal(lockProposed.status, 200, lockProposed.text);
+
+        const lockStartsBefore = starts.length;
+        const holder = await connect('postgres', 'cc-app');
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            `SELECT pg_advisory_xact_lock(hashtext('cc:user_attribute_categories'),hashtext($1))`,
+            [customer],
+          );
+          const pending = execute(actor, lockUpload.answer.displayId, {
+            planId: lockProposed.answer.plan.planId,
+            planRevision: lockProposed.answer.plan.revision,
+            typedPhrase: null,
+          });
+          let blocked = false;
+          for (let attempt = 0; attempt < 400 && !blocked; attempt += 1) {
+            const row = await holder.query(
+              `SELECT count(*)::int AS n FROM pg_locks WHERE locktype='advisory' AND NOT granted`,
+            );
+            blocked = row.rows[0].n > 0;
+            if (!blocked)
+              await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          assert.ok(
+            blocked,
+            'Execute waits on the category lock in its write transaction.',
+          );
+          await holder.query(
+            'UPDATE cc.user_attribute_categories SET etag=$3 WHERE customer_id=$1 AND schema_id=$2',
+            [customer, catUsed.schemaId, '"etag-lock-2"'],
+          );
+          await holder.query('COMMIT');
+          const locked = await pending;
+          assert.equal(locked.status, 409, locked.text);
+          assert.equal(locked.answer.reason, 'category-changed');
+          assert.equal(starts.length, lockStartsBefore);
+          const openAfterLock = await report(
+            actor,
+            lockUpload.answer.displayId,
+            'proposed',
+          );
+          assert.equal(openAfterLock.status, 200, openAfterLock.text);
+          assert.equal(openAfterLock.answer.plan.state, 'open');
+          assert.equal(openAfterLock.answer.plan.revision, 1);
+        } finally {
+          await close(holder);
+          await admin(
+            'UPDATE cc.user_attribute_categories SET etag=$3 WHERE customer_id=$1 AND schema_id=$2',
+            [customer, catUsed.schemaId, catUsed.etag],
+          );
+        }
+      },
+    );
+
+    await check(
+      'S5-B8 compare a moved user outside coverage with the proposed value already in place reads changed-after-validation',
+      async () => {
+        const cat = await newCategory('O', [{ fieldName: 'Room' }]);
+        const actor = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write', 'users:bulk-actions'],
+              paths: [inside],
+            },
+          ],
+        });
+        const outside = await addUser({
+          full_name: 'Outside Moved',
+          custom_schemas: { [cat.schemaName]: { Room: 'X1' } },
+        });
+        const control = await addUser({
+          full_name: 'Outside Control',
+          custom_schemas: { [cat.schemaName]: { Room: 'C1' } },
+        });
+        const csv = await csvWith(
+          [
+            {
+              userId: outside,
+              name: 'Outside Moved',
+              email: `${outside}@example.org`,
+              path: inside,
+              attributes: { [`${cat.schemaName}.Room`]: 'X2' },
+            },
+            {
+              userId: control,
+              name: 'Outside Control',
+              email: `${control}@example.org`,
+              path: inside,
+              attributes: { [`${cat.schemaName}.Room`]: 'C2' },
+            },
+          ],
+          [cat],
+        );
+        const uploaded = await upload(actor, csv);
+        assert.equal(uploaded.status, 201, uploaded.text);
+        await runFlow(uploaded.answer.jobId);
+        const proposed = await report(
+          actor,
+          uploaded.answer.displayId,
+          'proposed',
+        );
+        assert.equal(proposed.status, 200, proposed.text);
+        // The user leaves actor coverage and already holds the proposed value.
+        await admin(
+          `UPDATE cc.users
+              SET org_unit_path=$2,full_name=$3,primary_email=$4,custom_schemas=$5::jsonb
+            WHERE customer_id=$1 AND user_id=$6`,
+          [
+            customer,
+            staff,
+            'Outside Hidden Name',
+            `hidden-${outside}@example.org`,
+            JSON.stringify({ [cat.schemaName]: { Room: 'X2' } }),
+            outside,
+          ],
+        );
+        const logStart = logs.length;
+        const startsBefore = starts.length;
+        const answered = await execute(actor, uploaded.answer.displayId, {
+          planId: proposed.answer.plan.planId,
+          planRevision: proposed.answer.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        });
+        assert.equal(answered.status, 200, answered.text);
+        assert.equal(answered.answer.receipt.userCount, 1);
+        assert.equal(answered.answer.notRunCount, 1);
+        assert.equal(starts.length, startsBefore + 1);
+        const changeJob = answered.answer.receipt.jobId;
+        const changeRow = await jobOf(changeJob);
+        const config = await configOf(changeJob);
+        const usersFile = await jobStore.readJson(
+          importUsersPath(changeJob),
+          JOB_BATCH_INPUT_MAX_BYTES,
+        );
+        const notRunFile = await jobStore.readJson(
+          importNotRunPath(changeJob),
+          JOB_BATCH_INPUT_MAX_BYTES,
+        );
+        assert.equal(usersFile.notRun, 1);
+        same(
+          notRunFile.rows,
+          [{ batch: 0, row: 2, reason: 'changed-after-validation' }],
+          'The moved row stays out in file order.',
+        );
+        const detail = await jobDetail(actor, changeRow.display_id);
+        const page = await rowsOf(actor, changeRow.display_id);
+        assert.equal(page.rows.length, 1);
+        assert.equal(page.rows[0].userId, control);
+        const detailText = JSON.stringify(detail);
+        const pageText = JSON.stringify(page);
+        assert.equal(
+          detail.displayId,
+          answered.answer.receipt.displayId,
+          'The job detail names the change job.',
+        );
+        assert.ok(
+          detailText.includes(answered.answer.receipt.displayId),
+          'The change job display ID appears in the job detail.',
+        );
+        assert.ok(
+          pageText.includes(control),
+          'The running user ID appears in the rows answer.',
+        );
+        const changeText = JSON.stringify({
+          answered: answered.answer,
+          config,
+          usersFile,
+          notRunFile,
+          detail,
+          page,
+        });
+        assert.ok(
+          changeText.includes(control),
+          'The running control appears in the change job.',
+        );
+        for (const hidden of [
+          staff,
+          'Outside Hidden Name',
+          `hidden-${outside}@example.org`,
+          'X2',
+        ])
+          assert.equal(
+            changeText.includes(hidden),
+            false,
+            `The change job holds the hidden value ${hidden}.`,
+          );
+        const logWindow = logs.slice(logStart).join('\n');
+        for (const hidden of [
+          staff,
+          'Outside Hidden Name',
+          `hidden-${outside}@example.org`,
+          'X2',
+        ])
+          assert.equal(
+            logWindow.includes(hidden),
+            false,
+            `The captured logs hold the hidden value ${hidden}.`,
+          );
+        const notRunView = await report(
+          actor,
+          uploaded.answer.displayId,
+          'not-run',
+        );
+        assert.equal(notRunView.status, 200, notRunView.text);
+        assert.equal(notRunView.answer.total, 1);
+        const row = notRunView.answer.rows[0];
+        assert.equal(row.row, 2);
+        same(row.notRun.reason, 'changed-after-validation');
+        same(row.changes[0], {
+          type: 'attribute',
+          attribute: `attr:${cat.schemaName}.Room`,
+          label: 'Room',
+          currentValue: 'X1',
+          newValue: 'X2',
+        });
+        for (const hidden of [
+          staff,
+          'Outside Hidden Name',
+          `hidden-${outside}@example.org`,
+        ])
+          assert.equal(
+            notRunView.text.includes(hidden),
+            false,
+            `The not-run view holds the hidden value ${hidden}.`,
+          );
+      },
+    );
+
+    await check(
+      'S5-B8 omitted counts do not appear in the change job answers of a job reader',
+      async () => {
+        const running = await addUser({ full_name: 'Reader Run' });
+        const omitted = [];
+        for (let index = 0; index < 9; index += 1) {
+          const id = await addUser({
+            full_name: `Reader Omit ${index}`,
+            org_unit_path: staff,
+          });
+          omitted.push(id);
+        }
+        const actor = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write', 'users:bulk-actions'],
+              paths: [inside, staff],
+            },
+          ],
+        });
+        const csv = await csvFor([
+          {
+            userId: running,
+            name: 'Reader Run',
+            email: `${running}@example.org`,
+            path: inside,
+            newStatus: 'SUSPENDED',
+          },
+          ...omitted.map((id, index) => ({
+            userId: id,
+            name: `Reader Omit ${index}`,
+            email: `${id}@example.org`,
+            path: staff,
+            newStatus: 'SUSPENDED',
+          })),
+        ]);
+        const uploaded = await upload(actor, csv);
+        assert.equal(uploaded.status, 201, uploaded.text);
+        await runFlow(uploaded.answer.jobId);
+        const proposed = await report(
+          actor,
+          uploaded.answer.displayId,
+          'proposed',
+        );
+        assert.equal(proposed.status, 200, proposed.text);
+        for (const id of omitted)
+          await admin(
+            'UPDATE cc.users SET org_unit_path=$1 WHERE customer_id=$2 AND user_id=$3',
+            [last, customer, id],
+          );
+        const startsBefore = starts.length;
+        const answered = await execute(actor, uploaded.answer.displayId, {
+          planId: proposed.answer.plan.planId,
+          planRevision: proposed.answer.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        });
+        assert.equal(answered.status, 200, answered.text);
+        assert.equal(answered.answer.receipt.userCount, 1);
+        assert.equal(answered.answer.notRunCount, 9);
+        assert.equal(starts.length, startsBefore + 1);
+        const changeDisplayId = answered.answer.receipt.displayId;
+        const reader = await person({
+          platform: ['jobs:read'],
+          roles: [{ actions: ['users:read'], paths: [inside] }],
+        });
+        const reportRefused = await report(
+          reader,
+          uploaded.answer.displayId,
+          'not-run',
+        );
+        assert.equal(reportRefused.status, 404, reportRefused.text);
+        const rejectedRefused = await rejectedFile(
+          reader,
+          uploaded.answer.displayId,
+        );
+        assert.equal(rejectedRefused.status, 404, rejectedRefused.text);
+        const detail = await jobDetail(reader, changeDisplayId);
+        const page = await rowsOf(reader, changeDisplayId);
+        const detailText = JSON.stringify(detail);
+        const pageText = JSON.stringify(page);
+        const bodies = {
+          report: reportRefused.text,
+          rejected: rejectedRefused.text,
+          detail: detailText,
+          rows: pageText,
+        };
+        assert.ok(
+          `${detailText}${pageText}`.includes(running),
+          'The control running user appears in the job answers.',
+        );
+        for (const [name, text] of Object.entries(bodies)) {
+          for (const id of omitted)
+            assert.equal(
+              text.includes(id),
+              false,
+              `An omitted ID appears in the ${name} body.`,
+            );
+          for (let index = 0; index < 9; index += 1)
+            assert.equal(
+              text.includes(`Reader Omit ${index}`),
+              false,
+              `An omitted name appears in the ${name} body.`,
+            );
+          for (const hidden of [last, staff, 'changed-after-validation'])
+            assert.equal(
+              text.includes(hidden),
+              false,
+              `The hidden ${hidden} appears in the ${name} body.`,
+            );
+        }
+        const numbersOf = (value) => {
+          const numbers = [];
+          const walk = (item) => {
+            if (typeof item === 'number') numbers.push(item);
+            else if (Array.isArray(item)) for (const child of item) walk(child);
+            else if (item !== null && typeof item === 'object')
+              for (const child of Object.values(item)) walk(child);
+          };
+          walk(value);
+          return numbers;
+        };
+        const detailNumbers = numbersOf(detail);
+        const pageNumbers = numbersOf(page);
+        assert.equal(
+          detailNumbers.includes(1),
+          true,
+          'The running count is 1.',
+        );
+        assert.equal(pageNumbers.includes(1), true, 'The running count is 1.');
+        for (const [name, answer] of [
+          ['report', reportRefused.answer],
+          ['rejected', rejectedRefused.answer],
+          ['detail', detail],
+          ['rows', page],
+        ])
+          assert.equal(
+            numbersOf(answer).includes(9),
+            false,
+            `The omitted count 9 appears in the ${name} body.`,
+          );
+        const rowText = JSON.stringify(page.rows);
+        const planted = [...rowText.matchAll(/"(\d+)"/g)].map((match) =>
+          Number(match[1]),
+        );
+        assert.equal(planted.includes(9), false);
+      },
+    );
+
+    await check(
+      'S5-B8 validation detail hides the refusal text and execution counts from readers without the file',
+      async () => {
+        const headerMarker = `HiddenCell${randomUUID().slice(0, 8)}`;
+        const baseCsv = await csvFor([
+          {
+            userId: student,
+            name: 'File Student',
+            email: 'file.student@example.org',
+            path: inside,
+            newStatus: 'SUSPENDED',
+          },
+        ]);
+        const uploaded = await upload(A, baseCsv);
+        assert.equal(uploaded.status, 201, uploaded.text);
+        const refusedId = uploaded.answer.jobId;
+        const refusedDisplay = uploaded.answer.displayId;
+        const records = recordsOf(baseCsv);
+        const writer = createCsvWriter();
+        const refusedCsv =
+          writer.start() +
+          writer.row([...records[0], headerMarker, headerMarker]) +
+          writer.row([...records[1], 'left', 'right']);
+        await unlink(join(artifactDir, 'jobs', uploadPath(refusedId)));
+        await jobStore.write(
+          uploadPath(refusedId),
+          Buffer.from(refusedCsv, 'utf8'),
+          JOB_BATCH_INPUT_MAX_BYTES,
+        );
+        await runFlow(refusedId, { stopAfterSource: true });
+        const requesterDetail = await jobDetail(A, refusedDisplay);
+        assert.equal(
+          typeof requesterDetail.importSource?.refusalText,
+          'string',
+        );
+        assert.ok(
+          requesterDetail.importSource.refusalText.includes(headerMarker),
+          'The requester reads the refusal text with its header cell.',
+        );
+        assert.equal(
+          JSON.stringify(requesterDetail).includes(headerMarker),
+          true,
+          'The requester control holds the planted header cell.',
+        );
+        const readerDetail = await jobDetail(B, refusedDisplay);
+        assert.ok(
+          readerDetail.importSource?.refusalText?.includes(headerMarker),
+          'B with whole-domain User Read reads the refusal text.',
+        );
+        for (const [label, who] of [
+          ['C', C],
+          ['D with Audit alone', D],
+        ]) {
+          const hidden = await jobDetail(who, refusedDisplay);
+          assert.equal(
+            hidden.importSource?.refusalText,
+            null,
+            `${label}: the refusal text stays hidden.`,
+          );
+          assert.equal(
+            JSON.stringify(hidden).includes(headerMarker),
+            false,
+            `${label}: the detail body holds no refusal header cell.`,
+          );
+        }
+
+        const executedDisplay = b8.displayId;
+        const executedRequester = await jobDetail(b8.actor, executedDisplay);
+        assert.equal(executedRequester.executionCounts?.succeeded, 5);
+        assert.equal(executedRequester.executionCounts?.notRun, 1);
+        const executedReader = await jobDetail(B, executedDisplay);
+        assert.equal(executedReader.executionCounts?.succeeded, 5);
+        assert.equal(executedReader.executionCounts?.notRun, 1);
+        for (const [label, who] of [
+          ['C', C],
+          ['D with Audit alone', D],
+        ]) {
+          const hidden = await jobDetail(who, executedDisplay);
+          assert.equal(
+            hidden.executionCounts,
+            null,
+            `${label}: the execution counts stay hidden.`,
+          );
+          assert.equal(hidden.importSource?.refusalText, null);
+        }
+      },
+    );
+
+    await check(
+      'S5-B8 who executes checks each permission and ownership and leaves the plan open on refusal',
+      async () => {
+        const actor = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write', 'users:bulk-actions'],
+              paths: [inside],
+            },
+          ],
+        });
+        const other = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write', 'users:bulk-actions'],
+              paths: [inside],
+            },
+          ],
+        });
+        const user = await addUser({ full_name: 'Who Executes' });
+        const csv = await csvFor([
+          {
+            userId: user,
+            name: 'Who Executes',
+            email: `${user}@example.org`,
+            path: inside,
+            newStatus: 'SUSPENDED',
+          },
+        ]);
+        const uploaded = await upload(actor, csv);
+        assert.equal(uploaded.status, 201, uploaded.text);
+        await runFlow(uploaded.answer.jobId);
+        const displayId = uploaded.answer.displayId;
+        const proposed = await report(actor, displayId, 'proposed');
+        assert.equal(proposed.status, 200, proposed.text);
+        assert.equal(proposed.answer.plan.state, 'open');
+        const body = {
+          planId: proposed.answer.plan.planId,
+          planRevision: proposed.answer.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        };
+        const otherUser = await addUser({ full_name: 'Other Owner' });
+        const otherCsv = await csvFor([
+          {
+            userId: otherUser,
+            name: 'Other Owner',
+            email: `${otherUser}@example.org`,
+            path: inside,
+            newStatus: 'SUSPENDED',
+          },
+        ]);
+        const otherUpload = await upload(other, otherCsv);
+        assert.equal(otherUpload.status, 201, otherUpload.text);
+        await runFlow(otherUpload.answer.jobId);
+        const otherProposed = await report(
+          other,
+          otherUpload.answer.displayId,
+          'proposed',
+        );
+        assert.equal(otherProposed.status, 200, otherProposed.text);
+
+        const missingRead = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write', 'users:bulk-actions'],
+              paths: [inside],
+            },
+          ],
+        });
+        await admin(
+          `DELETE FROM cc.access_scope_paths WHERE principal_id=$1 AND action='users:read'`,
+          [missingRead.id],
+        );
+        const missingWrite = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:bulk-actions'],
+              paths: [inside],
+            },
+          ],
+        });
+        const missingBulk = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write'],
+              paths: [inside],
+            },
+          ],
+        });
+        const watch = [
+          actor.id,
+          other.id,
+          missingRead.id,
+          missingWrite.id,
+          missingBulk.id,
+        ];
+        const assertOpen = async (label, startsBefore) => {
+          const plan = await adminRow(
+            'SELECT state,revision,apply_job_id,deleted_at FROM cc.import_plans WHERE job_id=$1',
+            [uploaded.answer.jobId],
+          );
+          assert.ok(
+            plan === undefined ||
+              (plan.state === 'open' && plan.deleted_at === null),
+            `${label}: the plan stays open.`,
+          );
+          const jobs = await adminRow(
+            `SELECT count(*)::int AS n FROM cc.jobs
+              WHERE type='userImportApply' AND requested_by=ANY($1::uuid[]) AND deleted_at IS NULL`,
+            [watch],
+          );
+          assert.equal(jobs.n, 0, `${label}: no change job row exists.`);
+          assert.equal(starts.length, startsBefore, `${label}: no start.`);
+        };
+        let startsBefore = starts.length;
+        const wrong = await execute(actor, displayId, {
+          ...body,
+          typedPhrase: 'wrong',
+        });
+        assert.equal(wrong.status, 422, wrong.text);
+        assert.equal(wrong.answer.reason, 'phrase-mismatch');
+        await assertOpen('wrong phrase', startsBefore);
+        for (const [label, who] of [
+          ['missing read', missingRead],
+          ['missing write', missingWrite],
+          ['missing bulk', missingBulk],
+        ]) {
+          startsBefore = starts.length;
+          const refused = await execute(who, displayId, body);
+          assert.equal(refused.status, 403, `${label}: ${refused.text}`);
+          await assertOpen(label, startsBefore);
+        }
+        startsBefore = starts.length;
+        const otherRight = await execute(other, displayId, body);
+        assert.equal(otherRight.status, 404, otherRight.text);
+        assert.equal(otherRight.answer.reason, 'job-not-found');
+        await assertOpen('other owner right word', startsBefore);
+        startsBefore = starts.length;
+        const otherWrong = await execute(other, displayId, {
+          ...body,
+          typedPhrase: 'wrong',
+        });
+        assert.equal(otherWrong.status, 404, otherWrong.text);
+        assert.equal(otherWrong.answer.reason, 'job-not-found');
+        await assertOpen('other owner wrong word', startsBefore);
+        const cross = await person({
+          roles: [
+            {
+              actions: [
+                'users:read',
+                'users:write',
+                'users:bulk-actions',
+                'devices:read',
+                'devices:write',
+                'devices:bulk-actions',
+              ],
+              paths: [inside],
+            },
+          ],
+        });
+        startsBefore = starts.length;
+        const onDevice = await deviceExecuteCall(cross, displayId, body);
+        assert.equal(onDevice.status, 404, onDevice.text);
+        const deviceOnUser = await execute(actor, deviceJob.display_id, body);
+        assert.equal(deviceOnUser.status, 404, deviceOnUser.text);
+        await assertOpen('cross routes', startsBefore);
+        // A changed access answers scope-changed, not a new job.
+        const extra = `${inside}/Extra`;
+        units[extra] = `ur-${randomUUID().slice(0, 12)}`;
+        made.units.push(units[extra]);
+        await admin(
+          `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,name) VALUES($1,$2,$3,'UR')`,
+          [customer, units[extra], extra],
+        );
+        const [{ collection }] = actor.roles;
+        await admin(
+          `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
+           VALUES($1,$2,false,$3)`,
+          [collection, units[extra], extra],
+        );
+        await recompute(actor);
+        startsBefore = starts.length;
+        const changedAccess = await execute(actor, displayId, body);
+        assert.equal(changedAccess.status, 409, changedAccess.text);
+        assert.equal(changedAccess.answer.reason, 'scope-changed');
+        await assertOpen('scope changed', startsBefore);
+        const stillOther = await execute(other, otherUpload.answer.displayId, {
+          planId: otherProposed.answer.plan.planId,
+          planRevision: otherProposed.answer.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        });
+        assert.equal(stillOther.status, 200, stillOther.text);
+      },
+    );
+
+    await check(
+      'S5-B8 one service and two services give one job and one start for simultaneous calls',
+      async () => {
+        const racer = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write', 'users:bulk-actions'],
+              paths: [inside],
+            },
+          ],
+        });
+        const first = await planFor(racer, 'One Service Race');
+        const body1 = {
+          planId: first.plan.planId,
+          planRevision: first.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        };
+        const startsBefore1 = starts.length;
+        const applyBefore1 = await applyJobCount(racer);
+        const [oneA, oneB] = await Promise.all([
+          execute(racer, first.displayId, body1),
+          execute(racer, first.displayId, body1),
+        ]);
+        for (const answer of [oneA, oneB])
+          assert.equal(answer.status, 200, answer.text);
+        same(oneA.answer, oneB.answer, 'Two calls answer equal receipts.');
+        let linked = await linkedApplyJobs(first.jobId);
+        assert.equal(linked.length, 1, 'One plan gives one change job row.');
+        assert.equal(linked[0].job_id, oneA.answer.receipt.jobId);
+        assert.equal(
+          await applyJobCount(racer),
+          applyBefore1 + 1,
+          'One service pair adds one apply job row for the requester.',
+        );
+        assert.equal(starts.length, startsBefore1 + 1, 'Two calls start once.');
+        assert.equal(starts.at(-1).jobId, oneA.answer.receipt.jobId);
+        assert.equal(
+          await jobStore.exists(importUsersPath(oneA.answer.receipt.jobId)),
+          true,
+        );
+        assert.equal(
+          await jobStore.exists(importNotRunPath(oneA.answer.receipt.jobId)),
+          true,
+        );
+
+        const second = await planFor(racer, 'Two Services Race');
+        const body2 = {
+          planId: second.plan.planId,
+          planRevision: second.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        };
+        const session2 = await auth.authenticate(
+          racer.headers.cookie,
+          'identity:read',
+          randomUUID(),
+        );
+        const current2 = await usersService.sync(session2);
+        const otherService = new UserImportExecute(database, jobStart, files, {
+          clock: () => Date.now(),
+        });
+        const startsBefore2 = starts.length;
+        const applyBefore2 = await applyJobCount(racer);
+        const [httpAnswer, serviceAnswer] = await Promise.all([
+          execute(racer, second.displayId, body2),
+          otherService.execute(
+            session2,
+            current2,
+            second.displayId,
+            body2,
+            randomUUID(),
+          ),
+        ]);
+        assert.equal(httpAnswer.status, 200, httpAnswer.text);
+        same(
+          httpAnswer.answer,
+          serviceAnswer,
+          'Two services answer equal receipts.',
+        );
+        linked = await linkedApplyJobs(second.jobId);
+        assert.equal(linked.length, 1, 'Two services make one job row.');
+        assert.equal(linked[0].job_id, httpAnswer.answer.receipt.jobId);
+        assert.equal(
+          await applyJobCount(racer),
+          applyBefore2 + 1,
+          'Two services add one apply job row for the requester.',
+        );
+        assert.equal(
+          starts.length,
+          startsBefore2 + 1,
+          'Two services start once.',
+        );
+        assert.equal(
+          await jobStore.exists(
+            importUsersPath(httpAnswer.answer.receipt.jobId),
+          ),
+          true,
+        );
+        assert.equal(
+          await jobStore.exists(
+            importNotRunPath(httpAnswer.answer.receipt.jobId),
+          ),
+          true,
+        );
+      },
+    );
+
+    await check(
+      'S5-B8 session lock an uncertain lock request discards its client and no idle client keeps the lock',
+      async () => {
+        const grantedLocks = async () =>
+          (
+            await adminRow(
+              `SELECT count(*)::int AS n FROM pg_locks
+                WHERE locktype='advisory'
+                  AND ((classid::bigint << 32) | objid::bigint) = 7240173008`,
+            )
+          ).n;
+        // The password of `connectionParameters` is non-enumerable, so copy each field.
+        const connection = {
+          host: runtime.connectionParameters.host,
+          port: runtime.connectionParameters.port,
+          user: runtime.connectionParameters.user,
+          ['password']: runtime.connectionParameters.password,
+          database: runtime.connectionParameters.database,
+        };
+        // The holder keeps the access lock while the service waits for it and times out.
+        const holder = await connect('postgres', 'cc-app');
+        const lockPool = new Pool({
+          ...connection,
+          max: 1,
+          query_timeout: 400,
+          statement_timeout: 5000,
+          idle_in_transaction_session_timeout: 5000,
+          application_name: 'ur-lock-uncertain',
+        });
+        lockPool.on('error', () => undefined);
+        const lockDatabase = new DatabaseService({ deployment: undefined });
+        lockDatabase.pool = lockPool;
+        try {
+          await holder.query('SELECT pg_advisory_lock(7240173008)');
+          let ran = false;
+          let failure = null;
+          try {
+            await lockDatabase.transaction(
+              async () => {
+                ran = true;
+              },
+              { sessionLockKey: '7240173008' },
+            );
+          } catch (error) {
+            failure = error;
+          }
+          assert.ok(failure, 'The uncertain lock request answers an error.');
+          assert.equal(failure.message, 'Query read timeout');
+          assert.equal(ran, false, 'The transaction callback never runs.');
+          assert.equal(
+            lockPool.idleCount,
+            0,
+            'No client waits idle in the pool.',
+          );
+          assert.equal(lockPool.totalCount, 0, 'The client is discarded.');
+          // Releasing the holder ends the closed waiter: the backend exits and takes no lock.
+          await holder.query('SELECT pg_advisory_unlock(7240173008)');
+          let settled = false;
+          for (let attempt = 0; attempt < 800 && !settled; attempt += 1) {
+            const row = await adminRow(
+              `SELECT count(*)::int AS n FROM pg_stat_activity
+                WHERE application_name='ur-lock-uncertain'`,
+            );
+            settled = row.n === 0 && (await grantedLocks()) === 0;
+            if (!settled)
+              await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          assert.equal(
+            settled,
+            true,
+            'The discarded session is closed and holds no lock.',
+          );
+        } finally {
+          await holder
+            .query('SELECT pg_advisory_unlock(7240173008)')
+            .catch(() => undefined);
+          await close(holder);
+          await lockPool.end().catch(() => undefined);
+        }
+        // A commit, a rollback, and a thrown beforeBegin each unlock and return one clean client.
+        const normalPool = new Pool({
+          ...connection,
+          max: 1,
+          application_name: 'ur-lock-normal',
+        });
+        normalPool.on('error', () => undefined);
+        const normalDatabase = new DatabaseService({ deployment: undefined });
+        normalDatabase.pool = normalPool;
+        try {
+          for (const [label, work, beforeBegin] of [
+            [
+              'commit',
+              async (client) => (await client.query('SELECT 1 AS one')).rows[0],
+              undefined,
+            ],
+            [
+              'rollback',
+              async () => {
+                throw new Error('rollback case');
+              },
+              undefined,
+            ],
+            [
+              'beforeBegin',
+              async () => 'never',
+              async () => {
+                throw new Error('beforeBegin case');
+              },
+            ],
+          ]) {
+            const outcome = await normalDatabase
+              .transaction(work, {
+                sessionLockKey: '7240173008',
+                ...(beforeBegin === undefined ? {} : { beforeBegin }),
+              })
+              .then(
+                (value) => ({ value }),
+                (error) => ({ error }),
+              );
+            if (label === 'commit') assert.equal(outcome.value.one, 1);
+            else assert.equal(outcome.error?.message, `${label} case`);
+            assert.equal(
+              normalPool.idleCount,
+              1,
+              `${label}: one clean client.`,
+            );
+            assert.equal(
+              normalPool.totalCount,
+              1,
+              `${label}: no extra client.`,
+            );
+            assert.equal(
+              await grantedLocks(),
+              0,
+              `${label}: no client holds the access lock.`,
+            );
+          }
+        } finally {
+          await normalPool.end();
+        }
+      },
+    );
+
+    await check(
+      'S5-B8 both orders against cancel, abandon, access save, and category cache write never deadlock',
+      async () => {
+        const racer = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write', 'users:bulk-actions'],
+              paths: [inside],
+            },
+          ],
+        });
+        const category = await newCategory('R', [{ fieldName: 'Room' }]);
+        const makePlan = async (name, withCategory = false) =>
+          await planFor(
+            racer,
+            name,
+            withCategory
+              ? {
+                  user: {
+                    custom_schemas: {
+                      [category.schemaName]: { Room: 'R1' },
+                    },
+                  },
+                  categories: [category],
+                  row: (user) => ({
+                    userId: user,
+                    name,
+                    email: `${user}@example.org`,
+                    path: inside,
+                    attributes: { [`${category.schemaName}.Room`]: 'R2' },
+                  }),
+                }
+              : {},
+          );
+        const verify = async (
+          label,
+          plan,
+          executed,
+          startsBefore,
+          allowed,
+          jobsBefore,
+        ) => {
+          assert.ok(
+            allowed.includes(executed.status),
+            `${label}: status ${executed.status} ${executed.text}`,
+          );
+          const planRow = await adminRow(
+            'SELECT state,apply_job_id FROM cc.import_plans WHERE job_id=$1 AND deleted_at IS NULL',
+            [plan.jobId],
+          );
+          const linked = await linkedApplyJobs(plan.jobId);
+          const jobsAfter = await countApplyJobs();
+          if (executed.status === 200) {
+            assert.equal(
+              planRow?.state,
+              'executed',
+              `${label}: plan executed.`,
+            );
+            assert.equal(linked.length, 1, `${label}: one change job row.`);
+            assert.equal(
+              linked[0].job_id,
+              executed.answer.receipt.jobId,
+              `${label}: receipt names the job.`,
+            );
+            assert.equal(
+              jobsAfter,
+              jobsBefore + 1,
+              `${label}: one new apply job row exists.`,
+            );
+            assert.equal(
+              await jobStore.exists(
+                importUsersPath(executed.answer.receipt.jobId),
+              ),
+              true,
+              `${label}: importUsers file exists.`,
+            );
+            assert.equal(
+              await jobStore.exists(
+                importNotRunPath(executed.answer.receipt.jobId),
+              ),
+              true,
+              `${label}: importNotRun file exists.`,
+            );
+            assert.equal(
+              starts.length,
+              startsBefore + 1,
+              `${label}: one start leaves.`,
+            );
+            assert.equal(
+              starts.at(-1).jobId,
+              executed.answer.receipt.jobId,
+              `${label}: the start names the job.`,
+            );
+          } else {
+            assert.equal(linked.length, 0, `${label}: no change job row.`);
+            assert.equal(
+              jobsAfter,
+              jobsBefore,
+              `${label}: no new apply job row exists.`,
+            );
+            assert.ok(
+              planRow === undefined || planRow.state !== 'executed',
+              `${label}: no executed plan.`,
+            );
+            assert.equal(
+              starts.length,
+              startsBefore,
+              `${label}: no start leaves.`,
+            );
+          }
+        };
+        const waitFor = async (label, probe) => {
+          for (let attempt = 0; attempt < 10_000; attempt += 1) {
+            const value = await probe();
+            if (value) return value;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          throw new Error(`No observed lock overlap: ${label}`);
+        };
+        const openSession = async (name) => {
+          const client = await connect('postgres', 'cc-app');
+          await client.query("SELECT set_config('application_name',$1,false)", [
+            name,
+          ]);
+          const answer = await client.query('SELECT pg_backend_pid() AS pid');
+          return { client, pid: Number(answer.rows[0].pid) };
+        };
+        const closeSession = async (session) => {
+          if (!session) return;
+          await session.client.query('ROLLBACK').catch(() => undefined);
+          await close(session.client);
+        };
+        const blockedBy = async (holderPid, waiterName) => {
+          const rows = await admin(
+            `SELECT pid FROM pg_stat_activity
+              WHERE $1::int = ANY(pg_blocking_pids(pid)) AND application_name=$2`,
+            [holderPid, waiterName],
+          );
+          return rows.length > 0 ? Number(rows[0].pid) : null;
+        };
+        const competitorBlockedBy = async (session, executePid) => {
+          const row = await adminRow(
+            'SELECT pg_blocking_pids($1::int) AS blockers',
+            [session.pid],
+          );
+          return (row.blockers ?? []).map(Number).includes(executePid);
+        };
+        const countApplyJobs = async () =>
+          (
+            await adminRow(
+              `SELECT count(*)::int AS n FROM cc.jobs
+                WHERE requested_by=$1 AND type='userImportApply'`,
+              [racer.id],
+            )
+          ).n;
+        const executeBody = (plan) => ({
+          planId: plan.plan.planId,
+          planRevision: plan.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        });
+        const runCompetitorFirst = async (plan, statement) => {
+          const session = await openSession('ur-race-competitor');
+          try {
+            await session.client.query('BEGIN');
+            const answer = await session.client.query(
+              statement.text,
+              statement.values,
+            );
+            const value = answer.rows[0]?.result ?? null;
+            const pending = execute(racer, plan.displayId, executeBody(plan));
+            await waitFor(
+              `${statement.label} first: Execute waits`,
+              async () => await blockedBy(session.pid, 'ur-race-api'),
+            );
+            await session.client.query('COMMIT');
+            return { executed: await pending, value };
+          } finally {
+            await closeSession(session);
+          }
+        };
+        const runExecuteFirst = async (plan, statement) => {
+          const blocker = await openSession('ur-race-blocker');
+          const competitor = await openSession('ur-race-competitor');
+          try {
+            await blocker.client.query('BEGIN');
+            await blocker.client.query(
+              "SELECT pg_advisory_xact_lock(hashtext('cc:user_attribute_categories'),hashtext($1::text))",
+              [customer],
+            );
+            const pending = execute(racer, plan.displayId, executeBody(plan));
+            const executePid = await waitFor(
+              `${statement.label} second: Execute waits on the category blocker`,
+              async () => await blockedBy(blocker.pid, 'ur-race-api'),
+            );
+            await competitor.client.query('BEGIN');
+            let competitorFailure = null;
+            const pendingCompetitor = competitor.client
+              .query(statement.text, statement.values)
+              .catch((error) => {
+                competitorFailure = error;
+                return null;
+              });
+            await waitFor(
+              `${statement.label} second: competitor waits on Execute`,
+              async () =>
+                (await competitorBlockedBy(competitor, executePid))
+                  ? true
+                  : null,
+            );
+            await blocker.client.query('COMMIT');
+            const executed = await pending;
+            const answer = await pendingCompetitor;
+            await competitor.client.query('COMMIT');
+            if (competitorFailure !== null) throw competitorFailure;
+            return { executed, value: answer?.rows[0]?.result ?? null };
+          } finally {
+            await closeSession(blocker);
+            await closeSession(competitor);
+          }
+        };
+        for (const executeFirst of [false, true]) {
+          const plan = await makePlan(`Cancel ${executeFirst ? 'E' : 'C'}`);
+          const jobsBefore = await countApplyJobs();
+          const startsBefore = starts.length;
+          const statement = {
+            label: 'cancel',
+            text: "SELECT cc.cancel_import_plan($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::integer,'userImportValidate') AS result",
+            values: [
+              racer.id,
+              1,
+              customer,
+              plan.jobId,
+              plan.plan.planId,
+              plan.plan.revision,
+            ],
+          };
+          const race = executeFirst
+            ? await runExecuteFirst(plan, statement)
+            : await runCompetitorFirst(plan, statement);
+          await verify(
+            `cancel ${executeFirst}`,
+            plan,
+            race.executed,
+            startsBefore,
+            executeFirst ? [200] : [409],
+            jobsBefore,
+          );
+          if (!executeFirst) {
+            assert.equal(race.value.outcome, 'cancelled');
+            assert.equal(race.executed.answer.reason, 'plan-conflict');
+          } else {
+            assert.equal(race.value.outcome, 'conflict');
+          }
+        }
+        for (const executeFirst of [false, true]) {
+          const plan = await makePlan(
+            `Abandon linked ${executeFirst ? 'E' : 'C'}`,
+          );
+          const initialJobs = await countApplyJobs();
+          const initialStarts = starts.length;
+          const initial = await execute(
+            racer,
+            plan.displayId,
+            executeBody(plan),
+          );
+          assert.equal(initial.status, 200, initial.text);
+          const oldJob = initial.answer.receipt.jobId;
+          assert.equal(await countApplyJobs(), initialJobs + 1);
+          assert.equal(starts.length, initialStarts + 1);
+          assert.equal(await jobStore.exists(importUsersPath(oldJob)), true);
+          assert.equal(await jobStore.exists(importNotRunPath(oldJob)), true);
+          const abandonStatement = {
+            label: 'abandon linked change job',
+            text: 'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+            values: [racer.id, 1, customer, oldJob],
+          };
+          const jobsBeforeRace = await countApplyJobs();
+          const startsBeforeRace = starts.length;
+          if (executeFirst) {
+            const blocker = await openSession('ur-race-blocker');
+            const competitor = await openSession('ur-race-competitor');
+            try {
+              await blocker.client.query('BEGIN');
+              await blocker.client.query(
+                'SELECT 1 FROM cc.google_connection WHERE singleton FOR UPDATE',
+              );
+              const pending = execute(racer, plan.displayId, executeBody(plan));
+              const executePid = await waitFor(
+                'repeat Execute waits on the connection row blocker',
+                async () => await blockedBy(blocker.pid, 'ur-race-api'),
+              );
+              await competitor.client.query('BEGIN');
+              const pendingAbandon = competitor.client
+                .query(abandonStatement.text, abandonStatement.values)
+                .then(
+                  (answer) => ({ answer }),
+                  (error) => ({ error }),
+                );
+              await waitFor(
+                'abandon waits on the repeat Execute plan row',
+                async () =>
+                  (await competitorBlockedBy(competitor, executePid))
+                    ? true
+                    : null,
+              );
+              await blocker.client.query('COMMIT');
+              const executed = await pending;
+              const abandonResult = await pendingAbandon;
+              if (abandonResult.error) throw abandonResult.error;
+              await competitor.client.query('COMMIT');
+              assert.equal(executed.status, 200, executed.text);
+              assert.equal(executed.answer.receipt.jobId, oldJob);
+              assert.equal(
+                abandonResult.answer.rows[0].result.outcome,
+                'abandoned',
+              );
+              assert.equal(starts.length, startsBeforeRace);
+              assert.equal(await countApplyJobs(), jobsBeforeRace);
+              const oldRow = await jobOf(oldJob);
+              assert.ok(oldRow?.deleted_at instanceof Date);
+              const planRow = await adminRow(
+                'SELECT deleted_at FROM cc.import_plans WHERE job_id=$1',
+                [plan.jobId],
+              );
+              assert.ok(planRow?.deleted_at instanceof Date);
+              assert.equal((await linkedApplyJobs(plan.jobId)).length, 0);
+              assert.equal(
+                await jobStore.exists(importUsersPath(oldJob)),
+                true,
+              );
+              assert.equal(
+                await jobStore.exists(importNotRunPath(oldJob)),
+                true,
+              );
+            } finally {
+              await closeSession(blocker);
+              await closeSession(competitor);
+            }
+          } else {
+            const competitor = await openSession('ur-race-competitor');
+            try {
+              await competitor.client.query('BEGIN');
+              const abandonAnswer = await competitor.client.query(
+                abandonStatement.text,
+                abandonStatement.values,
+              );
+              assert.equal(abandonAnswer.rows[0].result.outcome, 'abandoned');
+              const pending = execute(racer, plan.displayId, executeBody(plan));
+              await waitFor(
+                'repeat Execute waits on the abandoning transaction',
+                async () => await blockedBy(competitor.pid, 'ur-race-api'),
+              );
+              await competitor.client.query('COMMIT');
+              const executed = await pending;
+              assert.equal(executed.status, 200, executed.text);
+              const newJob = executed.answer.receipt.jobId;
+              assert.notEqual(newJob, oldJob);
+              assert.equal(starts.length, startsBeforeRace + 1);
+              assert.equal(starts.at(-1).jobId, newJob);
+              assert.equal(await countApplyJobs(), jobsBeforeRace + 1);
+              const linked = await linkedApplyJobs(plan.jobId);
+              assert.equal(linked.length, 1);
+              assert.equal(linked[0].job_id, newJob);
+              const planRow = await adminRow(
+                `SELECT state,apply_job_id,deleted_at FROM cc.import_plans
+                  WHERE job_id=$1 AND deleted_at IS NULL`,
+                [plan.jobId],
+              );
+              assert.equal(planRow?.state, 'executed');
+              assert.equal(planRow?.apply_job_id, newJob);
+              assert.equal(
+                await jobStore.exists(importUsersPath(newJob)),
+                true,
+              );
+              assert.equal(
+                await jobStore.exists(importNotRunPath(newJob)),
+                true,
+              );
+              const oldRow = await jobOf(oldJob);
+              assert.ok(oldRow?.deleted_at instanceof Date);
+            } finally {
+              await closeSession(competitor);
+            }
+          }
+        }
+        const extra = `${inside}/RaceExtra`;
+        units[extra] = `ur-${randomUUID().slice(0, 12)}`;
+        made.units.push(units[extra]);
+        await admin(
+          `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,name) VALUES($1,$2,$3,'UR')`,
+          [customer, units[extra], extra],
+        );
+        const [{ collection }] = racer.roles;
+        await admin(
+          `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
+           VALUES($1,$2,false,$3)`,
+          [collection, units[extra], extra],
+        );
+        for (const executeFirst of [false, true]) {
+          const plan = await makePlan(`Access ${executeFirst ? 'E' : 'C'}`);
+          const jobsBefore = await countApplyJobs();
+          const startsBefore = starts.length;
+          const statement = {
+            label: 'access save',
+            text: 'SELECT cc.recompute_access_scope(ARRAY[$1::uuid]) AS result',
+            values: [racer.id],
+          };
+          const race = executeFirst
+            ? await runExecuteFirst(plan, statement)
+            : await runCompetitorFirst(plan, statement);
+          await verify(
+            `access ${executeFirst}`,
+            plan,
+            race.executed,
+            startsBefore,
+            executeFirst ? [200, 409] : [409],
+            jobsBefore,
+          );
+          if (!executeFirst)
+            assert.equal(race.executed.answer.reason, 'scope-changed');
+        }
+        for (const executeFirst of [false, true]) {
+          const plan = await makePlan(
+            `Category ${executeFirst ? 'E' : 'C'}`,
+            true,
+          );
+          const live = await admin(
+            `SELECT schema_id,schema_name,display_name,etag,fields
+               FROM cc.user_attribute_categories
+              WHERE customer_id=$1 AND removed_at IS NULL`,
+            [customer],
+          );
+          const categoriesPayload = live.map((row) => ({
+            schemaId: row.schema_id,
+            schemaName: row.schema_name,
+            displayName: row.display_name,
+            etag: row.etag,
+            fields: row.fields,
+          }));
+          const jobsBefore = await countApplyJobs();
+          const startsBefore = starts.length;
+          const statement = {
+            label: 'category cache write',
+            text: 'SELECT cc.replace_user_attribute_categories($1::uuid,$2::integer,$3::text,$4::jsonb,clock_timestamp()) AS result',
+            values: [racer.id, 1, customer, JSON.stringify(categoriesPayload)],
+          };
+          const race = executeFirst
+            ? await runExecuteFirst(plan, statement)
+            : await runCompetitorFirst(plan, statement);
+          assert.ok(race.value, 'The category cache write answered.');
+          await verify(
+            `category ${executeFirst}`,
+            plan,
+            race.executed,
+            startsBefore,
+            [200],
+            jobsBefore,
+          );
+        }
+      },
+    );
+
+    await check(
+      'S5-B8 between Execute and the send a lost permission, a move, and an alias leave no write',
+      async () => {
+        const noWriteActor = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write', 'users:bulk-actions'],
+              paths: [inside],
+            },
+          ],
+        });
+        const plan1 = await planFor(noWriteActor, 'No Write User');
+        const answered1 = await execute(noWriteActor, plan1.displayId, {
+          planId: plan1.plan.planId,
+          planRevision: plan1.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        });
+        assert.equal(answered1.status, 200, answered1.text);
+        const [{ role }] = noWriteActor.roles;
+        await admin(
+          `DELETE FROM cc.access_role_actions WHERE role_id=$1 AND action='users:write'`,
+          [role],
+        );
+        await recompute(noWriteActor);
+        const job1 = answered1.answer.receipt.jobId;
+        const directory1 = makeDirectory([plan1.user], {
+          [plan1.user]: { orgUnitPath: inside, suspended: false },
+        });
+        let flowResult1 = null;
+        let flowError1 = null;
+        try {
+          flowResult1 = await runApplyFlow(job1, directory1);
+        } catch (error) {
+          flowError1 = error;
+        }
+        assert.equal(
+          directory1.writes().length,
+          0,
+          'No write leaves after User Write is gone.',
+        );
+        const exec1 = await adminRow(
+          'SELECT execution_id,failure,status FROM cc.job_executions WHERE job_id=$1 ORDER BY number DESC LIMIT 1',
+          [job1],
+        );
+        assert.ok(exec1, 'The refused run is recorded.');
+        assert.equal(exec1.failure, 'permission-changed');
+        assert.equal(exec1.status, 'failed');
+        const results1 = await jobStore.readJson(
+          resultsPath(job1, exec1.execution_id),
+          JOB_BATCH_INPUT_MAX_BYTES,
+        );
+        assert.equal(results1.status, 'failed');
+        assert.equal(results1.failureCode, 'permission-changed');
+        assert.equal(results1.success.length, 0);
+        assert.equal(results1.failure.length, 1);
+        assert.ok(
+          flowError1 !== null || flowResult1?.finalize?.status === 'failed',
+          'The refused flow ends with the recorded refusal.',
+        );
+
+        const dest = `${inside}/SendDest`;
+        units[dest] = `ur-${randomUUID().slice(0, 12)}`;
+        made.units.push(units[dest]);
+        await admin(
+          `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,name) VALUES($1,$2,$3,'UR')`,
+          [customer, units[dest], dest],
+        );
+        const sendActor = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:bulk-actions'],
+              paths: [inside, dest],
+            },
+            { actions: ['users:write'], paths: [inside, dest] },
+          ],
+        });
+        const normal = await addUser({ full_name: 'Send Normal' });
+        const movedUser = await addUser({ full_name: 'Send Moved' });
+        const aliased = await addUser({ full_name: 'Send Alias' });
+        const destUser = await addUser({ full_name: 'Send Dest' });
+        const csv = await csvFor([
+          {
+            userId: normal,
+            name: 'Send Normal',
+            email: `${normal}@example.org`,
+            path: inside,
+            newStatus: 'SUSPENDED',
+          },
+          {
+            userId: movedUser,
+            name: 'Send Moved',
+            email: `${movedUser}@example.org`,
+            path: inside,
+            newStatus: 'SUSPENDED',
+          },
+          {
+            userId: aliased,
+            name: 'Send Alias',
+            email: `${aliased}@example.org`,
+            path: inside,
+            newStatus: 'SUSPENDED',
+          },
+          {
+            userId: destUser,
+            name: 'Send Dest',
+            email: `${destUser}@example.org`,
+            path: dest,
+          },
+        ]);
+        const uploaded = await upload(sendActor, csv);
+        assert.equal(uploaded.status, 201, uploaded.text);
+        await runFlow(uploaded.answer.jobId);
+        const sendProposed = await report(
+          sendActor,
+          uploaded.answer.displayId,
+          'proposed',
+        );
+        assert.equal(sendProposed.status, 200, sendProposed.text);
+        const sent = await execute(sendActor, uploaded.answer.displayId, {
+          planId: sendProposed.answer.plan.planId,
+          planRevision: sendProposed.answer.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        });
+        assert.equal(sent.status, 200, sent.text);
+        assert.equal(sent.answer.receipt.userCount, 4);
+        const sendJob = sent.answer.receipt.jobId;
+        const sendConfig = await configOf(sendJob);
+        const sendRow = await jobOf(sendJob);
+        assert.equal(
+          sendConfig.data.recorded[destUser].orgUnitPath,
+          inside,
+          'The recorded current unit of the move user stays inside.',
+        );
+        assert.ok(
+          Array.isArray(sendRow.target_org_unit_paths) &&
+            sendRow.target_org_unit_paths.includes(dest),
+          'The planned destination stands in the job targets.',
+        );
+        assert.ok(
+          sendRow.target_org_unit_paths.includes(inside),
+          'The recorded target unit stands in the job targets.',
+        );
+        assert.ok(
+          sendConfig.data.users.some((item) =>
+            isDeepStrictEqual(item[destUser]?.changes, [
+              {
+                type: 'org-unit',
+                currentValue: inside,
+                newValue: dest,
+              },
+            ]),
+          ),
+          'The planned destination is the user move.',
+        );
+        const subjectRow = await adminRow(
+          `SELECT g.delegated_subject AS subject
+             FROM cc.google_connection c JOIN cc.google_credentials g ON g.id=c.credential_id
+            WHERE c.singleton`,
+        );
+        assert.ok(
+          subjectRow.subject,
+          'The connection has a delegated subject.',
+        );
+        await admin(
+          'UPDATE cc.users SET org_unit_path=$1 WHERE customer_id=$2 AND user_id=$3',
+          [staff, customer, movedUser],
+        );
+        await admin(
+          'UPDATE cc.users SET aliases=$1::jsonb WHERE customer_id=$2 AND user_id=$3',
+          [JSON.stringify([subjectRow.subject]), customer, aliased],
+        );
+        // Take away User Write at the planned destination alone. The current unit stays inside,
+        // and the read scope keeps the job visible.
+        await admin(
+          `DELETE FROM cc.org_unit_collection_entries
+            WHERE collection_id=$1 AND org_unit_id=$2`,
+          [sendActor.roles[1].collection, units[dest]],
+        );
+        await recompute(sendActor);
+        const directory = makeDirectory(
+          [normal, movedUser, aliased, destUser],
+          {
+            [normal]: { orgUnitPath: inside, suspended: false },
+            [movedUser]: { orgUnitPath: inside, suspended: false },
+            [aliased]: { orgUnitPath: inside, suspended: false },
+            [destUser]: { orgUnitPath: inside, suspended: false },
+          },
+        );
+        const applied = await runApplyFlow(sendJob, directory);
+        assert.equal(applied.finalize.successCount, 1);
+        assert.equal(applied.finalize.failureCount, 3);
+        assert.equal(applied.finalize.status, 'completed-with-errors');
+        const writes = directory.writes();
+        assert.equal(
+          writes.length,
+          1,
+          'Only the normal user receives a write.',
+        );
+        assert.equal(writes[0].key, normal);
+        const rowsPage = await rowsOf(sendActor, sendRow.display_id);
+        const byUser = new Map(rowsPage.rows.map((row) => [row.userId, row]));
+        assert.equal(byUser.get(normal).outcome, 'succeeded');
+        assert.notEqual(byUser.get(movedUser).outcome, 'succeeded');
+        assert.notEqual(byUser.get(aliased).outcome, 'succeeded');
+        assert.notEqual(byUser.get(destUser).outcome, 'succeeded');
+      },
+    );
+
+    await check(
+      'S5-B8 scope-6 faults abandon or keep the row and never start a job twice',
+      async () => {
+        const faultActor = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write', 'users:bulk-actions'],
+              paths: [inside],
+            },
+          ],
+        });
+        const session = await auth.authenticate(
+          faultActor.headers.cookie,
+          'identity:read',
+          randomUUID(),
+        );
+        const current = await usersService.sync(session);
+        const revalidateState = async (displayId, label, expectStarts = 1) => {
+          const before = starts.length;
+          const answer = await revalidate(faultActor, displayId);
+          assert.equal(answer.status, 201, `${label}: ${answer.text}`);
+          assert.equal(answer.answer.status, 'accepted');
+          assert.equal(
+            starts.length,
+            before + expectStarts,
+            `${label}: the validation starts as the plan state allows.`,
+          );
+          const row = await adminRow(
+            'SELECT status FROM cc.jobs WHERE job_id=$1',
+            [answer.answer.jobId],
+          );
+          assert.ok(row, `${label}: the validation job row exists.`);
+          return answer;
+        };
+        // 1. Definite start refusal: the job and its plan row go, the plan is open again.
+        const definite = await planFor(faultActor, 'Definite Refusal');
+        const definiteBody = {
+          planId: definite.plan.planId,
+          planRevision: definite.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        };
+        let startsBefore = starts.length;
+        startFault.before = async () => {
+          throw new OrchestrationStartError(true);
+        };
+        const definiteRefused = await execute(
+          faultActor,
+          definite.displayId,
+          definiteBody,
+        );
+        startFault.before = null;
+        assert.equal(definiteRefused.status, 503, definiteRefused.text);
+        assert.equal(
+          definiteRefused.answer.reason,
+          'orchestration-unavailable',
+        );
+        assert.equal(starts.length, startsBefore);
+        assert.equal((await linkedApplyJobs(definite.jobId)).length, 0);
+        const deletedPlan = await adminRow(
+          'SELECT deleted_at FROM cc.import_plans WHERE job_id=$1',
+          [definite.jobId],
+        );
+        assert.ok(deletedPlan?.deleted_at instanceof Date);
+        const openAgain = await report(
+          faultActor,
+          definite.displayId,
+          'proposed',
+        );
+        assert.equal(openAgain.status, 200, openAgain.text);
+        assert.equal(openAgain.answer.plan.state, 'open');
+        assert.equal(openAgain.answer.plan.revision, 1);
+        await revalidateState(definite.displayId, 'definite refusal open plan');
+        startsBefore = starts.length;
+        const nextDefinite = await execute(
+          faultActor,
+          definite.displayId,
+          definiteBody,
+        );
+        assert.equal(nextDefinite.status, 200, nextDefinite.text);
+        const definiteJobs = await linkedApplyJobs(definite.jobId);
+        assert.equal(definiteJobs.length, 1);
+        assert.equal(definiteJobs[0].job_id, nextDefinite.answer.receipt.jobId);
+        assert.equal(starts.length, startsBefore + 1);
+        assert.equal(
+          await jobStore.exists(
+            importUsersPath(nextDefinite.answer.receipt.jobId),
+          ),
+          true,
+        );
+        assert.equal(
+          await jobStore.exists(
+            importNotRunPath(nextDefinite.answer.receipt.jobId),
+          ),
+          true,
+        );
+        await revalidateState(
+          definite.displayId,
+          'definite refusal executed plan',
+          0,
+        );
+
+        // 2. The write of jobConfig.json fails: same removal and next Execute.
+        const fileFault = await planFor(faultActor, 'File Fault');
+        const fileBody = {
+          planId: fileFault.plan.planId,
+          planRevision: fileFault.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        };
+        startsBefore = starts.length;
+        storeFault.match = (path) => path.endsWith('jobConfig.json');
+        const fileRefused = await execute(
+          faultActor,
+          fileFault.displayId,
+          fileBody,
+        );
+        storeFault.match = null;
+        assert.equal(fileRefused.status, 503, fileRefused.text);
+        assert.equal(fileRefused.answer.reason, 'job-store-unavailable');
+        assert.equal(starts.length, startsBefore);
+        assert.equal((await linkedApplyJobs(fileFault.jobId)).length, 0);
+        const fileOpen = await report(
+          faultActor,
+          fileFault.displayId,
+          'proposed',
+        );
+        assert.equal(fileOpen.answer.plan.state, 'open');
+        assert.equal(fileOpen.answer.plan.revision, 1);
+        await revalidateState(fileFault.displayId, 'file fault open plan');
+        startsBefore = starts.length;
+        const nextFile = await execute(
+          faultActor,
+          fileFault.displayId,
+          fileBody,
+        );
+        assert.equal(nextFile.status, 200, nextFile.text);
+        const fileJobs = await linkedApplyJobs(fileFault.jobId);
+        assert.equal(fileJobs.length, 1);
+        assert.equal(fileJobs[0].job_id, nextFile.answer.receipt.jobId);
+        assert.equal(starts.length, startsBefore + 1);
+        await revalidateState(
+          fileFault.displayId,
+          'file fault executed plan',
+          0,
+        );
+
+        // 3. The answer of the start is lost: the row stays and the next Execute reads the
+        // stored receipt without a second start.
+        const lostAnswer = await planFor(faultActor, 'Lost Answer');
+        const lostBody = {
+          planId: lostAnswer.plan.planId,
+          planRevision: lostAnswer.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        };
+        startsBefore = starts.length;
+        startFault.before = async (input) => {
+          starts.push(input);
+          throw new OrchestrationStartError(false);
+        };
+        const lostRefused = await execute(
+          faultActor,
+          lostAnswer.displayId,
+          lostBody,
+        );
+        startFault.before = null;
+        assert.equal(lostRefused.status, 503, lostRefused.text);
+        assert.equal(lostRefused.answer.reason, 'orchestration-unavailable');
+        assert.equal(starts.length, startsBefore + 1);
+        const lostJobs = await linkedApplyJobs(lostAnswer.jobId);
+        assert.equal(lostJobs.length, 1);
+        const lostJobId = lostJobs[0].job_id;
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT state FROM cc.import_plans WHERE job_id=$1 AND deleted_at IS NULL',
+              [lostAnswer.jobId],
+            )
+          ).state,
+          'executed',
+        );
+        assert.equal(await jobStore.exists(importUsersPath(lostJobId)), true);
+        assert.equal(await jobStore.exists(importNotRunPath(lostJobId)), true);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS n FROM cc.job_executions WHERE job_id=$1',
+              [lostJobId],
+            )
+          ).n,
+          0,
+        );
+        await revalidateState(
+          lostAnswer.displayId,
+          'lost start answer executed plan',
+        );
+        const lostStartsAfterRevalidate = starts.length;
+        const lostNext = await execute(
+          faultActor,
+          lostAnswer.displayId,
+          lostBody,
+        );
+        assert.equal(lostNext.status, 200, lostNext.text);
+        assert.equal(lostNext.answer.receipt.jobId, lostJobId);
+        assert.equal(starts.length, lostStartsAfterRevalidate);
+        assert.equal((await linkedApplyJobs(lostAnswer.jobId)).length, 1);
+
+        // 4. The COMMIT answer is lost: the commit stands, no start leaves, the next Execute
+        // answers the stored receipt.
+        const lostCommit = await planFor(faultActor, 'Lost Commit');
+        const commitBody = {
+          planId: lostCommit.plan.planId,
+          planRevision: lostCommit.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        };
+        startsBefore = starts.length;
+        let commitArmed = true;
+        let commitCalls = 0;
+        const commitLostService = new UserImportExecute(
+          {
+            connection: database.connection,
+            transaction: async (run) => {
+              const result = await database.transaction(run);
+              commitCalls += 1;
+              if (commitArmed && commitCalls === 2) {
+                commitArmed = false;
+                throw new Error('fixture commit answer lost');
+              }
+              return result;
+            },
+          },
+          jobStart,
+          files,
+          { clock: () => Date.now() },
+        );
+        let commitError = null;
+        try {
+          await commitLostService.execute(
+            session,
+            current,
+            lostCommit.displayId,
+            commitBody,
+            randomUUID(),
+          );
+        } catch (error) {
+          commitError = error;
+        }
+        assert.ok(commitError, 'The lost commit answer throws.');
+        assert.equal(commitError.getStatus?.(), 503);
+        assert.equal(
+          commitError.getResponse?.().reason,
+          'job-store-unavailable',
+        );
+        assert.equal(starts.length, startsBefore);
+        const commitJobs = await linkedApplyJobs(lostCommit.jobId);
+        assert.equal(commitJobs.length, 1);
+        const commitJobId = commitJobs[0].job_id;
+        assert.equal(commitJobs[0].status, 'accepted');
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS n FROM cc.job_executions WHERE job_id=$1',
+              [commitJobId],
+            )
+          ).n,
+          0,
+        );
+        const commitNext = await execute(
+          faultActor,
+          lostCommit.displayId,
+          commitBody,
+        );
+        assert.equal(commitNext.status, 200, commitNext.text);
+        assert.equal(commitNext.answer.receipt.jobId, commitJobId);
+        assert.equal(starts.length, startsBefore);
+        assert.equal((await linkedApplyJobs(lostCommit.jobId)).length, 1);
+        assert.equal(await jobStore.exists(importUsersPath(commitJobId)), true);
+        assert.equal(
+          await jobStore.exists(importNotRunPath(commitJobId)),
+          true,
+        );
+        await revalidateState(
+          lostCommit.displayId,
+          'lost commit answer executed plan',
+        );
+
+        // 5. The removal fails after a definite refusal: the row stays, the plan stays
+        // executed, no start leaves, and the next Execute reads the stored receipt.
+        const lostAbandon = await planFor(faultActor, 'Lost Abandon');
+        const abandonBody = {
+          planId: lostAbandon.plan.planId,
+          planRevision: lostAbandon.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        };
+        startsBefore = starts.length;
+        let abandonArmed = true;
+        const abandonLostService = new UserImportExecute(
+          {
+            connection: {
+              query: async (text, values) => {
+                if (abandonArmed && text.includes('cc.abandon_job')) {
+                  abandonArmed = false;
+                  throw new Error('fixture abandon failed');
+                }
+                return await database.connection.query(text, values);
+              },
+            },
+            transaction: (run) => database.transaction(run),
+          },
+          jobStart,
+          files,
+          { clock: () => Date.now() },
+        );
+        startFault.before = async () => {
+          throw new OrchestrationStartError(true);
+        };
+        let abandonError = null;
+        try {
+          await abandonLostService.execute(
+            session,
+            current,
+            lostAbandon.displayId,
+            abandonBody,
+            randomUUID(),
+          );
+        } catch (error) {
+          abandonError = error;
+        }
+        startFault.before = null;
+        assert.ok(abandonError, 'The definite start refusal throws.');
+        assert.equal(abandonError.getStatus?.(), 503);
+        assert.equal(
+          abandonError.getResponse?.().reason,
+          'orchestration-unavailable',
+        );
+        assert.equal(starts.length, startsBefore);
+        const abandonJobs = await linkedApplyJobs(lostAbandon.jobId);
+        assert.equal(abandonJobs.length, 1);
+        const abandonJobId = abandonJobs[0].job_id;
+        assert.equal(abandonJobs[0].status, 'accepted');
+        assert.equal(
+          await jobStore.exists(importUsersPath(abandonJobId)),
+          true,
+        );
+        assert.equal(
+          await jobStore.exists(importNotRunPath(abandonJobId)),
+          true,
+        );
+        const abandonNext = await execute(
+          faultActor,
+          lostAbandon.displayId,
+          abandonBody,
+        );
+        assert.equal(abandonNext.status, 200, abandonNext.text);
+        assert.equal(abandonNext.answer.receipt.jobId, abandonJobId);
+        assert.equal(starts.length, startsBefore);
+        assert.equal((await linkedApplyJobs(lostAbandon.jobId)).length, 1);
+        await revalidateState(
+          lostAbandon.displayId,
+          'failed removal executed plan',
+        );
+      },
+    );
+
+    await check(
+      'S5-B8 an unproven send reads Unknown and never Failed',
+      async () => {
+        const actor = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write', 'users:bulk-actions'],
+              paths: [inside],
+            },
+          ],
+        });
+        const plan = await planFor(actor, 'Unknown User');
+        const answered = await execute(actor, plan.displayId, {
+          planId: plan.plan.planId,
+          planRevision: plan.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+        });
+        assert.equal(answered.status, 200, answered.text);
+        const jobId = answered.answer.receipt.jobId;
+        const directory = makeDirectory(
+          [plan.user],
+          { [plan.user]: { orgUnitPath: inside, suspended: false } },
+          { shows: () => ({ suspended: false }) },
+        );
+        const applied = await runApplyFlow(jobId, directory);
+        assert.equal(directory.writes().length, 1);
+        assert.equal(applied.finalize.successCount, 0);
+        assert.equal(applied.finalize.failureCount, 1);
+        const job = await jobOf(jobId);
+        const page = await rowsOf(actor, job.display_id);
+        assert.equal(page.totals.users.unknown, 1);
+        assert.equal(page.totals.users.failed, 0);
+        assert.equal(page.totals.changes.unknown, 1);
+        assert.equal(page.totals.changes.failed, 0);
+        assert.equal(page.rows.length, 1);
+        assert.equal(page.rows[0].outcome, 'unknown');
+      },
+    );
+
+    await check(
+      'S5-B8 execute refusals and faults hold no planted marker in an answer, a log, or a table',
+      async () => {
+        const marker = randomUUID().slice(0, 8);
+        const attrMarker = `MKR-ATTR-${marker}`;
+        const nameMarker = `MKR-NAME-${marker}`;
+        const phraseMarker = `MKR-PHRASE-${marker}`;
+        const markers = [attrMarker, nameMarker, phraseMarker];
+        const markerActor = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write', 'users:bulk-actions'],
+              paths: [inside],
+            },
+          ],
+        });
+        const markerOther = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write', 'users:bulk-actions'],
+              paths: [inside],
+            },
+          ],
+        });
+        const noWriteMarker = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:bulk-actions'],
+              paths: [inside],
+            },
+          ],
+        });
+        const noBulkMarker = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write'],
+              paths: [inside],
+            },
+          ],
+        });
+        const noReadMarker = await person({
+          roles: [
+            {
+              actions: ['users:read', 'users:write', 'users:bulk-actions'],
+              paths: [inside],
+            },
+          ],
+        });
+        await admin(
+          `DELETE FROM cc.access_scope_paths WHERE principal_id=$1 AND action='users:read'`,
+          [noReadMarker.id],
+        );
+        const category = await newCategory('M', [{ fieldName: 'Room' }]);
+        const attrUser = await addUser({
+          full_name: nameMarker,
+          custom_schemas: { [category.schemaName]: { Room: 'Before' } },
+        });
+        const suspendUser = await addUser({ full_name: 'Marker Suspend DB' });
+        const markerCsv = async () =>
+          await csvWith(
+            [
+              {
+                userId: attrUser,
+                name: nameMarker,
+                email: `${attrUser}@example.org`,
+                path: inside,
+                attributes: { [`${category.schemaName}.Room`]: attrMarker },
+              },
+              {
+                userId: suspendUser,
+                name: 'Marker Suspend Row',
+                email: `${suspendUser}@example.org`,
+                path: inside,
+                newStatus: 'SUSPENDED',
+              },
+            ],
+            [category],
+          );
+        const markerPlan = async (label) => {
+          const uploaded = await upload(markerActor, await markerCsv());
+          assert.equal(uploaded.status, 201, `${label}: ${uploaded.text}`);
+          await runFlow(uploaded.answer.jobId);
+          const proposed = await report(
+            markerActor,
+            uploaded.answer.displayId,
+            'proposed',
+          );
+          assert.equal(proposed.status, 200, `${label}: ${proposed.text}`);
+          const answerText = JSON.stringify(proposed.answer);
+          assert.ok(
+            answerText.includes(attrMarker),
+            `${label}: the validated answer holds the attribute control.`,
+          );
+          assert.ok(
+            answerText.includes(nameMarker),
+            `${label}: the validated answer holds the name control.`,
+          );
+          return {
+            jobId: uploaded.answer.jobId,
+            displayId: uploaded.answer.displayId,
+            plan: proposed.answer.plan,
+          };
+        };
+        const bodyOf = (plan, extra = {}) => ({
+          planId: plan.plan.planId,
+          planRevision: plan.plan.revision,
+          typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+          ...extra,
+        });
+        const refusals = [];
+        const recordRefusal = (name, result, status = result.status) => {
+          const body =
+            result !== null &&
+            typeof result === 'object' &&
+            'answer' in result &&
+            'status' in result
+              ? result.answer
+              : result;
+          refusals.push({
+            name,
+            status,
+            body,
+            requestId: result?.requestId,
+            text: typeof result?.text === 'string' ? result.text : null,
+          });
+          assert.ok(
+            status >= 400,
+            `${name}: refused with ${status} ${JSON.stringify(body)}`,
+          );
+          const text = JSON.stringify(body);
+          for (const planted of markers) {
+            assert.equal(
+              text.includes(planted),
+              false,
+              `${name}: the answer body holds a planted marker.`,
+            );
+            if (result?.text)
+              assert.equal(
+                result.text.includes(planted),
+                false,
+                `${name}: the answer text holds a planted marker.`,
+              );
+          }
+        };
+        // The successful execution is the table and log control for this check.
+        const success = await markerPlan('success');
+        const logStart = logs.length;
+        const successAnswer = await execute(
+          markerActor,
+          success.displayId,
+          bodyOf(success),
+        );
+        assert.equal(successAnswer.status, 200, successAnswer.text);
+        const changeJobId = successAnswer.answer.receipt.jobId;
+        const validationExecution = await adminRow(
+          'SELECT execution_id FROM cc.job_executions WHERE job_id=$1 ORDER BY number DESC LIMIT 1',
+          [success.jobId],
+        );
+        // Refusals on one open plan.
+        const base = await markerPlan('base');
+        recordRefusal(
+          'unknown body key',
+          await execute(markerActor, base.displayId, {
+            ...bodyOf(base),
+            extra: phraseMarker,
+          }),
+        );
+        recordRefusal(
+          'missing read',
+          await execute(noReadMarker, base.displayId, {
+            ...bodyOf(base),
+            typedPhrase: phraseMarker,
+          }),
+        );
+        assert.equal(refusals.at(-1).status, 403);
+        recordRefusal(
+          'missing write',
+          await execute(noWriteMarker, base.displayId, {
+            ...bodyOf(base),
+            typedPhrase: phraseMarker,
+          }),
+        );
+        assert.equal(refusals.at(-1).status, 403);
+        recordRefusal(
+          'missing bulk',
+          await execute(noBulkMarker, base.displayId, {
+            ...bodyOf(base),
+            typedPhrase: phraseMarker,
+          }),
+        );
+        assert.equal(refusals.at(-1).status, 403);
+        recordRefusal(
+          'other person',
+          await execute(markerOther, base.displayId, {
+            ...bodyOf(base),
+            typedPhrase: phraseMarker,
+          }),
+        );
+        recordRefusal(
+          'cross type device job',
+          await execute(markerActor, deviceJob.display_id, bodyOf(base)),
+        );
+        assert.equal(refusals.at(-1).status, 404);
+        recordRefusal(
+          'wrong phrase',
+          await execute(markerActor, base.displayId, {
+            ...bodyOf(base),
+            typedPhrase: phraseMarker,
+          }),
+        );
+        assert.equal(
+          refusals.at(-1).body.reason,
+          'phrase-mismatch',
+          'The wrong-phrase refusal names phrase-mismatch.',
+        );
+        recordRefusal(
+          'plan conflict',
+          await execute(markerActor, base.displayId, {
+            ...bodyOf(base),
+            planRevision: base.plan.revision + 100,
+          }),
+        );
+        assert.equal(
+          refusals.at(-1).body.reason,
+          'plan-conflict',
+          'The conflict refusal names plan-conflict.',
+        );
+        const originalEtag = category.etag;
+        await admin(
+          'UPDATE cc.user_attribute_categories SET etag=$3 WHERE customer_id=$1 AND schema_id=$2',
+          [customer, category.schemaId, '"etag-marker-2"'],
+        );
+        recordRefusal(
+          'category changed',
+          await execute(markerActor, base.displayId, bodyOf(base)),
+        );
+        assert.equal(
+          refusals.at(-1).body.reason,
+          'category-changed',
+          'The category refusal names category-changed.',
+        );
+        await admin(
+          'UPDATE cc.user_attribute_categories SET etag=$3 WHERE customer_id=$1 AND schema_id=$2',
+          [customer, category.schemaId, originalEtag],
+        );
+        const scopeExtra = `${inside}/MarkerScope`;
+        units[scopeExtra] = `ur-${randomUUID().slice(0, 12)}`;
+        made.units.push(units[scopeExtra]);
+        await admin(
+          `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,name) VALUES($1,$2,$3,'UR')`,
+          [customer, units[scopeExtra], scopeExtra],
+        );
+        const [{ collection: markerCollection }] = markerActor.roles;
+        await admin(
+          `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
+           VALUES($1,$2,false,$3)`,
+          [markerCollection, units[scopeExtra], scopeExtra],
+        );
+        await recompute(markerActor);
+        recordRefusal(
+          'changed scope',
+          await execute(markerActor, base.displayId, bodyOf(base)),
+        );
+        assert.equal(refusals.at(-1).status, 409);
+        assert.equal(refusals.at(-1).body.reason, 'scope-changed');
+        const nothingPlan = await markerPlan('nothing');
+        const expired = await markerPlan('expired');
+        const expiredHolder = await connect('postgres', 'cc-app');
+        try {
+          await expiredHolder.query('BEGIN');
+          await expiredHolder.query(
+            'ALTER TABLE cc.job_executions DISABLE TRIGGER job_executions_state',
+          );
+          await expiredHolder.query(
+            `UPDATE cc.job_executions SET finished_at=finished_at - interval '2 hours' WHERE execution_id=$1`,
+            [expired.plan.planId],
+          );
+          await expiredHolder.query(
+            'ALTER TABLE cc.job_executions ENABLE TRIGGER job_executions_state',
+          );
+          await expiredHolder.query('COMMIT');
+        } catch (error) {
+          await expiredHolder.query('ROLLBACK').catch(() => undefined);
+          throw error;
+        } finally {
+          await close(expiredHolder);
+        }
+        recordRefusal(
+          'expired plan',
+          await execute(markerActor, expired.displayId, bodyOf(expired)),
+        );
+        assert.equal(
+          refusals.at(-1).body.reason,
+          'plan-expired',
+          'The expired refusal names plan-expired.',
+        );
+        // Scope-6 faults over HTTP.
+        const definite = await markerPlan('definite');
+        startFault.before = async () => {
+          throw new OrchestrationStartError(true);
+        };
+        recordRefusal(
+          'definite refusal',
+          await execute(markerActor, definite.displayId, bodyOf(definite)),
+        );
+        startFault.before = null;
+        assert.equal(refusals.at(-1).body.reason, 'orchestration-unavailable');
+        const fileFault = await markerPlan('file');
+        storeFault.match = (path) => path.endsWith('jobConfig.json');
+        recordRefusal(
+          'file fault',
+          await execute(markerActor, fileFault.displayId, bodyOf(fileFault)),
+        );
+        storeFault.match = null;
+        assert.equal(refusals.at(-1).body.reason, 'job-store-unavailable');
+        const lostAnswer = await markerPlan('lost-answer');
+        startFault.before = async (input) => {
+          starts.push(input);
+          throw new OrchestrationStartError(false);
+        };
+        recordRefusal(
+          'lost start answer',
+          await execute(markerActor, lostAnswer.displayId, bodyOf(lostAnswer)),
+        );
+        startFault.before = null;
+        assert.equal(refusals.at(-1).body.reason, 'orchestration-unavailable');
+        // The two service faults of scope 6 through a direct service call.
+        const session = await auth.authenticate(
+          markerActor.headers.cookie,
+          'identity:read',
+          randomUUID(),
+        );
+        const current = await usersService.sync(session);
+        const lostCommit = await markerPlan('lost-commit');
+        let commitArmed = true;
+        let commitCalls = 0;
+        const commitLostService = new UserImportExecute(
+          {
+            connection: database.connection,
+            transaction: async (run) => {
+              const result = await database.transaction(run);
+              commitCalls += 1;
+              if (commitArmed && commitCalls === 2) {
+                commitArmed = false;
+                throw new Error('fixture commit answer lost');
+              }
+              return result;
+            },
+          },
+          jobStart,
+          files,
+          { clock: () => Date.now() },
+        );
+        let commitError = null;
+        try {
+          await commitLostService.execute(
+            session,
+            current,
+            lostCommit.displayId,
+            bodyOf(lostCommit),
+            randomUUID(),
+          );
+        } catch (error) {
+          commitError = error;
+        }
+        assert.ok(commitError, 'The lost commit answer throws.');
+        assert.equal(commitError.getStatus?.(), 503);
+        recordRefusal('lost commit answer', commitError.getResponse(), 503);
+        assert.equal(
+          JSON.stringify(commitError.getResponse()).includes(attrMarker) ||
+            JSON.stringify(commitError.getResponse()).includes(nameMarker) ||
+            JSON.stringify(commitError.getResponse()).includes(phraseMarker),
+          false,
+        );
+        const lostAbandon = await markerPlan('lost-abandon');
+        let abandonArmed = true;
+        const abandonLostService = new UserImportExecute(
+          {
+            connection: {
+              query: async (text, values) => {
+                if (abandonArmed && text.includes('cc.abandon_job')) {
+                  abandonArmed = false;
+                  throw new Error('fixture abandon failed');
+                }
+                return await database.connection.query(text, values);
+              },
+            },
+            transaction: (run) => database.transaction(run),
+          },
+          jobStart,
+          files,
+          { clock: () => Date.now() },
+        );
+        startFault.before = async () => {
+          throw new OrchestrationStartError(true);
+        };
+        let abandonError = null;
+        try {
+          await abandonLostService.execute(
+            session,
+            current,
+            lostAbandon.displayId,
+            bodyOf(lostAbandon),
+            randomUUID(),
+          );
+        } catch (error) {
+          abandonError = error;
+        }
+        startFault.before = null;
+        assert.ok(abandonError, 'The failed removal throws.');
+        assert.equal(abandonError.getStatus?.(), 503);
+        recordRefusal('failed removal', abandonError.getResponse(), 503);
+        // Nothing to run: both proposals are already true at Execute.
+        await admin(
+          'UPDATE cc.users SET custom_schemas=$1::jsonb WHERE customer_id=$2 AND user_id=$3',
+          [
+            JSON.stringify({ [category.schemaName]: { Room: attrMarker } }),
+            customer,
+            attrUser,
+          ],
+        );
+        await admin(
+          'UPDATE cc.users SET suspended=true WHERE customer_id=$1 AND user_id=$2',
+          [customer, suspendUser],
+        );
+        recordRefusal(
+          'nothing to run',
+          await execute(
+            markerActor,
+            nothingPlan.displayId,
+            bodyOf(nothingPlan),
+          ),
+        );
+        assert.equal(refusals.at(-1).status, 409);
+        assert.equal(refusals.at(-1).body.reason, 'nothing-to-run');
+        // Selection too large: 2,501 users with 100 attribute changes each exceed 250,000 changes.
+        const limitFields = Array.from(
+          { length: 100 },
+          (_, index) => `F${String(index).padStart(2, '0')}`,
+        );
+        const limitCategory = await newCategory(
+          'L',
+          limitFields.map((fieldName) => ({ fieldName })),
+        );
+        const limitIds = Array.from(
+          { length: 2501 },
+          (_, index) => `ur-lim-${marker}-${String(index).padStart(4, '0')}`,
+        );
+        made.users.push(...limitIds);
+        await admin(
+          `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,full_name,given_name,family_name,suspended,archived,two_step_enrolled,is_admin,is_delegated_admin,aliases,last_entity_sync)
+           SELECT $1, t.id, t.id || '@example.org', $2,
+                  CASE WHEN t.ord=1 THEN $3 ELSE 'Limit ' || t.ord END,
+                  'UR', 'Name', false, false, false, false, false, '[]'::jsonb, clock_timestamp()
+             FROM unnest($4::text[]) WITH ORDINALITY AS t(id,ord)`,
+          [customer, inside, nameMarker, limitIds],
+        );
+        const limitRows = limitIds.map((id, index) => {
+          const attributes = {};
+          for (const field of limitFields)
+            attributes[`${limitCategory.schemaName}.${field}`] =
+              index === 0 && field === 'F00' ? attrMarker : `V${index}`;
+          return {
+            userId: id,
+            name: index === 0 ? nameMarker : `Limit ${index + 1}`,
+            email: `${id}@example.org`,
+            path: inside,
+            attributes,
+          };
+        });
+        const limitCsv = await csvWith(limitRows, [limitCategory]);
+        const limitUploaded = await upload(markerActor, limitCsv);
+        assert.equal(limitUploaded.status, 201, limitUploaded.text);
+        await runFlow(limitUploaded.answer.jobId);
+        const limitProposed = await report(
+          markerActor,
+          limitUploaded.answer.displayId,
+          'proposed',
+        );
+        assert.equal(limitProposed.status, 200, limitProposed.text);
+        assert.equal(limitProposed.answer.plan.state, 'open');
+        const limitStarts = starts.length;
+        recordRefusal(
+          'selection too large',
+          await execute(markerActor, limitUploaded.answer.displayId, {
+            planId: limitProposed.answer.plan.planId,
+            planRevision: limitProposed.answer.plan.revision,
+            typedPhrase: phraseMarker,
+          }),
+        );
+        assert.equal(refusals.at(-1).status, 413);
+        assert.equal(refusals.at(-1).body.reason, 'selection-too-large');
+        assert.equal(starts.length, limitStarts);
+        assert.equal(
+          (await linkedApplyJobs(limitUploaded.answer.jobId)).length,
+          0,
+        );
+        // The log sink finds its control line and holds no marker.
+        log(`control-line ${changeJobId}`);
+        const window = logs.slice(logStart);
+        assert.ok(
+          window.some((line) => line.includes(`control-line ${changeJobId}`)),
+          'The log sink holds the control line.',
+        );
+        for (const line of window)
+          for (const planted of markers)
+            assert.equal(
+              line.includes(planted),
+              false,
+              'The log sink holds a planted marker.',
+            );
+        for (const refusal of refusals) {
+          if (
+            refusal.name === 'lost commit answer' ||
+            refusal.name === 'failed removal'
+          )
+            continue;
+          assert.ok(
+            typeof refusal.requestId === 'string' &&
+              refusal.requestId.length > 0,
+            `${refusal.name}: the refusal carries its correlation id.`,
+          );
+          if (refusal.status >= 500) {
+            const line = window.find(
+              (entry) =>
+                entry.includes(refusal.requestId) &&
+                entry.includes('"status":503'),
+            );
+            assert.ok(
+              line,
+              `${refusal.name}: the filter log line stands for its request.`,
+            );
+          }
+        }
+        // Each table finds its control row and holds no marker.
+        const tableText = async (table) =>
+          (
+            await adminRow(
+              `SELECT COALESCE(string_agg(to_jsonb(t)::text, E'\\n'), '') AS text FROM cc.${table} t`,
+            )
+          ).text ?? '';
+        for (const [table, control] of [
+          ['jobs', changeJobId],
+          ['job_executions', validationExecution.execution_id],
+          ['job_execution_steps', validationExecution.execution_id],
+          ['job_execution_batches', validationExecution.execution_id],
+          ['job_publications', success.jobId],
+          ['import_plans', success.jobId],
+        ]) {
+          const text = await tableText(table);
+          assert.ok(
+            text.includes(control),
+            `${table} holds the control ${control}.`,
+          );
+          for (const planted of markers)
+            assert.equal(
+              text.includes(planted),
+              false,
+              `${table} holds a planted marker.`,
+            );
+        }
+      },
+    );
   } finally {
     edge?.closeAllConnections();
     if (edge) await new Promise((resolve) => edge.close(resolve));
@@ -2780,6 +6337,16 @@ export async function qualifyUserImportRoutes({
     await admin('UPDATE cc.google_connection SET active=$1 WHERE singleton', [
       connection.active,
     ]);
+    if (b8Credential?.envelope === null)
+      await admin(
+        'UPDATE cc.google_credentials SET envelope=NULL WHERE id=$1',
+        [b8Credential.credential],
+      );
+    if (b8Credential?.delegated_subject === null)
+      await admin(
+        'UPDATE cc.google_credentials SET delegated_subject=NULL WHERE id=$1',
+        [b8Credential.credential],
+      );
     await admin(
       'DELETE FROM cc.user_attribute_category_state WHERE customer_id=$1',
       [customer],

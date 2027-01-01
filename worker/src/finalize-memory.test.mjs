@@ -1,7 +1,7 @@
 /**
- * The memory of the last step of a job whose result items hold large values. The worker container has
- * 512 MB, so Node has a heap of 259 MB there. Each test runs `finalize` in a child process with that
- * heap. All users are made up.
+ * The memory of the last step of a job whose result items hold large values. The worker container
+ * has 768 MiB (R89); each test runs `finalize` in a child process with the tighter heap of the
+ * former 512 MiB container. All users are made up.
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -22,7 +22,7 @@ import {
 const megabyte = 2 ** 20;
 const maximumBytes = 200 * megabyte;
 const batchSize = 500;
-/** The heap of the worker container. Without the second flag, Node takes 448 MB or more. */
+/** The heap flags of this test. Without the second flag, Node takes 448 MB or more. */
 const workerHeap = ['--max-old-space-size=256', '--max-semi-space-size=1'];
 const register = new URL(
   '../../libs/application-contracts/test-register.mjs',

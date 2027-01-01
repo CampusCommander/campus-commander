@@ -839,6 +839,7 @@ const importPlanReadSchema = z.object({
  */
 function executionImportSourceOf(
   row: Record<string, unknown>,
+  refusalVisible = true,
 ): JobDetail['importSource'] {
   if (
     row['type'] !== 'deviceImportValidate' &&
@@ -871,7 +872,7 @@ function executionImportSourceOf(
     rowsRead,
     candidateRows: Math.max(0, rowsRead - unchanged),
     tabTitle: source?.tabTitle ?? null,
-    refusalText: outputs?.refusal?.text ?? null,
+    refusalText: refusalVisible ? (outputs?.refusal?.text ?? null) : null,
   };
 }
 
@@ -2012,6 +2013,10 @@ export class Jobs {
     // The command and status detail fields read the same stored action as the label (review R1).
     const storedAction = storedActionOf(job);
     const userValidation = job['type'] === 'userImportValidate';
+    // A user validation detail hides its report facts from a person who may not read the report
+    // (card S5-B8, R87). The refusal text can repeat a header cell of the upload, and `notRun`
+    // counts rows that do not run. Both fields answer null instead.
+    const userFileHidden = userValidation && job['file_visible'] !== true;
     const newImport = job['type'] === 'deviceImportValidate' || userValidation;
     const applyType = userValidation
       ? 'userImportApply'
@@ -2031,7 +2036,9 @@ export class Jobs {
             applyType,
           )
         : Promise.resolve(null),
-      executed ? this.newImportCounts(job, applyJob) : Promise.resolve(null),
+      executed && !userFileHidden
+        ? this.newImportCounts(job, applyJob)
+        : Promise.resolve(null),
     ]);
     if (newImport && planJobs !== null)
       await this.attachExecutionSteps(
@@ -2085,7 +2092,7 @@ export class Jobs {
       exportFile: executionJob ? await this.executionExportFile(job) : null,
       // The source of a validation job (design sections 1 and 7). A new-model job reads jobConfig
       // and the outputs (review R4). A typeless row holds no source.
-      importSource: executionImportSourceOf(job),
+      importSource: executionImportSourceOf(job, !userFileHidden),
       plan: executionImportPlanOf(job, now),
       importDisplayId:
         job['type'] === 'userImportApply'

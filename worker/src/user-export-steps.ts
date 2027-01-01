@@ -59,9 +59,9 @@ export const USER_EXPORT_BATCH_MAX_BYTES = 33_554_432;
 
 /**
  * The most `buildExport` batches of one worker process that hold their rows and cells, and write
- * their result files, at once (card S5-B5, acceptance 7). The fresh worker gives its container
- * 512 MiB and runs four batches together. One batch call holds its raw rows before the byte check,
- * its cells after it, and the frame's round and batch writes; the next batch call waits for a slot.
+ * their result files, at once (card S5-B5, acceptance 7). The worker container has 768 MiB (R89)
+ * and runs four batches together. One batch call holds its raw rows before the byte check, its
+ * cells after it, and the frame's round and batch writes; the next batch call waits for a slot.
  */
 export const USER_EXPORT_BUILD_CONCURRENCY = 1;
 

@@ -38,6 +38,7 @@ import { createDirectorySyncJobTypes } from './directory-sync-job-types';
 import { userSchemaJobTypes } from './user-schema-job-types';
 import { userAccountJobTypes } from './user-account-job-types';
 import { userAttributeJobTypes } from './user-attribute-job-types';
+import { userImportApplyJobTypes } from './user-import-apply-job-types';
 import {
   exportJobTypes,
   type ExportSheetAccess,
@@ -229,6 +230,7 @@ export class GoogleWorker {
       defineJobTypes(
         ...userAttributeJobTypes(userWrites),
         ...userAccountJobTypes(userWrites),
+        ...userImportApplyJobTypes(userWrites),
       );
       // The sync types of this family register at frame construction, so the production registry
       // holds no test type (slice 4 ruling 2, eng-lead family ruling 2). The credential cipher opens

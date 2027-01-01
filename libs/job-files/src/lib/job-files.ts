@@ -36,6 +36,8 @@ const STEP_INDEX_FILE = 'index.json';
 const UPLOAD_FILE = 'upload.csv';
 /** The change counts and names of the users of a change job (S5-B6 decision of the eng-lead). */
 const IMPORT_USERS_FILE = 'importUsers.json';
+/** The rows that do not run of one change job (card S5-B8 scope 5). */
+const IMPORT_NOT_RUN_FILE = 'importNotRun.json';
 
 /**
  * The step names of design section 7.1, including `selectStale` for the stale selection of an
@@ -101,7 +103,8 @@ export type JobFileParts =
   | { kind: 'export'; jobId: string; executionId: string }
   | { kind: 'report'; jobId: string; executionId: string }
   | { kind: 'upload'; jobId: string }
-  | { kind: 'import-users'; jobId: string };
+  | { kind: 'import-users'; jobId: string }
+  | { kind: 'import-not-run'; jobId: string };
 
 /** The measured bytes of one written file. */
 export interface JobFileDescriptor {
@@ -256,6 +259,15 @@ export function importUsersPath(jobId: string): string {
 }
 
 /**
+ * `{jobId}/importNotRun.json`, the rows that do not run of one change job (card S5-B8). S5-B8
+ * writes it before `jobConfig.json`, and the `not-run` view of the validation report reads it
+ * through the change job. The change job routes never name it.
+ */
+export function importNotRunPath(jobId: string): string {
+  return `${identity(jobId)}/${IMPORT_NOT_RUN_FILE}`;
+}
+
+/**
  * Read one stored relative path of design section 5.1. The accepted forms are the only ones
  * that a store call accepts. Every other form throws `JobFilePathError`.
  */
@@ -284,6 +296,8 @@ export function parseJobFilePath(relative: string): JobFileParts {
       return { kind: 'upload', jobId: identity(segments[0]) };
     if (segments[1] === IMPORT_USERS_FILE)
       return { kind: 'import-users', jobId: identity(segments[0]) };
+    if (segments[1] === IMPORT_NOT_RUN_FILE)
+      return { kind: 'import-not-run', jobId: identity(segments[0]) };
     throw new JobFilePathError();
   }
   if (segments.length === 3) {

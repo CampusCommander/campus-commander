@@ -262,6 +262,59 @@ export const userImportNotRunSchema = deviceImportNotRunSchema.extend({
 export type UserImportNotRun = z.infer<typeof userImportNotRunSchema>;
 
 /**
+ * One row of `{jobId}/importNotRun.json` of a change job (card S5-B8 scope 5). The row names its
+ * place and its reason alone. It holds no user ID, no name, and no value, because a person with
+ * job access can open the change job without the right to read the validation report.
+ */
+export const userImportNotRunRowSchema = z.strictObject({
+  /** The 0-based validation batch of the row. */
+  batch: count,
+  row: fileRow,
+  reason: userImportNotRunReasonSchema,
+});
+export type UserImportNotRunRow = z.infer<typeof userImportNotRunRowSchema>;
+
+/** `{jobId}/importNotRun.json` of one change job. The rows stand in file order, each once. */
+export const userImportNotRunFileSchema = z.strictObject({
+  version: z.literal(1),
+  rows: z
+    .array(userImportNotRunRowSchema)
+    .max(DEVICE_IMPORT_ROW_LIMIT)
+    .refine(
+      (rows) =>
+        rows.every(
+          (row, index) =>
+            index === 0 ||
+            (rows[index - 1]!.batch <= row.batch &&
+              rows[index - 1]!.row < row.row),
+        ),
+      {
+        message:
+          'The not-run file holds its rows in file order, each row once.',
+      },
+    ),
+});
+export type UserImportNotRunFile = z.infer<typeof userImportNotRunFileSchema>;
+
+/**
+ * The limits of one user import Execute (card S5-B8 scope 4; design section 12). The card lowers
+ * the design byte cap and counts from R71, whose runs held ASCII text alone: one character above
+ * U+00FF doubles the worker string of `readJson`, and a read of 50,000 users with 10 changes and
+ * one such character ends the worker at 66 MB of heap. Eng-lead ruling R89 keeps these three
+ * limits and raises the worker container to 768 MiB. The 768 MiB container held them at 557,276
+ * to 558,224 KiB peak RSS in the R89 measurement; a 512 MiB container fails the 460,000 KiB line.
+ */
+export const USER_IMPORT_EXECUTE_LIMITS = Object.freeze({
+  /** The running users of one change job. */
+  users: 50_000,
+  /** The open changes of the running users. */
+  changes: 250_000,
+  /** The bytes of the whole `jobConfig.json` file, the newline included. */
+  bytes: 41_943_040,
+});
+export type UserImportExecuteLimits = typeof USER_IMPORT_EXECUTE_LIMITS;
+
+/**
  * The most code points of a warning. Both warnings of `matchUserEditHeaders` repeat a whole header
  * cell, and the one of a removed attribute is the longer one.
  */

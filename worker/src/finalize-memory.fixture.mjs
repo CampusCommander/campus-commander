@@ -52,7 +52,7 @@ const database = {
 const store = await createJobFileStore({ location });
 /** The highest heap before a read. Each measurement follows a garbage collection. */
 let highest = 0;
-/** The highest process RSS beside the heap, because the worker container holds 512 MiB. */
+/** The highest process RSS beside the heap, because the worker container holds 768 MiB (R89). */
 let highestRss = 0;
 const measured = {
   ...store,

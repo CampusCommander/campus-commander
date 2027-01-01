@@ -80,6 +80,13 @@ export interface JobStartInput {
   type: string;
   options: Record<string, unknown>;
   data: Record<string, unknown>;
+  /**
+   * The finished JSON text of `data` as bytes (card S5-B8, R72). When it is given, `writeConfig`
+   * streams it into the `data` slot of the config instead of serializing `data`, so a caller that
+   * holds its items as JSON text alone writes the byte-equal file. `configOf` and `jobConfigBytes`
+   * account for it under the same keys.
+   */
+  dataParts?: Uint8Array;
   /** The item count of the job data, or null for a type whose data is "all entities". */
   targetCount: number | null;
   /** The action that the person chose, for example a status action. Job metadata (ruling 05:00). */
@@ -128,6 +135,25 @@ export class DefiniteOrchestrationUnavailable extends ServiceUnavailableExceptio
   }
 }
 
+/**
+ * A jobConfig write that failed after the job row exists (card S5-B8 scope 6). It answers as the
+ * start path always answers a store fault, 503 `job-store-unavailable`, and Execute alone removes
+ * the accepted row for it, because no execution can have begun before the config exists.
+ */
+export class JobConfigWriteFailed extends ServiceUnavailableException {
+  constructor(cause?: unknown) {
+    super({ reason: 'job-store-unavailable' }, { cause });
+    this.name = 'JobConfigWriteFailed';
+  }
+}
+
+/** The marker that takes the place of `data` while `writeConfig` streams `dataParts`. */
+const DATA_PARTS_MARKER =
+  'cc-job-config-data-parts:1c1d5f8e-6b7a-4e2d-8a57-2f3c4b5d6e7f';
+
+/** The chunk size of one streamed `dataParts` write. */
+const DATA_PARTS_CHUNK_BYTES = 64 * 1024;
+
 export interface JobStartOptions {
   database: JobsDatabase;
   orchestration: Pick<OrchestrationService, 'startJobExecution'>;
@@ -174,6 +200,7 @@ const startInput = z.object({
   type: z.string().min(1).max(64),
   options: z.record(z.string(), z.unknown()),
   data: z.record(z.string(), z.unknown()),
+  dataParts: z.instanceof(Uint8Array).optional(),
   targetCount: z.number().int().min(1).max(MAXIMUM_JOB_ITEMS).nullable(),
   action: z
     .string()
@@ -232,6 +259,21 @@ function dataItems(data: Record<string, unknown>): unknown[] {
   for (const value of Object.values(data))
     if (Array.isArray(value)) for (const item of value) items.push(item);
   return items;
+}
+
+/** One streamed jobConfig: the prefix, the data bytes in chunks, and the suffix with newline. */
+async function* configStream(
+  prefix: string,
+  data: Uint8Array,
+  suffix: string,
+): AsyncGenerator<Uint8Array> {
+  yield Buffer.from(prefix, 'utf8');
+  for (let at = 0; at < data.byteLength; at += DATA_PARTS_CHUNK_BYTES)
+    yield data.subarray(
+      at,
+      Math.min(data.byteLength, at + DATA_PARTS_CHUNK_BYTES),
+    );
+  yield Buffer.from(`${suffix}\n`, 'utf8');
 }
 
 export class JobStart {
@@ -408,23 +450,33 @@ export class JobStart {
     input: JobStartInput,
   ): Promise<void> {
     try {
-      await (
-        await this.store(this.location)
-      ).writeJson(
-        jobConfigPath(creation.jobId),
-        this.configOf(
+      const target = await this.store(this.location);
+      if (input.dataParts === undefined) {
+        await target.writeJson(
+          jobConfigPath(creation.jobId),
+          this.configOf(
+            creation.createdAt,
+            input,
+            creation.jobId,
+            creation.batchSize,
+          ),
+          this.maximumJobConfigBytes,
+        );
+      } else {
+        const framing = this.configFraming(
           creation.createdAt,
           input,
           creation.jobId,
           creation.batchSize,
-        ),
-        this.maximumJobConfigBytes,
-      );
+        );
+        await target.write(
+          jobConfigPath(creation.jobId),
+          configStream(framing.prefix, input.dataParts, framing.suffix),
+          this.maximumJobConfigBytes,
+        );
+      }
     } catch (error) {
-      throw new ServiceUnavailableException(
-        { reason: 'job-store-unavailable' },
-        { cause: error },
-      );
+      throw new JobConfigWriteFailed(error);
     }
   }
 
@@ -464,13 +516,55 @@ export class JobStart {
    * `writeJson` (review round 2 R4a). A caller without the created row passes the widest job ID
    * and batch size, so the answer is an upper bound of the real file. The created time of
    * `cc.create_job` is the 24-character ISO form, so a sample of that width is exact for its
-   * variable part.
+   * variable part. With `dataParts`, the text of `data` counts its bytes, and the framing around
+   * it has the width of the widest created row (card S5-B8, R72). A caller that knows the job
+   * settings passes the exact `batchSize`, so its answer is the exact whole-file size.
    */
-  jobConfigBytes(input: JobStartInput, createdOn: string): number {
-    return Buffer.byteLength(
-      `${JSON.stringify(this.configOf(createdOn, input, '0'.repeat(36), 1000))}\n`,
-      'utf8',
+  jobConfigBytes(
+    input: JobStartInput,
+    createdOn: string,
+    batchSize = 1000,
+  ): number {
+    if (input.dataParts === undefined)
+      return Buffer.byteLength(
+        `${JSON.stringify(this.configOf(createdOn, input, '0'.repeat(36), batchSize))}\n`,
+        'utf8',
+      );
+    const framing = this.configFraming(
+      createdOn,
+      input,
+      '0'.repeat(36),
+      batchSize,
     );
+    return (
+      Buffer.byteLength(framing.prefix, 'utf8') +
+      input.dataParts.byteLength +
+      Buffer.byteLength(`${framing.suffix}\n`, 'utf8')
+    );
+  }
+
+  /**
+   * The JSON text before and after the `data` value, with the placeholder that `writeConfig`
+   * replaces with `dataParts`. The text around the slot is the text that `configOf` produces, so
+   * the written file stays byte-equal to the `writeJson` form.
+   */
+  private configFraming(
+    createdOn: string,
+    input: JobStartInput,
+    jobId: string,
+    batchSize: number,
+  ): { prefix: string; suffix: string } {
+    const config = this.configOf(createdOn, input, jobId, batchSize);
+    config['data'] = DATA_PARTS_MARKER;
+    const text = JSON.stringify(config);
+    const marker = JSON.stringify(DATA_PARTS_MARKER);
+    const at = text.indexOf(marker);
+    if (at < 0 || text.indexOf(marker, at + 1) >= 0)
+      throw new Error('The jobConfig holds no one data slot.');
+    return {
+      prefix: text.slice(0, at),
+      suffix: text.slice(at + marker.length),
+    };
   }
 
   /**

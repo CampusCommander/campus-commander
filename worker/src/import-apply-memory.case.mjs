@@ -14,7 +14,7 @@ import { batchPath, batchResultsPath, jobConfigPath } from '@campus/job-files';
 
 export const megabyte = 2 ** 20;
 export const batchSize = 500;
-/** The heap of the worker container. Without the second flag, Node takes 448 MB or more. */
+/** The heap flags of this test. Without the second flag, Node takes 448 MB or more. */
 export const workerHeap = [
   '--max-old-space-size=256',
   '--max-semi-space-size=1',
@@ -50,18 +50,19 @@ async function writeJobFile(location, relative, chunks) {
 }
 
 /** The JSON text of one import item with `changes` attribute changes. */
-function itemText(id, row, changes) {
+function itemText(id, row, changes, nonAscii = false) {
+  const char = nonAscii && row === 2 ? '\u0100' : '';
   const changesText = Array.from({ length: changes }, (_, index) => {
     const field = `Field${index + 1}`;
-    return `{"type":"attribute","attribute":"attr:StudentInfo.${field}","label":"${field}","currentValue":"old","newValue":"new"}`;
+    return `{"type":"attribute","attribute":"attr:StudentInfo.${field}","label":"${field}","currentValue":"old","newValue":"new${char}"}`;
   }).join(',');
   return `{"${id}":{"row":${row},"primaryEmail":"${id}@example.org","changes":[${changesText}]}}`;
 }
 
-function* itemChunks(users, changes, start, end) {
+function* itemChunks(users, changes, start, end, nonAscii = false) {
   for (let index = start; index < end; index += 1) {
     const id = idOf(index);
-    yield `${index === start ? '' : ','}${itemText(id, index + 2, changes)}`;
+    yield `${index === start ? '' : ','}${itemText(id, index + 2, changes, nonAscii)}`;
   }
 }
 
@@ -73,7 +74,7 @@ function* recordedChunks(users) {
 }
 
 /** Write the `jobConfig.json` of one import with `users` users and `changes` changes each. */
-async function writeJobConfig(location, job, users, changes) {
+async function writeJobConfig(location, job, users, changes, nonAscii = false) {
   const fields = Array.from({ length: changes }, (_, index) => ({
     schemaName: 'StudentInfo',
     fieldName: `Field${index + 1}`,
@@ -94,20 +95,27 @@ async function writeJobConfig(location, job, users, changes) {
   const suffix = `],"recorded":{${Array.from(recordedChunks(users)).join('')}}}}`;
   const chunks = (function* () {
     yield prefix;
-    yield* itemChunks(users, changes, 0, users);
+    yield* itemChunks(users, changes, 0, users, nonAscii);
     yield suffix;
   })();
   await writeJobFile(location, jobConfigPath(job.jobId), chunks);
 }
 
 /** Write the batch files of batches 0 to 3 of one import execution. */
-async function writeBatchFiles(location, job, executionId, users, changes) {
+async function writeBatchFiles(
+  location,
+  job,
+  executionId,
+  users,
+  changes,
+  nonAscii = false,
+) {
   for (let batch = 0; batch < 4; batch += 1) {
     const start = batch * batchSize;
     const end = Math.min(users, start + batchSize);
     const chunks = (function* () {
       yield `{"batch":${batch},"users":[`;
-      yield* itemChunks(users, changes, start, end);
+      yield* itemChunks(users, changes, start, end, nonAscii);
       yield ']}';
     })();
     await writeJobFile(
@@ -148,7 +156,7 @@ async function writeFinalizeFiles(location, job, executionId, users) {
 }
 
 /** The job files of one measured case. */
-export async function prepareCase(users, changes) {
+export async function prepareCase(users, changes, nonAscii = false) {
   const location = await mkdtemp(join(tmpdir(), 'cc-import-memory-'));
   const jobA = {
     jobId: randomUUID(),
@@ -164,9 +172,9 @@ export async function prepareCase(users, changes) {
   };
   const executionA = randomUUID();
   const executionB = randomUUID();
-  await writeJobConfig(location, jobA, users, changes);
-  await writeJobConfig(location, jobB, users, changes);
-  await writeBatchFiles(location, jobA, executionA, users, changes);
+  await writeJobConfig(location, jobA, users, changes, nonAscii);
+  await writeJobConfig(location, jobB, users, changes, nonAscii);
+  await writeBatchFiles(location, jobA, executionA, users, changes, nonAscii);
   await writeFinalizeFiles(location, jobB, executionB, users);
   const bytes = (await stat(join(location, 'jobs', jobConfigPath(jobA.jobId))))
     .size;
@@ -181,6 +189,7 @@ export async function prepareCase(users, changes) {
     bytes,
     users,
     changes,
+    nonAscii,
   };
 }
 

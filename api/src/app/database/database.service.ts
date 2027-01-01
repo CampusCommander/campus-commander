@@ -87,10 +87,30 @@ export class DatabaseService implements OnApplicationShutdown {
    * `replayable: true` states the caller rule: the callback uses only its client, calls no
    * service, and writes no file. Its statements set no mark, and the request is marked right
    * before `COMMIT` is sent, so a lost `COMMIT` answer keeps its refusal (design section 3.9).
+   *
+   * `sessionLockKey` takes that session advisory lock before `beforeBegin` and holds it until
+   * after `COMMIT` or `ROLLBACK`. `beforeBegin` runs outside a transaction on the same client, so
+   * it may wait for another connection only while it holds the lock, and it may write a file. No
+   * transaction is open during `beforeBegin`.
+   *
+   * A client that may hold the session lock never returns to the pool. A lock request without an
+   * answer can hold the lock on the server, and `ROLLBACK` releases no session lock. Such a
+   * client is discarded, which ends its session and releases the lock. When `pg_advisory_unlock`
+   * fails after a committed transaction, the database error replaces the answer, so the caller
+   * does not run its post-commit work on a lock that another session still waits for.
+   *
+   * A failed `BEGIN` can still have opened a transaction on the server when its reply is lost.
+   * After any failed transaction that attempted `BEGIN`, `ROLLBACK` confirms a clean client
+   * before normal release. A client whose rollback fails is discarded, and the original error
+   * answers the caller.
    */
   async transaction<T>(
     run: (client: PoolClient) => Promise<T>,
-    options: { replayable?: boolean } = {},
+    options: {
+      replayable?: boolean;
+      sessionLockKey?: string;
+      beforeBegin?: (client: PoolClient) => Promise<void>;
+    } = {},
   ): Promise<T> {
     const pool = this.pool;
     if (!pool)
@@ -98,20 +118,71 @@ export class DatabaseService implements OnApplicationShutdown {
         'The application database is unavailable.',
       );
     const client = await pool.connect();
+    let lockAttempted = false;
+    let sessionLocked = false;
+    let beginAttempted = false;
+    let committed = false;
+    let eviction: Error | undefined;
+    let result: T | undefined;
+    let failure: unknown;
+    let failed = false;
     try {
+      if (options.sessionLockKey !== undefined) {
+        lockAttempted = true;
+        await client.query('SELECT pg_advisory_lock($1::bigint)', [
+          options.sessionLockKey,
+        ]);
+        sessionLocked = true;
+      }
+      if (options.beforeBegin !== undefined) {
+        await options.beforeBegin(this.marked(client) as PoolClient);
+      }
+      beginAttempted = true;
       await client.query('BEGIN');
-      const result = options.replayable
+      result = options.replayable
         ? await withoutMark(() => run(this.marked(client) as PoolClient))
         : await run(this.marked(client) as PoolClient);
       if (options.replayable) captureRequestMark()();
       await client.query('COMMIT');
-      return result;
+      committed = true;
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw error;
+      failed = true;
+      failure = error;
+      // No transaction is open before `BEGIN`, and after an uncertain lock request the
+      // connection waits behind that request, so no `ROLLBACK` is sent then. A failed
+      // `BEGIN` can still have opened a transaction on the server when its reply is lost, so
+      // a rollback confirms a clean client before release.
+      if (beginAttempted && !committed) {
+        try {
+          await client.query('ROLLBACK');
+        } catch (rollbackError) {
+          eviction = new Error('The transaction could not be rolled back.', {
+            cause: rollbackError,
+          });
+        }
+      }
     } finally {
-      client.release();
+      if (lockAttempted && !sessionLocked) {
+        eviction = new Error('The session lock could not be acquired.');
+      } else if (sessionLocked) {
+        try {
+          await client.query('SELECT pg_advisory_unlock($1::bigint)', [
+            options.sessionLockKey,
+          ]);
+        } catch (error) {
+          eviction = new Error('The session lock could not be released.', {
+            cause: error,
+          });
+        }
+      }
+      if (eviction) client.release(eviction);
+      else client.release();
     }
+    // A committed transaction answers only after the lock is gone. A failed transaction keeps
+    // its own error, and the discarded client releases the lock when its session ends.
+    if (committed && eviction) throw eviction;
+    if (failed) throw failure;
+    return result as T;
   }
 
   async audit(

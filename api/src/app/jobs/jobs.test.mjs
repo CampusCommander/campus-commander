@@ -6151,6 +6151,7 @@ test('S5-B6 a user validation page reads a refusal, a null count, and no propose
       kind: 'user-import',
       type: 'userImportValidate',
       execution_current_step: null,
+      file_visible: true,
     });
     const db = database([
       [
@@ -6227,6 +6228,7 @@ test('S5-B6 a user validation page reads the executed plan and its weighted coun
     type: 'userImportValidate',
     execution_current_step: null,
     execution_finished_at: new Date(Date.now() - 30 * 60 * 1000),
+    file_visible: true,
   });
   const plan = userValidationPlan(
     'executed',
@@ -6293,6 +6295,149 @@ test('S5-B6 a user validation page reads the executed plan and its weighted coun
     pending: 0,
     notRun: 3,
   });
+});
+
+test('S5-B8 job detail hides report facts of a refused and of an executed user validation without file visibility', async (t) => {
+  const location = await mkdtemp(
+    join(tmpdir(), 'jobs-user-validation-hidden-'),
+  );
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  const refusalText = 'The uploaded file has a ragged header: hidden-cell';
+  const outputs = {
+    ...userValidationOutputs,
+    refusal: { code: 'ragged-record', text: refusalText },
+  };
+  for (const state of ['refused', 'executed']) {
+    for (const [who, visible] of [
+      ['requester', true],
+      ['B', true],
+      ['C', false],
+      ['D', false],
+    ]) {
+      const jobId = randomUUID();
+      const executionId = randomUUID();
+      const applyJobId = randomUUID();
+      const applyExecutionId = randomUUID();
+      await writeUserValidation(location, jobId, executionId, outputs);
+      if (state === 'executed') {
+        await store.writeJson(
+          importUsersPath(applyJobId),
+          {
+            version: 1,
+            notRun: 7,
+            users: [{ userId: 'u1', userName: 'Example One', changes: 1 }],
+          },
+          1024 * 1024,
+        );
+        await store.writeJson(
+          resultsPath(applyJobId, applyExecutionId),
+          {
+            jobId: applyJobId,
+            executionId: applyExecutionId,
+            status: 'failed',
+            success: [],
+            failure: [{ u1: { error: 'not-found' } }],
+          },
+          1024 * 1024,
+        );
+      }
+      const stored = validationJobRow({
+        job_id: jobId,
+        execution_id: executionId,
+        kind: 'user-import',
+        type: 'userImportValidate',
+        execution_current_step: null,
+        execution_finished_at: new Date(Date.now() - 30 * 60 * 1000),
+        file_visible: visible,
+      });
+      const plan =
+        state === 'executed'
+          ? userValidationPlan(
+              'executed',
+              new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+            )
+          : null;
+      const applyRow =
+        state === 'executed'
+          ? executionJobRow({
+              job_id: applyJobId,
+              display_id: 'CHG-777',
+              kind: 'user-import-apply',
+              type: 'userImportApply',
+              action: 'apply-user-import',
+              target_count: 1,
+              execution_id: applyExecutionId,
+              execution_status: 'failed',
+              execution_current_step: null,
+              execution_success_count: 0,
+              execution_failure_count: 1,
+              execution_finished_at: new Date().toISOString(),
+            })
+          : null;
+      const db = database([
+        [
+          'SELECT cc.read_import_job',
+          [
+            {
+              result: {
+                jobId,
+                displayId: 'IMP-500',
+                type: 'userImportValidate',
+                plan,
+                applyJob:
+                  state === 'executed'
+                    ? {
+                        jobId: applyJobId,
+                        displayId: 'CHG-777',
+                        targetCount: 1,
+                      }
+                    : null,
+              },
+            },
+          ],
+        ],
+        ['FROM cc.job_execution_steps s', []],
+        ['j.job_id=$1 AND j.customer_id=$2', applyRow ? [applyRow] : []],
+        [
+          'SELECT execution_id,status FROM cc.job_executions WHERE job_id=$1',
+          state === 'executed'
+            ? [{ execution_id: applyExecutionId, status: 'failed' }]
+            : [],
+        ],
+        [
+          'p.display_name AS requested_by_name',
+          (values, text) => [headerRow(text, stored)],
+        ],
+      ]);
+      const jobs = new Jobs(db, { location, store: factory });
+      const detail = await jobs.detail(session(), 'C0123456', 'IMP-500');
+      if (visible) {
+        assert.equal(
+          detail.importSource?.refusalText,
+          refusalText,
+          `${state} ${who}: refusalText is visible.`,
+        );
+        if (state === 'executed') {
+          assert.equal(detail.plan?.state, 'executed');
+          assert.equal(detail.executionCounts?.notRun, 7);
+          assert.equal(detail.executionCounts?.failed, 1);
+        } else {
+          assert.equal(detail.plan, null);
+          assert.equal(detail.executionCounts, null);
+        }
+      } else {
+        assert.equal(
+          detail.importSource?.refusalText,
+          null,
+          `${state} ${who}: refusalText is hidden.`,
+        );
+        assert.equal(detail.executionCounts, null);
+        assert.equal(JSON.stringify(detail).includes(refusalText), false);
+      }
+    }
+  }
 });
 
 test('S5-B6 a validation page passes the type of its row to cc.read_import_job', async (t) => {

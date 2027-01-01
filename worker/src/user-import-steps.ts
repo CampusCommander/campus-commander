@@ -7,8 +7,9 @@ import {
   USER_IMPORT_ADMINISTRATOR_WARNING,
   USER_IMPORT_REJECTION_TEXTS,
   USER_IMPORT_SPLIT_ROW_TEXTS,
-  userAttributeEntries,
   userAttributeKey,
+  currentAttributeValue,
+  storedAttributeRaw,
   userEditAttributeAnswer,
   userEditCanonicalPath,
   userEditChecksumIsWellFormed,
@@ -26,7 +27,6 @@ import {
   userRowSchema,
   type UserAttributeField,
   type UserAttributeScalar,
-  type UserCustomSchemas,
   type UserEditAttributeMapping,
   type UserEditCellKind,
   type UserEditFixedColumnKey,
@@ -418,7 +418,8 @@ export const USER_IMPORT_VALIDATE_TYPE = 'userImportValidate';
 
 /**
  * The batch calls of one validation that run at one time (design section 12, eng-lead ruling
- * R88). One 16 MiB batch and the finalize of another import fit the worker container memory.
+ * R88). One 16 MiB batch and the finalize of another import fit the 768 MiB worker container
+ * memory (eng-lead ruling R89).
  */
 export const USER_IMPORT_VALIDATE_CONCURRENCY = 1;
 
@@ -602,20 +603,6 @@ function fetchOutcome(read: JobStepArrays | null): {
   return { readIds, failedIds };
 }
 
-/** The current value of one attribute through `userAttributeEntries`. */
-function currentAttributeValue(
-  raw: unknown,
-  field: UserAttributeField,
-): Extract<UserImportChange, { type: 'attribute' }>['currentValue'] {
-  if (raw === undefined || raw === null) return null as never;
-  const list = Array.isArray(raw) ? raw : [raw];
-  const values = list.map((entry) => {
-    const readable = userAttributeEntries([entry], field);
-    return readable.length === 1 ? readable[0].canonical : entry;
-  });
-  return (Array.isArray(raw) ? values : values[0]) as never;
-}
-
 /** The new value of one attribute in the form of `userAttributeRowValueSchema`. */
 function newAttributeValue(
   values: readonly UserAttributeScalar[],
@@ -623,23 +610,6 @@ function newAttributeValue(
 ): UserAttributeScalar | UserAttributeScalar[] | null {
   if (values.length === 0) return null;
   return field.multiValued ? [...values] : values[0];
-}
-
-/** The stored value of one attribute, with own-property reads only. */
-function storedAttributeRaw(
-  customSchemas: UserCustomSchemas,
-  attribute: { schemaName: string; field: UserAttributeField },
-): unknown {
-  if (!Object.hasOwn(customSchemas, attribute.schemaName)) return undefined;
-  const category = customSchemas[attribute.schemaName];
-  if (
-    category === null ||
-    typeof category !== 'object' ||
-    Array.isArray(category)
-  )
-    return undefined;
-  if (!Object.hasOwn(category, attribute.field.fieldName)) return undefined;
-  return (category as Record<string, unknown>)[attribute.field.fieldName];
 }
 
 /** The one statement of `selectStale`. */
@@ -1021,7 +991,7 @@ class UserValidateRowsStep implements JobExternalStep {
             attribute.field.fieldName,
           ),
           label: attribute.field.displayName,
-          currentValue: currentAttributeValue(raw, attribute.field),
+          currentValue: currentAttributeValue(raw, attribute.field) as never,
           newValue:
             answer.answer === 'clear'
               ? null

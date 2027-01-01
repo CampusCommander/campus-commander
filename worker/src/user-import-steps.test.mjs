@@ -4572,7 +4572,7 @@ test('S5-W2b state 24 refusals give each cell its column, value, and text', asyn
   ]);
 });
 
-test('S5-B7 registration the worker registers the user import validation type and no change type', async () => {
+test('S5-B8 registration the worker registers the user import validation and change types', async () => {
   const source = await readFile(
     new URL('./google-connection.ts', import.meta.url),
     'utf8',
@@ -4607,8 +4607,15 @@ test('S5-B7 registration the worker registers the user import validation type an
     false,
     'The validation type passes no Drive client (R23).',
   );
-  assert.equal(source.includes('userImportApply'), false);
-  assert.equal(source.includes('userImportApplyJobTypes'), false);
+  // The change type takes the same user write dependencies, directly after the account type.
+  const writes =
+    /defineJobTypes\(\s*\.\.\.userAttributeJobTypes\(userWrites\),\s*\.\.\.userAccountJobTypes\(userWrites\),\s*\.\.\.userImportApplyJobTypes\(userWrites\),\s*\);/.exec(
+      frame,
+    );
+  assert.ok(
+    writes,
+    'The frame registers userImportApplyJobTypes(userWrites) directly after the account type.',
+  );
   const steps = await readFile(
     new URL('./user-import-steps.ts', import.meta.url),
     'utf8',
