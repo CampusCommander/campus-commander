@@ -410,13 +410,14 @@ export async function qualifyUserImportRoutes({
     });
     const raw = Buffer.from(await response.arrayBuffer());
     const text = raw.toString('utf8');
+    const requestId = response.headers.get('x-correlation-id') ?? null;
     const headers = Object.fromEntries(response.headers);
     delete headers['x-correlation-id'];
     delete headers['date'];
     const type = headers['content-type'] ?? '';
     const answer =
       type.includes('application/json') && text ? JSON.parse(text) : text;
-    return { status: response.status, text, headers, answer };
+    return { status: response.status, text, headers, answer, requestId };
   };
   const upload = (caller, csv, query = 'mode=sync-changes&name=upload.csv') =>
     call(caller, 'POST', `users/imports?${query}`, csv);
@@ -1673,6 +1674,114 @@ export async function qualifyUserImportRoutes({
         attrMarker,
         headerMarker,
       ];
+      const views = ['proposed', 'rejected', 'warnings', 'not-run'];
+      const markedQuery = `mode=sync-changes&name=${fileMarker}.csv`;
+      const expectedRefusals = [
+        'upload:permission:read-missing',
+        'upload:permission:write-missing',
+        'upload:permission:bulk-missing',
+        'cancel:permission:read-missing',
+        'cancel:permission:write-missing',
+        'cancel:permission:bulk-missing',
+        'revalidate:permission:read-missing',
+        'revalidate:permission:write-missing',
+        'revalidate:permission:bulk-missing',
+        'upload:connection-missing',
+        'upload:categories-fault',
+        'upload:query-mode-marker',
+        'upload:query-unknown-key',
+        'upload:query-name-too-long',
+        'upload:body-type',
+        'upload:permission-removed:users:read',
+        'upload:permission-removed:users:write',
+        'upload:permission-removed:users:bulk-actions',
+        'upload:store-fault',
+        'upload:start-definite',
+        'upload:start-uncertain',
+        'cancel:plan-conflict',
+        'report:query-view-marker',
+        'report:query-page-marker',
+        'report:unknown-id',
+        'file:unknown-id',
+        'revalidate:validation-running',
+        'revalidate:source-expired-missing-upload',
+        'revalidate:source-expired-removed-later',
+        ...views.flatMap((view) => [
+          `report:${view}:C:known`,
+          `report:${view}:C:unknown`,
+          `report:${view}:F:known`,
+          `report:${view}:F:unknown`,
+          `report:${view}:D:known`,
+          `report:${view}:D:unknown`,
+        ]),
+        'file:C:known',
+        'file:C:unknown',
+        'file:F:known',
+        'file:F:unknown',
+        'file:D:known',
+        'file:D:unknown',
+        'user-route:device-id:report',
+        'user-route:device-id:file',
+        'user-route:device-id:cancel',
+        'user-route:device-id:revalidate',
+        'device-route:user-id:report',
+        'device-route:user-id:file',
+        'device-route:user-id:cancel',
+        'device-route:user-id:revalidate',
+        'ownership:G-cancel:A-job',
+        'ownership:G-revalidate:A-job',
+        'ownership:A-report:G-job',
+        'ownership:A-file:G-job',
+        'ownership:A-cancel:G-job',
+        'ownership:A-revalidate:G-job',
+        ...views.map((view) => `report:${view}:A:scope-changed`),
+        'file:A:scope-changed',
+      ];
+      const refusals = new Map();
+      const expectRefusal = async (name, expected, promise) => {
+        assert.equal(
+          refusals.has(name),
+          false,
+          `The refusal case ${name} runs once.`,
+        );
+        const answer = await promise;
+        assert.equal(
+          answer.status,
+          expected.status,
+          `${name}: expected ${expected.status} in ${answer.status} ${answer.text}`,
+        );
+        assert.ok(
+          answer.status >= 400 && answer.status < 600,
+          `${name}: a refusal answers 4xx or 5xx.`,
+        );
+        if (expected.reason !== undefined)
+          assert.equal(
+            answer.answer?.reason,
+            expected.reason,
+            `${name}: expected reason ${expected.reason} in ${answer.text}`,
+          );
+        if (expected.code !== undefined)
+          assert.equal(
+            answer.answer?.code,
+            expected.code,
+            `${name}: expected code ${expected.code} in ${answer.text}`,
+          );
+        if (expected.message !== undefined)
+          assert.equal(
+            answer.answer?.message,
+            expected.message,
+            `${name}: expected message ${expected.message} in ${answer.text}`,
+          );
+        assert.ok(answer.text.length > 0, `${name}: a refusal has a body.`);
+        for (const planted of markers)
+          assert.equal(
+            answer.text.includes(planted),
+            false,
+            `${name}: the answer repeats a marker.`,
+          );
+        refusals.set(name, answer);
+        return answer;
+      };
       const plantedUnknown = `UR-UNKNOWN-${tag}`;
       const schemaId = `ur-planted-${tag}`;
       const schemaName = `URPlanted${tag}`;
@@ -1714,6 +1823,10 @@ export async function qualifyUserImportRoutes({
       );
       const logStart = logs.length;
       const savedWrite = files.write;
+      const savedSync = usersService.sync;
+      const savedCategories = usersService.attributeCategories;
+      const savedCreate = jobStart.create;
+      const savedStart = orchestration.startJobExecution;
       try {
         const columns = userEditColumns([plantedCategory]);
         const attributeColumn = columns.find(
@@ -1803,84 +1916,600 @@ export async function qualifyUserImportRoutes({
           }
           return await savedWrite.apply(files, args);
         };
-        let storeFault;
         try {
-          storeFault = await upload(
-            A,
-            plantedCsv,
-            `mode=sync-changes&name=${fileMarker}.csv`,
+          await expectRefusal(
+            'upload:store-fault',
+            { status: 503, reason: 'storage-unavailable' },
+            upload(A, plantedCsv, markedQuery),
           );
         } finally {
           files.write = savedWrite;
         }
-        assert.equal(storeFault.status, 503, storeFault.text);
-        assert.equal(storeFault.answer.reason, 'storage-unavailable');
-        // Each refusal answer carries its own reason control and no marker.
-        const refusals = [];
-        const refuse = async (expected, answerPromise) => {
-          const answer = await answerPromise;
-          assert.ok(
-            answer.status >= 400 && answer.status < 600,
-            `${expected}: ${answer.status} ${answer.text}`,
-          );
-          assert.ok(
-            answer.text.includes(expected),
-            `Control ${expected} stands in ${answer.status} ${answer.text}`,
-          );
-          refusals.push(answer);
+        // Three persons each lack exactly one of the three permissions, on all three routes.
+        const missing = {
+          read: await person({ roles: [] }),
+          write: await person({
+            roles: [
+              {
+                actions: ['users:read', 'users:bulk-actions'],
+                paths: [inside],
+              },
+            ],
+          }),
+          bulk: await person({
+            roles: [
+              { actions: ['users:read', 'users:write'], paths: [inside] },
+            ],
+          }),
         };
-        await refuse(
-          'invalid-request',
-          upload(A, plantedCsv, `mode=${marker}&name=upload.csv`),
+        const missingBodies = {
+          read: { status: 403, reason: 'forbidden' },
+          write: {
+            status: 403,
+            message: 'This action requires additional permission.',
+          },
+          bulk: {
+            status: 403,
+            message: 'This action requires additional permission.',
+          },
+        };
+        const planBody = {
+          planId: cancelled.answer.plan.planId,
+          planRevision: cancelled.answer.plan.revision,
+        };
+        for (const [name, who] of Object.entries(missing)) {
+          const expected = missingBodies[name];
+          await expectRefusal(
+            `upload:permission:${name}-missing`,
+            expected,
+            upload(who, plantedCsv, markedQuery),
+          );
+          await expectRefusal(
+            `cancel:permission:${name}-missing`,
+            expected,
+            cancel(who, displayId, planBody),
+          );
+          await expectRefusal(
+            `revalidate:permission:${name}-missing`,
+            expected,
+            revalidate(who, displayId),
+          );
+        }
+        // A missing connection refuses before the categories read or the job row.
+        usersService.sync = async () => null;
+        try {
+          await expectRefusal(
+            'upload:connection-missing',
+            { status: 409, reason: 'connection-required' },
+            upload(A, plantedCsv, markedQuery),
+          );
+        } finally {
+          usersService.sync = savedSync;
+        }
+        // A categories read fault refuses before the job row.
+        usersService.attributeCategories = async () => {
+          throw new common.ServiceUnavailableException({
+            reason: 'user-schema-read-failed',
+            failure: 'request-failed',
+          });
+        };
+        try {
+          await expectRefusal(
+            'upload:categories-fault',
+            { status: 503, reason: 'user-schema-read-failed' },
+            upload(A, plantedCsv, markedQuery),
+          );
+        } finally {
+          usersService.attributeCategories = savedCategories;
+        }
+        // The query and body refusals answer 400 or 403 and repeat no query value.
+        const invalidRequest = {
+          status: 400,
+          code: 'invalid-request',
+          message: 'The request is invalid. Check the values and retry.',
+        };
+        await expectRefusal(
+          'upload:query-mode-marker',
+          invalidRequest,
+          upload(A, plantedCsv, `mode=${marker}&name=${fileMarker}.csv`),
         );
-        await refuse(
-          'invalid-request',
+        await expectRefusal(
+          'upload:query-unknown-key',
+          invalidRequest,
+          upload(A, plantedCsv, `${markedQuery}&x=${headerMarker}`),
+        );
+        await expectRefusal(
+          'upload:query-name-too-long',
+          invalidRequest,
           upload(
             A,
             plantedCsv,
-            `mode=sync-changes&name=upload.csv&x=${marker}`,
+            `mode=sync-changes&name=${'n'.repeat(250)}${fileMarker}.csv`,
           ),
         );
-        await refuse('invalid-request', report(A, displayId, marker));
-        await refuse(
-          'invalid-request',
+        await expectRefusal(
+          'upload:body-type',
+          {
+            status: 403,
+            message: 'The request failed browser security checks.',
+          },
+          call(A, 'POST', `users/imports?${markedQuery}`, {}),
+        );
+        // Each permission taken away alone between the checks and cc.create_job.
+        for (const action of [
+          'users:read',
+          'users:write',
+          'users:bulk-actions',
+        ]) {
+          const who = await person({
+            roles: [
+              {
+                actions: ['users:read', 'users:write', 'users:bulk-actions'],
+                paths: [inside],
+              },
+            ],
+          });
+          let removed = false;
+          jobStart.create = async function (...args) {
+            if (!removed) {
+              removed = true;
+              await admin(
+                'DELETE FROM cc.access_role_actions WHERE role_id=$1 AND action=$2',
+                [who.roles[0].role, action],
+              );
+              await recompute(who);
+              await admin(
+                'DELETE FROM cc.access_scope_paths WHERE principal_id=$1 AND action=$2',
+                [who.id, action],
+              );
+            }
+            return await savedCreate.apply(jobStart, args);
+          };
+          try {
+            await expectRefusal(
+              `upload:permission-removed:${action}`,
+              { status: 403, reason: 'permission-changed' },
+              upload(who, plantedCsv, markedQuery),
+            );
+          } finally {
+            jobStart.create = savedCreate;
+          }
+        }
+        // Definite and uncertain start faults both answer 503 orchestration-unavailable.
+        orchestration.startJobExecution = async () => {
+          throw new OrchestrationStartError(true);
+        };
+        try {
+          await expectRefusal(
+            'upload:start-definite',
+            { status: 503, reason: 'orchestration-unavailable' },
+            upload(A, plantedCsv, markedQuery),
+          );
+        } finally {
+          orchestration.startJobExecution = savedStart;
+        }
+        orchestration.startJobExecution = async () => {
+          throw new OrchestrationStartError(false);
+        };
+        try {
+          await expectRefusal(
+            'upload:start-uncertain',
+            { status: 503, reason: 'orchestration-unavailable' },
+            upload(A, plantedCsv, markedQuery),
+          );
+        } finally {
+          orchestration.startJobExecution = savedStart;
+        }
+        // A body that stops halfway abandons its row, leaves no file, and starts nothing.
+        {
+          const before = await statsOf(A);
+          const beforeIds = new Set(
+            (
+              await admin('SELECT job_id FROM cc.jobs WHERE requested_by=$1', [
+                A.id,
+              ])
+            ).map((row) => row.job_id),
+          );
+          const startsBefore = starts.length;
+          let outgoing;
+          await new Promise((resolve) => {
+            outgoing = http.request(
+              `${origin}/api/users/imports?${markedQuery}`,
+              {
+                method: 'POST',
+                agent: false,
+                headers: {
+                  ...A.headers,
+                  origin,
+                  'content-type': 'text/csv',
+                  'transfer-encoding': 'chunked',
+                },
+              },
+            );
+            outgoing.on('error', () => undefined);
+            outgoing.write(plantedCsv.slice(0, -8));
+            resolve();
+          });
+          for (let turn = 0; turn < 400; turn += 1) {
+            if ((await statsOf(A)).live > before.live) break;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          outgoing.destroy();
+          let cut;
+          for (let turn = 0; turn < 400; turn += 1) {
+            cut = await adminRow(
+              `SELECT job_id,deleted_at FROM cc.jobs
+               WHERE requested_by=$1 AND NOT (job_id=ANY($2::uuid[]))
+               ORDER BY created_at DESC LIMIT 1`,
+              [A.id, [...beforeIds]],
+            );
+            if (cut && cut.deleted_at) break;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          const after = await statsOf(A);
+          assert.equal(
+            after.jobs,
+            before.jobs + 1,
+            'The cut body made one row.',
+          );
+          assert.equal(after.live, before.live, 'The cut body row is removed.');
+          assert.equal(
+            after.publications,
+            before.publications,
+            'The cut body leaves no publication.',
+          );
+          assert.equal(
+            starts.length,
+            startsBefore,
+            'The cut body starts nothing.',
+          );
+          assert.ok(cut?.deleted_at, 'The cut body row is abandoned.');
+          assert.equal(
+            await jobStore.exists(uploadPath(cut.job_id)),
+            false,
+            'The cut body leaves no upload.csv.',
+          );
+          assert.equal(
+            await jobStore.exists(jobConfigPath(cut.job_id)),
+            false,
+            'The cut body leaves no config.',
+          );
+        }
+        // The cancel conflict and the report query refusals.
+        await expectRefusal(
+          'cancel:plan-conflict',
+          { status: 409, reason: 'plan-conflict' },
+          cancel(A, displayId, { planId: randomUUID(), planRevision: 1 }),
+        );
+        await expectRefusal(
+          'report:query-view-marker',
+          invalidRequest,
+          report(A, displayId, marker),
+        );
+        await expectRefusal(
+          'report:query-page-marker',
+          invalidRequest,
           report(A, displayId, 'proposed', marker),
         );
-        await refuse('job-not-found', report(A, 'IMP-999999', 'proposed'));
-        await refuse('job-not-found', rejectedFile(A, 'IMP-999999'));
-        await refuse('forbidden', report(D, displayId, 'proposed'));
-        await refuse(
-          'plan-conflict',
-          cancel(A, displayId, {
-            planId: randomUUID(),
-            planRevision: 1,
-          }),
+        await expectRefusal(
+          'report:unknown-id',
+          { status: 404, reason: 'job-not-found' },
+          report(A, 'IMP-999999', 'proposed'),
         );
+        await expectRefusal(
+          'file:unknown-id',
+          { status: 404, reason: 'job-not-found' },
+          rejectedFile(A, 'IMP-999999'),
+        );
+        // A not-ended validation answers 409 validation-running.
+        await expectRefusal(
+          'revalidate:validation-running',
+          { status: 409, reason: 'validation-running' },
+          revalidate(A, repeated.answer.displayId),
+        );
+        // A missing upload and a removed later job each answer 410 source-expired.
         {
-          const wrongBody = await call(
+          const expiredUpload = await upload(A, plantedCsv, markedQuery);
+          assert.equal(expiredUpload.status, 201, expiredUpload.text);
+          await runFlow(expiredUpload.answer.jobId);
+          await rm(
+            join(artifactDir, 'jobs', uploadPath(expiredUpload.answer.jobId)),
+            { force: true },
+          );
+          assert.equal(
+            await jobStore.exists(uploadPath(expiredUpload.answer.jobId)),
+            false,
+            'The missing-upload case removed upload.csv.',
+          );
+          await expectRefusal(
+            'revalidate:source-expired-missing-upload',
+            { status: 410, reason: 'source-expired' },
+            revalidate(A, expiredUpload.answer.displayId),
+          );
+        }
+        {
+          const sourceUpload = await upload(A, plantedCsv, markedQuery);
+          assert.equal(sourceUpload.status, 201, sourceUpload.text);
+          await runFlow(sourceUpload.answer.jobId);
+          const firstRepeat = await revalidate(
             A,
-            'POST',
-            'users/imports?mode=sync-changes&name=upload.csv',
-            {},
+            sourceUpload.answer.displayId,
           );
-          assert.equal(wrongBody.status, 403, wrongBody.text);
-          assert.match(
-            wrongBody.text,
-            /forbidden|permission/i,
-            'The wrong body type carries a refusal control.',
+          assert.equal(firstRepeat.status, 201, firstRepeat.text);
+          const abandon = await runtime.query(
+            'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+            [A.id, 1, customer, firstRepeat.answer.jobId],
           );
-          refusals.push(wrongBody);
+          assert.equal(
+            abandon.rows[0]?.result?.outcome,
+            'abandoned',
+            'The later job is removed for the source-expired case.',
+          );
+          await expectRefusal(
+            'revalidate:source-expired-removed-later',
+            { status: 410, reason: 'source-expired' },
+            revalidate(A, sourceUpload.answer.displayId),
+          );
         }
-        refusals.push(storeFault);
-        for (const answer of refusals) {
-          assert.ok(answer.text.length > 0);
-          for (const planted of markers)
+        // Who reads the report and the file: A and B read, C and F get 404, D gets 403.
+        for (const view of views) {
+          await expectRefusal(
+            `report:${view}:C:known`,
+            { status: 404, reason: 'job-not-found' },
+            report(C, displayId, view),
+          );
+          await expectRefusal(
+            `report:${view}:C:unknown`,
+            { status: 404, reason: 'job-not-found' },
+            report(C, 'IMP-999', view),
+          );
+          await expectRefusal(
+            `report:${view}:F:known`,
+            { status: 404, reason: 'job-not-found' },
+            report(F, displayId, view),
+          );
+          await expectRefusal(
+            `report:${view}:F:unknown`,
+            { status: 404, reason: 'job-not-found' },
+            report(F, 'IMP-999', view),
+          );
+          await expectRefusal(
+            `report:${view}:D:known`,
+            { status: 403, reason: 'forbidden' },
+            report(D, displayId, view),
+          );
+          await expectRefusal(
+            `report:${view}:D:unknown`,
+            { status: 403, reason: 'forbidden' },
+            report(D, 'IMP-999', view),
+          );
+          for (const who of ['C', 'F'])
             assert.equal(
-              answer.text.includes(planted),
-              false,
-              'A refusal answer repeats a marker.',
+              refusals.get(`report:${view}:${who}:known`).text,
+              refusals.get(`report:${view}:${who}:unknown`).text,
+              `${who} answers the same for a real and an unknown ID.`,
             );
+          assert.equal(
+            refusals.get(`report:${view}:D:known`).text,
+            refusals.get(`report:${view}:D:unknown`).text,
+            'D answers the same for a real and an unknown ID.',
+          );
         }
+        for (const [who, actor] of [
+          ['C', C],
+          ['F', F],
+        ]) {
+          await expectRefusal(
+            `file:${who}:known`,
+            { status: 404, reason: 'job-not-found' },
+            rejectedFile(actor, displayId),
+          );
+          await expectRefusal(
+            `file:${who}:unknown`,
+            { status: 404, reason: 'job-not-found' },
+            rejectedFile(actor, 'IMP-999'),
+          );
+          assert.equal(
+            refusals.get(`file:${who}:known`).text,
+            refusals.get(`file:${who}:unknown`).text,
+            `${who} answers the file route the same for a real and an unknown ID.`,
+          );
+        }
+        await expectRefusal(
+          'file:D:known',
+          { status: 403, reason: 'forbidden' },
+          rejectedFile(D, displayId),
+        );
+        await expectRefusal(
+          'file:D:unknown',
+          { status: 403, reason: 'forbidden' },
+          rejectedFile(D, 'IMP-999'),
+        );
+        assert.equal(
+          refusals.get('file:D:known').text,
+          refusals.get('file:D:unknown').text,
+          'D answers the file route the same for a real and an unknown ID.',
+        );
+        // A device IMP ID on each user route, and a user IMP ID on each device route.
+        const deviceDisplayId = deviceJob.display_id;
+        await expectRefusal(
+          'user-route:device-id:report',
+          { status: 404, reason: 'job-not-found' },
+          report(A, deviceDisplayId, 'proposed'),
+        );
+        await expectRefusal(
+          'user-route:device-id:file',
+          { status: 404, reason: 'job-not-found' },
+          rejectedFile(A, deviceDisplayId),
+        );
+        await expectRefusal(
+          'user-route:device-id:cancel',
+          { status: 404, reason: 'job-not-found' },
+          cancel(A, deviceDisplayId, planBody),
+        );
+        await expectRefusal(
+          'user-route:device-id:revalidate',
+          { status: 404, reason: 'job-not-found' },
+          revalidate(A, deviceDisplayId),
+        );
+        await expectRefusal(
+          'device-route:user-id:report',
+          { status: 404, reason: 'job-not-found' },
+          deviceReport(deviceActor, displayId),
+        );
+        await expectRefusal(
+          'device-route:user-id:file',
+          { status: 404, reason: 'job-not-found' },
+          deviceFile(deviceActor, displayId),
+        );
+        await expectRefusal(
+          'device-route:user-id:cancel',
+          { status: 404, reason: 'job-not-found' },
+          deviceCancel(deviceActor, displayId, planBody),
+        );
+        await expectRefusal(
+          'device-route:user-id:revalidate',
+          { status: 404, reason: 'job-not-found' },
+          deviceRevalidate(deviceActor, displayId),
+        );
+        // G holds each right of A and of B and owns a validation job too.
+        const gUploaded = await upload(G, plantedCsv, markedQuery);
+        assert.equal(gUploaded.status, 201, gUploaded.text);
+        const gDisplayId = gUploaded.answer.displayId;
+        await runFlow(gUploaded.answer.jobId);
+        const gOwn = await report(G, gDisplayId, 'proposed');
+        assert.equal(gOwn.status, 200, gOwn.text);
+        const gOwnFile = await rejectedFile(G, gDisplayId);
+        assert.equal(gOwnFile.status, 200, gOwnFile.text.slice(0, 200));
+        const gReadsA = await report(G, displayId, 'proposed');
+        assert.equal(gReadsA.status, 200, gReadsA.text);
+        await expectRefusal(
+          'ownership:G-cancel:A-job',
+          { status: 404, reason: 'job-not-found' },
+          cancel(G, displayId, planBody),
+        );
+        await expectRefusal(
+          'ownership:G-revalidate:A-job',
+          { status: 404, reason: 'job-not-found' },
+          revalidate(G, displayId),
+        );
+        await expectRefusal(
+          'ownership:A-report:G-job',
+          { status: 404, reason: 'job-not-found' },
+          report(A, gDisplayId, 'proposed'),
+        );
+        await expectRefusal(
+          'ownership:A-file:G-job',
+          { status: 404, reason: 'job-not-found' },
+          rejectedFile(A, gDisplayId),
+        );
+        await expectRefusal(
+          'ownership:A-cancel:G-job',
+          { status: 404, reason: 'job-not-found' },
+          cancel(A, gDisplayId, { planId: randomUUID(), planRevision: 1 }),
+        );
+        await expectRefusal(
+          'ownership:A-revalidate:G-job',
+          { status: 404, reason: 'job-not-found' },
+          revalidate(A, gDisplayId),
+        );
+        // An access save changes the scope revision of A. B still reads; cancel and the repeat
+        // still work, and the new job answers its report. An executed plan skips the compare.
+        const changeUploaded = await upload(A, plantedCsv, markedQuery);
+        assert.equal(changeUploaded.status, 201, changeUploaded.text);
+        const changeDisplay = changeUploaded.answer.displayId;
+        const changeJob = changeUploaded.answer.jobId;
+        await runFlow(changeJob);
+        const changeProposed = await report(A, changeDisplay, 'proposed');
+        assert.equal(changeProposed.status, 200, changeProposed.text);
+        const changePlan = changeProposed.answer.plan;
+        assert.ok(changePlan, 'The scope-change job holds an open plan.');
+        const plantedExtra = `${inside}-planted`;
+        units[plantedExtra] = `ur-${randomUUID().slice(0, 12)}`;
+        made.units.push(units[plantedExtra]);
+        await admin(
+          `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,name) VALUES($1,$2,$3,'UR')`,
+          [customer, units[plantedExtra], plantedExtra],
+        );
+        const [{ collection: aCollection }] = A.roles;
+        await admin(
+          `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
+           VALUES($1,$2,false,$3)`,
+          [aCollection, units[plantedExtra], plantedExtra],
+        );
+        await recompute(A);
+        for (const view of views) {
+          await expectRefusal(
+            `report:${view}:A:scope-changed`,
+            { status: 409, reason: 'scope-changed' },
+            report(A, changeDisplay, view),
+          );
+          const still = await report(B, changeDisplay, view);
+          assert.equal(still.status, 200, `B ${view}: ${still.text}`);
+        }
+        await expectRefusal(
+          'file:A:scope-changed',
+          { status: 409, reason: 'scope-changed' },
+          rejectedFile(A, changeDisplay),
+        );
+        const stillFile = await rejectedFile(B, changeDisplay);
+        assert.equal(stillFile.status, 200, stillFile.text.slice(0, 200));
+        const cancelledChange = await cancel(A, changeDisplay, {
+          planId: changePlan.planId,
+          planRevision: changePlan.revision,
+        });
+        assert.equal(cancelledChange.status, 201, cancelledChange.text);
+        const repeatedChange = await revalidate(A, changeDisplay);
+        assert.equal(repeatedChange.status, 201, repeatedChange.text);
+        await runFlow(repeatedChange.answer.jobId);
+        const newReport = await report(
+          A,
+          repeatedChange.answer.displayId,
+          'proposed',
+        );
+        assert.equal(newReport.status, 200, newReport.text);
+        const applyId = randomUUID();
+        await runtime.query(
+          'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
+          [
+            A.id,
+            1,
+            customer,
+            applyId,
+            'userImportApply',
+            'job_execution',
+            1,
+            null,
+            randomUUID(),
+            null,
+            null,
+          ],
+        );
+        await admin(
+          `INSERT INTO cc.import_plans(job_id,revision,state,changed_by,changed_at,apply_job_id)
+           VALUES($1,2,'executed',$2,clock_timestamp(),$3)
+           ON CONFLICT (job_id) DO UPDATE SET revision=2,state='executed',
+             changed_by=EXCLUDED.changed_by,changed_at=EXCLUDED.changed_at,
+             apply_job_id=EXCLUDED.apply_job_id`,
+          [changeJob, A.id, applyId],
+        );
+        const executedReport = await report(A, changeDisplay, 'proposed');
+        assert.equal(executedReport.status, 200, executedReport.text);
+        const executedFile = await rejectedFile(A, changeDisplay);
+        assert.equal(executedFile.status, 200, executedFile.text.slice(0, 200));
+        // Every listed refusal case ran once; each answer passed its control at its call.
+        assert.equal(
+          new Set(expectedRefusals).size,
+          expectedRefusals.length,
+          'The refusal manifest holds no duplicate name.',
+        );
+        for (const name of expectedRefusals)
+          assert.ok(refusals.has(name), `The marked refusal case ${name} ran.`);
+        assert.equal(
+          refusals.size,
+          expectedRefusals.length,
+          'No refusal runs outside the manifest.',
+        );
         // Every table search finds a control row in the same table and no marker.
         const tableText = async (table) =>
           (
@@ -1911,19 +2540,45 @@ export async function qualifyUserImportRoutes({
         }
         // The no-write check reads the actual log sink of the exception filter.
         log(`control-line ${job}`);
-        const filtered = logs
-          .slice(logStart)
-          .filter(
-            (line) =>
-              line.includes('"status":503') &&
-              line.includes('"path":"/api/users/imports"') &&
-              line.includes('"method":"POST"'),
-          );
-        assert.ok(
-          filtered.length >= 1,
-          'The actual log sink records the store fault line.',
+        const lines = logs.slice(logStart);
+        const filtered = lines.filter(
+          (line) =>
+            line.includes('"status":503') &&
+            line.includes('"path":"/api/users/imports"') &&
+            line.includes('"method":"POST"'),
         );
-        const allLogs = logs.slice(logStart).join('\n');
+        assert.ok(
+          filtered.length >= 4,
+          'The actual log sink records each marked 5xx refusal.',
+        );
+        for (const name of [
+          'upload:categories-fault',
+          'upload:store-fault',
+          'upload:start-definite',
+          'upload:start-uncertain',
+        ]) {
+          const answer = refusals.get(name);
+          assert.ok(
+            typeof answer.requestId === 'string' && answer.requestId.length > 0,
+            `${name}: the refusal carries its correlation id.`,
+          );
+          const line = lines.find(
+            (entry) =>
+              entry.includes(answer.requestId) &&
+              entry.includes('"status":503'),
+          );
+          assert.ok(
+            line,
+            `${name}: the filter log line stands for its request.`,
+          );
+          for (const planted of markers)
+            assert.equal(
+              line.includes(planted),
+              false,
+              `${name}: its filter log line holds a marker.`,
+            );
+        }
+        const allLogs = lines.join('\n');
         for (const planted of markers)
           assert.equal(
             allLogs.includes(planted),
@@ -1940,6 +2595,10 @@ export async function qualifyUserImportRoutes({
         );
       } finally {
         files.write = savedWrite;
+        usersService.sync = savedSync;
+        usersService.attributeCategories = savedCategories;
+        jobStart.create = savedCreate;
+        orchestration.startJobExecution = savedStart;
         await admin(
           'DELETE FROM cc.user_attribute_categories WHERE customer_id=$1 AND schema_id=$2',
           [customer, schemaId],
