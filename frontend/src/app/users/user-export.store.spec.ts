@@ -2015,6 +2015,160 @@ const reportFor = (path: string) => {
   return importReport({ view, total: 0, rows: [], pageCount: 1 });
 };
 
+/** The eight outcome counts of one change-rows page. */
+const outcomeCount = (
+  all: number,
+  extra: Partial<Record<string, number>> = {},
+) => ({
+  all,
+  succeeded: all,
+  failed: 0,
+  unknown: 0,
+  skipped: 0,
+  cancelled: 0,
+  pending: 0,
+  ...extra,
+});
+
+/** One user of a user import change job, with one status change. */
+const userResultRow = (index: number, outcome: string) => ({
+  row: index + 2,
+  userId: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+  userName: `Example User ${index + 1}`,
+  primaryEmail: `user${index + 1}@example.org`,
+  outcome,
+  failureText:
+    outcome === 'failed' || outcome === 'unknown'
+      ? 'Google did not confirm this change.'
+      : null,
+  changes: [{ type: 'status', currentValue: 'active', newValue: 'suspended' }],
+});
+
+const USER_RESULT_ROWS = [
+  ...Array.from({ length: 7 }, (_, index) => userResultRow(index, 'succeeded')),
+  userResultRow(7, 'failed'),
+  userResultRow(8, 'unknown'),
+  userResultRow(9, 'failed'),
+];
+const USER_FAILED_ROWS = USER_RESULT_ROWS.filter((row) =>
+  ['failed', 'unknown'].includes(row.outcome),
+);
+
+/** A change-rows page: 10 changes of 14 in All changes, and the 3 Failed ones. */
+const userResultsPage = (view: 'all' | 'failed') => {
+  const changes = outcomeCount(14, { succeeded: 11, failed: 2, unknown: 1 });
+  const rows = view === 'all' ? USER_RESULT_ROWS : USER_FAILED_ROWS;
+  return {
+    view,
+    page: 0,
+    pageCount: view === 'all' ? 2 : 1,
+    total: view === 'all' ? changes.all : changes.failed + changes.unknown,
+    rows,
+    totals: { users: changes, changes },
+  };
+};
+
+const USER_EXECUTED_COUNTS = {
+  succeeded: 11,
+  failed: 2,
+  unknown: 1,
+  skipped: 0,
+  expired: 0,
+  cancelled: 0,
+  pending: 0,
+  notRun: 2,
+};
+
+/** An executed import detail whose change job still names one revision. */
+const executedResultsDetail = (
+  revision: number,
+  chgRevision: number,
+  overrides: Record<string, unknown> = {},
+) => {
+  const base = executedImportDetail({
+    revision,
+    plan: { ...IMPORT_PLAN(), state: 'executed' },
+    executionCounts: USER_EXECUTED_COUNTS,
+  });
+  return executedImportDetail({
+    ...base,
+    planJobs: (base.planJobs ?? []).map((job) => ({
+      ...job,
+      revision: chgRevision,
+    })),
+    ...overrides,
+  });
+};
+
+/** The Not run page of a change job: two rows with their contract reasons. */
+const userNotRunReport = () =>
+  importReport({
+    view: 'not-run',
+    total: 2,
+    rows: [
+      {
+        row: 12,
+        userId: '00000000-0000-4000-8000-000000000012',
+        userName: 'Example Twelve',
+        primaryEmail: 'twelve@example.org',
+        googleRole: null,
+        changes: [
+          { type: 'status', currentValue: 'active', newValue: 'suspended' },
+        ],
+        reasons: [],
+        warnings: [],
+        notRun: {
+          reason: 'changed-after-validation',
+          text: 'Value changed after validation',
+        },
+      },
+      {
+        row: 13,
+        userId: '00000000-0000-4000-8000-000000000013',
+        userName: 'Example Thirteen',
+        primaryEmail: 'thirteen@example.org',
+        googleRole: null,
+        changes: [
+          { type: 'status', currentValue: 'active', newValue: 'suspended' },
+        ],
+        reasons: [],
+        warnings: [],
+        notRun: { reason: 'no-change-needed', text: 'Value already matches' },
+      },
+    ],
+    counts: {
+      rows: 14,
+      unchanged: 0,
+      noChangeNeeded: 0,
+      proposed: 14,
+      rejected: 0,
+    },
+    summary: {
+      changes: 14,
+      attributeChanges: 0,
+      attributeUsers: 0,
+      moves: 0,
+      reactivations: 0,
+      suspensions: 14,
+      googleAdministrators: 0,
+      suspendedAdministrators: 0,
+      suspendedNames: [],
+    },
+    plan: null,
+  });
+
+/** One job-changed frame of the change job of an executed plan. */
+const chgPlanEvent = (revision: number) =>
+  new MessageEvent('job-changed', {
+    data: JSON.stringify({
+      type: 'job-changed',
+      jobId: '22222222-2222-4222-8222-222222222222',
+      displayId: 'CHG-001',
+      revision,
+      requestedBy: PERSON,
+    }),
+  });
+
 const importResponder =
   (
     extra?: (
@@ -4495,6 +4649,708 @@ describe('own user import detail (S5-F3 scope 5)', () => {
       expect(grid.store.displayId(), kind).toBeNull();
       expect(grid.store.step(), kind).not.toBe('results');
       expect(grid.store.actionBusy(), kind).toBe(false);
+    }
+  });
+
+  it('keeps a newer report refusal over an earlier Cancel or Execute outcome (finding 1)', async () => {
+    const refusalAnswer = (code: '403' | '404' | 'scope') =>
+      code === '403'
+        ? Response.json({ reason: 'forbidden' }, { status: 403 })
+        : code === '404'
+          ? Response.json({ reason: 'not-found' }, { status: 404 })
+          : Response.json({ reason: 'scope-changed' }, { status: 409 });
+    const until = async (check: () => boolean) => {
+      for (let i = 0; i < 40; i += 1) {
+        if (check()) return;
+        await flush();
+      }
+    };
+    for (const action of ['cancel', 'execute'] as const) {
+      for (const reply of ['conflict', 'expired'] as const) {
+        for (const refusalView of [
+          'proposed',
+          'rejected',
+          'warnings',
+        ] as const) {
+          for (const code of ['403', '404', 'scope'] as const) {
+            let afterReply = false;
+            let detailReads = 0;
+            const returnedPlan =
+              reply === 'expired'
+                ? expiredPlan(2)
+                : { ...IMPORT_PLAN(), revision: 2 };
+            const grid = setup({
+              actions: IMPORT_ACTIONS,
+              respond: (pathName, body) => {
+                if (pathName === '/api/jobs/IMP-001') {
+                  detailReads += 1;
+                  return Response.json(
+                    afterReply
+                      ? importDetail({
+                          revision: 5,
+                          plan: returnedPlan,
+                          importSummary: {
+                            mode: 'sync-changes',
+                            planState: returnedPlan.state,
+                            proposed: 1,
+                            rejected: 0,
+                            refusal: null,
+                          },
+                        })
+                      : importDetail(),
+                  );
+                }
+                if (pathName.startsWith('/api/users/imports/IMP-001/report')) {
+                  if (!afterReply) return Response.json(reportFor(pathName));
+                  const view =
+                    new URL(pathName, 'http://x').searchParams.get('view') ??
+                    'proposed';
+                  if (view === refusalView) return refusalAnswer(code);
+                  return Response.json(reportFor(pathName));
+                }
+                if (
+                  pathName.endsWith('/cancel') ||
+                  pathName.endsWith('/execute')
+                ) {
+                  afterReply = true;
+                  return reply === 'expired'
+                    ? Response.json(
+                        { reason: 'plan-expired', plan: returnedPlan },
+                        { status: 410 },
+                      )
+                    : Response.json(
+                        { reason: 'plan-conflict', plan: returnedPlan },
+                        { status: 409 },
+                      );
+                }
+                return importResponder()(pathName, body);
+              },
+            });
+            grid.store.openLanding('IMP-001');
+            await flush();
+            await flush();
+            expect(grid.store.step(), `${action} ${reply}`).toBe('report');
+            let pending: Promise<boolean>;
+            if (action === 'cancel') {
+              pending = grid.store.cancelImport();
+            } else {
+              grid.store.openConfirm();
+              grid.store.typedPhrase.set('SUSPEND');
+              pending = grid.store.execute();
+            }
+            await pending;
+            await until(
+              () =>
+                detailReads >= 2 &&
+                grid.store.detailFresh() &&
+                (grid.store.reportUnavailable() ||
+                  grid.store.executeScopeChanged()),
+            );
+            for (let i = 0; i < 8; i += 1) await flush();
+            const label = `${action} ${reply} ${refusalView} ${code}`;
+            expect(
+              callsTo(
+                grid.request,
+                action === 'cancel' ? '/cancel' : '/execute',
+              ),
+              label,
+            ).toHaveLength(1);
+            expect(detailReads, label).toBeGreaterThanOrEqual(2);
+            expect(grid.store.step(), label).toBe('report');
+            expect(grid.store.reportUnavailable(), label).toBe(true);
+            expect(grid.store.reportLines(), label).toEqual([]);
+            expect(grid.store.reportCounts(), label).toBeNull();
+            expect(grid.store.plan(), label).toBeNull();
+            const notices = [
+              grid.store.actionError(),
+              grid.store.reportError(),
+            ].filter((text) => text !== '');
+            expect(notices, label).toHaveLength(1);
+            if (code === 'scope') {
+              expect(grid.store.executeScopeChanged(), label).toBe(true);
+              expect(grid.store.actionError(), label).toBe(
+                'Your access changed after this check. Check the file again.',
+              );
+              expect(grid.store.reportError(), label).toBe('');
+            } else {
+              expect(grid.store.executeScopeChanged(), label).toBe(false);
+              expect(grid.store.actionError(), label).toBe('');
+              expect(grid.store.reportError(), label).toBe(
+                code === '403'
+                  ? 'You do not have permission to read this import.'
+                  : 'The import state is unavailable.',
+              );
+              expect(grid.store.executeError(), label).toBe('');
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it('starts Results from current plan-job pages after an Execute refusal in both orders (finding 2)', async () => {
+    const until = async (check: () => boolean) => {
+      for (let i = 0; i < 40; i += 1) {
+        if (check()) return;
+        await flush();
+      }
+    };
+    for (const reason of ['category-changed', 'scope-changed'] as const) {
+      for (const order of ['post-outcome', 'open-then-event'] as const) {
+        const fake = new FakeSource();
+        const heldAll = deferred<Response>();
+        let state: 'review' | 'open' | 'executed' = 'review';
+        let holdAll = true;
+        let detailReads = 0;
+        const grid = setup({
+          actions: IMPORT_ACTIONS,
+          respond: (pathName, body) => {
+            if (pathName === '/api/jobs/IMP-001') {
+              detailReads += 1;
+              if (state === 'executed')
+                return Response.json(executedResultsDetail(9, 1));
+              if (state === 'open' && detailReads > 1)
+                return Response.json(importDetail({ revision: 7 }));
+              return Response.json(importDetail({ revision: 4 }));
+            }
+            if (pathName.startsWith('/api/jobs/CHG-001/user-import-rows')) {
+              const view =
+                new URL(pathName, 'http://x').searchParams.get('view') ===
+                'failed'
+                  ? 'failed'
+                  : 'all';
+              if (view === 'all' && holdAll) {
+                holdAll = false;
+                return heldAll.promise;
+              }
+              return Response.json(userResultsPage(view));
+            }
+            if (pathName.startsWith('/api/users/imports/IMP-001/report')) {
+              const view =
+                new URL(pathName, 'http://x').searchParams.get('view') ??
+                'proposed';
+              if (state === 'executed' && view === 'not-run')
+                return Response.json(userNotRunReport());
+              return Response.json(reportFor(pathName));
+            }
+            if (pathName.endsWith('/execute')) {
+              state = order === 'post-outcome' ? 'executed' : 'open';
+              return Response.json({ reason }, { status: 409 });
+            }
+            return importResponder()(pathName, body);
+          },
+        });
+        grid.store.eventSource = () => fake as never;
+        grid.store.openLanding('IMP-001');
+        await flush();
+        await flush();
+        expect(grid.store.reportLines().length, reason).toBeGreaterThan(0);
+        grid.store.openConfirm();
+        grid.store.typedPhrase.set('SUSPEND');
+        expect(await grid.store.execute(), `${reason} ${order}`).toBe(false);
+        if (order === 'open-then-event') {
+          await until(() => detailReads >= 2 && grid.store.detailFresh());
+          for (let i = 0; i < 6; i += 1) await flush();
+          expect(grid.store.step(), `${reason} ${order}`).toBe('report');
+          expect(grid.store.executeScopeChanged(), reason).toBe(true);
+          state = 'executed';
+          vi.useFakeTimers();
+          fake.emit('job-changed', importPlanEvent(8));
+          await vi.advanceTimersByTimeAsync(250);
+          vi.useRealTimers();
+        }
+        await until(
+          () =>
+            grid.store.step() === 'results' &&
+            grid.store.reportLoading() &&
+            callsTo(grid.request, 'user-import-rows').length > 0,
+        );
+        // The results step never shows the review lines while its own page loads.
+        expect(grid.store.step(), `${reason} ${order}`).toBe('results');
+        expect(grid.store.reportLines(), `${reason} ${order}`).toEqual([]);
+        expect(grid.store.reportUnavailable(), reason).toBe(false);
+        expect(grid.store.actionError(), reason).toBe('');
+        heldAll.resolve(Response.json(userResultsPage('all')));
+        await until(
+          () =>
+            grid.store.reportLines().length === 10 &&
+            grid.store.reportTotals().failed !== null &&
+            grid.store.reportTotals()['not-run'] !== null,
+        );
+        const label = `${reason} ${order}`;
+        expect(grid.store.step(), label).toBe('results');
+        expect(grid.store.reportError(), label).toBe('');
+        expect(grid.store.reportUnavailable(), label).toBe(false);
+        expect(grid.store.scopeRefused(), label).toBe(false);
+        expect(grid.store.executeScopeChanged(), label).toBe(false);
+        expect(grid.store.reportTotals().failed, label).toBe(3);
+        expect(grid.store.reportTotals()['not-run'], label).toBe(2);
+        const paths = callsTo(grid.request, 'user-import-rows').map(([path]) =>
+          String(path),
+        );
+        expect(paths, label).toEqual(
+          expect.arrayContaining([
+            expect.stringContaining('view=all&page=0'),
+            expect.stringContaining('view=failed&page=0'),
+          ]),
+        );
+        expect(
+          callsTo(grid.request, '/report?view=not-run').length,
+          label,
+        ).toBeGreaterThan(0);
+        const labels = grid.store
+          .reportLines()
+          .map((line) => line.result?.outcomeLabel ?? '');
+        expect(
+          labels.filter((text) => text === 'Failed'),
+          label,
+        ).toHaveLength(2);
+        expect(
+          labels.filter((text) => text === 'Unknown'),
+          label,
+        ).toHaveLength(1);
+        await grid.store.setReportView('failed');
+        await flush();
+        expect(grid.store.reportView(), label).toBe('failed');
+        expect(
+          grid.store
+            .reportLines()
+            .map((line) => line.result?.outcomeLabel ?? '')
+            .sort(),
+          label,
+        ).toEqual(['Failed', 'Failed', 'Unknown']);
+        await grid.store.setReportView('not-run');
+        await flush();
+        expect(grid.store.reportView(), label).toBe('not-run');
+        expect(
+          grid.store.reportLines().map((line) => line.reason),
+          label,
+        ).toEqual(['Value changed after validation', 'Value already matches']);
+      }
+    }
+  });
+
+  it('starts Results after a review report refusal once the job is executed (finding 2)', async () => {
+    const until = async (check: () => boolean) => {
+      for (let i = 0; i < 40; i += 1) {
+        if (check()) return;
+        await flush();
+      }
+    };
+    const fake = new FakeSource();
+    let executed = false;
+    let refuseWarnings = false;
+    const grid = setup({
+      actions: IMPORT_ACTIONS,
+      respond: (pathName, body) => {
+        if (pathName === '/api/jobs/IMP-001')
+          return Response.json(
+            executed
+              ? executedResultsDetail(9, 1)
+              : importDetail({ revision: refuseWarnings ? 5 : 4 }),
+          );
+        if (pathName.startsWith('/api/jobs/CHG-001/user-import-rows')) {
+          const view =
+            new URL(pathName, 'http://x').searchParams.get('view') === 'failed'
+              ? 'failed'
+              : 'all';
+          return Response.json(userResultsPage(view));
+        }
+        if (pathName.startsWith('/api/users/imports/IMP-001/report')) {
+          const view =
+            new URL(pathName, 'http://x').searchParams.get('view') ??
+            'proposed';
+          if (executed && view === 'not-run')
+            return Response.json(userNotRunReport());
+          if (refuseWarnings && view === 'warnings')
+            return Response.json({ reason: 'not-found' }, { status: 404 });
+          return Response.json(reportFor(pathName));
+        }
+        return importResponder()(pathName, body);
+      },
+    });
+    grid.store.eventSource = () => fake as never;
+    grid.store.openLanding('IMP-001');
+    await flush();
+    await flush();
+    expect(grid.store.reportLines().length).toBeGreaterThan(0);
+    refuseWarnings = true;
+    vi.useFakeTimers();
+    fake.emit('job-changed', importPlanEvent(5));
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    await until(() => grid.store.reportUnavailable());
+    expect(grid.store.reportLines()).toEqual([]);
+    expect(grid.store.reportError()).toBe('The import state is unavailable.');
+    const before = callsTo(grid.request, 'user-import-rows').length;
+    executed = true;
+    vi.useFakeTimers();
+    fake.emit('job-changed', importPlanEvent(6));
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    await until(
+      () =>
+        grid.store.step() === 'results' &&
+        grid.store.reportLines().length === 10,
+    );
+    expect(callsTo(grid.request, 'user-import-rows').length).toBeGreaterThan(
+      before,
+    );
+    expect(grid.store.step()).toBe('results');
+    expect(grid.store.reportLines()).toHaveLength(10);
+    expect(grid.store.reportError()).toBe('');
+    expect(grid.store.reportUnavailable()).toBe(false);
+    expect(grid.store.actionError()).toBe('');
+    expect(grid.store.reportTotals().failed).toBe(3);
+    expect(grid.store.reportTotals()['not-run']).toBe(2);
+  });
+
+  it('recovers a refused results page on a fresh current read and keeps the selected tab (finding 3)', async () => {
+    const until = async (check: () => boolean) => {
+      for (let i = 0; i < 40; i += 1) {
+        if (check()) return;
+        await flush();
+      }
+    };
+    type Refused = 'all' | 'failed' | 'not-run' | null;
+    const cases: readonly {
+      selected: 'all' | 'not-run';
+      refuse: Refused;
+      code: 403 | 404;
+    }[] = [
+      { selected: 'all', refuse: 'all', code: 404 },
+      { selected: 'all', refuse: 'failed', code: 404 },
+      { selected: 'not-run', refuse: 'failed', code: 403 },
+      { selected: 'not-run', refuse: 'not-run', code: 404 },
+    ];
+    for (const item of cases) {
+      const fake = new FakeSource();
+      let refuse: Refused = null;
+      let detailRevision = 4;
+      let chgRevision = 1;
+      const grid = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (pathName, body) => {
+          if (pathName === '/api/jobs/IMP-001')
+            return Response.json(
+              executedResultsDetail(detailRevision, chgRevision),
+            );
+          if (pathName.startsWith('/api/jobs/CHG-001/user-import-rows')) {
+            const view =
+              new URL(pathName, 'http://x').searchParams.get('view') ===
+              'failed'
+                ? 'failed'
+                : 'all';
+            if (refuse === 'all' && view === 'all') {
+              refuse = null;
+              return Response.json(
+                { reason: 'not-found' },
+                { status: item.code },
+              );
+            }
+            if (refuse === 'failed' && view === 'failed') {
+              refuse = null;
+              return Response.json(
+                { reason: item.code === 403 ? 'forbidden' : 'not-found' },
+                { status: item.code },
+              );
+            }
+            return Response.json(userResultsPage(view));
+          }
+          if (pathName.startsWith('/api/users/imports/IMP-001/report')) {
+            const view =
+              new URL(pathName, 'http://x').searchParams.get('view') ??
+              'proposed';
+            if (view === 'not-run') {
+              if (refuse === 'not-run') {
+                refuse = null;
+                return Response.json(
+                  { reason: 'not-found' },
+                  { status: item.code },
+                );
+              }
+              return Response.json(userNotRunReport());
+            }
+            return Response.json(reportFor(pathName));
+          }
+          return importResponder()(pathName, body);
+        },
+      });
+      grid.store.eventSource = () => fake as never;
+      grid.store.openLanding('IMP-001');
+      await until(
+        () =>
+          grid.store.step() === 'results' &&
+          grid.store.reportLines().length === 10 &&
+          grid.store.reportTotals()['not-run'] !== null,
+      );
+      if (item.selected === 'not-run') {
+        await grid.store.setReportView('not-run');
+        await flush();
+        expect(grid.store.reportView(), item.selected).toBe('not-run');
+        expect(grid.store.reportLines(), item.selected).toHaveLength(2);
+      }
+      refuse = item.refuse;
+      detailRevision = 5;
+      chgRevision = 2;
+      vi.useFakeTimers();
+      fake.emit('job-changed', chgPlanEvent(2));
+      await vi.advanceTimersByTimeAsync(250);
+      vi.useRealTimers();
+      await until(
+        () => grid.store.reportUnavailable() && !grid.store.reportLoading(),
+      );
+      const label = `${item.selected} ${item.refuse} ${item.code}`;
+      expect(grid.store.step(), label).toBe('results');
+      expect(grid.store.reportLines(), label).toEqual([]);
+      expect(grid.store.reportTotals().failed, label).toBeNull();
+      expect(grid.store.reportTotals()['not-run'], label).toBeNull();
+      expect(grid.store.reportError(), label).toBe(
+        item.code === 403
+          ? 'You do not have permission to read this import.'
+          : 'The import state is unavailable.',
+      );
+      expect(grid.store.plan()?.state, label).toBe('executed');
+      expect(grid.store.reportView(), label).toBe(
+        item.selected === 'not-run' ? 'not-run' : 'proposed',
+      );
+      // A fresh current job read recovers the refused page; the chosen tab and page stay.
+      const rowsBefore = callsTo(grid.request, 'user-import-rows').length;
+      const notRunBefore = callsTo(grid.request, '/report?view=not-run').length;
+      detailRevision = 7;
+      chgRevision = 3;
+      vi.useFakeTimers();
+      fake.emit('job-changed', chgPlanEvent(3));
+      await vi.advanceTimersByTimeAsync(250);
+      vi.useRealTimers();
+      await until(
+        () =>
+          !grid.store.reportUnavailable() &&
+          grid.store.reportLines().length > 0 &&
+          grid.store.reportTotals().failed !== null &&
+          grid.store.reportTotals()['not-run'] !== null,
+      );
+      expect(grid.store.reportError(), label).toBe('');
+      expect(grid.store.reportLines(), label).toHaveLength(
+        item.selected === 'not-run' ? 2 : 10,
+      );
+      expect(grid.store.reportTotals().failed, label).toBe(3);
+      expect(grid.store.reportTotals()['not-run'], label).toBe(2);
+      expect(grid.store.reportView(), label).toBe(
+        item.selected === 'not-run' ? 'not-run' : 'proposed',
+      );
+      expect(
+        callsTo(grid.request, 'user-import-rows').length,
+        label,
+      ).toBeGreaterThan(rowsBefore);
+      expect(
+        callsTo(grid.request, '/report?view=not-run').length,
+        label,
+      ).toBeGreaterThan(notRunBefore);
+      // A newer IMP event reads the shown page again, and Failed stays usable.
+      const impBefore =
+        callsTo(grid.request, 'user-import-rows').length +
+        callsTo(grid.request, '/report?view=not-run').length;
+      detailRevision = 8;
+      vi.useFakeTimers();
+      fake.emit('job-changed', importPlanEvent(8));
+      await vi.advanceTimersByTimeAsync(250);
+      vi.useRealTimers();
+      await until(
+        () =>
+          callsTo(grid.request, 'user-import-rows').length +
+            callsTo(grid.request, '/report?view=not-run').length >
+            impBefore && !grid.store.reportLoading(),
+      );
+      await grid.store.setReportView('failed');
+      await flush();
+      expect(grid.store.reportView(), label).toBe('failed');
+      expect(
+        grid.store
+          .reportLines()
+          .map((line) => line.result?.outcomeLabel ?? '')
+          .sort(),
+        label,
+      ).toEqual(['Failed', 'Failed', 'Unknown']);
+    }
+  });
+
+  it('keeps readable review tabs after an Execute refusal and clears them when the report refuses (finding 4)', async () => {
+    const until = async (check: () => boolean) => {
+      for (let i = 0; i < 40; i += 1) {
+        if (check()) return;
+        await flush();
+      }
+    };
+    const proposedRows = [
+      {
+        row: 2,
+        userId: 'u-1',
+        userName: 'Aaron Whitfield',
+        primaryEmail: 'aaron@example.org',
+        googleRole: null,
+        changes: [
+          { type: 'status', currentValue: 'active', newValue: 'suspended' },
+        ],
+        reasons: [],
+        warnings: [],
+        notRun: null,
+      },
+    ];
+    const rejectedRows = [
+      {
+        row: 4,
+        userId: 'u-3',
+        userName: 'Alex Chen',
+        primaryEmail: 'alex@example.org',
+        googleRole: null,
+        changes: [],
+        reasons: [
+          {
+            code: 'user-id-duplicate',
+            column: 'User ID',
+            submittedValue: 'u-3',
+            text: 'Another row uses this User ID.',
+          },
+        ],
+        warnings: [],
+        notRun: null,
+      },
+    ];
+    const warningRows = [
+      {
+        row: 5,
+        userId: 'u-4',
+        userName: 'Avery Patel',
+        primaryEmail: 'avery@example.org',
+        googleRole: null,
+        changes: [
+          { type: 'status', currentValue: 'active', newValue: 'suspended' },
+        ],
+        reasons: [],
+        warnings: [
+          'This user is a Google administrator. Review the change before you execute.',
+        ],
+        notRun: null,
+      },
+    ];
+    const reportOf = (pathName: string) => {
+      const view =
+        new URL(pathName, 'http://x').searchParams.get('view') ?? 'proposed';
+      return importReport({
+        view,
+        total:
+          view === 'proposed'
+            ? 1
+            : view === 'rejected' || view === 'warnings'
+              ? 1
+              : 0,
+        pageCount: 1,
+        rows:
+          view === 'proposed'
+            ? proposedRows
+            : view === 'rejected'
+              ? rejectedRows
+              : view === 'warnings'
+                ? warningRows
+                : [],
+        counts: {
+          rows: 2,
+          unchanged: 0,
+          noChangeNeeded: 0,
+          proposed: 1,
+          rejected: 1,
+        },
+        summary: {
+          changes: 2,
+          attributeChanges: 0,
+          attributeUsers: 0,
+          moves: 0,
+          reactivations: 0,
+          suspensions: 2,
+          googleAdministrators: 1,
+          suspendedAdministrators: 1,
+          suspendedNames: ['Aaron Whitfield', 'Avery Patel'],
+        },
+        plan: IMPORT_PLAN(),
+      });
+    };
+    for (const reason of ['category-changed', 'scope-changed'] as const) {
+      for (const readable of [true, false] as const) {
+        let detailReads = 0;
+        const grid = setup({
+          actions: IMPORT_ACTIONS,
+          respond: (pathName, body) => {
+            if (pathName === '/api/jobs/IMP-001') {
+              detailReads += 1;
+              return Response.json(
+                importDetail({ revision: detailReads > 1 ? 5 : 4 }),
+              );
+            }
+            if (pathName.startsWith('/api/users/imports/IMP-001/report')) {
+              if (detailReads > 1 && !readable)
+                return Response.json(
+                  { reason: 'scope-changed' },
+                  { status: 409 },
+                );
+              return Response.json(reportOf(pathName));
+            }
+            if (pathName.endsWith('/execute'))
+              return Response.json({ reason }, { status: 409 });
+            return importResponder()(pathName, body);
+          },
+        });
+        grid.store.openLanding('IMP-001');
+        await flush();
+        await flush();
+        grid.store.openConfirm();
+        grid.store.typedPhrase.set('SUSPEND');
+        expect(await grid.store.execute()).toBe(false);
+        await until(() => detailReads >= 2 && grid.store.detailFresh());
+        for (let i = 0; i < 8; i += 1) await flush();
+        const label = `${reason} readable=${readable}`;
+        expect(grid.store.step(), label).toBe('report');
+        expect(grid.store.executeError(), label).toBe('');
+        if (readable) {
+          expect(grid.store.reportUnavailable(), label).toBe(false);
+          expect(grid.store.executeScopeChanged(), label).toBe(true);
+          expect(grid.store.scopeRefused(), label).toBe(
+            reason === 'scope-changed',
+          );
+          expect(grid.store.reportError(), label).toBe('');
+          expect(grid.store.actionError(), label).toBe(
+            reason === 'category-changed'
+              ? 'The attributes changed after this check. Check the file again.'
+              : 'Your access changed after this check. Check the file again.',
+          );
+          expect(grid.store.reportLines().length, label).toBeGreaterThan(0);
+          expect(grid.store.reportCounts(), label).not.toBeNull();
+          expect(grid.store.reportTotals().rejected, label).toBe(1);
+          expect(grid.store.reportTotals().warnings, label).toBe(1);
+          await grid.store.setReportView('rejected');
+          await flush();
+          expect(grid.store.reportView(), label).toBe('rejected');
+          expect(grid.store.reportLines()[0]?.reason, label).toBe(
+            'Another row uses this User ID.',
+          );
+          await grid.store.setReportView('warnings');
+          await flush();
+          expect(grid.store.reportView(), label).toBe('warnings');
+          expect(grid.store.reportLines()[0]?.reason, label).toBe(
+            'This user is a Google administrator. Review the change before you execute.',
+          );
+        } else {
+          expect(grid.store.reportUnavailable(), label).toBe(true);
+          expect(grid.store.reportLines(), label).toEqual([]);
+          expect(grid.store.reportCounts(), label).toBeNull();
+          expect(grid.store.reportTotals().rejected, label).toBeNull();
+          expect(grid.store.plan(), label).toBeNull();
+          expect(grid.store.actionError(), label).toBe(
+            'Your access changed after this check. Check the file again.',
+          );
+          expect(grid.store.reportError(), label).toBe('');
+        }
+      }
     }
   });
 });

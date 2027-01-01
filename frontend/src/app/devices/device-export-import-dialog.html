@@ -634,6 +634,7 @@
                   mat-tab-link
                   type="button"
                   [active]="tab.view === view()"
+                  [disabled]="reportUnavailable()"
                   (click)="setView(tab.view)"
                 >
                   {{ tab.label }} @if (tab.count) {
@@ -1109,6 +1110,7 @@
                   mat-tab-link
                   type="button"
                   [active]="tab.view === view()"
+                  [disabled]="reportUnavailable()"
                   (click)="setView(tab.view)"
                 >
                   {{ tab.label }} @if (tab.count) {
@@ -1157,7 +1159,8 @@
                     </tr>
                   </thead>
                   <tbody>
-                    @if (lines().length === 0 && !reportLoading()) {
+                    @if (lines().length === 0 && !reportLoading() &&
+                    !reportUnavailable()) {
                     <tr class="message-row">
                       <td colspan="6">
                         <div role="status">

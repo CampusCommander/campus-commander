@@ -904,6 +904,8 @@ export class ExportImportDialog {
   );
   protected readonly reportLoading = this.store.reportLoading;
   protected readonly reportError = this.store.reportError;
+  /** A report refusal cleared the table; no row, count or tab is usable until a fresh read. */
+  protected readonly reportUnavailable = this.store.reportUnavailable;
   protected readonly reportActionError = this.store.actionError;
   protected readonly rejectedHref = this.store.rejectedHref;
   protected readonly detailFresh = this.store.detailFresh;
@@ -918,8 +920,9 @@ export class ExportImportDialog {
     () =>
       this.store.detailFresh() &&
       !this.store.reportLoading() &&
+      !this.store.reportUnavailable() &&
+      !this.store.scopeRefused() &&
       this.store.reportError() === '' &&
-      !this.store.executeScopeChanged() &&
       (this.store.reportCounts()?.rejected ?? 0) > 0,
   );
   protected readonly canDownloadRejected = computed(
@@ -1302,14 +1305,18 @@ export class ExportImportDialog {
   }
 
   protected setView(view: import('./export-import-profile').ImportView): void {
+    // A refused report shows no usable tab until a fresh current read recovers it.
+    if (this.reportUnavailable()) return;
     void this.store.setReportView(view);
   }
 
   protected nextPage(): void {
+    if (this.reportUnavailable()) return;
     void this.store.nextReportPage();
   }
 
   protected previousPage(): void {
+    if (this.reportUnavailable()) return;
     void this.store.previousReportPage();
   }
 

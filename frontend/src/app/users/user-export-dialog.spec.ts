@@ -1152,6 +1152,112 @@ describe('UserImportDialog (S5-F3)', () => {
       plan: importPlan('executed'),
     });
 
+  const resultsOutcomeCounts = {
+    all: 14,
+    succeeded: 11,
+    failed: 2,
+    unknown: 1,
+    skipped: 0,
+    cancelled: 0,
+    pending: 0,
+  };
+  const resultsUserRow = (index: number, outcome: string) => ({
+    row: index + 2,
+    userId: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+    userName: `Example User ${index + 1}`,
+    primaryEmail: `user${index + 1}@example.org`,
+    outcome,
+    failureText:
+      outcome === 'failed' || outcome === 'unknown'
+        ? 'Google did not confirm this change.'
+        : null,
+    changes: [
+      { type: 'status', currentValue: 'active', newValue: 'suspended' },
+    ],
+  });
+  const resultsAllRows = [
+    ...Array.from({ length: 7 }, (_, index) =>
+      resultsUserRow(index, 'succeeded'),
+    ),
+    resultsUserRow(7, 'failed'),
+    resultsUserRow(8, 'unknown'),
+    resultsUserRow(9, 'failed'),
+  ];
+  const importResultsPage = (view: string) => {
+    const failed = view === 'failed';
+    return {
+      view: failed ? 'failed' : 'all',
+      page: 0,
+      pageCount: failed ? 1 : 2,
+      total: failed ? 3 : 14,
+      rows: failed
+        ? resultsAllRows.filter((row) =>
+            ['failed', 'unknown'].includes(row.outcome),
+          )
+        : resultsAllRows,
+      totals: {
+        users: resultsOutcomeCounts,
+        changes: resultsOutcomeCounts,
+      },
+    };
+  };
+  const executedResultsDetail = (revision = 5): JobDetail => ({
+    ...executedImportDetail(importPlan('executed'), 2),
+    revision,
+    executionCounts: {
+      succeeded: 11,
+      failed: 2,
+      unknown: 1,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 0,
+      notRun: 2,
+    },
+  });
+  const executedResultsAt = (
+    revision: number,
+    chgRevision: number,
+  ): JobDetail => {
+    const base = executedResultsDetail(revision);
+    return {
+      ...base,
+      planJobs: (base.planJobs ?? []).map((job) => ({
+        ...job,
+        revision: chgRevision,
+      })),
+    };
+  };
+  const tabOf = (panel: HTMLElement | null, label: string) =>
+    [
+      ...(panel?.querySelectorAll<HTMLButtonElement>('.report-tabs button') ??
+        []),
+    ].find((tab) =>
+      (tab.textContent ?? '').replace(/\s+/g, ' ').trim().startsWith(label),
+    );
+  const alertTexts = (panel: HTMLElement | null) =>
+    [...(panel?.querySelectorAll('[role="alert"]') ?? [])]
+      .map((node) => node.textContent?.replace(/\s+/g, ' ').trim() ?? '')
+      .filter((message) => message !== '');
+  const resultCells = (panel: HTMLElement | null) =>
+    [...(panel?.querySelectorAll('td.col-result') ?? [])].map((cell) =>
+      (cell.textContent ?? '').replace(/\s+/g, ' ').trim(),
+    );
+  const emitChg = (store: UserExportStore, revision: number) =>
+    (
+      store as unknown as {
+        onEvent: (data: string) => void;
+      }
+    ).onEvent(
+      JSON.stringify({
+        type: 'job-changed',
+        jobId: '22222222-2222-4222-8222-222222222222',
+        displayId: 'CHG-001',
+        revision,
+        requestedBy: PERSON,
+      }),
+    );
+
   it('shows both contract modes with Sync changes selected and rechecks the header on a mode change (guards 1 and 5)', async () => {
     const { store, render, panel, button, text } = setup({
       actions: IMPORT_ACTIONS,
@@ -2906,6 +3012,718 @@ describe('UserImportDialog (S5-F3)', () => {
       await settle(dialog.render, 8);
       expect(control()?.disabled, `${step} restored`).toBe(false);
       expect(dialog.store.actionError(), step).toBe('');
+    }
+  });
+
+  it('lets a newer report refusal win over an earlier Cancel or Execute outcome in the dialog (finding 1)', async () => {
+    const cases: {
+      action: 'cancel' | 'execute';
+      reply: 'conflict' | 'expired';
+      code: '403' | '404' | 'scope';
+      view: 'proposed' | 'rejected' | 'warnings';
+    }[] = [];
+    for (const action of ['cancel', 'execute'] as const)
+      for (const reply of ['conflict', 'expired'] as const)
+        for (const code of ['403', '404', 'scope'] as const)
+          cases.push({ action, reply, code, view: 'warnings' });
+    cases.push({
+      action: 'cancel',
+      reply: 'conflict',
+      code: '404',
+      view: 'proposed',
+    });
+    cases.push({
+      action: 'cancel',
+      reply: 'conflict',
+      code: '404',
+      view: 'rejected',
+    });
+    for (const item of cases) {
+      let afterReply = false;
+      let detailReads = 0;
+      const returnedPlan =
+        item.reply === 'expired'
+          ? { ...importPlan('expired'), revision: 2 }
+          : { ...importPlan(), revision: 2 };
+      const dialog = setup({
+        actions: IMPORT_ACTIONS,
+        importReport: (view) => {
+          if (afterReply && view === item.view) {
+            return item.code === '403'
+              ? Response.json({ reason: 'forbidden' }, { status: 403 })
+              : item.code === '404'
+                ? Response.json({ reason: 'not-found' }, { status: 404 })
+                : Response.json({ reason: 'scope-changed' }, { status: 409 });
+          }
+          return view === 'proposed' ? moveReport() : importReport(view);
+        },
+        respond: (path) => {
+          if (path === '/api/jobs/IMP-001') {
+            detailReads += 1;
+            return Response.json(
+              importDetail({
+                revision: afterReply ? 5 : 4,
+                plan: afterReply ? returnedPlan : importPlan(),
+                importSummary: {
+                  mode: 'sync-changes',
+                  planState: afterReply ? returnedPlan.state : 'open',
+                  proposed: 1,
+                  rejected: 0,
+                  refusal: null,
+                },
+              }),
+            );
+          }
+          if (path.endsWith('/cancel') || path.endsWith('/execute')) {
+            afterReply = true;
+            return item.reply === 'expired'
+              ? Response.json(
+                  { reason: 'plan-expired', plan: returnedPlan },
+                  { status: 410 },
+                )
+              : Response.json(
+                  { reason: 'plan-conflict', plan: returnedPlan },
+                  { status: 409 },
+                );
+          }
+          return undefined;
+        },
+      });
+      dialog.store.openLanding('IMP-001');
+      await settle(dialog.render, 8);
+      expect(dialog.store.step(), item.action).toBe('report');
+      if (item.action === 'cancel') {
+        dialog.button('Cancel import')?.click();
+      } else {
+        dialog.button('Execute 1 change')?.click();
+        await settle(dialog.render, 4);
+        expect(dialog.store.step()).toBe('confirm');
+        dialog.button('Execute 1 change')?.click();
+      }
+      await settle(dialog.render, 12);
+      await settle(dialog.render, 6);
+      const label = `${item.action} ${item.reply} ${item.code} ${item.view}`;
+      const notice =
+        item.code === 'scope'
+          ? 'Your access changed after this check. Check the file again.'
+          : item.code === '403'
+            ? 'You do not have permission to read this import.'
+            : 'The import state is unavailable.';
+      expect(dialog.store.step(), label).toBe('report');
+      expect(dialog.store.reportUnavailable(), label).toBe(true);
+      expect(detailReads, label).toBeGreaterThanOrEqual(2);
+      expect(alertTexts(dialog.panel()), label).toEqual([notice]);
+      expect(dialog.text(), label).not.toContain(
+        'The plan changed. Reload the page.',
+      );
+      expect(dialog.text(), label).not.toContain(
+        'The plan expired. Validate again.',
+      );
+      expect(dialog.text(), label).not.toContain(
+        'The plan changed since you opened it. Reload the review, then execute again.',
+      );
+      expect(dialog.text(), label).not.toContain(
+        'The plan expired. Validate the file again.',
+      );
+      expect(dialog.panel()?.querySelector('[data-plan]'), label).toBeNull();
+      expect(dialog.button('Cancel import'), label).toBeUndefined();
+      expect(dialog.button('Execute')?.disabled, label).toBe(true);
+      expect(dialog.button('Execute 1 change'), label).toBeUndefined();
+      if (item.code === 'scope') {
+        expect(dialog.button('Validate again')?.disabled, label).toBe(false);
+      } else {
+        expect(dialog.button('Validate again'), label).toBeUndefined();
+      }
+      const tabs = [
+        ...(dialog
+          .panel()
+          ?.querySelectorAll<HTMLButtonElement>('.report-tabs button') ?? []),
+      ];
+      expect(tabs.length, label).toBeGreaterThan(0);
+      expect(
+        tabs.every((tab) => tab.getAttribute('aria-disabled') === 'true'),
+        label,
+      ).toBe(true);
+      expect(
+        tabs.every((tab) => tab.classList.contains('mat-mdc-tab-disabled')),
+        label,
+      ).toBe(true);
+      const rejectedCalls = dialog.request.mock.calls.filter(([path]) =>
+        String(path).includes('view=rejected'),
+      ).length;
+      tabs.find((tab) => (tab.textContent ?? '').includes('Rejected'))?.click();
+      await settle(dialog.render, 3);
+      expect(dialog.store.reportView(), label).toBe('proposed');
+      expect(
+        dialog.request.mock.calls.filter(([path]) =>
+          String(path).includes('view=rejected'),
+        ).length,
+        label,
+      ).toBe(rejectedCalls);
+      expect(
+        dialog.panel()?.querySelector('.download-rejected'),
+        label,
+      ).toBeNull();
+    }
+  });
+
+  it('shows current result pages and outcomes after an Execute refusal and after a review refusal (finding 2)', async () => {
+    let afterExecute = false;
+    let holdAll = true;
+    let releaseAll: (value: Response) => void = () => undefined;
+    const executeRun = setup({
+      actions: IMPORT_ACTIONS,
+      importReport: (view) =>
+        view === 'proposed'
+          ? moveReport()
+          : view === 'not-run'
+            ? notRunRowsReport()
+            : importReport(view),
+      importResults: (view) => importResultsPage(view),
+      respond: (path) => {
+        if (path === '/api/jobs/IMP-001')
+          return Response.json(
+            afterExecute ? executedResultsDetail(5) : importDetail(),
+          );
+        if (path === '/api/users/imports/IMP-001/execute') {
+          afterExecute = true;
+          return Response.json({ reason: 'category-changed' }, { status: 409 });
+        }
+        if (
+          path.startsWith('/api/jobs/CHG-001/user-import-rows') &&
+          new URL(path, 'http://x').searchParams.get('view') === 'all' &&
+          holdAll
+        ) {
+          holdAll = false;
+          return new Promise<Response>((resolve) => {
+            releaseAll = resolve;
+          });
+        }
+        return undefined;
+      },
+    });
+    executeRun.store.openLanding('IMP-001');
+    await settle(executeRun.render, 8);
+    expect(executeRun.text()).toContain('Aaron Whitfield');
+    executeRun.button('Execute 1 change')?.click();
+    await settle(executeRun.render, 4);
+    expect(executeRun.store.step()).toBe('confirm');
+    executeRun.button('Execute 1 change')?.click();
+    await settle(executeRun.render, 10);
+    expect(executeRun.store.step()).toBe('results');
+    expect(executeRun.store.reportLoading()).toBe(true);
+    expect(executeRun.text()).not.toContain('Aaron Whitfield');
+    expect(executeRun.text()).not.toContain('No row needs an update.');
+    releaseAll(Response.json(importResultsPage('all')));
+    await settle(executeRun.render, 12);
+    await settle(executeRun.render, 6);
+    const allCells = resultCells(executeRun.panel());
+    expect(allCells).toHaveLength(10);
+    expect(allCells.every((cell) => cell !== '')).toBe(true);
+    expect(allCells.filter((cell) => cell.includes('Succeeded'))).toHaveLength(
+      7,
+    );
+    expect(allCells.filter((cell) => cell.includes('Failed'))).toHaveLength(2);
+    expect(allCells.filter((cell) => cell.includes('Unknown'))).toHaveLength(1);
+    expect(executeRun.text()).toContain('All changes 14');
+    expect(executeRun.text()).toContain('Failed 3');
+    expect(executeRun.text()).toContain('Not run 2');
+    const paths = executeRun.request.mock.calls.map(([path]) => String(path));
+    expect(
+      paths.some((path) => path.includes('/user-import-rows?view=all&page=0')),
+    ).toBe(true);
+    expect(
+      paths.some((path) =>
+        path.includes('/user-import-rows?view=failed&page=0'),
+      ),
+    ).toBe(true);
+    expect(
+      paths.some((path) => path.includes('/report?view=not-run&page=0')),
+    ).toBe(true);
+    tabOf(executeRun.panel(), 'Failed')?.click();
+    await settle(executeRun.render, 8);
+    const failedCells = resultCells(executeRun.panel());
+    expect(failedCells).toHaveLength(3);
+    expect(failedCells.filter((cell) => cell.includes('Failed'))).toHaveLength(
+      2,
+    );
+    expect(failedCells.filter((cell) => cell.includes('Unknown'))).toHaveLength(
+      1,
+    );
+    expect(tabOf(executeRun.panel(), 'Failed')?.className).toContain(
+      'mdc-tab--active',
+    );
+    tabOf(executeRun.panel(), 'Not run')?.click();
+    await settle(executeRun.render, 8);
+    expect(resultCells(executeRun.panel())).toHaveLength(2);
+    expect(executeRun.text()).toContain('Value changed after validation');
+    expect(executeRun.text()).toContain('Value already matches');
+    expect(executeRun.text()).toContain('Rows 1–2 of 2 rows');
+
+    // An open post-outcome detail first, then a newer job event returning the executed plan.
+    let openRead = false;
+    let executedLater = false;
+    const delayedRun = setup({
+      actions: IMPORT_ACTIONS,
+      importReport: (view) =>
+        view === 'proposed'
+          ? moveReport()
+          : view === 'not-run'
+            ? notRunRowsReport()
+            : importReport(view),
+      importResults: (view) => importResultsPage(view),
+      respond: (path) => {
+        if (path === '/api/jobs/IMP-001')
+          return Response.json(
+            executedLater
+              ? executedResultsDetail(10)
+              : openRead
+                ? importDetail({ revision: 6 })
+                : importDetail(),
+          );
+        if (path === '/api/users/imports/IMP-001/execute') {
+          openRead = true;
+          return Response.json({ reason: 'scope-changed' }, { status: 409 });
+        }
+        return undefined;
+      },
+    });
+    delayedRun.store.openLanding('IMP-001');
+    await settle(delayedRun.render, 8);
+    delayedRun.button('Execute 1 change')?.click();
+    await settle(delayedRun.render, 4);
+    delayedRun.button('Execute 1 change')?.click();
+    await settle(delayedRun.render, 12);
+    await settle(delayedRun.render, 6);
+    expect(delayedRun.store.step()).toBe('report');
+    expect(delayedRun.store.reportUnavailable()).toBe(false);
+    expect(delayedRun.store.reportLines()).toHaveLength(1);
+    expect(delayedRun.button('Validate again')).toBeTruthy();
+    executedLater = true;
+    vi.useFakeTimers();
+    emitJob(delayedRun.store, 10);
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    await settle(delayedRun.render, 12);
+    await settle(delayedRun.render, 8);
+    expect(delayedRun.store.step()).toBe('results');
+    expect(alertTexts(delayedRun.panel())).toEqual([]);
+    const delayedCells = resultCells(delayedRun.panel());
+    expect(delayedCells).toHaveLength(10);
+    expect(delayedCells.every((cell) => cell !== '')).toBe(true);
+    expect(
+      delayedCells.filter((cell) => cell.includes('Succeeded')),
+    ).toHaveLength(7);
+    expect(delayedRun.text()).not.toContain('Aaron Whitfield');
+
+    // A Warnings 404 during review does not block the current results of an executed job.
+    let executed = false;
+    let refuseWarnings = false;
+    const reviewRun = setup({
+      actions: IMPORT_ACTIONS,
+      importReport: (view) => {
+        if (executed && view === 'not-run') return notRunRowsReport();
+        if (refuseWarnings && view === 'warnings')
+          return Response.json({ reason: 'not-found' }, { status: 404 });
+        return view === 'proposed' ? moveReport() : importReport(view);
+      },
+      importResults: (view) => importResultsPage(view),
+      respond: (path) => {
+        if (path === '/api/jobs/IMP-001')
+          return Response.json(
+            executed
+              ? executedResultsDetail(9)
+              : importDetail({ revision: refuseWarnings ? 5 : 4 }),
+          );
+        return undefined;
+      },
+    });
+    reviewRun.store.openLanding('IMP-001');
+    await settle(reviewRun.render, 8);
+    expect(reviewRun.text()).toContain('Aaron Whitfield');
+    refuseWarnings = true;
+    vi.useFakeTimers();
+    emitJob(reviewRun.store, 5);
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    await settle(reviewRun.render, 10);
+    expect(reviewRun.store.reportUnavailable()).toBe(true);
+    expect(alertTexts(reviewRun.panel())).toEqual([
+      'The import state is unavailable.',
+    ]);
+    const beforeResults = reviewRun.request.mock.calls.filter(([path]) =>
+      String(path).includes('user-import-rows'),
+    ).length;
+    executed = true;
+    vi.useFakeTimers();
+    emitJob(reviewRun.store, 6);
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    await settle(reviewRun.render, 12);
+    await settle(reviewRun.render, 8);
+    expect(reviewRun.store.step()).toBe('results');
+    expect(alertTexts(reviewRun.panel())).toEqual([]);
+    const reviewCells = resultCells(reviewRun.panel());
+    expect(reviewCells).toHaveLength(10);
+    expect(reviewCells.every((cell) => cell !== '')).toBe(true);
+    expect(
+      reviewRun.request.mock.calls.filter(([path]) =>
+        String(path).includes('user-import-rows'),
+      ).length,
+    ).toBeGreaterThan(beforeResults);
+    tabOf(reviewRun.panel(), 'Failed')?.click();
+    await settle(reviewRun.render, 8);
+    expect(resultCells(reviewRun.panel())).toHaveLength(3);
+    expect(reviewRun.store.reportView()).toBe('failed');
+  });
+
+  it('recovers a refused result page on a fresh current read in the rendered dialog (finding 3)', async () => {
+    for (const item of [
+      {
+        selected: 'All changes',
+        view: 'proposed' as const,
+        refuse: 'all' as const,
+      },
+      {
+        selected: 'Not run',
+        view: 'not-run' as const,
+        refuse: 'not-run' as const,
+      },
+    ]) {
+      let refuse: 'all' | 'failed' | 'not-run' | null = null;
+      let detailRevision = 4;
+      let chgRevision = 1;
+      const dialog = setup({
+        actions: IMPORT_ACTIONS,
+        importReport: (view) =>
+          view === 'not-run' ? notRunRowsReport() : importReport(view),
+        importResults: (view) => importResultsPage(view),
+        respond: (path) => {
+          if (path === '/api/jobs/IMP-001')
+            return Response.json(
+              executedResultsAt(detailRevision, chgRevision),
+            );
+          if (path.startsWith('/api/jobs/CHG-001/user-import-rows')) {
+            const view =
+              new URL(path, 'http://x').searchParams.get('view') === 'failed'
+                ? 'failed'
+                : 'all';
+            if (refuse === 'all' && view === 'all') {
+              refuse = null;
+              return Response.json({ reason: 'not-found' }, { status: 404 });
+            }
+            if (refuse === 'failed' && view === 'failed') {
+              refuse = null;
+              return Response.json({ reason: 'not-found' }, { status: 404 });
+            }
+            return undefined;
+          }
+          if (path.startsWith('/api/users/imports/IMP-001/report')) {
+            const view =
+              new URL(path, 'http://x').searchParams.get('view') ?? 'proposed';
+            if (view === 'not-run' && refuse === 'not-run') {
+              refuse = null;
+              return Response.json({ reason: 'not-found' }, { status: 404 });
+            }
+          }
+          return undefined;
+        },
+      });
+      dialog.store.openLanding('IMP-001');
+      await settle(dialog.render, 12);
+      await settle(dialog.render, 6);
+      expect(dialog.store.step()).toBe('results');
+      expect(resultCells(dialog.panel())).toHaveLength(10);
+      if (item.view === 'not-run') {
+        tabOf(dialog.panel(), 'Not run')?.click();
+        await settle(dialog.render, 8);
+        expect(resultCells(dialog.panel())).toHaveLength(2);
+        expect(tabOf(dialog.panel(), 'Not run')?.className).toContain(
+          'mdc-tab--active',
+        );
+      }
+      refuse = item.refuse;
+      detailRevision = 5;
+      chgRevision = 2;
+      vi.useFakeTimers();
+      emitChg(dialog.store, 2);
+      await vi.advanceTimersByTimeAsync(250);
+      vi.useRealTimers();
+      await settle(dialog.render, 12);
+      await settle(dialog.render, 6);
+      expect(dialog.store.reportUnavailable()).toBe(true);
+      expect(alertTexts(dialog.panel())).toEqual([
+        'The import state is unavailable.',
+      ]);
+      expect(dialog.text()).not.toContain('No row needs an update.');
+      expect(resultCells(dialog.panel())).toEqual([]);
+      const tabs = [
+        ...(dialog
+          .panel()
+          ?.querySelectorAll<HTMLButtonElement>('.report-tabs button') ?? []),
+      ];
+      expect(tabs.length).toBeGreaterThan(0);
+      expect(
+        tabs.every((tab) => tab.getAttribute('aria-disabled') === 'true'),
+      ).toBe(true);
+      tabOf(dialog.panel(), 'Failed')?.click();
+      await settle(dialog.render, 3);
+      expect(dialog.store.reportView()).toBe(item.view);
+      const beforeRecovery = dialog.request.mock.calls.filter(
+        ([path]) =>
+          String(path).includes('user-import-rows') ||
+          String(path).includes('view=not-run'),
+      ).length;
+      detailRevision = 7;
+      chgRevision = 3;
+      vi.useFakeTimers();
+      emitChg(dialog.store, 3);
+      await vi.advanceTimersByTimeAsync(250);
+      vi.useRealTimers();
+      await settle(dialog.render, 12);
+      await settle(dialog.render, 8);
+      expect(dialog.store.reportUnavailable()).toBe(false);
+      expect(alertTexts(dialog.panel())).toEqual([]);
+      expect(resultCells(dialog.panel())).toHaveLength(
+        item.view === 'not-run' ? 2 : 10,
+      );
+      expect(tabOf(dialog.panel(), item.selected)?.className).toContain(
+        'mdc-tab--active',
+      );
+      expect(
+        dialog.request.mock.calls.filter(
+          ([path]) =>
+            String(path).includes('user-import-rows') ||
+            String(path).includes('view=not-run'),
+        ).length,
+      ).toBeGreaterThan(beforeRecovery);
+      detailRevision = 8;
+      vi.useFakeTimers();
+      emitJob(dialog.store, 8);
+      await vi.advanceTimersByTimeAsync(250);
+      vi.useRealTimers();
+      await settle(dialog.render, 10);
+      tabOf(dialog.panel(), 'Failed')?.click();
+      await settle(dialog.render, 8);
+      expect(dialog.store.reportView()).toBe('failed');
+      expect(resultCells(dialog.panel())).toHaveLength(3);
+      expect(tabOf(dialog.panel(), 'Failed')?.className).toContain(
+        'mdc-tab--active',
+      );
+    }
+  });
+
+  it('keeps review tabs usable after an Execute refusal and disables them when the report refuses (finding 4)', async () => {
+    const proposedRows = [
+      {
+        row: 2,
+        userId: 'u-1',
+        userName: 'Aaron Whitfield',
+        primaryEmail: 'aaron@example.org',
+        googleRole: null,
+        changes: [
+          {
+            type: 'org-unit',
+            currentValue: '/Staff',
+            newValue: '/Staff/District Office',
+          },
+        ],
+        reasons: [],
+        warnings: [],
+        notRun: null,
+      },
+    ];
+    const rejectedRows = [
+      {
+        row: 4,
+        userId: 'u-3',
+        userName: 'Alex Chen',
+        primaryEmail: 'alex@example.org',
+        googleRole: null,
+        changes: [],
+        reasons: [
+          {
+            code: 'user-id-duplicate',
+            column: 'User ID',
+            submittedValue: 'u-3',
+            text: 'Another row uses this User ID.',
+          },
+        ],
+        warnings: [],
+        notRun: null,
+      },
+    ];
+    const warningRows = [
+      {
+        row: 5,
+        userId: 'u-4',
+        userName: 'Avery Patel',
+        primaryEmail: 'avery@example.org',
+        googleRole: null,
+        changes: [
+          {
+            type: 'org-unit',
+            currentValue: '/Staff',
+            newValue: '/Staff/District Office',
+          },
+        ],
+        reasons: [],
+        warnings: [
+          'This user is a Google administrator. Review the change before you execute.',
+        ],
+        notRun: null,
+      },
+    ];
+    const reportFixture = (view: string) =>
+      importReport(view, {
+        total:
+          view === 'proposed' || view === 'warnings' || view === 'rejected'
+            ? 1
+            : 0,
+        pageCount: 1,
+        rows:
+          view === 'proposed'
+            ? proposedRows
+            : view === 'rejected'
+              ? rejectedRows
+              : view === 'warnings'
+                ? warningRows
+                : [],
+        counts: {
+          rows: 2,
+          unchanged: 0,
+          noChangeNeeded: 0,
+          proposed: 1,
+          rejected: 1,
+        },
+        summary: {
+          changes: 1,
+          attributeChanges: 0,
+          attributeUsers: 0,
+          moves: 1,
+          reactivations: 0,
+          suspensions: 0,
+          googleAdministrators: 1,
+          suspendedAdministrators: 0,
+          suspendedNames: [],
+        },
+        plan: importPlan(),
+      });
+    for (const reason of ['category-changed', 'scope-changed'] as const) {
+      for (const readable of [true, false] as const) {
+        let afterExecute = false;
+        let detailReads = 0;
+        const dialog = setup({
+          actions: IMPORT_ACTIONS,
+          importReport: (view) => {
+            if (!readable && afterExecute)
+              return Response.json(
+                { reason: 'scope-changed' },
+                { status: 409 },
+              );
+            return reportFixture(view);
+          },
+          respond: (path) => {
+            if (path === '/api/jobs/IMP-001') {
+              detailReads += 1;
+              return Response.json(
+                importDetail({ revision: afterExecute ? 5 : 4 }),
+              );
+            }
+            if (path === '/api/users/imports/IMP-001/execute') {
+              afterExecute = true;
+              return Response.json({ reason }, { status: 409 });
+            }
+            return undefined;
+          },
+        });
+        dialog.store.openLanding('IMP-001');
+        await settle(dialog.render, 8);
+        dialog.button('Execute 1 change')?.click();
+        await settle(dialog.render, 4);
+        expect(dialog.store.step(), `${reason} ${readable}`).toBe('confirm');
+        dialog.button('Execute 1 change')?.click();
+        await settle(dialog.render, 12);
+        await settle(dialog.render, 6);
+        const label = `${reason} readable=${readable}`;
+        expect(dialog.store.step(), label).toBe('report');
+        expect(detailReads, label).toBeGreaterThanOrEqual(2);
+        if (readable) {
+          const notice =
+            reason === 'category-changed'
+              ? 'The attributes changed after this check. Check the file again.'
+              : 'Your access changed after this check. Check the file again.';
+          expect(alertTexts(dialog.panel()), label).toEqual([notice]);
+          expect(dialog.button('Validate again')?.disabled, label).toBe(false);
+          expect(dialog.button('Execute 1 change')?.disabled, label).toBe(true);
+          const rejectedTab = tabOf(dialog.panel(), 'Rejected');
+          const warningsTab = tabOf(dialog.panel(), 'Warnings');
+          expect(rejectedTab, label).toBeTruthy();
+          expect(warningsTab, label).toBeTruthy();
+          expect(rejectedTab?.getAttribute('aria-disabled'), label).not.toBe(
+            'true',
+          );
+          expect(warningsTab?.getAttribute('aria-disabled'), label).not.toBe(
+            'true',
+          );
+          rejectedTab?.click();
+          await settle(dialog.render, 8);
+          expect(dialog.store.reportView(), label).toBe('rejected');
+          expect(rejectedTab?.className, label).toContain('mdc-tab--active');
+          expect(dialog.text(), label).toContain('Alex Chen');
+          expect(dialog.text(), label).toContain(
+            'Another row uses this User ID.',
+          );
+          warningsTab?.click();
+          await settle(dialog.render, 8);
+          expect(dialog.store.reportView(), label).toBe('warnings');
+          expect(dialog.text(), label).toContain('Avery Patel');
+          expect(dialog.text(), label).toContain(
+            'This user is a Google administrator. Review the change before you execute.',
+          );
+          expect(
+            Boolean(dialog.panel()?.querySelector('.download-rejected')),
+            label,
+          ).toBe(reason === 'category-changed');
+        } else {
+          expect(alertTexts(dialog.panel()), label).toEqual([
+            'Your access changed after this check. Check the file again.',
+          ]);
+          expect(dialog.button('Validate again')?.disabled, label).toBe(false);
+          expect(dialog.button('Execute 1 change'), label).toBeUndefined();
+          expect(dialog.button('Execute')?.disabled, label).toBe(true);
+          expect(dialog.button('Cancel import'), label).toBeUndefined();
+          expect(
+            dialog.panel()?.querySelectorAll('.tab-count').length,
+            label,
+          ).toBe(0);
+          expect(dialog.text(), label).not.toContain('Alex Chen');
+          expect(
+            dialog.panel()?.querySelector('.download-rejected'),
+            label,
+          ).toBeNull();
+          expect(
+            dialog.panel()?.querySelector('[data-plan]'),
+            label,
+          ).toBeNull();
+          const tabs = [
+            ...(dialog
+              .panel()
+              ?.querySelectorAll<HTMLButtonElement>('.report-tabs button') ??
+              []),
+          ];
+          expect(tabs.length, label).toBeGreaterThan(0);
+          expect(
+            tabs.every((tab) => tab.getAttribute('aria-disabled') === 'true'),
+            label,
+          ).toBe(true);
+          const countBefore = dialog.request.mock.calls.length;
+          tabOf(dialog.panel(), 'Rejected')?.click();
+          await settle(dialog.render, 3);
+          expect(dialog.request.mock.calls.length, label).toBe(countBefore);
+          expect(dialog.store.reportView(), label).toBe('proposed');
+        }
+      }
     }
   });
 });
