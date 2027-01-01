@@ -98,6 +98,11 @@ export class DatabaseService implements OnApplicationShutdown {
    * client is discarded, which ends its session and releases the lock. When `pg_advisory_unlock`
    * fails after a committed transaction, the database error replaces the answer, so the caller
    * does not run its post-commit work on a lock that another session still waits for.
+   *
+   * A failed `BEGIN` can still have opened a transaction on the server when its reply is lost.
+   * After any failed transaction that attempted `BEGIN`, `ROLLBACK` confirms a clean client
+   * before normal release. A client whose rollback fails is discarded, and the original error
+   * answers the caller.
    */
   async transaction<T>(
     run: (client: PoolClient) => Promise<T>,
@@ -115,7 +120,7 @@ export class DatabaseService implements OnApplicationShutdown {
     const client = await pool.connect();
     let lockAttempted = false;
     let sessionLocked = false;
-    let begun = false;
+    let beginAttempted = false;
     let committed = false;
     let eviction: Error | undefined;
     let result: T | undefined;
@@ -132,8 +137,8 @@ export class DatabaseService implements OnApplicationShutdown {
       if (options.beforeBegin !== undefined) {
         await options.beforeBegin(this.marked(client) as PoolClient);
       }
+      beginAttempted = true;
       await client.query('BEGIN');
-      begun = true;
       result = options.replayable
         ? await withoutMark(() => run(this.marked(client) as PoolClient))
         : await run(this.marked(client) as PoolClient);
@@ -144,9 +149,18 @@ export class DatabaseService implements OnApplicationShutdown {
       failed = true;
       failure = error;
       // No transaction is open before `BEGIN`, and after an uncertain lock request the
-      // connection waits behind that request, so a `ROLLBACK` would only wait out a second
-      // timeout.
-      if (begun) await client.query('ROLLBACK').catch(() => undefined);
+      // connection waits behind that request, so no `ROLLBACK` is sent then. A failed
+      // `BEGIN` can still have opened a transaction on the server when its reply is lost, so
+      // a rollback confirms a clean client before release.
+      if (beginAttempted && !committed) {
+        try {
+          await client.query('ROLLBACK');
+        } catch (rollbackError) {
+          eviction = new Error('The transaction could not be rolled back.', {
+            cause: rollbackError,
+          });
+        }
+      }
     } finally {
       if (lockAttempted && !sessionLocked) {
         eviction = new Error('The session lock could not be acquired.');
