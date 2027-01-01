@@ -627,11 +627,12 @@ function sessionIdentity(profile: Profile) {
         preferences,
       };
     case 'scoped':
+      // Coverage comes from a role assignment over the target unit; no platform grant.
       return {
         ...reader,
         permissionVersion: 1,
         permissions: [],
-        grants: platform(['jobs:read', 'users:read']),
+        grants: [],
         assetCoverage: [
           { action: 'jobs:read', coverage: 'scoped' as const },
           { action: 'users:read', coverage: 'scoped' as const },
@@ -639,11 +640,12 @@ function sessionIdentity(profile: Profile) {
         preferences,
       };
     case 'global':
+      // A root assignment with descendants covers every unit; still no platform grant.
       return {
         ...globalReader,
         permissionVersion: 1,
         permissions: [],
-        grants: platform(['jobs:read', 'users:read']),
+        grants: [],
         assetCoverage: ['jobs:read', 'users:read'].map((action) => ({
           action,
           coverage: 'all' as const,
@@ -730,9 +732,16 @@ async function signIn(page: Page, jobs: UserImportJob[]): Promise<MockState> {
       if (job.kind === 'validate' && state.profile === 'scoped')
         return answer({ reason: 'job-not-found' }, 404);
       const detail = { ...job.detail() };
+      const identity = sessionIdentity(state.profile);
       if (job.kind === 'change' && state.profile === 'scoped')
         detail.importDisplayId = null;
-      if (state.profile === 'audit') detail.canCancel = false;
+      // The requester or matching Job Manage coverage alone opens cancel. A read-only
+      // reader gets canCancel false while the job still has work to stop.
+      const manages = identity.assetCoverage.some(
+        (entry) => entry.action === 'jobs:manage',
+      );
+      if (detail.requestedBy.id !== identity.id && !manages)
+        detail.canCancel = false;
       return answer(detail);
     }
     if (part === 'cancel') {
@@ -1056,7 +1065,8 @@ test('shows both pages with the answers the API gives each of the four persons',
     page.getByRole('button', { name: 'Cancel pending work', exact: true }),
   ).toBeVisible();
 
-  // Job Read over each target unit: the IMP is 404, the CHG has no link; eye and cancel stay.
+  // Job Read over each target unit: the IMP is 404, the CHG has no link; the eye
+  // stays, and a read-only reader has no cancel while work remains.
   state.profile = 'scoped';
   await page.goto('/jobs/IMP-001');
   await expect(page.getByText('Job not found', { exact: true })).toBeVisible();
@@ -1072,14 +1082,18 @@ test('shows both pages with the answers the API gives each of the four persons',
   ).toBeVisible();
   await expect(
     page.getByRole('button', { name: 'Cancel pending work', exact: true }),
-  ).toBeVisible();
+  ).toHaveCount(0);
 
-  // Job Read in every unit: both pages, the link, the eye, and cancel.
+  // Job Read in every unit: both pages and the link, the eye, and no cancel
+  // without Job Manage while work remains.
   state.profile = 'global';
   await page.goto('/jobs/IMP-001');
   await expect(
     page.getByRole('heading', { name: 'Validate user import', exact: true }),
   ).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Cancel pending work', exact: true }),
+  ).toHaveCount(0);
   await page.goto('/jobs/CHG-001');
   await expect(table(page)).toHaveAttribute('aria-busy', 'false');
   await expect(
@@ -1090,7 +1104,7 @@ test('shows both pages with the answers the API gives each of the four persons',
   ).toBeVisible();
   await expect(
     page.getByRole('button', { name: 'Cancel pending work', exact: true }),
-  ).toBeVisible();
+  ).toHaveCount(0);
 
   // Audit alone: both pages and the link, never the cancel, and never the eye.
   state.profile = 'audit';

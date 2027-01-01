@@ -4563,7 +4563,7 @@ describe('user import jobs', () => {
     const reader = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const globalReader = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
     const auditor = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
-    const runningValidation = () =>
+    const runningValidation = (overrides: Partial<JobDetail> = {}) =>
       userValidation({
         status: 'running',
         finishedAt: null,
@@ -4588,6 +4588,7 @@ describe('user import jobs', () => {
           rejected: 0,
           refusal: null,
         },
+        ...overrides,
       });
     const runningChange = (overrides: Partial<JobDetail> = {}) =>
       userChange({
@@ -4606,7 +4607,21 @@ describe('user import jobs', () => {
         },
         ...overrides,
       });
-    const allRead = [
+    const requesterCoverage = [
+      { action: 'jobs:read', coverage: 'all' as const },
+      { action: 'jobs:manage', coverage: 'all' as const },
+      { action: 'users:read', coverage: 'all' as const },
+    ];
+    const requesterNoEyeCoverage = requesterCoverage.filter(
+      (entry) => entry.action !== 'users:read',
+    );
+    // Scoped coverage comes from a role assignment over the target units; no platform grant.
+    const scopedRead = [
+      { action: 'jobs:read', coverage: 'scoped' as const },
+      { action: 'users:read', coverage: 'scoped' as const },
+    ];
+    // A root assignment with descendants covers every unit; still no platform grant.
+    const globalRead = [
       { action: 'jobs:read', coverage: 'all' as const },
       { action: 'users:read', coverage: 'all' as const },
     ];
@@ -4616,7 +4631,7 @@ describe('user import jobs', () => {
       job: runningValidation(),
       grants: ['jobs:read', 'jobs:manage', 'users:read'],
       identityId: person.id,
-      assetCoverage: allRead,
+      assetCoverage: requesterCoverage,
     }).element;
     expect(requesterImp.querySelector('h1')?.textContent?.trim()).toBe(
       'Validate user import',
@@ -4626,7 +4641,7 @@ describe('user import jobs', () => {
       job: runningChange(),
       grants: ['jobs:read', 'jobs:manage', 'users:read'],
       identityId: person.id,
-      assetCoverage: allRead,
+      assetCoverage: requesterCoverage,
       userImportRows: rows,
       userImportTotals: baseTotals(),
     }).element;
@@ -4643,10 +4658,7 @@ describe('user import jobs', () => {
       job: runningChange(),
       grants: ['jobs:read', 'jobs:manage'],
       identityId: person.id,
-      assetCoverage: [
-        { action: 'jobs:read', coverage: 'all' },
-        { action: 'jobs:manage', coverage: 'all' },
-      ],
+      assetCoverage: requesterNoEyeCoverage,
       userImportRows: rows,
       userImportTotals: baseTotals(),
     }).element;
@@ -4657,14 +4669,11 @@ describe('user import jobs', () => {
     expect(button(requesterNoEyeChg, 'Cancel pending work')).toBeDefined();
 
     // Job Read over only the target units of the CHG: the IMP answers 404 and the CHG has no link.
-    const scopedRead = [
-      { action: 'jobs:read', coverage: 'scoped' as const },
-      { action: 'users:read', coverage: 'scoped' as const },
-    ];
+    // The server gives this read-only reader no cancel while work remains.
     const scopedImp = setup({
       job: null,
       missing: true,
-      grants: ['jobs:read', 'users:read'],
+      grants: [],
       identityId: reader,
       assetCoverage: scopedRead,
     }).element;
@@ -4673,8 +4682,8 @@ describe('user import jobs', () => {
       'This job does not exist or was removed.',
     );
     const scopedChg = setup({
-      job: runningChange({ importDisplayId: null }),
-      grants: ['jobs:read', 'users:read'],
+      job: runningChange({ importDisplayId: null, canCancel: false }),
+      grants: [],
       identityId: reader,
       assetCoverage: scopedRead,
       userImportRows: rows,
@@ -4686,33 +4695,26 @@ describe('user import jobs', () => {
     expect(
       link(scopedChg, 'Open details for Avery Chen')?.getAttribute('href'),
     ).toBe('/users/synthetic-user-1');
-    expect(button(scopedChg, 'Cancel pending work')).toBeDefined();
-    // The scoped person follows the server canCancel answer.
-    const scopedNoCancel = setup({
-      job: runningChange({ importDisplayId: null, canCancel: false }),
-      grants: ['jobs:read', 'users:read'],
-      identityId: reader,
-      assetCoverage: scopedRead,
-      userImportRows: rows,
-      userImportTotals: baseTotals(),
-    }).element;
-    expect(button(scopedNoCancel, 'Cancel pending work')).toBeUndefined();
+    expect(cancelButton(scopedChg)).toBeNull();
+    expect(button(scopedChg, 'Cancel pending work')).toBeUndefined();
 
-    // Job Read in every unit: both pages, the link, the eye, and cancel.
+    // Job Read in every unit: both pages, the link, the eye, and no cancel without Job Manage.
     const globalImp = setup({
-      job: runningValidation(),
-      grants: ['jobs:read', 'users:read'],
+      job: runningValidation({ canCancel: false }),
+      grants: [],
       identityId: globalReader,
-      assetCoverage: allRead,
+      assetCoverage: globalRead,
     }).element;
     expect(globalImp.querySelector('h1')?.textContent?.trim()).toBe(
       'Validate user import',
     );
+    expect(cancelButton(globalImp)).toBeNull();
+    expect(button(globalImp, 'Cancel pending work')).toBeUndefined();
     const globalChg = setup({
-      job: runningChange(),
-      grants: ['jobs:read', 'users:read'],
+      job: runningChange({ canCancel: false }),
+      grants: [],
       identityId: globalReader,
-      assetCoverage: allRead,
+      assetCoverage: globalRead,
       userImportRows: rows,
       userImportTotals: baseTotals(),
     }).element;
@@ -4722,11 +4724,12 @@ describe('user import jobs', () => {
     expect(
       link(globalChg, 'Open details for Avery Chen')?.getAttribute('href'),
     ).toBe('/users/synthetic-user-1');
-    expect(button(globalChg, 'Cancel pending work')).toBeDefined();
+    expect(cancelButton(globalChg)).toBeNull();
+    expect(button(globalChg, 'Cancel pending work')).toBeUndefined();
 
     // Audit alone: both pages and the link, never the cancel, and never the eye.
     const auditImp = setup({
-      job: userValidation(),
+      job: runningValidation({ canCancel: false }),
       grants: ['audit:read'],
       identityId: auditor,
       assetCoverage: [],
@@ -4734,9 +4737,10 @@ describe('user import jobs', () => {
     expect(auditImp.querySelector('h1')?.textContent?.trim()).toBe(
       'Validate user import',
     );
+    expect(cancelButton(auditImp)).toBeNull();
     expect(button(auditImp, 'Cancel pending work')).toBeUndefined();
     const auditChg = setup({
-      job: userChange({ canCancel: false }),
+      job: runningChange({ canCancel: false }),
       grants: ['audit:read'],
       identityId: auditor,
       assetCoverage: [],
@@ -4746,6 +4750,7 @@ describe('user import jobs', () => {
     expect(anchorByText(auditChg, 'Import IMP-001')?.getAttribute('href')).toBe(
       '/jobs/IMP-001',
     );
+    expect(cancelButton(auditChg)).toBeNull();
     expect(button(auditChg, 'Cancel pending work')).toBeUndefined();
     expect(auditChg.querySelector('.user-cell a')).toBeNull();
   });
