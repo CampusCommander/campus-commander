@@ -26,6 +26,7 @@ import {
   jobCounters,
   latestActivityLine,
   openAccountCounters,
+  openUserImportCounters,
   operationChip,
   operationLabel,
   operationNumber,
@@ -39,6 +40,8 @@ import {
   requestedText,
   rowFailureText,
   scopeHeading,
+  userImportPlanLine,
+  userImportSourceLine,
   withAccountTotals,
 } from './job-detail-fields';
 
@@ -3737,5 +3740,451 @@ describe('account jobs', () => {
     expect(counters.map(({ label }) => label)).toEqual(
       jobCounters(mixedJob()).map(({ label }) => label),
     );
+  });
+});
+
+describe('user import detail fields', () => {
+  const at = '2026-10-19T10:36:00.000Z';
+  const planId = '11111111-1111-4111-8111-111111111111';
+  const future = '2099-10-20T10:36:00.000Z';
+  const baseSummary = {
+    mode: 'sync-changes' as const,
+    planState: 'open' as const,
+    proposed: 4,
+    rejected: 0,
+    refusal: null,
+  };
+  const baseSource = {
+    name: 'users.csv',
+    sourceType: 'csv' as const,
+    sizeBytes: 1024,
+    rowsRead: 12,
+    candidateRows: 4,
+    tabTitle: null,
+    refusalText: null,
+  };
+  const userValidation = (overrides: Partial<JobDetail> = {}): JobDetail =>
+    jobDetailSchema.parse(
+      job({
+        displayId: 'IMP-001',
+        action: 'validate-user-import',
+        entityType: 'user',
+        status: 'completed',
+        scope: { kind: 'rows', deviceCount: 12 },
+        changes: null,
+        confirmedBy: null,
+        previewDisplayId: null,
+        targetOrgUnitPaths: null,
+        progress: progress({
+          total: 12,
+          succeeded: 8,
+          failed: 4,
+          unknown: 0,
+          pending: 0,
+        }),
+        finishedAt: '2026-10-19T10:36:02.000Z',
+        phase: null,
+        importSummary: baseSummary,
+        importSource: baseSource,
+        plan: {
+          planId,
+          revision: 1,
+          state: 'open',
+          expiresAt: future,
+          changedBy: null,
+          changedAt: null,
+        },
+        planJobs: null,
+        executionCounts: null,
+        importDisplayId: null,
+        latestActivity: {
+          at,
+          failed: { count: 0, operations: [] },
+          unknown: { count: 0, operations: [] },
+        },
+        ...overrides,
+      }),
+    );
+  const userChange = (overrides: Partial<JobDetail> = {}): JobDetail =>
+    jobDetailSchema.parse(
+      job({
+        displayId: 'CHG-001',
+        action: 'apply-user-import',
+        entityType: 'user',
+        status: 'queued',
+        scope: { kind: 'devices', deviceCount: 20 },
+        changes: null,
+        confirmedBy: null,
+        previewDisplayId: null,
+        targetOrgUnitPaths: ['/School A'],
+        progress: progress({
+          total: 20,
+          succeeded: 0,
+          failed: 0,
+          unknown: 0,
+          pending: 20,
+        }),
+        phase: null,
+        finishedAt: null,
+        startedAt: null,
+        canCancel: true,
+        importSummary: null,
+        importSource: null,
+        plan: null,
+        importDisplayId: 'IMP-001',
+        planJobs: null,
+        executionCounts: null,
+        latestActivity: {
+          at,
+          failed: { count: 0, operations: [] },
+          unknown: { count: 0, operations: [] },
+        },
+        ...overrides,
+      }),
+    );
+
+  it('names the mode and file name of a user validation identity card', () => {
+    expect(userImportSourceLine(userValidation())).toBe(
+      'Sync changes · users.csv',
+    );
+    expect(
+      userImportSourceLine(
+        userValidation({
+          importSummary: { ...baseSummary, mode: 'sync-all-rows' },
+        }),
+      ),
+    ).toBe('Sync all rows · users.csv');
+    expect(userImportSourceLine(userValidation({ importSource: null }))).toBe(
+      'Sync changes',
+    );
+    // A device validation and a change job read no user source line.
+    expect(
+      userImportSourceLine(
+        job({ action: 'validate-device-import', importSummary: baseSummary }),
+      ),
+    ).toBeNull();
+    expect(userImportSourceLine(userChange())).toBeNull();
+  });
+
+  it('shows the plan line and marks an open plan expired after its deadline', () => {
+    const expiresAt = '2026-10-19T11:36:00.000Z';
+    const open = userValidation({
+      plan: {
+        planId,
+        revision: 1,
+        state: 'open',
+        expiresAt,
+        changedBy: null,
+        changedAt: null,
+      },
+    });
+    expect(userImportPlanLine(open, Date.parse(expiresAt) - 1)).toBe(
+      'Plan open',
+    );
+    // One hour past the deadline, the open plan reads Plan expired.
+    expect(
+      userImportPlanLine(open, Date.parse(expiresAt) + 60 * 60 * 1000),
+    ).toBe('Plan expired');
+    // A running validation and a failed refusal hold no plan line yet.
+    expect(
+      userImportPlanLine(
+        userValidation({
+          status: 'running',
+          importSummary: { ...baseSummary, planState: null, proposed: 0 },
+          plan: null,
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      userImportPlanLine(
+        userValidation({
+          status: 'failed',
+          importSummary: {
+            ...baseSummary,
+            planState: null,
+            proposed: 0,
+            refusal: 'header-refused',
+          },
+          plan: null,
+        }),
+      ),
+    ).toBeNull();
+    for (const [state, label] of [
+      ['executed', 'Plan executed'],
+      ['cancelled', 'Plan cancelled'],
+      ['expired', 'Plan expired'],
+    ] as const) {
+      expect(
+        userImportPlanLine(
+          userValidation({
+            importSummary: { ...baseSummary, planState: state },
+            plan: {
+              planId,
+              revision: 2,
+              state,
+              expiresAt,
+              changedBy: person,
+              changedAt: '2026-10-19T10:40:00.000Z',
+            },
+          }),
+          Date.parse(expiresAt) + 60 * 60 * 1000,
+        ),
+      ).toBe(label);
+    }
+    expect(
+      userImportPlanLine(
+        userValidation({
+          importSummary: {
+            mode: 'sync-changes',
+            planState: null,
+            proposed: 0,
+            rejected: 4,
+            refusal: null,
+          },
+          plan: null,
+        }),
+      ),
+    ).toBe('4 rejected · no changes');
+    expect(userImportPlanLine(job())).toBeNull();
+  });
+
+  it('shows a dash in every counter of a user change job before the first totals', () => {
+    const counters = openUserImportCounters(userChange());
+    expect(counters.map(({ label }) => label)).toEqual(
+      jobCounters(userChange()).map(({ label }) => label),
+    );
+    expect(counters.map(({ value }) => value)).toEqual([
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+    ]);
+  });
+
+  it('reads the time and both list lines of a user validation as sentences', () => {
+    expect(
+      latestActivityLine(
+        userValidation({
+          progress: progress({
+            total: 21,
+            succeeded: 20,
+            failed: 1,
+            unknown: 0,
+            pending: 0,
+          }),
+        }),
+      ),
+    ).toBe(`${formatTime(at)} · 21 rows checked. Plan open.`);
+    expect(
+      latestActivityLine(
+        userValidation({
+          status: 'running',
+          phase: { name: 'refresh', done: 4, total: 12 },
+          progress: progress({
+            total: 12,
+            succeeded: 0,
+            failed: 0,
+            unknown: 0,
+            pending: 12,
+          }),
+          importSummary: { ...baseSummary, planState: null, proposed: 0 },
+          plan: null,
+          finishedAt: null,
+        }),
+      ),
+    ).toBe(
+      `${formatTime(at)} · 4 of 12 stale users read. Refresh stale users.`,
+    );
+    expect(
+      latestActivityLine(
+        userValidation({
+          status: 'failed',
+          progress: progress({
+            total: 0,
+            succeeded: 0,
+            failed: 0,
+            unknown: 0,
+            pending: 0,
+          }),
+          importSummary: {
+            mode: 'sync-changes',
+            planState: null,
+            proposed: 0,
+            rejected: 0,
+            refusal: 'source-expired',
+          },
+          plan: null,
+        }),
+      ),
+    ).toBe(`${formatTime(at)} · 0 rows checked. File no longer available.`);
+  });
+
+  it('reconcile: denies both user import actions for a person with Device Write', () => {
+    for (const action of [
+      'validate-user-import',
+      'apply-user-import',
+    ] as const) {
+      const auth = assetAuth([
+        'jobs:read',
+        'jobs:manage',
+        'devices:write',
+        'users:write',
+      ]);
+      expect(
+        canReconcile(
+          auth,
+          { action, statusAction: null, requestedBy: other },
+          { operation: 'replace' },
+        ),
+      ).toBe(false);
+      expect(
+        canReconcile(auth, { action, statusAction: null, requestedBy: person }),
+      ).toBe(false);
+    }
+  });
+
+  it('cancel: offers an IMP cancel without a pending count, and hides it when canCancel is false', () => {
+    const noPending = userValidation({
+      status: 'running',
+      canCancel: true,
+      finishedAt: null,
+      progress: progress({
+        total: null,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+        pending: null,
+      }),
+      importSummary: { ...baseSummary, planState: null, proposed: 0 },
+      plan: null,
+    });
+    expect(cancelState(noPending)).toBe('request');
+    expect(cancelState({ ...noPending, canCancel: false })).toBe('none');
+    expect(cancelState({ ...noPending, status: 'completed' })).toBe('none');
+    const queued = userChange();
+    expect(cancelState(queued)).toBe('request');
+    expect(cancelState({ ...queued, canCancel: false })).toBe('none');
+  });
+
+  it('cancel: writes user sentences for both import actions and never names devices', () => {
+    const waitingImp = cancelQuestion(
+      userValidation({
+        status: 'queued',
+        finishedAt: null,
+        progress: progress({
+          total: 12,
+          succeeded: 0,
+          failed: 0,
+          unknown: 0,
+          pending: 12,
+        }),
+        importSummary: { ...baseSummary, planState: null, proposed: 0 },
+        plan: null,
+      }),
+    );
+    expect(waitingImp.title).toBe('Cancel pending work on IMP-001?');
+    expect(waitingImp.paragraphs).toEqual([
+      'The validation stops at its next batch.',
+      'No plan is written. No user changes.',
+    ]);
+    expect(waitingImp.dismissLabel).toBe('Keep validation waiting');
+    expect(waitingImp.confirmLabel).toBe('Stop validation');
+    expect(JSON.stringify(waitingImp)).not.toContain('device');
+
+    const runningImp = cancelQuestion(
+      userValidation({
+        status: 'running',
+        finishedAt: null,
+        progress: progress({
+          total: 12,
+          succeeded: 4,
+          failed: 0,
+          unknown: 0,
+          pending: 8,
+        }),
+        importSummary: { ...baseSummary, planState: null, proposed: 0 },
+        plan: null,
+      }),
+    );
+    expect(runningImp.dismissLabel).toBe('Keep validation running');
+    expect(runningImp.confirmLabel).toBe('Stop validation');
+    expect(JSON.stringify(runningImp)).not.toContain('device');
+
+    const banner = cancelBanner({ action: 'validate-user-import' });
+    expect(banner).toEqual({
+      title: 'The job stops within 30 seconds',
+      body: 'The validation writes no report and no plan. No user changes.',
+    });
+    expect(JSON.stringify(banner)).not.toContain('device');
+
+    const waitingChg = cancelQuestion(userChange());
+    expect(waitingChg.paragraphs).toEqual([
+      'No operation has started. All 20 operations end Cancelled.',
+      'No request reaches Google. No user changes.',
+    ]);
+    expect(waitingChg.dismissLabel).toBe('Keep job waiting');
+    expect(JSON.stringify(waitingChg)).not.toContain('device');
+
+    const runningChg = cancelQuestion(
+      userChange({
+        status: 'running',
+        startedAt: at,
+        progress: progress({
+          total: 20,
+          succeeded: 8,
+          failed: 1,
+          unknown: 1,
+          pending: 10,
+        }),
+      }),
+    );
+    expect(runningChg.paragraphs).toEqual([
+      '10 of 20 operations are pending. Those that have not reached Google end Cancelled and never run.',
+      'Requests already sent to Google finish and keep their results. The 8 confirmed changes stay. Nothing rolls back.',
+    ]);
+    expect(JSON.stringify(runningChg)).not.toContain('device');
+
+    // With loaded totals, the question counts the server user totals as an account job does.
+    const withTotals = cancelQuestion(
+      withAccountTotals(userChange({ status: 'running' }), {
+        all: 20,
+        succeeded: 6,
+        failed: 2,
+        unknown: 2,
+        skipped: 0,
+        cancelled: 0,
+        pending: 10,
+      }),
+    );
+    expect(withTotals.paragraphs[0]).toBe(
+      '10 of 20 operations are pending. Those that have not reached Google end Cancelled and never run.',
+    );
+    expect(withTotals.paragraphs[1]).toBe(
+      'Requests already sent to Google finish and keep their results. The 6 confirmed changes stay. Nothing rolls back.',
+    );
+    expect(JSON.stringify(withTotals)).not.toContain('device');
+    // The banner of a user change job uses the built copy and names no device.
+    const chgBanner = cancelBanner({ action: 'apply-user-import' });
+    expect(JSON.stringify(chgBanner)).not.toContain('device');
+  });
+
+  it('names no reconciliation for the unknown count of a user change job', () => {
+    const line = latestActivityLine(
+      userChange({
+        status: 'running',
+        latestActivity: {
+          at,
+          failed: { count: 1, operations: [] },
+          unknown: { count: 1, operations: [] },
+        },
+      }),
+    );
+    expect(line).toBe(
+      `${formatTime(at)} · 1 operation failed. 1 operation has an unknown outcome.`,
+    );
+    expect(line).not.toContain('reconciliation');
   });
 });

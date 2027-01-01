@@ -478,11 +478,13 @@ test('filters the Jobs list by each of the six account actions', async ({
     'Reset password',
   ];
   const boxes = page.getByRole('checkbox');
-  await expect(boxes).toHaveCount(22);
+  await expect(boxes).toHaveCount(24);
   await expect(boxes.nth(14)).toHaveAccessibleName('Set attributes');
   for (const [index, label] of labels.entries())
     await expect(boxes.nth(15 + index)).toHaveAccessibleName(label);
-  await expect(boxes.last()).toHaveAccessibleName('Export users');
+  await expect(boxes.nth(21)).toHaveAccessibleName('Export users');
+  await expect(boxes.nth(22)).toHaveAccessibleName('Validate user import');
+  await expect(boxes.last()).toHaveAccessibleName('Import user changes');
   await boxes.last().scrollIntoViewIfNeeded();
   await capture(page, 'jobs-filter');
   await page.keyboard.press('Escape');

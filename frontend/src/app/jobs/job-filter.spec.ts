@@ -138,6 +138,25 @@ it('applies an action filter', () => {
   expect(applied).toEqual([{ field: 'action', values: ['refresh-inventory'] }]);
 });
 
+it('import labels: shows both import labels on the options and applies their actions', () => {
+  const { applied, button, check, chooseField, element, start } = setup();
+  start();
+  chooseField('Action');
+  const labels = [...element.querySelectorAll('fieldset label')].map((label) =>
+    label.textContent?.trim(),
+  );
+  expect(labels).toContain('Import device changes');
+  expect(labels).toContain('Import user changes');
+  expect(labels).toContain('Validate user import');
+  expect(labels).not.toContain('Import changes');
+  check('Import device changes');
+  check('Import user changes');
+  button('Apply').click();
+  expect(applied).toEqual([
+    { field: 'action', values: ['apply-device-import', 'apply-user-import'] },
+  ]);
+});
+
 it('offers Device and User in the Entity type filter', () => {
   const { element, chooseField, start } = setup();
   start();

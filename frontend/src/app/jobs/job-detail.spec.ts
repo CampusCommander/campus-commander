@@ -5,11 +5,16 @@ import {
   jobAccountRowSchema,
   jobAccountRowsPageSchema,
   jobDetailSchema,
+  jobSummarySchema,
+  userImportChangeRowsPageSchema,
   type JobAccountRow,
   type JobAttributeRow,
   type JobCategoryRow,
   type JobDetail,
   type JobOperation,
+  type UserImportChange,
+  type UserImportChangeRow,
+  type UserImportChangeRowsPage,
 } from '@campus/application-contracts';
 import { afterEach, vi } from 'vitest';
 import { routes } from '../app.routes';
@@ -21,6 +26,7 @@ import {
   type AccountTotals,
 } from './job-detail-fields';
 import { JobDetailStore } from './job-detail.store';
+import { isUserImportAction } from './job-result-fields';
 import { ACCOUNT_JOB_ACTIONS, formatTimestamp } from './job-fields';
 
 const person = {
@@ -540,6 +546,8 @@ interface SetupOptions {
   reconcileError?: string;
   notice?: string;
   grants?: string[];
+  identityId?: string;
+  assetCoverage?: Array<{ action: string; coverage: 'all' | 'scoped' }>;
   phase?: number;
   categoryRows?: JobCategoryRow[];
   categoryTotal?: number;
@@ -548,6 +556,12 @@ interface SetupOptions {
   attributeView?: 'all' | 'failed';
   accountRows?: JobAccountRow[];
   accountTotals?: AccountTotals | null;
+  userImportRows?: UserImportChangeRow[];
+  userImportTotals?: UserImportChangeRowsPage['totals'] | null;
+  userImportPageCount?: number;
+  shownIndex?: number;
+  hasPrevious?: boolean;
+  hasNext?: boolean;
   reading?: boolean;
 }
 
@@ -573,6 +587,7 @@ function setup(options: SetupOptions = {}) {
       if (action === 'set-attributes') return 'value' as const;
       if (action && ACCOUNT_JOB_ACTIONS.includes(action))
         return 'account' as const;
+      if (isUserImportAction(action)) return 'user-import' as const;
       return 'device' as const;
     }),
     categoryRows: signal<readonly JobCategoryRow[]>(options.categoryRows ?? []),
@@ -583,6 +598,11 @@ function setup(options: SetupOptions = {}) {
     attributeTotals: signal(options.attributeTotals ?? { all: 0, failed: 0 }),
     accountRows: signal<readonly JobAccountRow[]>(options.accountRows ?? []),
     accountTotals: signal(options.accountTotals ?? null),
+    userImportRows: signal<readonly UserImportChangeRow[]>(
+      options.userImportRows ?? [],
+    ),
+    userImportTotals: signal(options.userImportTotals ?? null),
+    userImportPageCount: signal(options.userImportPageCount ?? 1),
     attributeView: signal<'all' | 'failed'>(options.attributeView ?? 'all'),
     nextCursor: signal(options.nextCursor ?? null),
     loading: signal(options.loading ?? false),
@@ -595,9 +615,9 @@ function setup(options: SetupOptions = {}) {
     missing: signal(options.missing ?? false),
     operationsError: signal(options.operationsError ?? ''),
     attention,
-    shownIndex: signal(0),
-    hasPrevious: signal(false),
-    hasNext: signal(!!options.nextCursor),
+    shownIndex: signal(options.shownIndex ?? 0),
+    hasPrevious: signal(options.hasPrevious ?? false),
+    hasNext: signal(options.hasNext ?? !!options.nextCursor),
     reconciling: signal<ReadonlySet<string>>(
       new Set(options.reconciling ?? []),
     ),
@@ -623,12 +643,14 @@ function setup(options: SetupOptions = {}) {
   }));
   const session = signal({
     identity: {
-      id: person.id,
+      id: options.identityId ?? person.id,
       grants,
-      assetCoverage: grants.map((grant) => ({
-        action: grant.action,
-        coverage: 'all' as const,
-      })),
+      assetCoverage:
+        options.assetCoverage ??
+        grants.map((grant) => ({
+          action: grant.action,
+          coverage: 'all' as const,
+        })),
     },
   });
   TestBed.resetTestingModule();
@@ -3095,6 +3117,1882 @@ describe('account jobs', () => {
       accountTotals: { ...totals, succeeded: 2, pending: 12 },
     });
     expect(button(element, 'Cancel pending work')).toBeUndefined();
+  });
+});
+
+describe('user import jobs', () => {
+  const at = '2026-10-19T14:31:00.000Z';
+  const planId = '11111111-1111-4111-8111-111111111111';
+  const future = '2099-10-20T14:31:00.000Z';
+  const emptyProgress = {
+    total: 0,
+    succeeded: 0,
+    failed: 0,
+    unknown: 0,
+    skipped: 0,
+    expired: 0,
+    cancelled: 0,
+    pending: 0,
+  };
+  const baseSummary = {
+    mode: 'sync-changes' as const,
+    planState: 'open' as const,
+    proposed: 4,
+    rejected: 0,
+    refusal: null,
+  };
+  const baseSource = {
+    name: 'users.csv',
+    sourceType: 'csv' as const,
+    sizeBytes: 1024,
+    rowsRead: 12,
+    candidateRows: 4,
+    tabTitle: null,
+    refusalText: null,
+  };
+  const planJobSummary = (overrides: Partial<JobDetail> = {}) =>
+    jobSummarySchema.parse({
+      jobId: '22222222-2222-4222-8222-222222222222',
+      displayId: 'CHG-001',
+      revision: 1,
+      action: 'apply-user-import',
+      status: 'queued',
+      entityType: 'user',
+      scope: { kind: 'devices', deviceCount: 20 },
+      requestedBy: person,
+      createdAt: '2026-10-19T14:31:05.000Z',
+      startedAt: null,
+      finishedAt: null,
+      progress: {
+        total: 20,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 20,
+      },
+      phase: null,
+      exportSummary: null,
+      importSummary: null,
+      failure: null,
+      cancelRequest: null,
+      ...overrides,
+    });
+  const userValidation = (overrides: Partial<JobDetail> = {}): JobDetail =>
+    jobDetailSchema.parse(
+      job({
+        displayId: 'IMP-001',
+        action: 'validate-user-import',
+        entityType: 'user',
+        status: 'completed',
+        scope: { kind: 'rows', deviceCount: 12 },
+        changes: null,
+        confirmedBy: null,
+        previewDisplayId: null,
+        targetOrgUnitPaths: null,
+        startedAt: '2026-10-19T14:31:00.000Z',
+        finishedAt: '2026-10-19T14:31:02.000Z',
+        progress: {
+          total: 12,
+          succeeded: 8,
+          failed: 4,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 0,
+        },
+        phase: null,
+        importSummary: baseSummary,
+        importSource: baseSource,
+        plan: {
+          planId,
+          revision: 1,
+          state: 'open',
+          expiresAt: future,
+          changedBy: null,
+          changedAt: null,
+        },
+        importDisplayId: null,
+        planJobs: [planJobSummary()],
+        executionCounts: null,
+        latestActivity: {
+          at,
+          failed: { count: 0, operations: [] },
+          unknown: { count: 0, operations: [] },
+        },
+        ...overrides,
+      }),
+    );
+  const userChange = (overrides: Partial<JobDetail> = {}): JobDetail =>
+    jobDetailSchema.parse(
+      job({
+        displayId: 'CHG-001',
+        action: 'apply-user-import',
+        entityType: 'user',
+        status: 'completed',
+        scope: { kind: 'devices', deviceCount: 20 },
+        changes: null,
+        confirmedBy: null,
+        previewDisplayId: null,
+        targetOrgUnitPaths: ['/School A'],
+        startedAt: '2026-10-19T14:31:00.000Z',
+        finishedAt: '2026-10-19T14:31:02.000Z',
+        progress: {
+          total: 10,
+          succeeded: 8,
+          failed: 1,
+          unknown: 1,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 0,
+        },
+        phase: null,
+        importSummary: null,
+        importSource: null,
+        plan: null,
+        importDisplayId: 'IMP-001',
+        planJobs: null,
+        executionCounts: null,
+        canCancel: false,
+        latestActivity: {
+          at,
+          failed: { count: 1, operations: [] },
+          unknown: { count: 1, operations: [] },
+        },
+        ...overrides,
+      }),
+    );
+
+  const suspend: UserImportChange = {
+    type: 'status',
+    currentValue: 'active',
+    newValue: 'suspended',
+  };
+  const move: UserImportChange = {
+    type: 'org-unit',
+    currentValue: '/Students/Middle School',
+    newValue: '/Alumni',
+  };
+  const attribute = (
+    key: string,
+    label: string,
+    currentValue: unknown,
+    newValue: unknown,
+  ): UserImportChange =>
+    ({
+      type: 'attribute',
+      attribute: key,
+      label,
+      currentValue,
+      newValue,
+    }) as UserImportChange;
+  const changeRow = (
+    changes: UserImportChange[] = [suspend],
+    overrides: Partial<UserImportChangeRow> = {},
+  ): UserImportChangeRow => ({
+    row: 2,
+    userId: 'synthetic-user-1',
+    userName: 'Avery Chen',
+    primaryEmail: 'avery@example.org',
+    outcome: 'succeeded',
+    failureText: null,
+    changes,
+    ...overrides,
+  });
+  const userRow = (
+    row: number,
+    outcome: UserImportChangeRow['outcome'],
+    failureText: string | null = null,
+    changes: UserImportChange[] = [suspend],
+  ): UserImportChangeRow =>
+    changeRow(changes, {
+      row,
+      userId: `synthetic-user-${row}`,
+      userName: `User ${row}`,
+      primaryEmail: `user${row}@example.org`,
+      outcome,
+      failureText,
+    });
+  const countRows = (rows: readonly UserImportChangeRow[]) => {
+    const zero = (): UserImportChangeRowsPage['totals']['changes'] => ({
+      all: 0,
+      succeeded: 0,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      cancelled: 0,
+      pending: 0,
+    });
+    const users = zero();
+    const changes = zero();
+    for (const row of rows) {
+      users[row.outcome]++;
+      users.all++;
+      for (let index = 0; index < row.changes.length; index++) {
+        changes[row.outcome]++;
+        changes.all++;
+      }
+    }
+    return { users, changes };
+  };
+  const pageOf = (
+    rows: UserImportChangeRow[],
+    overrides: Partial<UserImportChangeRowsPage> = {},
+  ): UserImportChangeRowsPage =>
+    userImportChangeRowsPageSchema.parse({
+      view: 'all',
+      page: 0,
+      pageCount: 1,
+      total: countRows(rows).changes.all,
+      rows,
+      totals: countRows(rows),
+      ...overrides,
+    });
+  const baseTotals = (): UserImportChangeRowsPage['totals'] => ({
+    users: {
+      all: 10,
+      succeeded: 8,
+      failed: 1,
+      unknown: 1,
+      skipped: 0,
+      cancelled: 0,
+      pending: 0,
+    },
+    changes: {
+      all: 14,
+      succeeded: 11,
+      failed: 2,
+      unknown: 1,
+      skipped: 0,
+      cancelled: 0,
+      pending: 0,
+    },
+  });
+
+  const text = (element: HTMLElement) => element.textContent ?? '';
+  const anchorByText = (element: HTMLElement, name: string) =>
+    [...element.querySelectorAll('a')].find(
+      (candidate) => candidate.textContent?.trim() === name,
+    );
+  const counterTexts = (element: HTMLElement) =>
+    Object.fromEntries(
+      [...element.querySelectorAll('.counter')].map((counter) => [
+        counter.querySelector('dt')?.textContent?.trim(),
+        counter.querySelector('dd')?.textContent?.trim(),
+      ]),
+    );
+  const tabTexts = (element: HTMLElement) =>
+    [...element.querySelectorAll('.result-tabs button')].map((tab) =>
+      tab.textContent?.trim().replace(/\s+/g, ' '),
+    );
+  const footerText = (element: HTMLElement) =>
+    element.querySelector('.footer-count')?.textContent?.trim();
+  const messageText = (element: HTMLElement) =>
+    element.querySelector('.grid-message')?.textContent?.trim();
+  const activityText = (element: HTMLElement) =>
+    element.querySelector('.activity p')?.textContent?.trim();
+  const withoutIcons = (cell: Element) => {
+    const copy = cell.cloneNode(true) as Element;
+    for (const icon of copy.querySelectorAll('.material-symbols-outlined'))
+      icon.remove();
+    return copy.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+  };
+  const outcomeCells = (element: HTMLElement) =>
+    [...element.querySelectorAll('.outcome-cell')].map((cell) => {
+      const chip = cell.querySelector('.status-chip');
+      return {
+        chip: chip?.textContent?.trim(),
+        chipClass: chip?.className,
+        note: cell.querySelector('.outcome-note')?.textContent?.trim(),
+        tone: cell.querySelector('.outcome-note')?.className,
+      };
+    });
+  const chipLabel = (chip: Element) => {
+    const copy = chip.querySelector('.change-text')?.cloneNode(true) as
+      | Element
+      | undefined;
+    if (!copy) return '';
+    for (const key of copy.querySelectorAll('.change-key')) key.remove();
+    return copy.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+  };
+  const searchable = (element: HTMLElement): string[] => {
+    const values = [element.textContent ?? ''];
+    for (const node of element.querySelectorAll('*'))
+      for (const attribute of [...node.attributes])
+        values.push(attribute.value);
+    return values;
+  };
+
+  it('shows the IMP page identity, plan line, change link, and latest activity', () => {
+    const { element } = setup({ job: userValidation(), grants: ['jobs:read'] });
+    expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+      'Validate user import',
+    );
+    expect(text(element)).toContain('Job IMP-001 · Completed');
+    expect(
+      element.querySelector('#job-identity-title')?.textContent?.trim(),
+    ).toBe('IMP-001 · 12 users');
+    expect(text(element)).toContain('Sync changes · users.csv');
+    expect(text(element)).toContain('Plan open');
+    const changesLink = anchorByText(element, 'Changes CHG-001');
+    expect(changesLink?.getAttribute('href')).toBe('/jobs/CHG-001');
+    expect(element.querySelector('.counters-section')).toBeNull();
+    expect(element.querySelector('.operations')).toBeNull();
+    expect(
+      element.querySelector('[aria-label="User import results table"]'),
+    ).toBeNull();
+    expect(activityText(element)).toBe(
+      `${formatTime(at)} · 12 rows checked. Plan open.`,
+    );
+  });
+
+  it.each([
+    [
+      'open',
+      {
+        importSummary: baseSummary,
+        plan: {
+          planId,
+          revision: 1,
+          state: 'open' as const,
+          expiresAt: future,
+          changedBy: null,
+          changedAt: null,
+        },
+        planJobs: null,
+      },
+      'Plan open',
+      null,
+      '12 rows checked. Plan open.',
+    ],
+    [
+      'executed',
+      {
+        importSummary: { ...baseSummary, planState: 'executed' as const },
+        plan: {
+          planId,
+          revision: 2,
+          state: 'executed' as const,
+          expiresAt: future,
+          changedBy: person,
+          changedAt: '2026-10-19T14:35:00.000Z',
+        },
+        planJobs: [planJobSummary()],
+      },
+      'Plan executed',
+      'Changes CHG-001',
+      '12 rows checked. Plan executed.',
+    ],
+    [
+      'cancelled',
+      {
+        importSummary: { ...baseSummary, planState: 'cancelled' as const },
+        plan: {
+          planId,
+          revision: 2,
+          state: 'cancelled' as const,
+          expiresAt: future,
+          changedBy: person,
+          changedAt: '2026-10-19T14:35:00.000Z',
+        },
+        planJobs: null,
+      },
+      'Plan cancelled',
+      null,
+      '12 rows checked. Plan cancelled.',
+    ],
+    [
+      'expired',
+      {
+        importSummary: { ...baseSummary, planState: 'expired' as const },
+        plan: {
+          planId,
+          revision: 1,
+          state: 'expired' as const,
+          expiresAt: '2026-10-19T15:31:00.000Z',
+          changedBy: null,
+          changedAt: null,
+        },
+        planJobs: null,
+      },
+      'Plan expired',
+      null,
+      '12 rows checked. Plan expired.',
+    ],
+    [
+      'no plan with rejected rows',
+      {
+        importSummary: {
+          mode: 'sync-changes' as const,
+          planState: null,
+          proposed: 0,
+          rejected: 4,
+          refusal: null,
+        },
+        plan: null,
+        planJobs: null,
+        progress: {
+          total: 6,
+          succeeded: 6,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 0,
+        },
+      },
+      '4 rejected · no changes',
+      null,
+      '6 rows checked. 4 rejected · no changes.',
+    ],
+    [
+      'no plan and no update',
+      {
+        importSummary: {
+          mode: 'sync-changes' as const,
+          planState: null,
+          proposed: 0,
+          rejected: 0,
+          refusal: null,
+        },
+        plan: null,
+        planJobs: null,
+        progress: emptyProgress,
+      },
+      'No update needed',
+      null,
+      '0 rows checked. No update needed.',
+    ],
+  ] as const)(
+    'shows each IMP plan state and no-plan summary: %s',
+    (_name, overrides, planLine, linkLabel, activity) => {
+      const { element } = setup({
+        job: userValidation(overrides as Partial<JobDetail>),
+        grants: ['jobs:read'],
+      });
+      expect(text(element)).toContain('Sync changes · users.csv');
+      expect(text(element)).toContain(planLine);
+      if (linkLabel) {
+        expect(anchorByText(element, linkLabel)?.getAttribute('href')).toBe(
+          '/jobs/' + linkLabel.replace('Changes ', ''),
+        );
+      } else {
+        expect(
+          [...element.querySelectorAll('a')].some((anchor) =>
+            (anchor.getAttribute('href') ?? '').startsWith('/jobs/'),
+          ),
+        ).toBe(false);
+      }
+      expect(activityText(element)).toBe(`${formatTime(at)} · ${activity}`);
+      expect(element.querySelector('.counters-section')).toBeNull();
+      expect(element.querySelector('.operations')).toBeNull();
+    },
+  );
+
+  it.each([
+    ['unreadable-file', 'File is not UTF-8'],
+    ['ragged-record', 'A row has too many columns'],
+    ['unterminated-quote', 'An open quote'],
+    ['malformed-quote', 'A misplaced quote'],
+    ['cell-too-long', 'A cell is too long'],
+    ['record-too-long', 'A row is too long'],
+    ['too-many-rows', 'Too many rows'],
+    ['header-refused', 'Header check failed'],
+    ['drive-file-unavailable', 'Drive file unavailable'],
+    ['drive-source-unavailable', 'Drive file unavailable'],
+    ['source-too-large', 'File too large'],
+    ['rows-too-large', 'Rows too large'],
+    ['source-expired', 'File no longer available'],
+    ['unknown-refusal-code-x', 'Validation failed'],
+    ['constructor', 'Validation failed'],
+  ] as const)(
+    'shows the short label of refusal %s on the IMP page and never the raw code',
+    (code, label) => {
+      const { element } = setup({
+        job: userValidation({
+          status: 'failed',
+          progress: emptyProgress,
+          plan: null,
+          planJobs: null,
+          importSummary: {
+            mode: 'sync-changes',
+            planState: null,
+            proposed: 0,
+            rejected: 0,
+            refusal: code,
+          },
+        }),
+        grants: ['jobs:read'],
+      });
+      expect(activityText(element)).toBe(
+        `${formatTime(at)} · 0 rows checked. ${label}.`,
+      );
+      expect(text(element)).toContain(label);
+      expect(text(element)).not.toContain(code);
+      expect(text(element)).not.toContain('No update needed');
+    },
+  );
+
+  it.each([
+    [null, 'Validation failed'],
+    ['storage-unavailable', 'Storage unavailable'],
+    ['inventory-unavailable', 'Inventory unavailable'],
+    ['permission-changed', 'Permission changed'],
+    ['connection-changed', 'Connection changed'],
+    ['drive-unavailable', 'Drive unavailable'],
+    ['key-unavailable', 'Validation failed'],
+    ['interrupted', 'Validation failed'],
+    ['export-too-large', 'Validation failed'],
+    ['sheet-write-failed', 'Validation failed'],
+  ] as const)(
+    'shows the failure label without a refusal code: %s',
+    (failure, label) => {
+      const { element } = setup({
+        job: userValidation({
+          status: 'failed',
+          failure,
+          progress: emptyProgress,
+          plan: null,
+          planJobs: null,
+          importSummary: {
+            mode: 'sync-changes',
+            planState: null,
+            proposed: 0,
+            rejected: 0,
+            refusal: null,
+          },
+        }),
+        grants: ['jobs:read'],
+      });
+      expect(activityText(element)).toBe(
+        `${formatTime(at)} · 0 rows checked. ${label}.`,
+      );
+      expect(text(element)).not.toContain('No update needed');
+      expect(text(element)).not.toContain('The export stopped');
+      expect(text(element)).not.toContain('Export too large');
+      expect(text(element)).not.toContain('Sheet write failed');
+    },
+  );
+
+  it('shows the cancelled IMP page with its no-report line', () => {
+    const { element } = setup({
+      job: userValidation({
+        status: 'cancelled',
+        canCancel: false,
+        phase: { name: 'refresh', done: 4, total: 12 },
+        progress: {
+          total: 12,
+          succeeded: 0,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 12,
+          pending: 0,
+        },
+        plan: null,
+        planJobs: null,
+        importSummary: {
+          mode: 'sync-changes',
+          planState: null,
+          proposed: 0,
+          rejected: 0,
+          refusal: null,
+        },
+      }),
+      grants: ['jobs:read'],
+    });
+    expect(text(element)).toContain('Sync changes · users.csv');
+    expect(activityText(element)).toBe(
+      `${formatTime(at)} · 4 of 12 stale users read. No report.`,
+    );
+    expect(text(element)).not.toContain('No update needed');
+    expect(element.querySelector('.counters-section')).toBeNull();
+    expect(element.querySelector('.operations')).toBeNull();
+  });
+
+  it('header refusal: hides refusalText and shows only the short refusal label', () => {
+    const marker = 'Hidden header cell marker Q7-REFUSAL-9142';
+    const statuses = [
+      'accepted',
+      'queued',
+      'held',
+      'running',
+      'completed',
+      'completed-with-errors',
+      'failed',
+      'needs-review',
+      'cancelled',
+    ] as const;
+    const planStates = [
+      'open',
+      'executed',
+      'cancelled',
+      'expired',
+      null,
+    ] as const;
+    for (const status of statuses) {
+      for (const planState of planStates) {
+        const job = userValidation({
+          status,
+          plan: planState
+            ? {
+                planId,
+                revision: 1,
+                state: planState,
+                expiresAt: future,
+                changedBy: null,
+                changedAt: null,
+              }
+            : null,
+          planJobs: planState === 'executed' ? [planJobSummary()] : null,
+          importSummary: {
+            mode: 'sync-changes',
+            planState,
+            proposed: 4822,
+            rejected: 1,
+            refusal: 'header-refused',
+          },
+          importSource: { ...baseSource, refusalText: marker },
+          executionCounts: {
+            succeeded: 1,
+            failed: 0,
+            unknown: 0,
+            skipped: 0,
+            expired: 0,
+            cancelled: 0,
+            pending: 0,
+            notRun: 4821,
+          },
+        });
+        const { element } = setup({ job, grants: ['jobs:read'] });
+        const values = searchable(element);
+        // The search finds the file name in the page.
+        expect(values.some((value) => value.includes('users.csv'))).toBe(true);
+        for (const value of values) {
+          expect(value).not.toContain(marker);
+          expect(value).not.toContain('4821');
+          expect(value).not.toContain('4822');
+        }
+      }
+    }
+  });
+
+  it('not run: keeps executionCounts.notRun and importSummary.proposed off the page', () => {
+    const marker = 'Hidden header cell marker R8-4821';
+    const { element } = setup({
+      job: userValidation({
+        importSummary: {
+          mode: 'sync-changes',
+          planState: 'executed',
+          proposed: 739185,
+          rejected: 1,
+          refusal: null,
+        },
+        plan: {
+          planId,
+          revision: 2,
+          state: 'executed',
+          expiresAt: future,
+          changedBy: person,
+          changedAt: '2026-10-19T14:35:00.000Z',
+        },
+        planJobs: [planJobSummary()],
+        executionCounts: {
+          succeeded: 1,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 0,
+          notRun: 739184,
+        },
+        importSource: { ...baseSource, refusalText: marker },
+      }),
+      grants: ['jobs:read'],
+    });
+    const values = searchable(element);
+    expect(values.some((value) => value.includes('users.csv'))).toBe(true);
+    for (const value of values) {
+      expect(value).not.toContain('739184');
+      expect(value).not.toContain('739185');
+      expect(value).not.toContain(marker);
+    }
+  });
+
+  it('links: shows the change link from planJobs and the Import link only when present', () => {
+    // Empty planJobs on an IMP gives no change link, though its plan line still shows.
+    const noPlanJobs = setup({
+      job: userValidation({
+        importSummary: { ...baseSummary, planState: 'executed' },
+        plan: {
+          planId,
+          revision: 2,
+          state: 'executed',
+          expiresAt: future,
+          changedBy: person,
+          changedAt: '2026-10-19T14:35:00.000Z',
+        },
+        planJobs: [],
+      }),
+      grants: ['jobs:read'],
+    }).element;
+    expect(text(noPlanJobs)).toContain('Plan executed');
+    expect(anchorByText(noPlanJobs, 'Changes CHG-001')).toBeUndefined();
+    expect(
+      [...noPlanJobs.querySelectorAll('a')].some((anchor) =>
+        (anchor.getAttribute('href') ?? '').startsWith('/jobs/'),
+      ),
+    ).toBe(false);
+
+    // A CHG links its IMP; a null importDisplayId gives no line and no validation text.
+    const withLink = setup({
+      job: userChange(),
+      grants: ['jobs:read'],
+      userImportRows: [changeRow()],
+      userImportTotals: baseTotals(),
+    }).element;
+    const importLink = anchorByText(withLink, 'Import IMP-001');
+    expect(importLink?.getAttribute('href')).toBe('/jobs/IMP-001');
+
+    const noLink = setup({
+      job: userChange({ importDisplayId: null }),
+      grants: ['jobs:read'],
+      userImportRows: [changeRow()],
+      userImportTotals: baseTotals(),
+    }).element;
+    expect(anchorByText(noLink, 'Import IMP-001')).toBeUndefined();
+    expect(text(noLink)).not.toContain('IMP-001');
+    expect(text(noLink).toLowerCase()).not.toContain('validation');
+  });
+
+  it('links: hides the eye link without User Read', () => {
+    const hidden = setup({
+      job: userChange(),
+      grants: ['jobs:read', 'users:write'],
+      userImportRows: [changeRow()],
+      userImportTotals: baseTotals(),
+    }).element;
+    expect(hidden.querySelector('.user-cell a')).toBeNull();
+    expect(hidden.querySelector('.user-cell')?.textContent?.trim()).toBe(
+      'Avery Chen',
+    );
+
+    const shown = setup({
+      job: userChange(),
+      grants: ['jobs:read', 'users:read'],
+      userImportRows: [changeRow()],
+      userImportTotals: baseTotals(),
+    }).element;
+    expect(
+      link(shown, 'Open details for Avery Chen')?.getAttribute('href'),
+    ).toBe('/users/synthetic-user-1');
+    expect([...shown.querySelectorAll('tbody td')][1].textContent?.trim()).toBe(
+      'avery@example.org',
+    );
+  });
+
+  it('counts: counts users in the counters and changes in the tabs and footer', () => {
+    const rows = [changeRow([suspend, move])];
+    const { element, store } = setup({
+      job: userChange(),
+      grants: ['jobs:read'],
+      userImportRows: rows,
+      userImportTotals: baseTotals(),
+      userImportPageCount: 2,
+      hasNext: true,
+    });
+    expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+      'Import changes',
+    );
+    expect(
+      element.querySelector('#operations-title')?.textContent?.trim(),
+    ).toBe('Results');
+    expect(
+      element.querySelector('.table-scroll')?.getAttribute('aria-label'),
+    ).toBe('User import results table');
+    expect(element.querySelector('caption')?.textContent?.trim()).toBe(
+      'Import changes results for job CHG-001',
+    );
+    expect(counterTexts(element)).toEqual({
+      Succeeded: '8',
+      Failed: '1',
+      Unknown: '1',
+      Expired: '0',
+      Pending: '0',
+      Skipped: '0',
+      Cancelled: '0',
+    });
+    expect(tabTexts(element)).toEqual(['All 14', 'Failed 3']);
+    expect(footerText(element)).toBe('1–2 of 14 changes');
+    expect(headerTexts(element)).toEqual([
+      'User',
+      'Primary email',
+      'Change',
+      'Current value',
+      'New value',
+      'Outcome',
+    ]);
+    expect(activityText(element)).toBe(
+      `${formatTime(at)} · 1 operation failed. 1 operation has an unknown outcome.`,
+    );
+    expect(text(element)).not.toContain('Reconcile');
+    expect(text(element)).not.toContain('reconciliation');
+    expect(text(element)).not.toContain('needing attention');
+
+    const tabs = element.querySelectorAll<HTMLElement>('.result-tabs button');
+    tabs[1].click();
+    expect(store.setAttributeView).toHaveBeenCalledWith('failed');
+    element
+      .querySelector<HTMLElement>('[aria-label="Next results page"]')
+      ?.click();
+    expect(store.next).toHaveBeenCalled();
+  });
+
+  it('counts: shows a dash in every counter before the first totals', () => {
+    const { element } = setup({
+      job: userChange(),
+      grants: ['jobs:read'],
+      reading: true,
+    });
+    expect(counterTexts(element)).toEqual({
+      Succeeded: '—',
+      Failed: '—',
+      Unknown: '—',
+      Expired: '—',
+      Pending: '—',
+      Skipped: '—',
+      Cancelled: '—',
+    });
+    expect(tabTexts(element)).toEqual(['All —', 'Failed —']);
+    expect(footerText(element)).toBe('');
+    expect(messageText(element)).toBe('Loading results…');
+    expect(activityText(element)).toBe('Loading results…');
+  });
+
+  it('counts: keeps the last totals with the error line after a failed read', () => {
+    const { element } = setup({
+      job: userChange(),
+      grants: ['jobs:read'],
+      userImportRows: [changeRow()],
+      userImportTotals: baseTotals(),
+      operationsError: 'Result rows are unavailable.',
+    });
+    expect(
+      element.querySelector('.error[role="alert"]')?.textContent,
+    ).toContain('Result rows are unavailable.');
+    expect(counterTexts(element)).toMatchObject({
+      Succeeded: '8',
+      Failed: '1',
+    });
+    expect(tabTexts(element)).toEqual(['All 14', 'Failed 3']);
+    expect(footerText(element)).toBe('1–1 of 14 changes');
+    expect(activityText(element)).toContain('1 operation failed.');
+  });
+
+  it('shows the built empty text of a user import job and of an empty Failed view', () => {
+    const none = {
+      users: {
+        all: 0,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        cancelled: 0,
+        pending: 0,
+      },
+      changes: {
+        all: 0,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        cancelled: 0,
+        pending: 0,
+      },
+    };
+    const all = setup({
+      job: userChange(),
+      grants: ['jobs:read'],
+      userImportTotals: none,
+    }).element;
+    expect(messageText(all)).toBe('No results recorded for this job.');
+    expect(footerText(all)).toBe('0 changes');
+    expect(tabTexts(all)).toEqual(['All 0', 'Failed 0']);
+
+    const failed = setup({
+      job: userChange(),
+      grants: ['jobs:read'],
+      attributeView: 'failed',
+      userImportTotals: {
+        users: { ...baseTotals().users, failed: 0, unknown: 0, succeeded: 10 },
+        changes: {
+          ...baseTotals().changes,
+          failed: 0,
+          unknown: 0,
+          succeeded: 14,
+        },
+      },
+    }).element;
+    expect(messageText(failed)).toBe('No failed changes.');
+    expect(tabTexts(failed)).toEqual(['All 14', 'Failed 0']);
+    expect(footerText(failed)).toBe('0 changes');
+  });
+
+  it('outcomes: keeps Unknown apart from Failed and writes its line once under the first change', () => {
+    const rows = [
+      userRow(2, 'failed'),
+      userRow(3, 'unknown', null, [suspend, move]),
+    ];
+    const { element } = setup({
+      job: userChange(),
+      grants: ['jobs:read'],
+      userImportRows: rows,
+      userImportTotals: pageOf(rows).totals,
+    });
+    const cells = outcomeCells(element);
+    expect(cells).toHaveLength(3);
+    expect(cells[0]).toMatchObject({
+      chip: 'Failed',
+      note: undefined,
+      tone: undefined,
+    });
+    expect(cells[0].chipClass).toContain('tone-error');
+    expect(cells[1]).toMatchObject({
+      chip: 'Unknown',
+      note: 'Google did not confirm this change.',
+      tone: 'outcome-note tone-warning',
+    });
+    expect(cells[1].chipClass).toContain('tone-warning');
+    expect(cells[1].chip).not.toBe(cells[0].chip);
+    expect(cells[2]).toMatchObject({
+      chip: 'Unknown',
+      note: undefined,
+      tone: undefined,
+    });
+    expect(cells[2].chipClass).toContain('tone-warning');
+  });
+
+  it('outcomes: shows each of the six outcomes with and without a server text', () => {
+    const without = [
+      userRow(2, 'pending'),
+      userRow(3, 'succeeded'),
+      userRow(4, 'failed'),
+      userRow(5, 'unknown'),
+      userRow(6, 'skipped'),
+      userRow(7, 'cancelled'),
+    ];
+    const plain = setup({
+      job: userChange(),
+      grants: ['jobs:read'],
+      userImportRows: without,
+      userImportTotals: pageOf(without).totals,
+    }).element;
+    expect(outcomeCells(plain)).toEqual([
+      {
+        chip: 'Pending',
+        chipClass: expect.any(String),
+        note: undefined,
+        tone: undefined,
+      },
+      {
+        chip: 'Succeeded',
+        chipClass: expect.any(String),
+        note: undefined,
+        tone: undefined,
+      },
+      {
+        chip: 'Failed',
+        chipClass: expect.any(String),
+        note: undefined,
+        tone: undefined,
+      },
+      {
+        chip: 'Unknown',
+        chipClass: expect.any(String),
+        note: 'Google did not confirm this change.',
+        tone: 'outcome-note tone-warning',
+      },
+      {
+        chip: 'Skipped',
+        chipClass: expect.any(String),
+        note: undefined,
+        tone: undefined,
+      },
+      {
+        chip: 'Cancelled',
+        chipClass: expect.any(String),
+        note: 'Not sent to Google',
+        tone: 'outcome-note tone-neutral',
+      },
+    ]);
+    expect(tabTexts(plain)).toEqual(['All 6', 'Failed 2']);
+    expect(plain.querySelectorAll('.outcome-note')).toHaveLength(2);
+
+    const withTexts = [
+      userRow(2, 'pending', 'Ignored pending text'),
+      userRow(3, 'succeeded', 'Ignored success text'),
+      userRow(4, 'failed', 'Google refused the change.'),
+      userRow(5, 'unknown', 'The network failed before Google answered.'),
+      userRow(
+        6,
+        'skipped',
+        'The permission changed before this user was changed.',
+      ),
+      userRow(7, 'cancelled', 'Ignored cancelled text'),
+    ];
+    const written = setup({
+      job: userChange(),
+      grants: ['jobs:read'],
+      userImportRows: withTexts,
+      userImportTotals: pageOf(withTexts).totals,
+    }).element;
+    expect(outcomeCells(written).map(({ note }) => note)).toEqual([
+      undefined,
+      undefined,
+      'Google refused the change.',
+      'The network failed before Google answered.',
+      'The permission changed before this user was changed.',
+      'Not sent to Google',
+    ]);
+  });
+
+  it('outcomes: refuses an expired outcome and keeps the Expired counter at zero', () => {
+    const { element } = setup({
+      job: userChange(),
+      grants: ['jobs:read'],
+      userImportRows: [changeRow()],
+      userImportTotals: baseTotals(),
+      operationsError: 'Result rows are unavailable.',
+    });
+    expect(text(element)).toContain('Result rows are unavailable.');
+    expect(counterTexts(element)).toMatchObject({ Expired: '0' });
+    expect(
+      [...element.querySelectorAll('.outcome-cell .status-chip')].some(
+        (chip) => chip.textContent?.trim() === 'Expired',
+      ),
+    ).toBe(false);
+    expect(tabTexts(element)).toEqual(['All 14', 'Failed 3']);
+  });
+
+  it('values: reads every value form and marks an unreadable entry alone and inside a list', () => {
+    const changes = [
+      suspend,
+      move,
+      attribute('attr:school.bus', 'Bus', false, true),
+      attribute('attr:school.clubs', 'Clubs', ['Band'], ['Band', 'Robotics']),
+      attribute('attr:school.grade', 'Grade', 8, 9),
+      attribute('attr:school.room', 'Room', '204', null),
+      attribute('attr:school.seat', 'Seat', null, '12'),
+      attribute('attr:school.meta', 'Meta', { nested: { a: 1 } }, 'clean'),
+    ];
+    const rows = [changeRow(changes, { row: 2 })];
+    const { element } = setup({
+      job: userChange(),
+      grants: ['jobs:read', 'users:read'],
+      userImportRows: rows,
+      userImportTotals: pageOf(rows).totals,
+    });
+    const tableRows = [...element.querySelectorAll('tbody tr')];
+    expect(tableRows).toHaveLength(8);
+    // The user name, email, and eye link stand only under the first line.
+    expect(tableRows[0].querySelector('.user-text')?.textContent?.trim()).toBe(
+      'Avery Chen',
+    );
+    expect(tableRows[0].querySelectorAll('td')[1].textContent?.trim()).toBe(
+      'avery@example.org',
+    );
+    expect(tableRows[0].querySelector('.user-cell a')).not.toBeNull();
+    for (const row of tableRows.slice(1)) {
+      expect(row.querySelectorAll('td')[0].textContent?.trim()).toBe('');
+      expect(row.querySelectorAll('td')[1].textContent?.trim()).toBe('');
+    }
+    const chips = [...element.querySelectorAll('.change-chip')].map((chip) => ({
+      label: chipLabel(chip),
+      tone: [...chip.classList],
+    }));
+    expect(chips.map(({ label }) => label)).toEqual([
+      'Suspend',
+      'Move',
+      'Bus',
+      'Clubs',
+      'Grade',
+      'Room',
+      'Seat',
+      'Meta',
+    ]);
+    expect(chips[0].tone).toContain('tone-warning');
+    expect(
+      chips.slice(1).every(({ tone }) => tone.includes('tone-neutral')),
+    ).toBe(true);
+    const current = tableRows.map((row) =>
+      withoutIcons(row.querySelectorAll('td')[3]),
+    );
+    const next = tableRows.map((row) =>
+      withoutIcons(row.querySelectorAll('td')[4]),
+    );
+    expect(current).toEqual([
+      'Active',
+      '/Students/Middle School',
+      'No',
+      'Band',
+      '8',
+      '204',
+      'Not set',
+      'Unreadable value',
+    ]);
+    expect(next).toEqual([
+      'Suspended',
+      '/Alumni',
+      'Yes',
+      'Band, Robotics',
+      '9',
+      'Clear value',
+      '12',
+      'clean',
+    ]);
+    expect(
+      tableRows[1].querySelectorAll('td')[3].querySelectorAll('wbr'),
+    ).toHaveLength(1);
+    expect(
+      tableRows[1].querySelectorAll('td')[4].querySelectorAll('wbr'),
+    ).toHaveLength(0);
+    expect(
+      tableRows[5].querySelector('.val-new .not-set')?.textContent?.trim(),
+    ).toBe('Clear value');
+    expect(
+      tableRows[6].querySelector('.val-current.not-set')?.textContent?.trim(),
+    ).toBe('Not set');
+    const page = text(element);
+    expect(page).not.toContain('[object Object]');
+    expect(page).not.toContain('{"nested"');
+
+    const listed = [
+      changeRow(
+        [
+          attribute(
+            'attr:school.tags',
+            'Tags',
+            ['Band', 3, true, { bad: 1 }],
+            'Band',
+          ),
+        ],
+        { row: 3 },
+      ),
+    ];
+    const withList = setup({
+      job: userChange(),
+      grants: ['jobs:read'],
+      userImportRows: listed,
+      userImportTotals: pageOf(listed).totals,
+    }).element;
+    const currentList = withoutIcons(
+      withList.querySelectorAll('tbody tr')[0].querySelectorAll('td')[3],
+    );
+    expect(currentList).toBe('Band, 3, Yes, Unreadable value');
+    expect(text(withList)).not.toContain('[object Object]');
+    expect(text(withList)).not.toContain('{"bad"');
+  });
+
+  it('values: shows the category under two attributes with one label and keeps markup as text', () => {
+    const rows = [
+      changeRow(
+        [
+          attribute('attr:school.locker', 'Locker', 'A1', 'B2'),
+          attribute('attr:district.locker', 'Locker', 'C3', 'D4'),
+          attribute('attr:school.room', 'Room', '1', '2'),
+        ],
+        { userName: '<b>Avery</b>', primaryEmail: 'avery@example.org' },
+      ),
+    ];
+    const { element } = setup({
+      job: userChange(),
+      grants: ['jobs:read'],
+      userImportRows: rows,
+      userImportTotals: pageOf(rows).totals,
+    });
+    const chips = [...element.querySelectorAll('.change-chip')];
+    expect(chips.map(chipLabel)).toEqual(['Locker', 'Locker', 'Room']);
+    expect(
+      chips.map(
+        (chip) =>
+          chip.querySelector('.change-key')?.textContent?.trim() ?? null,
+      ),
+    ).toEqual(['school', 'district', null]);
+    expect(chips.every((chip) => chip.className.includes('tone-neutral'))).toBe(
+      true,
+    );
+    expect(chips[0].querySelector('.change-key')?.textContent?.trim()).toBe(
+      'school',
+    );
+    expect(chips[1].querySelector('.change-key')?.textContent?.trim()).toBe(
+      'district',
+    );
+    const name = element.querySelector('.user-text');
+    expect(name?.textContent?.trim()).toBe('<b>Avery</b>');
+    expect(element.querySelector('.user-text b')).toBeNull();
+    expect(element.querySelector('b')).toBeNull();
+  });
+
+  it('values: keeps the category on both sides of a page break and on return', () => {
+    const firstPage = [
+      changeRow([attribute('attr:school.room', 'Room', '1', '2')], { row: 2 }),
+    ];
+    const secondPage = [
+      changeRow([attribute('attr:district.room', 'Room', '3', '4')], {
+        row: 2,
+      }),
+    ];
+    const categoryKeys = (page: HTMLElement) =>
+      [...page.querySelectorAll('.change-chip .change-key')].map(
+        (key) => key.textContent?.trim() ?? null,
+      );
+    const { element, store, fixture } = setup({
+      job: userChange(),
+      grants: ['jobs:read'],
+      userImportRows: firstPage,
+      userImportTotals: baseTotals(),
+      shownIndex: 0,
+      hasNext: true,
+      userImportPageCount: 2,
+    });
+    expect(categoryKeys(element)).toEqual(['school']);
+    store.shownIndex.set(1);
+    store.userImportRows.set(secondPage);
+    store.hasNext.set(false);
+    store.hasPrevious.set(true);
+    fixture.detectChanges();
+    expect(categoryKeys(element)).toEqual(['district']);
+    // Back returns to the first page and its category hint stays.
+    store.shownIndex.set(0);
+    store.userImportRows.set(firstPage);
+    store.hasNext.set(true);
+    store.hasPrevious.set(false);
+    fixture.detectChanges();
+    expect(categoryKeys(element)).toEqual(['school']);
+  });
+
+  it('repeats the user name, email, and eye link on a page that starts with their next change', () => {
+    const changes = [
+      suspend,
+      move,
+      attribute('attr:school.bus', 'Bus', false, true),
+      attribute('attr:school.grade', 'Grade', 8, 9),
+    ];
+    const rows = [changeRow(changes, { row: 11 })];
+    const { element } = setup({
+      job: userChange(),
+      grants: ['jobs:read', 'users:read'],
+      userImportRows: rows,
+      userImportTotals: baseTotals(),
+      shownIndex: 1,
+      hasPrevious: true,
+      userImportPageCount: 2,
+    });
+    expect(text(element)).toContain('Avery Chen');
+    expect(
+      [...element.querySelectorAll('tbody tr')][0]
+        .querySelectorAll('td')[1]
+        .textContent?.trim(),
+    ).toBe('avery@example.org');
+    expect(
+      link(element, 'Open details for Avery Chen')?.getAttribute('href'),
+    ).toBe('/users/synthetic-user-1');
+    expect(footerText(element)).toBe('11–14 of 14 changes');
+    const previous = element.querySelector<HTMLButtonElement>(
+      '[aria-label="Previous results page"]',
+    );
+    expect(previous?.disabled).toBe(false);
+    const next = element.querySelector<HTMLButtonElement>(
+      '[aria-label="Next results page"]',
+    );
+    expect(next?.disabled).toBe(true);
+  });
+
+  it('device jobs: the action decides the user or device page for the IMP and CHG prefixes', () => {
+    const deviceValidation = jobDetailSchema.parse(
+      job({
+        displayId: 'IMP-001',
+        action: 'validate-device-import',
+        entityType: 'device',
+        status: 'completed',
+        scope: { kind: 'rows', deviceCount: 6 },
+        changes: null,
+        confirmedBy: null,
+        previewDisplayId: null,
+        targetOrgUnitPaths: null,
+        finishedAt: '2026-10-19T10:36:02.000Z',
+        progress: {
+          total: 6,
+          succeeded: 6,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 0,
+        },
+        phase: null,
+        importSummary: {
+          mode: 'sync-changes',
+          planState: 'open',
+          proposed: 4,
+          rejected: 0,
+          refusal: null,
+        },
+        importSource: {
+          name: 'devices.csv',
+          sourceType: 'csv',
+          sizeBytes: 1024,
+          rowsRead: 6,
+          candidateRows: 4,
+          tabTitle: null,
+          refusalText: null,
+        },
+        plan: {
+          planId,
+          revision: 1,
+          state: 'open',
+          expiresAt: future,
+          changedBy: null,
+          changedAt: null,
+        },
+        importDisplayId: null,
+        planJobs: null,
+        executionCounts: null,
+        latestActivity: {
+          at,
+          failed: { count: 0, operations: [] },
+          unknown: { count: 0, operations: [] },
+        },
+      }),
+    );
+    const deviceValidationSetup = setup({
+      job: deviceValidation,
+      grants: ['jobs:read'],
+    });
+    const devicePage = deviceValidationSetup.element;
+    expect(deviceValidationSetup.store.resultKind()).toBe('device');
+    expect(devicePage.querySelector('h1')?.textContent?.trim()).toBe(
+      'Validate device import',
+    );
+    expect(text(devicePage)).not.toContain('users.csv');
+    expect(text(devicePage)).not.toContain('Sync changes ·');
+    expect(text(devicePage)).not.toContain('Changes CHG-001');
+    expect(
+      devicePage.querySelector('[aria-label="User import results table"]'),
+    ).toBeNull();
+    expect(activityText(devicePage)).toBe(latestActivityLine(deviceValidation));
+    expect(devicePage.querySelector('.operations')).toBeNull();
+
+    const deviceChange = jobDetailSchema.parse(
+      job({
+        displayId: 'CHG-001',
+        action: 'apply-device-import',
+        entityType: 'device',
+        status: 'completed',
+        scope: { kind: 'devices', deviceCount: 6 },
+        changes: [
+          { field: 'annotatedLocation', mode: 'replace', value: 'North lab' },
+        ],
+        confirmedBy: person,
+        previewDisplayId: 'PV-006',
+        targetOrgUnitPaths: ['/School A'],
+        startedAt: '2026-10-19T10:31:00.000Z',
+        finishedAt: '2026-10-19T10:36:02.000Z',
+        progress: {
+          total: 6,
+          succeeded: 6,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 0,
+        },
+        phase: null,
+        importSummary: null,
+        importSource: null,
+        plan: null,
+        importDisplayId: 'IMP-001',
+        planJobs: null,
+        executionCounts: null,
+        latestActivity: {
+          at,
+          failed: { count: 0, operations: [] },
+          unknown: { count: 0, operations: [] },
+        },
+      }),
+    );
+    const deviceChangeSetup = setup({
+      job: deviceChange,
+      grants: ['jobs:read'],
+      operations: [],
+    });
+    const deviceChangePage = deviceChangeSetup.element;
+    expect(deviceChangeSetup.store.resultKind()).toBe('device');
+    expect(deviceChangePage.querySelector('.result-views')).toBeNull();
+    expect(
+      deviceChangePage.querySelector(
+        '[aria-label="User import results table"]',
+      ),
+    ).toBeNull();
+    expect(deviceChangePage.querySelector('.counters-section')).not.toBeNull();
+    expect(
+      deviceChangePage.querySelector('#operations-title')?.textContent?.trim(),
+    ).toBe('Operation results');
+    expect(text(deviceChangePage)).toContain('Import IMP-001');
+
+    const userPage = setup({
+      job: userValidation(),
+      grants: ['jobs:read'],
+    }).element;
+    expect(text(userPage)).toContain('Sync changes · users.csv');
+    expect(text(userPage)).not.toContain('devices.csv');
+    expect(userPage.querySelector('.counters-section')).toBeNull();
+  });
+
+  it('shows each page with the answers the jobs API gives the four persons', () => {
+    const rows = [changeRow()];
+    const reader = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const globalReader = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const auditor = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const runningValidation = (overrides: Partial<JobDetail> = {}) =>
+      userValidation({
+        status: 'running',
+        finishedAt: null,
+        canCancel: true,
+        progress: {
+          total: 12,
+          succeeded: 4,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 8,
+        },
+        phase: null,
+        plan: null,
+        planJobs: null,
+        importSummary: {
+          mode: 'sync-changes',
+          planState: null,
+          proposed: 0,
+          rejected: 0,
+          refusal: null,
+        },
+        ...overrides,
+      });
+    const runningChange = (overrides: Partial<JobDetail> = {}) =>
+      userChange({
+        status: 'running',
+        finishedAt: null,
+        canCancel: true,
+        progress: {
+          total: 20,
+          succeeded: 7,
+          failed: 1,
+          unknown: 1,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 11,
+        },
+        ...overrides,
+      });
+    const requesterCoverage = [
+      { action: 'jobs:read', coverage: 'all' as const },
+      { action: 'jobs:manage', coverage: 'all' as const },
+      { action: 'users:read', coverage: 'all' as const },
+    ];
+    const requesterNoEyeCoverage = requesterCoverage.filter(
+      (entry) => entry.action !== 'users:read',
+    );
+    // Scoped coverage comes from a role assignment over the target units; no platform grant.
+    const scopedRead = [
+      { action: 'jobs:read', coverage: 'scoped' as const },
+      { action: 'users:read', coverage: 'scoped' as const },
+    ];
+    // A root assignment with descendants covers every unit through scoped coverage;
+    // still no platform grant.
+    const globalRead = [
+      { action: 'jobs:read', coverage: 'scoped' as const },
+      { action: 'users:read', coverage: 'scoped' as const },
+    ];
+
+    // Requester: both pages, the change link, cancel by canCancel, and the eye with User Read.
+    const requesterImp = setup({
+      job: runningValidation(),
+      grants: ['jobs:read', 'jobs:manage', 'users:read'],
+      identityId: person.id,
+      assetCoverage: requesterCoverage,
+    }).element;
+    expect(requesterImp.querySelector('h1')?.textContent?.trim()).toBe(
+      'Validate user import',
+    );
+    expect(button(requesterImp, 'Cancel pending work')).toBeDefined();
+    const requesterChg = setup({
+      job: runningChange(),
+      grants: ['jobs:read', 'jobs:manage', 'users:read'],
+      identityId: person.id,
+      assetCoverage: requesterCoverage,
+      userImportRows: rows,
+      userImportTotals: baseTotals(),
+    }).element;
+    expect(
+      anchorByText(requesterChg, 'Import IMP-001')?.getAttribute('href'),
+    ).toBe('/jobs/IMP-001');
+    expect(
+      link(requesterChg, 'Open details for Avery Chen')?.getAttribute('href'),
+    ).toBe('/users/synthetic-user-1');
+    expect(button(requesterChg, 'Cancel pending work')).toBeDefined();
+
+    // The same requester without User Read keeps both pages and cancel, and loses the eye.
+    const requesterNoEyeChg = setup({
+      job: runningChange(),
+      grants: ['jobs:read', 'jobs:manage'],
+      identityId: person.id,
+      assetCoverage: requesterNoEyeCoverage,
+      userImportRows: rows,
+      userImportTotals: baseTotals(),
+    }).element;
+    expect(
+      anchorByText(requesterNoEyeChg, 'Import IMP-001')?.getAttribute('href'),
+    ).toBe('/jobs/IMP-001');
+    expect(requesterNoEyeChg.querySelector('.user-cell a')).toBeNull();
+    expect(button(requesterNoEyeChg, 'Cancel pending work')).toBeDefined();
+
+    // Job Read over only the target units of the CHG: the IMP answers 404 and the CHG has no link.
+    // The server gives this read-only reader no cancel while work remains.
+    const scopedImp = setup({
+      job: null,
+      missing: true,
+      grants: [],
+      identityId: reader,
+      assetCoverage: scopedRead,
+    }).element;
+    expect(text(scopedImp)).toContain('Job not found');
+    expect(text(scopedImp)).toContain(
+      'This job does not exist or was removed.',
+    );
+    const scopedChg = setup({
+      job: runningChange({ importDisplayId: null, canCancel: false }),
+      grants: [],
+      identityId: reader,
+      assetCoverage: scopedRead,
+      userImportRows: rows,
+      userImportTotals: baseTotals(),
+    }).element;
+    expect(anchorByText(scopedChg, 'Import IMP-001')).toBeUndefined();
+    expect(text(scopedChg)).not.toContain('IMP-001');
+    expect(text(scopedChg).toLowerCase()).not.toContain('validation');
+    expect(
+      link(scopedChg, 'Open details for Avery Chen')?.getAttribute('href'),
+    ).toBe('/users/synthetic-user-1');
+    expect(cancelButton(scopedChg)).toBeNull();
+    expect(button(scopedChg, 'Cancel pending work')).toBeUndefined();
+
+    // Job Read from a root assignment covering every unit: both pages, the link, the eye,
+    // and no cancel without Job Manage.
+    const globalImp = setup({
+      job: runningValidation({ canCancel: false }),
+      grants: [],
+      identityId: globalReader,
+      assetCoverage: globalRead,
+    }).element;
+    expect(globalImp.querySelector('h1')?.textContent?.trim()).toBe(
+      'Validate user import',
+    );
+    expect(cancelButton(globalImp)).toBeNull();
+    expect(button(globalImp, 'Cancel pending work')).toBeUndefined();
+    const globalChg = setup({
+      job: runningChange({ canCancel: false }),
+      grants: [],
+      identityId: globalReader,
+      assetCoverage: globalRead,
+      userImportRows: rows,
+      userImportTotals: baseTotals(),
+    }).element;
+    expect(
+      anchorByText(globalChg, 'Import IMP-001')?.getAttribute('href'),
+    ).toBe('/jobs/IMP-001');
+    expect(
+      link(globalChg, 'Open details for Avery Chen')?.getAttribute('href'),
+    ).toBe('/users/synthetic-user-1');
+    expect(cancelButton(globalChg)).toBeNull();
+    expect(button(globalChg, 'Cancel pending work')).toBeUndefined();
+
+    // Audit alone: both pages and the link, never the cancel, and never the eye.
+    const auditImp = setup({
+      job: runningValidation({ canCancel: false }),
+      grants: ['audit:read'],
+      identityId: auditor,
+      assetCoverage: [],
+    }).element;
+    expect(auditImp.querySelector('h1')?.textContent?.trim()).toBe(
+      'Validate user import',
+    );
+    expect(cancelButton(auditImp)).toBeNull();
+    expect(button(auditImp, 'Cancel pending work')).toBeUndefined();
+    const auditChg = setup({
+      job: runningChange({ canCancel: false }),
+      grants: ['audit:read'],
+      identityId: auditor,
+      assetCoverage: [],
+      userImportRows: rows,
+      userImportTotals: baseTotals(),
+    }).element;
+    expect(anchorByText(auditChg, 'Import IMP-001')?.getAttribute('href')).toBe(
+      '/jobs/IMP-001',
+    );
+    expect(cancelButton(auditChg)).toBeNull();
+    expect(button(auditChg, 'Cancel pending work')).toBeUndefined();
+    expect(auditChg.querySelector('.user-cell a')).toBeNull();
+  });
+
+  it('asks the validation cancel question, writes user sentences, and shows the validation banner', () => {
+    const running = userValidation({
+      status: 'running',
+      finishedAt: null,
+      canCancel: true,
+      progress: {
+        total: 12,
+        succeeded: 4,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 8,
+      },
+      phase: null,
+      plan: null,
+      planJobs: null,
+      importSummary: {
+        mode: 'sync-changes',
+        planState: null,
+        proposed: 0,
+        rejected: 0,
+        refusal: null,
+      },
+      cancelRequest: { at, by: person },
+    });
+    const banner = setup({ job: running, grants: ['jobs:read'] });
+    expect(text(banner.element)).toContain(
+      'Cancellation requested · The job stops within 30 seconds',
+    );
+    expect(text(banner.element)).toContain(
+      'The validation writes no report and no plan. No user changes.',
+    );
+    expect(text(banner.element)).not.toContain('device');
+
+    const request = setup({
+      job: userValidation({
+        ...running,
+        cancelRequest: null,
+      }),
+      grants: ['jobs:read'],
+    });
+    button(request.element, 'Cancel pending work')?.click();
+    request.fixture.detectChanges();
+    const runningDialog = text(
+      request.element.querySelector('[role="alertdialog"]') as HTMLElement,
+    );
+    expect(runningDialog).toContain('The validation stops at its next batch.');
+    expect(runningDialog).toContain('No plan is written. No user changes.');
+    expect(button(request.element, 'Keep validation running')).toBeDefined();
+    expect(button(request.element, 'Stop validation')).toBeDefined();
+    expect(runningDialog).not.toContain('device');
+
+    const waiting = setup({
+      job: userValidation({
+        ...running,
+        status: 'queued',
+        startedAt: null,
+        cancelRequest: null,
+        progress: {
+          total: 12,
+          succeeded: 0,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 12,
+        },
+      }),
+      grants: ['jobs:read'],
+    });
+    button(waiting.element, 'Cancel pending work')?.click();
+    waiting.fixture.detectChanges();
+    const waitingDialog = text(
+      waiting.element.querySelector('[role="alertdialog"]') as HTMLElement,
+    );
+    expect(waitingDialog).toContain('The validation stops at its next batch.');
+    expect(waitingDialog).toContain('No plan is written. No user changes.');
+    expect(button(waiting.element, 'Keep validation waiting')).toBeDefined();
+    expect(button(waiting.element, 'Stop validation')).toBeDefined();
+    expect(waitingDialog).not.toContain('device');
+  });
+
+  it('asks the user change cancel question with its totals and user sentences', () => {
+    const waiting = setup({
+      job: userChange({
+        status: 'queued',
+        startedAt: null,
+        finishedAt: null,
+        canCancel: true,
+        progress: {
+          total: 20,
+          succeeded: 0,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 20,
+        },
+      }),
+      grants: ['jobs:read'],
+      userImportTotals: {
+        users: {
+          all: 20,
+          succeeded: 0,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          cancelled: 0,
+          pending: 20,
+        },
+        changes: {
+          all: 20,
+          succeeded: 0,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          cancelled: 0,
+          pending: 20,
+        },
+      },
+    });
+    button(waiting.element, 'Cancel pending work')?.click();
+    waiting.fixture.detectChanges();
+    const waitingDialog = text(
+      waiting.element.querySelector('[role="alertdialog"]') as HTMLElement,
+    );
+    expect(waitingDialog).toContain(
+      'No operation has started. All 20 operations end Cancelled.',
+    );
+    expect(waitingDialog).toContain(
+      'No request reaches Google. No user changes.',
+    );
+    expect(waitingDialog.toLowerCase()).not.toContain('device');
+
+    const running = setup({
+      job: userChange({
+        status: 'running',
+        finishedAt: null,
+        canCancel: true,
+        progress: {
+          total: 20,
+          succeeded: 7,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 13,
+        },
+      }),
+      grants: ['jobs:read'],
+      userImportTotals: {
+        users: {
+          all: 20,
+          succeeded: 8,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          cancelled: 0,
+          pending: 12,
+        },
+        changes: {
+          all: 20,
+          succeeded: 8,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          cancelled: 0,
+          pending: 12,
+        },
+      },
+    });
+    button(running.element, 'Cancel pending work')?.click();
+    running.fixture.detectChanges();
+    const runningDialog = text(
+      running.element.querySelector('[role="alertdialog"]') as HTMLElement,
+    );
+    expect(runningDialog).toContain('12 of 20 operations are pending.');
+    expect(runningDialog).toContain('The 8 confirmed changes stay.');
+    expect(runningDialog).toContain('Nothing rolls back.');
+    expect(runningDialog.toLowerCase()).not.toContain('device');
+
+    const noCancel = setup({
+      job: userChange({
+        status: 'running',
+        finishedAt: null,
+        canCancel: false,
+      }),
+      grants: ['jobs:read'],
+      userImportTotals: baseTotals(),
+    }).element;
+    expect(button(noCancel, 'Cancel pending work')).toBeUndefined();
+  });
+
+  it('shows no Reconcile and no attention filter for a user change job with Device Write', () => {
+    const { element } = setup({
+      job: userChange(),
+      grants: ['jobs:read', 'devices:write'],
+      userImportRows: [changeRow()],
+      userImportTotals: baseTotals(),
+    });
+    expect(button(element, 'Reconcile')).toBeUndefined();
+    expect(text(element)).not.toContain('needing attention');
+    expect(activityText(element)).not.toContain('reconciliation');
+  });
+
+  it('plan clock: marks an open plan expired after the passed hour', async () => {
+    vi.useFakeTimers();
+    const start = Date.now();
+    const expiresAt = new Date(start + 60 * 60 * 1000).toISOString();
+    const { fixture, element } = setup({
+      job: userValidation({
+        plan: {
+          planId,
+          revision: 1,
+          state: 'open',
+          expiresAt,
+          changedBy: null,
+          changedAt: null,
+        },
+      }),
+      grants: ['jobs:read'],
+    });
+    expect(text(element)).toContain('Plan open');
+    expect(text(element)).not.toContain('Plan expired');
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000 + 1000);
+    fixture.detectChanges();
+    expect(text(element)).toContain('Plan expired');
+    expect(text(element)).not.toContain('Plan open');
+    expect(activityText(element)).toBe(
+      `${formatTime(at)} · 12 rows checked. Plan expired.`,
+    );
   });
 });
 

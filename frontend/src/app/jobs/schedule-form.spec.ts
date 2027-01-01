@@ -112,6 +112,7 @@ describe('ScheduleForm', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     document.querySelectorAll('.cdk-overlay-container').forEach((node) => {
       node.innerHTML = '';
     });
@@ -412,6 +413,8 @@ describe('ScheduleForm', () => {
   });
 
   it('shows the end-date error and blocks the body before the start date', () => {
+    // An empty date picker opens at the month of the system clock, not at the `now` input.
+    vi.useFakeTimers({ now: NOW, toFake: ['Date'] });
     const { fixture, lastBody } = setup({ savedZone: 'America/New_York' });
 
     const toggle = fieldByLabel(fixture, 'End date').querySelector(

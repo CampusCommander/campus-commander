@@ -1,6 +1,6 @@
 # Google users and custom attributes
 
-Status: slice S1 signed off on 2026-11-18, slice S2 signed off on 2026-11-24, slice S3 signed off on 2026-11-28, and slice S4 signed off on 2026-12-30 ([S4 sign-off](#s4-sign-off--2026-12-30)). The live read-only check stays open. On 2026-12-24 the owner approved the S5 screens, and the S5 build started ([S5](#slice-s5-export-and-import)). Export and Reports are on `main` (PR #609) and their rehearsal runs. Import follows after the owner signs off Export and Reports.
+Status: slice S1 signed off on 2026-11-18, slice S2 signed off on 2026-11-24, slice S3 signed off on 2026-11-28, and slice S4 signed off on 2026-12-30 ([S4 sign-off](#s4-sign-off--2026-12-30)). The live read-only check stays open. On 2026-12-24 the owner approved the S5 screens, and the S5 build started ([S5](#slice-s5-export-and-import)). Part 1 of S5, Export and Reports, signed off on 2026-12-31 ([sign-off](#s5-export-and-reports-sign-off--2026-12-31)). Part 2, Import, is in build.
 On 2026-11-16 the owner answered questions U1 to U7 and approved the screens. The [design addendum](../superpowers/specs/2026-11-16-user-management-design.md) holds the card plan.
 
 On 2026-11-01 the owner started this workflow, development order step 6 (gap G19). Owner, in the main chat:
@@ -328,6 +328,43 @@ Each item is an engineering default. The owner can change each one.
 14. A user is stale 24 hours after the last Google read, as in the built Users grid. Export and import each hold at most 50,000 rows.
 15. S5 adds no schedule and no removal step. All files stay, under the owner's [rule of 2026-12-11 for every job](../research/job-execution-technical-design.md#22-same-pattern-rule-2026-12-11).
 16. The person who started a job downloads its file with User Read. Each other person needs access to the job and User Read for each target OU of the job. This also holds for a person with Audit.
+
+### S5 Export and Reports sign-off — 2026-12-31
+
+On 2026-12-31 the owner signed off part 1 of Users S5, Export and Reports.
+The eng-lead asked in the main chat, after the rehearsal: "Do you accept Export and Reports?"
+The three numbered choices are eng-lead wording:
+
+1. "Accept (my recommendation): I record it and start Import."
+   Owner, in the main chat: "1 accept, go ahead and start Import". This is the whole owner text.
+2. "Change something: tell me what."
+3. "Try it first: I'll set up a test copy for you."
+
+The answer chose choice 1.
+
+The same message named three items, and the answer accepts them:
+
+- The button counts each selected user ("Export 3 users"), also when the file holds fewer. The next step says how many were left out.
+- A value that ends with `;` or is extremely long shows as `[read only]`. Such a value can break the file in Excel.
+- The answer accepts 27 strings that are not in the approved pictures. The owner approved the pictures on 2026-12-24.
+
+The message also said that nothing deletes the uploaded import files yet, up to 1 GB each.
+It named this as a later Import matter.
+The owner gave no separate answer on it.
+The deletion of uploaded import files stays open for the Import sign-off.
+
+Evidence:
+
+- Build PRs: #549, #551, #552, #553, #562, #564, #566, #575, #583, #584, #589, #596, #609, and #611.
+- QA rehearsal `t_139af2c8` ran at `6c3e0687` plus its own test files, on admin-sdk-mock 0.7.0, tier `small`. One complete run passed on 2026-12-31. A person with access to two OUs selected three users. One of them was outside the export access. Export and Reports each gave a CSV file with the two right users. The rows, columns, and values were correct. The job page gave the same files. A search of the logs and 16 job tables found no personal value of the marked users.
+
+Not verified:
+
+- Security did not approve the rehearsal script and found no leak in the app. The script can miss some faults, also in the log search and in the file check. It is not on `main`.
+- PR #611 changed the CSV reader and the cell check after the base of the rehearsal. The automated export test on the mock stack passed on the later code. The browser steps did not run again.
+- Export against live Google data.
+- The screen for more than 50,000 users, and the browser zoom of 200%. A smaller window stood in for the zoom.
+- The rehearsal did not open the files in Excel or Google Sheets, and it used Chromium only.
 
 ## Later: create Google users
 

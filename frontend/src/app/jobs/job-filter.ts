@@ -27,7 +27,7 @@ import {
   JOB_FILTER_FIELDS,
   JOB_STATUSES,
   JOB_STATUS_LABELS,
-  actionLabel,
+  actionFilterLabel as actionLabel,
   dateTimeInputToIso,
   dateTimeInputValue,
   lastSevenDays,

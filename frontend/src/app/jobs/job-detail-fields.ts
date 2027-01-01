@@ -1,6 +1,7 @@
 import {
   DEPROVISION_REASON_LABELS,
   DEVICE_UPDATE_FIELD_LABELS,
+  EDIT_IMPORT_MODE_LABELS,
   jobOperationFieldSchema,
   type JobAccountRowsPage,
   type JobCommandState,
@@ -27,9 +28,11 @@ import {
   exportRows,
   formatDuration,
   formatTimestamp,
+  importPlanLine as importSummaryPlanLine,
   jobNouns,
   refreshReadText,
   scopeLabel,
+  userImportProgress,
 } from './job-fields';
 
 /** The outcome tones of the shared status chip (UI-04). */
@@ -217,6 +220,13 @@ export function openAccountCounters(
   return jobCounters(job).map((counter) =>
     mixed.includes(counter.key) ? { ...counter, value: null } : counter,
   );
+}
+
+/** The counters of a user change job before its first row totals: each count reads the dash. */
+export function openUserImportCounters(
+  job: Parameters<typeof jobCounters>[0],
+): readonly JobCounter[] {
+  return jobCounters(job).map((counter) => ({ ...counter, value: null }));
 }
 
 /** The failed, unknown, and expired operations that the attention filter reads. */
@@ -417,13 +427,16 @@ export function canReconcile(
 ): boolean {
   if (auth.metadata()?.phase !== 3) return false;
   if (isCommandJob(job)) return false;
-  // A value job and an account job have no item read, so Jobs.reconcile refuses both with 404.
+  // A value row, an account row, and a user import job offer none, because Jobs.reconcile
+  // refuses every such job with 404.
   if (
     isAccountJob(job) ||
     job.action === 'set-attributes' ||
     job.action === 'create-category' ||
     job.action === 'edit-category' ||
-    job.action === 'delete-category'
+    job.action === 'delete-category' ||
+    job.action === 'validate-user-import' ||
+    job.action === 'apply-user-import'
   )
     return false;
   const own = job.requestedBy.id === auth.session()?.identity.id;
@@ -504,7 +517,8 @@ export function cancelState(job: JobDetail): CancelState {
   if (
     job.action === 'export-devices' ||
     job.action === 'export-users' ||
-    job.action === 'validate-device-import'
+    job.action === 'validate-device-import' ||
+    job.action === 'validate-user-import'
   )
     return 'request';
   return (job.progress.pending ?? 0) > 0 ? 'request' : 'none';
@@ -541,6 +555,11 @@ export function cancelBanner(job: Pick<JobDetail, 'action'>): CancelBannerCopy {
       title: 'Sent commands still run on their devices',
       body: 'Campus Commander sends no new command. Each sent command runs when its device connects, or it expires. Nothing rolls back.',
     };
+  if (job.action === 'validate-user-import')
+    return {
+      title: 'The job stops within 30 seconds',
+      body: 'The validation writes no report and no plan. No user changes.',
+    };
   return {
     title: 'The job stops within 30 seconds',
     body: 'Requests already sent to Google finish and keep their results. Pending operations that have not reached Google end Cancelled. Nothing rolls back.',
@@ -572,8 +591,12 @@ function confirmedNoun(job: JobDetail): { one: string; many: string } {
   )
     return { one: 'command', many: 'commands' };
   // An import job counts changes: a field change and a status change are one each. An account
-  // job counts one change for each user.
-  if (job.action === 'apply-device-import' || isAccountJob(job))
+  // job counts one change for each user. A user change job counts its users as an account job.
+  if (
+    job.action === 'apply-device-import' ||
+    job.action === 'apply-user-import' ||
+    isAccountJob(job)
+  )
     return { one: 'change', many: 'changes' };
   return { one: 'update', many: 'updates' };
 }
@@ -589,6 +612,36 @@ export function importPlanLine(
   return importId ? `Import ${importId}` : null;
 }
 
+/** The mode and file name line of a user validation identity card. */
+export function userImportSourceLine(
+  job: Pick<JobDetail, 'action' | 'importSummary' | 'importSource'>,
+): string | null {
+  if (job.action !== 'validate-user-import' || !job.importSummary) return null;
+  const mode = EDIT_IMPORT_MODE_LABELS[job.importSummary.mode];
+  const name = job.importSource?.name;
+  return name ? `${mode} · ${name}` : mode;
+}
+
+/**
+ * The plan line of a user validation identity card. An open plan whose deadline passed
+ * reads Plan expired, as the list row does.
+ */
+export function userImportPlanLine(
+  job: Pick<JobDetail, 'action' | 'status' | 'importSummary' | 'plan'>,
+  now: number = Date.now(),
+): string | null {
+  if (job.action !== 'validate-user-import' || !job.importSummary) return null;
+  if (job.plan?.state === 'open' && Date.parse(job.plan.expiresAt) <= now)
+    return 'Plan expired';
+  // A run that has not finished with a report and holds no plan state shows no plan line.
+  if (!job.importSummary.planState) {
+    const finishedWithReport =
+      job.status === 'completed' || job.status === 'completed-with-errors';
+    if (!finishedWithReport || job.importSummary.refusal) return null;
+  }
+  return importSummaryPlanLine(job.importSummary);
+}
+
 /**
  * The question of one cancel (choices 3 to 7, the O1 refresh ruling, and state 25).
  * A running job names the pending count and the work already sent.
@@ -598,6 +651,24 @@ export function cancelQuestion(job: JobDetail): CancelQuestion {
   const title = `Cancel pending work on ${job.displayId}?`;
   const confirmLabel = 'Cancel pending work';
   const succeeded = job.progress.succeeded;
+  if (job.action === 'validate-user-import') {
+    const stopsBeforeWork =
+      job.status === 'accepted' ||
+      job.status === 'queued' ||
+      job.status === 'held' ||
+      job.status === 'awaiting-devices';
+    return {
+      title,
+      paragraphs: [
+        'The validation stops at its next batch.',
+        'No plan is written. No user changes.',
+      ],
+      dismissLabel: stopsBeforeWork
+        ? 'Keep validation waiting'
+        : 'Keep validation running',
+      confirmLabel: 'Stop validation',
+    };
+  }
   if (job.action === 'export-devices' || job.action === 'export-users') {
     const rows = exportRows(job);
     const written = countText(rows.written);
@@ -678,7 +749,7 @@ export function cancelQuestion(job: JobDetail): CancelQuestion {
         total === 1
           ? `No operation has started. The ${countText(total)} operation ends Cancelled.`
           : `No operation has started. All ${countText(total)} operations end Cancelled.`,
-        isAccountJob(job)
+        isAccountJob(job) || job.action === 'apply-user-import'
           ? 'No request reaches Google. No user changes.'
           : `No request reaches Google. The ${countText(devices)} ${
               devices === 1 ? 'device keeps its' : 'devices keep their'
@@ -915,7 +986,7 @@ export function reconciliationSentence(
 function unknownCountSentence(job: JobDetail): string {
   const { count } = job.latestActivity.unknown;
   const operations = countLabel(count, 'operation', 'operations');
-  return isAccountJob(job)
+  return isAccountJob(job) || job.action === 'apply-user-import'
     ? `${operations} ${count === 1 ? 'has' : 'have'} an unknown outcome.`
     : `${operations} ${count === 1 ? 'requires' : 'require'} reconciliation before any retry.`;
 }
@@ -955,7 +1026,11 @@ function sampleDevices<T extends { deviceId: string; operationId: string }>(
 
 /** The noun of the confirmed operations in a write job (G12 A, string 11). */
 function writeSubject(job: JobDetail): { one: string; many: string } {
-  if (job.action === 'apply-device-import' || isAccountJob(job))
+  if (
+    job.action === 'apply-device-import' ||
+    job.action === 'apply-user-import' ||
+    isAccountJob(job)
+  )
     return { one: 'change', many: 'changes' };
   return job.action === 'disable-devices' ||
     job.action === 'reenable-devices' ||
@@ -1127,6 +1202,13 @@ function exportActivityLine(job: JobDetail): string {
   }
 }
 
+/** The Latest activity line of a user validation: the time and both list lines as sentences. */
+function userImportActivityLine(job: JobDetail): string {
+  const time = formatTime(job.latestActivity.at);
+  const [first, second] = userImportProgress(job);
+  return `${time} · ${first}. ${second}.`;
+}
+
 /**
  * The Latest activity line of section 2.5. Sample lines name each failed and unknown
  * operation of the whole job. Counters supply the time and totals when no sample exists.
@@ -1138,6 +1220,7 @@ export function latestActivityLine(job: JobDetail): string {
   if (job.action === 'refresh-inventory') return refreshCounterLine(job);
   if (job.action === 'export-devices' || job.action === 'export-users')
     return exportActivityLine(job);
+  if (job.action === 'validate-user-import') return userImportActivityLine(job);
   if (isCommandJob(job)) return commandCounterLine(job);
   const cancelled = job.status === 'cancelled';
   const jobSubject: FailureSubject =
