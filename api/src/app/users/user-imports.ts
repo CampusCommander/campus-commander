@@ -221,7 +221,7 @@ interface UploadCsvMapping {
 
 interface OpenUploadCsv {
   iterator: AsyncIterator<Buffer>;
-  decoder: TextDecoder;
+  decoder: InstanceType<typeof TextDecoder>;
   reader: ReturnType<typeof createCsvReader>;
   pending: CsvRecord[];
   ended: boolean;
