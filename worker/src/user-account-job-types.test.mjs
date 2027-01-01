@@ -1265,7 +1265,7 @@ test('the worker registers the account type beside the value type, and no reset 
   );
   assert.match(
     frame,
-    /defineJobTypes\(\s*\.\.\.userAttributeJobTypes\(userWrites\),\s*\.\.\.userAccountJobTypes\(userWrites\),\s*\);/,
+    /defineJobTypes\(\s*\.\.\.userAttributeJobTypes\(userWrites\),\s*\.\.\.userAccountJobTypes\(userWrites\),\s*\.\.\.userImportApplyJobTypes\(userWrites\),\s*\);/,
   );
   assert.equal(source.includes('userPasswordReset'), false);
 });

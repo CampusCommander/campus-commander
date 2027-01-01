@@ -3,6 +3,7 @@ import {
   ConflictException,
   Controller,
   Get,
+  HttpCode,
   Param,
   Post,
   Query,
@@ -14,11 +15,13 @@ import type { Response } from 'express';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
+  userImportExecuteRequestSchema,
   userImportPlanCancelRequestSchema,
   userImportRevalidateRequestSchema,
   userImportReportQuerySchema,
   userImportUploadQuerySchema,
   type AssetAction,
+  type UserImportExecuteAnswer,
   type UserImportPlanCancelAnswer,
   type UserImportReceipt,
   type UserImportReport,
@@ -35,12 +38,14 @@ import {
   USER_IMPORT_DOWNLOAD_ACTIONS,
   UserImports,
 } from './user-imports';
+import { UserImportExecute } from './user-import-execute';
 import { UsersService } from './users.service';
 
 /**
- * The import routes of the user export and import workflow, without Execute (user export and
- * import design sections 4, 5, and 10; card S5-B7). The upload takes the raw file as `text/csv`.
- * Every other route takes JSON, because `AuthGuard` refuses any other body type.
+ * The import routes of the user export and import workflow (user export and import design sections
+ * 4, 5, and 10; cards S5-B7 and S5-B8). The upload takes the raw file as `text/csv`. Every other
+ * route takes JSON, because `AuthGuard` refuses any other body type. Execute opens the write to
+ * Google through the change job.
  */
 @Controller('api/users/imports')
 @UseGuards(AuthGuard)
@@ -48,6 +53,7 @@ export class UserImportsController {
   constructor(
     private readonly users: UsersService,
     private readonly imports: UserImports,
+    private readonly executeFlow: UserImportExecute,
     private readonly auth: AuthService,
   ) {}
 
@@ -167,6 +173,25 @@ export class UserImportsController {
       current,
       displayId,
       () => this.users.attributeCategories(request.session),
+      request.correlationId,
+    );
+  }
+
+  /** Execute the validated plan of a named validation job (card S5-B8 scope item 1). */
+  @Post(':displayId/execute')
+  @HttpCode(200)
+  async execute(
+    @Req() request: AuthenticatedRequest,
+    @Param('displayId') displayId: string,
+    @Body() body: unknown,
+  ): Promise<UserImportExecuteAnswer> {
+    const input = userImportExecuteRequestSchema.parse(body);
+    const current = await this.current(request, USER_IMPORT_ACTIONS);
+    return await this.executeFlow.execute(
+      request.session,
+      current,
+      displayId,
+      input,
       request.correlationId,
     );
   }

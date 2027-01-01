@@ -537,6 +537,91 @@ test('a validation job answers its four phase kinds', () => {
   );
 });
 
+test('S5-B8 executionPhase answers the user validation refresh and compare phases', () => {
+  const base = {
+    type: 'userImportValidate',
+    action: 'validate-user-import',
+    status: 'running',
+  };
+  assert.deepEqual(
+    executionPhase(
+      {
+        ...base,
+        currentStep: 'selectStale',
+        steps: [
+          step({
+            step_name: 'selectStale',
+            status: 'running',
+            item_total: 5,
+            items_finished: 0,
+            success_sum: 0,
+            failure_sum: 0,
+          }),
+          step({
+            step_name: 'fetchFromApi',
+            status: 'pending',
+            batch_count: 1,
+            item_total: 5,
+            items_finished: 0,
+            success_sum: 0,
+            failure_sum: 0,
+          }),
+        ],
+      },
+      JOB_TYPE_READS,
+    ),
+    { name: 'refresh', done: 0, total: null },
+  );
+  assert.deepEqual(
+    executionPhase(
+      {
+        ...base,
+        currentStep: 'fetchFromApi',
+        steps: [
+          step({
+            step_name: 'selectStale',
+            status: 'succeeded',
+            item_total: 5,
+            items_finished: 5,
+            success_sum: 5,
+            failure_sum: 0,
+          }),
+          step({
+            step_name: 'fetchFromApi',
+            status: 'running',
+            batch_count: 1,
+            item_total: 5,
+            items_finished: 0,
+            success_sum: 2,
+            failure_sum: 1,
+          }),
+        ],
+      },
+      JOB_TYPE_READS,
+    ),
+    { name: 'refresh', done: 3, total: 5 },
+  );
+  assert.deepEqual(
+    executionPhase(
+      {
+        ...base,
+        currentStep: 'validateRows',
+        steps: [
+          step({
+            step_name: 'validateRows',
+            status: 'running',
+            batch_count: 2,
+            item_total: 5,
+            items_finished: 3,
+          }),
+        ],
+      },
+      JOB_TYPE_READS,
+    ),
+    { name: 'compare', done: 3, total: 5 },
+  );
+});
+
 test('only an export or validation action carries a phase', () => {
   // Guard G10: the mutation answers a phase for every action that holds a phases entry. The
   // contract refine of jobSummarySchema refuses a phase outside the two file actions.

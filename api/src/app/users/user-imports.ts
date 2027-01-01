@@ -11,6 +11,7 @@ import * as z from 'zod';
 import {
   CSV_MAX_CELL_LENGTH,
   USER_IMPORT_PAGE_SIZE,
+  USER_IMPORT_NOT_RUN_TEXTS,
   USER_IMPORT_WARNING_MAX_LENGTH,
   createCsvReader,
   createCsvWriter,
@@ -22,6 +23,7 @@ import {
   userEditUnguardCell,
   userEditUserIdAnswer,
   userImportJobOptionsSchema,
+  userImportNotRunFileSchema,
   userImportPlanCancelAnswerSchema,
   userImportReceiptSchema,
   userImportRefusedRowSchema,
@@ -36,6 +38,7 @@ import {
   type UserAttributeCategories,
   type UserEditCellKind,
   type UserImportJobOptions,
+  type UserImportNotRunFile,
   type UserImportPlanCancelAnswer,
   type UserImportPlanCancelRequest,
   type UserImportReceipt,
@@ -50,6 +53,7 @@ import {
 import {
   batchPath,
   batchResultsPath,
+  importNotRunPath,
   jobConfigPath,
   stepIndexPath,
   uploadPath,
@@ -128,10 +132,10 @@ const REPEAT_WAIT_ATTEMPTS = 40;
 const REPEAT_WAIT_MILLIS = 25;
 
 /** The answer of `cc.read_import_job` with the requester that the function names. */
-const userImportReadJobSchema = readImportJobSchema.extend({
+export const userImportReadJobSchema = readImportJobSchema.extend({
   requestedBy: z.uuid(),
 });
-type StoredUserImportJob = z.infer<typeof userImportReadJobSchema>;
+export type StoredUserImportJob = z.infer<typeof userImportReadJobSchema>;
 
 /**
  * One statement reads the job, the file rule of its execution, and both scope revisions. The
@@ -196,11 +200,11 @@ const sourceRecordSchema = z.union([
 type SourceRecordValue = z.infer<typeof sourceRecordSchema>;
 
 /** One batchResults file of `validateRows`, as the step wrote it. */
-const validateBatchSchema = z.object({
+export const validateBatchSchema = z.object({
   success: z.array(z.record(z.string(), userImportValidatedRowSchema)),
   failure: z.array(z.record(z.string(), userImportRefusedRowSchema)),
 });
-type ValidateBatchValue = z.infer<typeof validateBatchSchema>;
+export type ValidateBatchValue = z.infer<typeof validateBatchSchema>;
 
 interface MergedEntry {
   row: number | null;
@@ -417,18 +421,30 @@ export class UserImports {
             visible.job.plan,
           )
         : null;
-    const total = this.viewTotal(
-      query.view,
-      counts.rejected,
-      outputs.warnings,
-      summary,
-    );
+    const notRun =
+      query.view === 'not-run' ? await this.notRunRowsOf(visible.job) : null;
+    const total =
+      query.view === 'not-run'
+        ? (notRun?.rows.length ?? 0)
+        : this.viewTotal(
+            query.view,
+            counts.rejected,
+            outputs.warnings,
+            summary,
+          );
     const pageCount = Math.max(1, Math.ceil(total / USER_IMPORT_PAGE_SIZE));
     const page = Math.min(query.page, pageCount - 1);
     const offset = page * USER_IMPORT_PAGE_SIZE;
     const rows =
       query.view === 'not-run'
-        ? []
+        ? notRun === null
+          ? []
+          : await this.notRunPage(
+              visible.job.jobId,
+              ready.executionId,
+              notRun,
+              offset,
+            )
         : await this.pageRows(
             visible.job.jobId,
             ready.executionId,
@@ -878,6 +894,75 @@ export class UserImports {
         new Error('The report page rows do not match the results.'),
       );
     return rows;
+  }
+
+  /** The `importNotRun.json` of an executed plan, through the change job of the plan. */
+  private async notRunRowsOf(
+    job: StoredUserImportJob,
+  ): Promise<UserImportNotRunFile | null> {
+    if (job.plan?.state !== 'executed' || job.applyJob == null) return null;
+    return await this.readJsonFile(
+      importNotRunPath(job.applyJob.jobId),
+      userImportNotRunFileSchema,
+    );
+  }
+
+  /**
+   * One page of the `not-run` view. The file names each row's place and reason alone, so the page
+   * opens the validation files of its own rows alone and gives the validated values with the fixed
+   * reason text (card S5-B8 scope 5).
+   */
+  private async notRunPage(
+    jobId: string,
+    executionId: string,
+    file: UserImportNotRunFile,
+    offset: number,
+  ): Promise<UserImportReportRow[]> {
+    const picked = file.rows.slice(offset, offset + USER_IMPORT_PAGE_SIZE);
+    if (picked.length === 0) return [];
+    const batches = [...new Set(picked.map((entry) => entry.batch))];
+    const validatedByBatch = new Map<
+      number,
+      Map<
+        number,
+        { userId: string; value: z.infer<typeof userImportValidatedRowSchema> }
+      >
+    >();
+    for (const batch of batches) {
+      const batchValue = await this.validateBatchOf(jobId, executionId, batch);
+      const byRow = new Map<
+        number,
+        { userId: string; value: z.infer<typeof userImportValidatedRowSchema> }
+      >();
+      for (const item of batchValue.success) {
+        for (const [userId, value] of Object.entries(item)) {
+          byRow.set(value.row, { userId, value });
+        }
+      }
+      validatedByBatch.set(batch, byRow);
+    }
+    return picked.map((entry) => {
+      const found = validatedByBatch.get(entry.batch)?.get(entry.row);
+      if (found === undefined)
+        throw storeFaultOf(
+          new Error('The not-run file names a row without a validated value.'),
+        );
+      const { userId, value } = found;
+      return {
+        row: value.row,
+        userId,
+        userName: value.userName,
+        primaryEmail: value.primaryEmail,
+        googleRole: value.googleRole,
+        changes: value.changes,
+        reasons: [],
+        warnings: [],
+        notRun: {
+          reason: entry.reason,
+          text: USER_IMPORT_NOT_RUN_TEXTS[entry.reason],
+        },
+      };
+    });
   }
 
   /** The `validateRows` step index, with each batch and its first row. */

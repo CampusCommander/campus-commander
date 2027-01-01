@@ -7,6 +7,7 @@ import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import esbuild from 'esbuild';
 import { userAccountFailureText } from '@campus/application-contracts';
@@ -207,11 +208,15 @@ function changeAt(index) {
   };
 }
 
-/** The changes as the answer shows them: an attribute new value is the wire value alone. */
+/** The changes as the answer shows them: an attribute holds its values without the Google type. */
 function wireChangeAt(index) {
   const change = changeAt(index);
   if (change.type !== 'attribute') return change;
-  return { ...change, newValue: `new-${index}` };
+  return {
+    ...change,
+    currentValue: `old-${index}`,
+    newValue: `new-${index}`,
+  };
 }
 
 function userOf(userId, changes, userName = `Example ${userId}`) {
@@ -264,10 +269,11 @@ async function seed({
   displayId = 'CHG-001',
   type = 'userImportApply',
   notRun = 0,
+  itemsOverride = null,
 }) {
   const jobId = randomUUID();
   const executionId = randomUUID();
-  const items = users.map(itemOf);
+  const items = itemsOverride ?? users.map(itemOf);
   if (config)
     await store.writeJson(
       jobConfigPath(jobId),
@@ -1067,4 +1073,44 @@ test('S5-B6 a wrong count in importUsers.json answers 503', async () => {
   const answer = await get(ROUTE);
   assert.equal(answer.status, 503);
   assert.deepEqual(answer.body, { reason: 'job-store-unavailable' });
+});
+
+test('S5-B8 rows currentValue holds no Google type and a stored value that breaks a rule does not throw', async () => {
+  const users = [userOf('u1', 2)];
+  const longList = Array.from({ length: 151 }, (_, index) => ({
+    value: `v-${index}`,
+    type: 'work',
+    customType: 'club',
+  }));
+  const item = {
+    u1: {
+      row: 2,
+      primaryEmail: 'u1@example.org',
+      changes: [
+        {
+          type: 'attribute',
+          attribute: 'attr:School.Field1',
+          label: 'Field 1',
+          currentValue: [{ value: 'kept-a', type: 'home', customType: 'club' }],
+          newValue: 'new-a',
+        },
+        {
+          type: 'attribute',
+          attribute: 'attr:School.Field2',
+          label: 'Field 2',
+          currentValue: longList,
+          newValue: 'new-b',
+        },
+      ],
+    },
+  };
+  await seed({ users, itemsOverride: [item] });
+  const answer = await read(ROUTE);
+  assert.equal(answer.rows.length, 1);
+  const changes = answer.rows[0].changes;
+  assert.ok(isDeepStrictEqual(changes[0].currentValue, ['kept-a']));
+  assert.equal(changes[0].newValue, 'new-a');
+  assert.equal(changes[1].currentValue.length, 151);
+  assert.equal(changes[1].currentValue[150], 'v-150');
+  assert.equal(changes[1].newValue, 'new-b');
 });

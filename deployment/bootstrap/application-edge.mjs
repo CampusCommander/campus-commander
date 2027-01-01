@@ -154,8 +154,8 @@ const deviceImportRejected = new RegExp(
 const deviceImportWrite = new RegExp(
   `^/api/devices/imports(?:/${importDisplayIdPath}/(?:revalidate|execute|cancel)|/drive)?$`,
 );
-// Users S5-B7: the user import validation routes without Execute. `report` and `rejected` are
-// reads; `cancel`, `revalidate`, and the upload are POST alone. `execute` and `drive` stay closed.
+// Users S5-B8: `report` and `rejected` are reads; the upload, `cancel`, `revalidate`, and
+// `execute` are POST alone under the default 4,096-byte cap. `drive` and `file` stay closed.
 const userImportReport = new RegExp(
   `^/api/users/imports/${importDisplayIdPath}/report$`,
 );
@@ -163,7 +163,7 @@ const userImportRejected = new RegExp(
   `^/api/users/imports/${importDisplayIdPath}/rejected$`,
 );
 const userImportWrite = new RegExp(
-  `^/api/users/imports(?:/${importDisplayIdPath}/(?:cancel|revalidate))?$`,
+  `^/api/users/imports(?:/${importDisplayIdPath}/(?:cancel|revalidate|execute))?$`,
 );
 // The two paths that stream their body. Every other POST buffers its body under a cap.
 export const importUploadPath = ['/api/devices/imports', '/api/users/imports'];

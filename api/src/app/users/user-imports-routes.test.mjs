@@ -25,12 +25,15 @@ import {
   userEditHeaders,
   userImportJobOptionsSchema,
   USER_EDIT_LINE_MAX_BYTES,
+  USER_IMPORT_CONFIRM_PHRASE,
+  USER_IMPORT_NOT_RUN_TEXTS,
   USER_IMPORT_REJECTION_TEXTS,
 } from '@campus/application-contracts';
 import {
   batchPath,
   batchResultsPath,
   createJobFileStore,
+  importNotRunPath,
   jobConfigPath,
   resultsPath,
   stepIndexPath,
@@ -209,7 +212,7 @@ const jobOf = (over = {}) => ({
           changedAt: null,
         }
       : over.plan,
-  applyJob: null,
+  applyJob: over.applyJob ?? null,
 });
 
 async function answer(text, values) {
@@ -318,6 +321,7 @@ before(async () => {
   const [
     controllerModule,
     serviceModule,
+    executeModule,
     startModule,
     guardModule,
     securityModule,
@@ -326,6 +330,7 @@ before(async () => {
   ] = await Promise.all([
     import('./user-imports.controller.ts'),
     import('./user-imports.ts'),
+    import('./user-import-execute.ts'),
     import('../jobs/job-start.ts'),
     import('../auth/auth.guard.ts'),
     import('../security.ts'),
@@ -334,6 +339,7 @@ before(async () => {
   ]);
   const { UserImportsController } = controllerModule;
   const { UserImports } = serviceModule;
+  const { UserImportExecute } = executeModule;
   revalidateJobId = serviceModule.userImportRevalidateJobId;
   const { JobStart } = startModule;
   const { AuthGuard } = guardModule;
@@ -403,9 +409,15 @@ before(async () => {
     sync: (...args) => users.sync(...args),
     attributeCategories: (...args) => users.attributeCategories(...args),
   };
+  const executeProxy = {
+    execute: async (...args) => {
+      world.executeCalls.push(args);
+      return world.executeAnswer;
+    },
+  };
   Reflect.defineMetadata(
     'design:paramtypes',
-    [UsersService, UserImports, AuthService],
+    [UsersService, UserImports, UserImportExecute, AuthService],
     UserImportsController,
   );
   class UserImportRoutesModule {}
@@ -417,6 +429,7 @@ before(async () => {
         useValue: usersProxy,
       },
       { provide: UserImports, useValue: service },
+      { provide: UserImportExecute, useValue: executeProxy },
       { provide: AuthService, useValue: authService },
     ],
   })(UserImportRoutesModule);
@@ -474,6 +487,25 @@ beforeEach(async () => {
     cancelCalls: [],
     laterCalls: [],
     peopleCalls: [],
+    executeCalls: [],
+    executeAnswer: {
+      plan: {
+        planId: executionOne,
+        revision: 2,
+        state: 'executed',
+        expiresAt: at(HOUR),
+        changedBy: actor,
+        changedAt: at(0),
+      },
+      receipt: {
+        jobId: '77777777-7777-4777-8777-777777777777',
+        displayId: 'CHG-001',
+        action: 'apply-user-import',
+        status: 'accepted',
+        userCount: 1,
+      },
+      notRunCount: 2,
+    },
     laterRow: null,
     readJsonPaths: [],
     openReads: [],
@@ -567,6 +599,8 @@ const cancel = (displayId, body) =>
   postJson(`/api/users/imports/${displayId}/cancel`, body);
 const revalidate = (displayId, body = {}) =>
   postJson(`/api/users/imports/${displayId}/revalidate`, body);
+const execute = (displayId, body) =>
+  postJson(`/api/users/imports/${displayId}/execute`, body);
 const report = (displayId, query = '') =>
   get(`/api/users/imports/${displayId}/report${query}`);
 const download = (displayId) => get(`/api/users/imports/${displayId}/rejected`);
@@ -812,6 +846,65 @@ test('S5-B7 coverage the cancel and the repeat each check the three actions alon
     expectedOrder,
     'The repeat checks the three actions in order after the connection read.',
   );
+});
+
+test('S5-B8 execute route checks the three actions, parses the body, and answers 200 through the execute service', async () => {
+  const all = ['users:read', 'users:write', 'users:bulk-actions'];
+  const expectedOrder = [
+    'sync',
+    'coverage users:read',
+    'coverage users:write',
+    'coverage users:bulk-actions',
+  ];
+  for (const missing of all) {
+    world.coverageChecks = [];
+    world.order = [];
+    world.executeCalls = [];
+    world.allowed = new Set(all.filter((action) => action !== missing));
+    const body = {
+      planId: '55555555-5555-4555-8555-555555555555',
+      planRevision: 1,
+      typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+    };
+    const refused = await execute('IMP-001', body);
+    assert.equal(refused.status, 403, `${missing}: ${refused.text}`);
+    settled(
+      world.coverageChecks,
+      all.slice(0, all.indexOf(missing) + 1),
+      `execute ${missing}`,
+    );
+    assert.equal(world.executeCalls.length, 0, missing);
+  }
+  world.allowed = new Set(all);
+  world.coverageChecks = [];
+  world.order = [];
+  world.executeCalls = [];
+  const input = {
+    planId: '55555555-5555-4555-8555-555555555555',
+    planRevision: 1,
+    typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
+  };
+  const answered = await execute('IMP-001', input);
+  assert.equal(answered.status, 200, answered.text);
+  assert.ok(isDeepStrictEqual(answered.json, world.executeAnswer));
+  assert.equal(world.executeCalls.length, 1);
+  assert.equal(world.executeCalls[0][2], 'IMP-001');
+  assert.ok(isDeepStrictEqual(world.executeCalls[0][3], input));
+  settled(
+    world.coverageChecks,
+    all,
+    'The execute checks the three actions in order.',
+  );
+  settled(
+    world.order.slice(0, 4),
+    expectedOrder,
+    'The execute checks the three actions after the connection read.',
+  );
+  world.executeCalls = [];
+  const unknownKey = await execute('IMP-001', { ...input, extra: 1 });
+  assert.equal(unknownKey.status, 400, unknownKey.text);
+  assert.equal(world.executeCalls.length, 0);
+  settled(world.coverageChecks, all, 'A refused body runs no coverage check.');
 });
 
 test('S5-B7 coverage the report and the file check users read alone', async () => {
@@ -2036,6 +2129,109 @@ test('S5-B7 report rejected and warnings pages hold ten entries each and not-run
     world.readJsonPaths.some(
       (filePath) =>
         filePath.includes('validateRows') || filePath.includes('batch1.json'),
+    ),
+    false,
+  );
+  assert.equal(world.openReads.length, 0);
+});
+
+test('S5-B8 report not-run pages by row over its own batches alone and stays empty without an executed plan', async () => {
+  const applyJobId = '77777777-7777-4777-8777-777777777777';
+  const rows = [
+    { kind: 'valid', row: 2, userId: 'u-2', changes: [changeOf(1)] },
+    {
+      kind: 'valid',
+      row: 3,
+      userId: 'u-3',
+      changes: [changeOf(2, 'attribute')],
+    },
+    { kind: 'valid', row: 4, userId: 'u-4', changes: [changeOf(3)] },
+  ];
+  const seeded = await seedRows(rows, {
+    perBatch: 2,
+    job: jobOf({
+      plan: {
+        planId: executionOne,
+        revision: 2,
+        state: 'executed',
+        expiresAt: at(HOUR),
+        changedBy: actor,
+        changedByDisplayName: null,
+        changedAt: at(0),
+      },
+      applyJob: { jobId: applyJobId, displayId: 'CHG-001', targetCount: 1 },
+    }),
+  });
+  await writeJson(importNotRunPath(applyJobId), {
+    version: 1,
+    rows: [
+      { batch: 0, row: 2, reason: 'no-change-needed' },
+      { batch: 0, row: 3, reason: 'changed-after-validation' },
+    ],
+  });
+  world.visibleRow = visibleRowFor(seeded.job);
+  world.readJsonPaths = [];
+  world.openReads = [];
+  const answer = await report('IMP-001', '?view=not-run');
+  reportRowSchemaCheck(answer);
+  assert.equal(answer.json.total, 2);
+  assert.equal(answer.json.pageCount, 1);
+  assert.equal(answer.json.rows.length, 2);
+  assert.equal(answer.json.rows[0].userId, 'u-2');
+  assert.equal(answer.json.rows[0].row, 2);
+  assert.ok(
+    isDeepStrictEqual(answer.json.rows[0].notRun, {
+      reason: 'no-change-needed',
+      text: USER_IMPORT_NOT_RUN_TEXTS['no-change-needed'],
+    }),
+  );
+  assert.ok(isDeepStrictEqual(answer.json.rows[0].changes, [changeOf(1)]));
+  assert.equal(answer.json.rows[1].userId, 'u-3');
+  assert.ok(
+    isDeepStrictEqual(answer.json.rows[1].notRun, {
+      reason: 'changed-after-validation',
+      text: USER_IMPORT_NOT_RUN_TEXTS['changed-after-validation'],
+    }),
+  );
+  assert.ok(
+    isDeepStrictEqual(answer.json.rows[1].changes, [changeOf(2, 'attribute')]),
+  );
+  assert.ok(
+    world.readJsonPaths.includes(
+      batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', 0),
+    ),
+  );
+  assert.equal(
+    world.readJsonPaths.includes(
+      batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', 1),
+    ),
+    false,
+  );
+
+  const openJob = jobOf({
+    plan: {
+      planId: executionOne,
+      revision: 1,
+      state: 'open',
+      expiresAt: at(HOUR),
+      changedBy: null,
+      changedByDisplayName: null,
+      changedAt: null,
+    },
+    applyJob: { jobId: applyJobId, displayId: 'CHG-001', targetCount: 1 },
+  });
+  const openSeeded = await seedRows(rows, { perBatch: 2, job: openJob });
+  world.visibleRow = visibleRowFor(openSeeded.job);
+  world.readJsonPaths = [];
+  world.openReads = [];
+  const empty = await report('IMP-001', '?view=not-run');
+  assert.equal(empty.status, 200, empty.text);
+  assert.equal(empty.json.total, 0);
+  assert.equal(empty.json.rows.length, 0);
+  assert.equal(
+    [...world.readJsonPaths, ...world.openReads].some(
+      (filePath) =>
+        filePath.includes('importNotRun') || filePath.includes('validateRows'),
     ),
     false,
   );

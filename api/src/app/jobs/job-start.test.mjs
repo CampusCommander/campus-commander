@@ -185,6 +185,7 @@ test('the production registry holds the sync, export, value, directory sync, and
       ['userAccountAction', 'job_execution_poll'],
       ['userExport', 'job_execution'],
       ['userImportValidate', 'job_execution'],
+      ['userImportApply', 'job_execution_poll'],
       ['deviceUpdate', 'job_execution'],
       ['deviceStatus', 'job_execution'],
       ['deviceCommand', 'job_execution_poll'],
@@ -210,22 +211,29 @@ test('S5-B5 workflow the user export workflow is job_execution', async () => {
   assert.equal(registry.JOB_WORKFLOWS.get('userExport'), 'job_execution');
 });
 
-test('S5-B7 workflow the user import validation workflow is job_execution and no change type is registered', async () => {
+test('S5-B8 workflow the user import validation and change workflows are registered', async () => {
   const { userImportWorkflows } = await import(
     '../users/user-import-workflows.ts'
   );
   assert.ok(
     isDeepStrictEqual(
       [...userImportWorkflows],
-      [['userImportValidate', 'job_execution']],
+      [
+        ['userImportValidate', 'job_execution'],
+        ['userImportApply', 'job_execution_poll'],
+      ],
     ),
-    'The user import workflow module holds one validation workflow.',
+    'The user import workflow module holds the validation and change workflows.',
   );
   assert.equal(
     registry.JOB_WORKFLOWS.get('userImportValidate'),
     'job_execution',
   );
-  assert.equal(registry.JOB_WORKFLOWS.has('userImportApply'), false);
+  // The read-back waits in the poll loop (card S5-B8 scope 7).
+  assert.equal(
+    registry.JOB_WORKFLOWS.get('userImportApply'),
+    'job_execution_poll',
+  );
 });
 
 test('A8: JobStart.create uses a chosen job ID and otherwise generates one', async () => {
@@ -336,6 +344,7 @@ test('G17: the entity refresh, the Access follow-up, and the report start call J
     'app/jobs/jobs.module.ts',
     'app/users/user-account-previews.ts',
     'app/users/user-exports.ts',
+    'app/users/user-import-execute.ts',
     'app/users/user-imports.ts',
     'app/users/users.module.ts',
     'app/users/users.service.ts',
@@ -426,6 +435,33 @@ test('G10: jobConfig holds the exact design 5.3 key set and the row batch size',
   // The batch size is the row value, never a constant.
   assert.equal(value.batchSize, 250);
   assert.equal(value.correlationId, CORRELATION);
+});
+
+test('S5-B8 dataParts writes a byte-equal jobConfig and its measure equals the file size', async () => {
+  const jobId = '11111111-1111-4111-8222-333333333334';
+  const data = {
+    users: [{ u1: { row: 2, changes: [] } }],
+    recorded: { u1: '/Students' },
+  };
+  const plain = await start({
+    database: database(() => created(jobId, { batchSize: 1000 }), []),
+    input: { jobId, data },
+  });
+  await plain.service.start(plain.input);
+  const expected = await jobConfig(plain.location, jobId);
+  const dataParts = new TextEncoder().encode(JSON.stringify(data));
+  const streamed = await start({
+    database: database(() => created(jobId, { batchSize: 1000 }), []),
+    input: { jobId, data, dataParts },
+  });
+  await streamed.service.start(streamed.input);
+  const actual = await jobConfig(streamed.location, jobId);
+  assert.equal(actual.text, expected.text);
+  assert.ok(isDeepStrictEqual(actual.value.data, data));
+  assert.equal(
+    streamed.service.jobConfigBytes(streamed.input, CREATED_ON),
+    Buffer.byteLength(actual.text, 'utf8'),
+  );
 });
 
 test('R4: a supported jobConfig above 64 MiB writes under the shared contract cap', async () => {

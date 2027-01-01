@@ -1807,7 +1807,7 @@ test('S5-B7 user import routes report and rejected open an IMP ID alone and the 
   });
 });
 
-test('S5-B7 user import routes cancel and revalidate take POST under 4,096 bytes and keep execute and drive closed', async () => {
+test('S5-B8 user import routes cancel, revalidate, and execute take POST under 4,096 bytes and keep drive and file closed', async () => {
   await withUserExportEdge(async ({ origin, reached }) => {
     for (const [method, path, body] of [
       [
@@ -1820,6 +1820,14 @@ test('S5-B7 user import routes cancel and revalidate take POST under 4,096 bytes
       ],
       ['POST', '/api/users/imports/IMP-1234/revalidate', '{}'],
       ['POST', '/api/users/imports/IMP-001/revalidate', ' '.repeat(4096)],
+      [
+        'POST',
+        '/api/users/imports/IMP-001/execute',
+        JSON.stringify({
+          planId: '11111111-1111-4111-8111-111111111111',
+          planRevision: 1,
+        }),
+      ],
     ]) {
       const response = await fetch(`${origin}${path}`, {
         method,
@@ -1833,6 +1841,7 @@ test('S5-B7 user import routes cancel and revalidate take POST under 4,096 bytes
     for (const path of [
       '/api/users/imports/IMP-001/cancel',
       '/api/users/imports/IMP-001/revalidate',
+      '/api/users/imports/IMP-001/execute',
     ]) {
       const response = await fetch(`${origin}${path}`, {
         method: 'POST',
@@ -1846,9 +1855,10 @@ test('S5-B7 user import routes cancel and revalidate take POST under 4,096 bytes
       ['HEAD', '/api/users/imports/IMP-001/cancel', 405],
       ['GET', '/api/users/imports/IMP-001/revalidate', 405],
       ['HEAD', '/api/users/imports/IMP-001/revalidate', 405],
+      ['GET', '/api/users/imports/IMP-001/execute', 405],
+      ['HEAD', '/api/users/imports/IMP-001/execute', 405],
       ['POST', '/api/users/imports/EXP-001/cancel', 404],
-      ['POST', '/api/users/imports/IMP-001/execute', 404],
-      ['GET', '/api/users/imports/IMP-001/execute', 404],
+      ['POST', '/api/users/imports/EXP-001/execute', 404],
       ['POST', '/api/users/imports/IMP-001/drive', 404],
       ['GET', '/api/users/imports/IMP-001/drive', 404],
       ['POST', '/api/users/imports/IMP-001/file', 404],
@@ -1865,8 +1875,9 @@ test('S5-B7 user import routes cancel and revalidate take POST under 4,096 bytes
         'POST /api/users/imports/IMP-001/cancel',
         'POST /api/users/imports/IMP-1234/revalidate',
         'POST /api/users/imports/IMP-001/revalidate',
+        'POST /api/users/imports/IMP-001/execute',
       ]),
-      'Only the admitted cancel and revalidate writes reach the API.',
+      'Only the admitted cancel, revalidate, and execute writes reach the API.',
     );
   });
 });

@@ -7,6 +7,7 @@ import {
   type UserAttributeFieldType,
   type UserAttributeRowValue,
   type UserAttributeValue,
+  type UserCustomSchemas,
 } from './users';
 
 /**
@@ -279,4 +280,54 @@ export function userAttributeWireValue(
   const values = list.map(scalarOf);
   const wire = Array.isArray(raw) ? values : values[0];
   return userAttributeRowValueSchema.parse(wire);
+}
+
+/**
+ * The wire form of one stored Google value for a row that can hold a value outside the editor
+ * rules. A stored value that breaks a rule is shown as JSON as Google holds it beside the wrapper,
+ * and no schema refuses the row (card S5-B8 scope 5).
+ */
+export function userAttributeStoredValue(raw: unknown): unknown {
+  if (raw === null || raw === undefined) return null;
+  if (Array.isArray(raw)) return raw.map(scalarOf);
+  return scalarOf(raw);
+}
+
+/**
+ * The current value of one attribute in the form of the import validation: a canonical scalar, a
+ * list of canonical values, or null. An entry that the info type cannot read stays as Google holds
+ * it, so the compare refuses the row instead of dropping the value (worker and API share this
+ * function, card S5-B8 scope 3).
+ */
+export function currentAttributeValue(
+  raw: unknown,
+  field: UserAttributeField,
+): unknown {
+  if (raw === undefined || raw === null) return null;
+  const list = Array.isArray(raw) ? raw : [raw];
+  const values = list.map((entry) => {
+    const readable = userAttributeEntries([entry], field);
+    return readable.length === 1 ? readable[0].canonical : entry;
+  });
+  return Array.isArray(raw) ? values : values[0];
+}
+
+/**
+ * The stored value of one attribute, with own-property reads only (worker and API share this
+ * function, card S5-B8 scope 3).
+ */
+export function storedAttributeRaw(
+  customSchemas: UserCustomSchemas,
+  attribute: { schemaName: string; field: UserAttributeField },
+): unknown {
+  if (!Object.hasOwn(customSchemas, attribute.schemaName)) return undefined;
+  const category = customSchemas[attribute.schemaName];
+  if (
+    category === null ||
+    typeof category !== 'object' ||
+    Array.isArray(category)
+  )
+    return undefined;
+  if (!Object.hasOwn(category, attribute.field.fieldName)) return undefined;
+  return (category as Record<string, unknown>)[attribute.field.fieldName];
 }

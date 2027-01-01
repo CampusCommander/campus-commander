@@ -9,6 +9,7 @@ import {
   jsonDictionarySchema,
   userAccountFailureText,
   userAccountJobItemSchema,
+  userAttributeStoredValue,
   userAttributeWireValue,
   userImportChangeRowsPageSchema,
   userImportJobItemSchema,
@@ -921,7 +922,14 @@ export async function readUserImportChangeRows(
 
 function importChangeValueOf(change: UserImportJobChange): unknown {
   if (change.type !== 'attribute') return change;
-  return { ...change, newValue: userAttributeWireValue(change.newValue) };
+  // The rows route shows the value in the form that the contract says, without the Google `type`
+  // wrapper (card S5-B8 scope 5). A stored change whose value breaks an editor rule stays as JSON
+  // instead of throwing.
+  return {
+    ...change,
+    currentValue: userAttributeStoredValue(change.currentValue),
+    newValue: userAttributeWireValue(change.newValue),
+  };
 }
 
 /** Read the outcomes of one user import change execution, active or in any state. */

@@ -13,10 +13,11 @@ import {
   prepareCase,
   runChild,
 } from './import-apply-memory.case.mjs';
+import { USER_IMPORT_EXECUTE_LIMITS } from '@campus/application-contracts';
 
 const locations = [];
-const prepare = async (users, changes) => {
-  const prepared = await prepareCase(users, changes);
+const prepare = async (users, changes, nonAscii = false) => {
+  const prepared = await prepareCase(users, changes, nonAscii);
   locations.push(prepared.location);
   return prepared;
 };
@@ -67,6 +68,28 @@ test('import-apply-memory: four held updateApiData calls beside a finalize hold 
     failure: 0,
   });
   // With the item list held four times beside finalize, peak heap rises above 250 MiB.
+  assert.ok(
+    report.peakHeap < 230 * megabyte,
+    `peak heap ${report.peakHeap} bytes`,
+  );
+});
+
+test('S5-B8 import-apply-memory: 50,000 users with 5 changes and a character above U+00FF beside the finalize', async () => {
+  const users = USER_IMPORT_EXECUTE_LIMITS.users;
+  const changes = USER_IMPORT_EXECUTE_LIMITS.changes / users;
+  assert.equal(changes, 5);
+  const prepared = await prepare(users, changes, true);
+  assert.equal(prepared.users, USER_IMPORT_EXECUTE_LIMITS.users);
+  assert.equal(prepared.changes, 5);
+  assert.equal(
+    prepared.users * prepared.changes,
+    USER_IMPORT_EXECUTE_LIMITS.changes,
+  );
+  const { status, report, stderr, failure } = runChild(prepared);
+  assert.equal(status, 0, failure ?? stderr.slice(-2_000));
+  assert.equal(report.finalizeAnswer?.status, 'completed');
+  assert.equal(report.finalizeAnswer?.successCount, 50_000);
+  assert.equal(report.finalizeAnswer?.failureCount, 0);
   assert.ok(
     report.peakHeap < 230 * megabyte,
     `peak heap ${report.peakHeap} bytes`,

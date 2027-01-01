@@ -16,6 +16,7 @@ import { UserExportsController } from './user-exports.controller';
 import { UserExports } from './user-exports';
 import { UserImportsController } from './user-imports.controller';
 import { UserImports } from './user-imports';
+import { UserImportExecute } from './user-import-execute';
 import { UserPasswordResets } from './user-password-resets';
 import { UserPasswordResetsController } from './user-password-resets.controller';
 import { UserPreviewFiles } from './user-preview-files';
@@ -88,6 +89,26 @@ import { UsersService } from './users.service';
             (location) => createJobFileStore({ location }),
           ),
           jobStart,
+        ),
+      inject: [DatabaseService, JobStart, ConfigurationService],
+    },
+    {
+      // Execute of a user import plan runs its compare before the access lock and writes both
+      // import files before the write transaction. The factory only holds the location, so the
+      // store opens on first use and the built API starts with no deployment configuration.
+      provide: UserImportExecute,
+      useFactory: (
+        database: DatabaseService,
+        jobStart: JobStart,
+        configuration: ConfigurationService,
+      ) =>
+        new UserImportExecute(
+          database,
+          jobStart,
+          importFiles(
+            configuration.deployment?.artifacts.location ?? '',
+            (location) => createJobFileStore({ location }),
+          ),
         ),
       inject: [DatabaseService, JobStart, ConfigurationService],
     },

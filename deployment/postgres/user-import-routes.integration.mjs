@@ -20,6 +20,8 @@ import {
 } from '@campus/application-contracts';
 import {
   createJobFileStore,
+  importNotRunPath,
+  importUsersPath,
   jobConfigPath,
   resultsPath,
   uploadPath,
@@ -73,6 +75,7 @@ export async function qualifyUserImportRoutes({
     { Jobs },
     { UserImports },
     { UserImportsController },
+    { UserImportExecute },
     { UsersService },
     { JOB_WORKFLOWS },
     { OrchestrationStartError },
@@ -91,6 +94,7 @@ export async function qualifyUserImportRoutes({
     import(`${api}/jobs/jobs.ts`),
     import(`${api}/users/user-imports.ts`),
     import(`${api}/users/user-imports.controller.ts`),
+    import(`${api}/users/user-import-execute.ts`),
     import(`${api}/users/users.service.ts`),
     import(`${api}/jobs/job-workflows.ts`),
     import(`${api}/orchestration/orchestration-start-error.ts`),
@@ -318,6 +322,9 @@ export async function qualifyUserImportRoutes({
   const importsService = new UserImports(database, files, jobStart, () =>
     Date.now(),
   );
+  const executeService = new UserImportExecute(database, jobStart, files, {
+    clock: () => Date.now(),
+  });
   const devices = {
     sync: async () => ({ customerId: customer }),
     readScope: async () => ({ coverage: 'all' }),
@@ -332,7 +339,10 @@ export async function qualifyUserImportRoutes({
   const deviceExecute = {};
   class ConfigurationServiceToken {}
   for (const [tokens, target] of [
-    [[UsersService, UserImports, AuthService], UserImportsController],
+    [
+      [UsersService, UserImports, UserImportExecute, AuthService],
+      UserImportsController,
+    ],
     [
       [
         DevicesService,
@@ -351,6 +361,7 @@ export async function qualifyUserImportRoutes({
     providers: [
       { provide: UsersService, useValue: usersService },
       { provide: UserImports, useValue: importsService },
+      { provide: UserImportExecute, useValue: executeService },
       { provide: DevicesService, useValue: devices },
       { provide: DeviceImportsService, useValue: deviceImports },
       { provide: DeviceImportExecuteService, useValue: deviceExecute },
@@ -433,6 +444,10 @@ export async function qualifyUserImportRoutes({
     call(caller, 'POST', `users/imports/${displayId}/cancel`, body);
   const revalidate = (caller, displayId, body = {}) =>
     call(caller, 'POST', `users/imports/${displayId}/revalidate`, body);
+  const execute = (caller, displayId, body) =>
+    call(caller, 'POST', `users/imports/${displayId}/execute`, body);
+  const deviceExecuteCall = (caller, displayId, body) =>
+    call(caller, 'POST', `devices/imports/${displayId}/execute`, body);
   const deviceReport = (caller, displayId) =>
     call(caller, 'GET', `devices/imports/${displayId}/report`);
   const deviceFile = (caller, displayId) =>
@@ -2606,7 +2621,7 @@ export async function qualifyUserImportRoutes({
       }
     });
 
-    await check('S5-B7 no write and no Execute', async () => {
+    await check('S5-B7 no write for the validation alone', async () => {
       // A synthetic stale in-scope user makes the Google double take one positive read.
       const staleUser = await addUser({ org_unit_path: inside });
       await admin(
@@ -2648,31 +2663,6 @@ export async function qualifyUserImportRoutes({
         false,
         'The staff user stays unread.',
       );
-      const execute = await call(
-        A,
-        'POST',
-        `users/imports/${mainDisplayId}/execute`,
-        { planId: mainExecution, planRevision: 1 },
-      );
-      assert.equal(execute.status, 404, execute.text);
-      const apiOrigin = `http://127.0.0.1:${app.getHttpServer().address().port}`;
-      const direct = await fetch(
-        `${apiOrigin}/api/users/imports/${mainDisplayId}/execute`,
-        {
-          method: 'POST',
-          headers: {
-            ...A.headers,
-            origin,
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify({
-            planId: mainExecution,
-            planRevision: 1,
-          }),
-        },
-      );
-      const directText = await direct.text();
-      assert.equal(direct.status, 404, `Direct API Execute: ${directText}`);
       const source = await import('node:fs/promises').then((m) =>
         m.readFile(
           new URL('../../api/src/app/users/user-imports.ts', import.meta.url),
@@ -2685,6 +2675,21 @@ export async function qualifyUserImportRoutes({
         'userImportApply',
       ])
         assert.equal(source.includes(name), false, name);
+      const executeSource = await import('node:fs/promises').then((m) =>
+        m.readFile(
+          new URL(
+            '../../api/src/app/users/user-import-execute.ts',
+            import.meta.url,
+          ),
+          'utf8',
+        ),
+      );
+      for (const name of [
+        'cc.lock_import_plan',
+        'cc.execute_import_plan',
+        'userImportApply',
+      ])
+        assert.equal(executeSource.includes(name), true, name);
     });
 
     await check('S5-B7 two requests', async () => {
@@ -2772,6 +2777,128 @@ export async function qualifyUserImportRoutes({
       );
       assert.equal(starts.at(-1).jobId, repeats[0].answer.jobId);
     });
+
+    await check(
+      'S5-B8 execute through the edge runs one job and pages its not-run rows',
+      async () => {
+        const first = await addUser();
+        const second = await addUser();
+        const csv = await csvFor([
+          {
+            userId: first,
+            name: 'Exec One',
+            email: 'exec1@example.org',
+            path: inside,
+            newStatus: 'SUSPENDED',
+          },
+          {
+            userId: second,
+            name: 'Exec Two',
+            email: 'exec2@example.org',
+            path: inside,
+            newStatus: 'SUSPENDED',
+          },
+        ]);
+        const uploaded = await upload(A, csv);
+        assert.equal(uploaded.status, 201, uploaded.text);
+        const validationJob = uploaded.answer.jobId;
+        const displayId = uploaded.answer.displayId;
+        await runFlow(validationJob);
+        const proposed = await report(A, displayId, 'proposed');
+        assert.equal(proposed.status, 200, proposed.text);
+        const plan = proposed.answer.plan;
+        assert.ok(plan, 'The validation holds a plan.');
+        assert.equal(proposed.answer.counts.proposed, 2);
+        assert.equal(proposed.answer.summary.suspensions, 2);
+        const body = {
+          planId: plan.planId,
+          planRevision: plan.revision,
+          typedPhrase: 'SUSPEND',
+        };
+        const startsBefore = starts.length;
+        const wrongWord = await execute(A, displayId, {
+          ...body,
+          typedPhrase: 'suspend',
+        });
+        assert.equal(wrongWord.status, 422, wrongWord.text);
+        assert.equal(starts.length, startsBefore);
+        const otherG = await execute(G, displayId, body);
+        assert.equal(otherG.status, 404, otherG.text);
+        const otherWrong = await execute(G, displayId, {
+          ...body,
+          typedPhrase: 'wrong',
+        });
+        assert.equal(otherWrong.status, 404, otherWrong.text);
+        const missingBulk = await person({
+          roles: [{ actions: ['users:read', 'users:write'], paths: [inside] }],
+        });
+        const refusedBulk = await execute(missingBulk, displayId, body);
+        assert.equal(refusedBulk.status, 403, refusedBulk.text);
+        assert.equal(starts.length, startsBefore);
+        const deviceDisplayId = deviceJob.display_id;
+        const cross = await person({
+          roles: [
+            {
+              actions: [
+                'users:read',
+                'users:write',
+                'users:bulk-actions',
+                'devices:read',
+                'devices:write',
+                'devices:bulk-actions',
+              ],
+              paths: [inside],
+            },
+          ],
+        });
+        const userOnDevice = await deviceExecuteCall(cross, displayId, body);
+        assert.ok(userOnDevice.status === 404, userOnDevice.text);
+        const deviceOnUser = await execute(A, deviceDisplayId, body);
+        assert.equal(deviceOnUser.status, 404, deviceOnUser.text);
+        // Between validation and execution one user changes its unit and must drop out.
+        await admin('UPDATE cc.users SET org_unit_path=$1 WHERE user_id=$2', [
+          staff,
+          second,
+        ]);
+        const answered = await execute(A, displayId, body);
+        assert.equal(answered.status, 200, answered.text);
+        assert.equal(answered.answer.receipt.action, 'apply-user-import');
+        assert.equal(answered.answer.receipt.status, 'accepted');
+        assert.equal(answered.answer.receipt.userCount, 1);
+        assert.equal(answered.answer.notRunCount, 1);
+        assert.match(answered.answer.receipt.displayId, /^CHG-/);
+        assert.equal(answered.answer.plan.state, 'executed');
+        assert.equal(answered.answer.plan.revision, 2);
+        assert.equal(starts.length, startsBefore + 1);
+        const changeJob = answered.answer.receipt.jobId;
+        assert.equal(starts.at(-1).jobId, changeJob);
+        assert.equal(await jobStore.exists(importUsersPath(changeJob)), true);
+        assert.equal(await jobStore.exists(importNotRunPath(changeJob)), true);
+        const changeRow = await jobOf(changeJob);
+        assert.equal(changeRow.requested_by, A.id);
+        assert.equal(changeRow.type, 'userImportApply');
+        assert.equal(changeRow.action, 'apply-user-import');
+        const again = await execute(A, displayId, body);
+        assert.equal(again.status, 200, again.text);
+        same(again.answer, answered.answer, 'The stored receipt is equal.');
+        assert.equal(starts.length, startsBefore + 1);
+        const notRun = await report(A, displayId, 'not-run');
+        assert.equal(notRun.status, 200, notRun.text);
+        assert.equal(notRun.answer.total, 1);
+        assert.equal(notRun.answer.rows.length, 1);
+        assert.equal(notRun.answer.rows[0].userId, second);
+        assert.equal(
+          notRun.answer.rows[0].notRun?.reason,
+          'changed-after-validation',
+        );
+        assert.equal(
+          JSON.stringify(notRun.answer).includes(
+            answered.answer.receipt.displayId,
+          ),
+          false,
+        );
+      },
+    );
   } finally {
     edge?.closeAllConnections();
     if (edge) await new Promise((resolve) => edge.close(resolve));
