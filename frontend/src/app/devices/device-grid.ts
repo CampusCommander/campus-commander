@@ -113,6 +113,7 @@ import {
 } from './device-org-unit-tree.store';
 import type { EntityRowRefresh } from '../entity-kit/entity-row-refresh';
 import { EntitySelectionProvider } from '../entity-kit/entity-selection';
+import { SelectionView } from '../entity-kit/entity-selection-view';
 import { DeviceStatusPanel } from './device-status-panel';
 import { DEVICE_FIELDS, type DeviceSortField } from './device-fields';
 
@@ -373,7 +374,8 @@ export class DeviceGrid implements OnInit {
   /** The remembered row while the status bar may still change height. */
   private pendingRow: number | null = null;
   protected options!: GridOptions<DeviceRow>;
-  private selectionService: SsrmSelectionService | null = null;
+  /** Keeps Show All Selected through a late selection spec answer (DETAIL-01). */
+  private selectionView: SelectionView<DeviceRow> | null = null;
   private liveListener: ((event: Event) => void) | null = null;
 
   constructor() {
@@ -414,6 +416,11 @@ export class DeviceGrid implements OnInit {
       const wanted = this.selectedView();
       untracked(() => this.applySelectionView(wanted));
     });
+    // Another person signs in: the wait for the selection spec ends (DETAIL-01).
+    effect(() => {
+      this.principal();
+      untracked(() => this.selectionView?.personChanged());
+    });
     // A restored or changed draft repaints the cells that show its values.
     effect(() => {
       this.draft.entries();
@@ -432,6 +439,13 @@ export class DeviceGrid implements OnInit {
   }
 
   ngOnInit(): void {
+    const selectionView = new SelectionView<DeviceRow>(
+      this.selection().provider,
+      () => this.api,
+      () => this.principal(),
+    );
+    this.selectionView = selectionView;
+    this.destroyRef.onDestroy(() => selectionView.cancel());
     // E3: an in-memory state opens the grid. Only a first start reads the saved layout,
     // once, and it applies before the first row read (E11).
     this.savedLayout = this.state()
@@ -503,7 +517,7 @@ export class DeviceGrid implements OnInit {
       // A full cache stays within the API's 2,000-ID selection batch.
       maxBlocksInCache: 10,
       ...deviceGridFeatures({
-        provider: this.selection().provider,
+        provider: selectionView.provider,
         tabId: this.selection().tabId,
         footer: this.footer,
         status: this.status,
@@ -1062,35 +1076,17 @@ export class DeviceGrid implements OnInit {
 
   /** The selection footer makes the status bar taller and the body shorter. Show the row again. */
   private selectionReady(service: SsrmSelectionService): void {
-    this.selectionService = service;
     const provider = this.selection().provider;
     if (this.api && provider instanceof EntitySelectionProvider)
       provider.attach(service, this.api);
-    if (this.selectedView() && !service.isViewActive()) {
-      service.enterViewMode();
-      // An empty or expired selection cannot hold the view. Show all records instead.
-      if (!service.isViewActive()) {
-        this.api?.setGridOption('ssrmSelectionViewActive', false);
-        this.api?.refreshServerSide();
-      }
-    }
+    this.selectionView?.ready(service, this.selectedView());
     this.reveal();
     this.pendingRow = null;
   }
 
   /** Follow a later Show All Selected request without remounting the grid. */
   private applySelectionView(wanted: boolean): void {
-    const service = this.selectionService;
-    if (!service) return;
-    if (wanted && !service.isViewActive()) {
-      service.enterViewMode();
-      if (!service.isViewActive()) {
-        this.api?.setGridOption('ssrmSelectionViewActive', false);
-        this.api?.refreshServerSide();
-      }
-    } else if (!wanted && service.isViewActive()) {
-      service.exitViewMode();
-    }
+    this.selectionView?.apply(wanted);
   }
 
   private reveal(): void {
