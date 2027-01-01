@@ -1983,6 +1983,24 @@ const executedAnswer = () =>
     notRunCount: 0,
   });
 
+const cancelledPlan = (revision = 2) => ({
+  ...IMPORT_PLAN(),
+  revision,
+  state: 'cancelled' as const,
+  changedBy: { id: PERSON, displayName: 'Ada Admin' },
+  changedAt: new Date().toISOString(),
+});
+const expiredPlan = (revision = 2) => ({
+  ...IMPORT_PLAN(),
+  revision,
+  state: 'expired' as const,
+});
+const executedPlan = (revision = 2) => ({
+  ...IMPORT_PLAN(),
+  revision,
+  state: 'executed' as const,
+});
+
 const importFile = () =>
   new File(
     [
@@ -2419,6 +2437,7 @@ describe('own user import detail (S5-F3 scope 5)', () => {
             ? g.store.revalidate()
             : g.store.execute();
       await flush();
+      expect(callsTo(g.request, `/${kind}`), kind).toHaveLength(1);
       g.store.close();
       if (kind === 'cancel')
         held.resolve(
@@ -2429,7 +2448,7 @@ describe('own user import detail (S5-F3 scope 5)', () => {
           Response.json(
             {
               jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
-              displayId: 'IMP-001',
+              displayId: 'IMP-002',
               status: 'accepted',
               mode: 'sync-changes',
               name: 'users.csv',
@@ -2472,6 +2491,7 @@ describe('own user import detail (S5-F3 scope 5)', () => {
     grid.store.typedPhrase.set('SUSPEND');
     const pending = grid.store.execute();
     await flush();
+    expect(callsTo(grid.request, '/execute')).toHaveLength(1);
     grid.session.update((session) => ({
       ...session,
       identity: {
@@ -2994,6 +3014,7 @@ describe('own user import detail (S5-F3 scope 5)', () => {
     holdPageOne = true;
     const paging = grid.store.nextReportPage();
     await flush();
+    expect(callsTo(grid.request, 'page=1')).toHaveLength(1);
     expect(grid.store.reportPage()).toBe(0);
     grid.store.close();
     grid.store.openLanding('IMP-001');
@@ -3017,7 +3038,7 @@ describe('own user import detail (S5-F3 scope 5)', () => {
   });
 
   it('reconciles the plan returned by Cancel import refusals (finding D)', async () => {
-    for (const kind of ['expired', 'cancelled', 'open'] as const) {
+    for (const kind of ['expired', 'cancelled', 'executed', 'open'] as const) {
       const held = deferred<Response>();
       let holdRead = false;
       let plan: {
@@ -3036,6 +3057,8 @@ describe('own user import detail (S5-F3 scope 5)', () => {
           if (path === '/api/jobs/IMP-001') {
             reads += 1;
             if (holdRead) return held.promise;
+            if (kind === 'executed' && plan.state === 'executed')
+              return Response.json(executedImportDetail({ plan }));
             return Response.json(importDetail({ plan: detailPlan }));
           }
           if (path.startsWith('/api/users/imports/IMP-001/report')) {
@@ -3063,6 +3086,13 @@ describe('own user import detail (S5-F3 scope 5)', () => {
                 { status: 409 },
               );
             }
+            if (kind === 'executed') {
+              plan = { ...IMPORT_PLAN(), revision: 2, state: 'executed' };
+              return Response.json(
+                { reason: 'plan-conflict', plan },
+                { status: 409 },
+              );
+            }
             plan = { ...IMPORT_PLAN(), revision: 2 };
             detailPlan = plan;
             return Response.json(
@@ -3081,7 +3111,18 @@ describe('own user import detail (S5-F3 scope 5)', () => {
       expect(await grid.store.cancelImport()).toBe(false);
       await flush();
       await flush();
-      if (kind === 'expired') {
+      if (kind === 'executed') {
+        expect(grid.store.plan()?.state).toBe('executed');
+        expect(reads).toBeGreaterThan(before);
+        expect(grid.store.step()).toBe('results');
+        expect(
+          callsTo(grid.request, 'user-import-rows').length,
+        ).toBeGreaterThan(0);
+        expect(grid.store.actionError()).toBe('');
+        await flush();
+        await flush();
+        expect(grid.store.detailFresh()).toBe(true);
+      } else if (kind === 'expired') {
         expect(grid.store.plan()?.state).toBe('expired');
         expect(grid.store.actionError()).toBe(
           'The plan expired. Validate again.',
@@ -3128,8 +3169,11 @@ describe('own user import detail (S5-F3 scope 5)', () => {
     await flush();
     expect(reads).toBe(1);
     hold = true;
+    vi.useFakeTimers();
     fake.emit('job-changed', importPlanEvent());
-    await new Promise((resolve) => setTimeout(resolve, 320));
+    expect(reads, 'debounce holds the read').toBe(1);
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
     expect(reads).toBe(2);
     expect(grid.store.detailRefreshing()).toBe(true);
     grid.store.typedPhrase.set('SUSPEND');
@@ -3267,5 +3311,1190 @@ describe('own user import detail (S5-F3 scope 5)', () => {
     await flush();
     await flush();
     expect(await all.store.cancelImport()).toBe(true);
+  });
+
+  it('reconciles Cancel import outcomes after Back/Forward and re-import before the reply (finding 1)', async () => {
+    for (const path of ['history', 'reopen'] as const) {
+      for (const kind of ['cancelled', 'expired', 'executed'] as const) {
+        const held = deferred<Response>();
+        let reads = 0;
+        let plan:
+          | ReturnType<typeof IMPORT_PLAN>
+          | ReturnType<typeof cancelledPlan>
+          | ReturnType<typeof expiredPlan>
+          | ReturnType<typeof executedPlan> = { ...IMPORT_PLAN() };
+        let after = importDetail();
+        const grid = setup({
+          actions: IMPORT_ACTIONS,
+          respond: (pathName, body) => {
+            if (pathName === '/api/jobs/IMP-001') {
+              reads += 1;
+              return Response.json(after);
+            }
+            if (pathName.startsWith('/api/users/imports/IMP-001/report')) {
+              return Response.json({ ...reportFor(pathName), plan });
+            }
+            if (pathName.endsWith('/cancel')) return held.promise;
+            return importResponder()(pathName, body);
+          },
+        });
+        grid.store.openLanding('IMP-001');
+        await flush();
+        await flush();
+        expect(grid.store.step()).toBe('report');
+        const pending = grid.store.cancelImport();
+        await flush();
+        expect(callsTo(grid.request, '/cancel')).toHaveLength(1);
+        if (path === 'history') {
+          grid.store.abandonLanding();
+          grid.store.openLanding('IMP-001');
+        } else {
+          grid.store.close();
+          grid.store.openImport();
+        }
+        await flush();
+        await flush();
+        expect(reads, `${path} ${kind} pre-reply reads`).toBe(2);
+        expect(grid.store.step(), `${path} ${kind}`).toBe('report');
+        expect(grid.store.detailFresh(), `${path} ${kind}`).toBe(true);
+        const updated =
+          kind === 'cancelled'
+            ? cancelledPlan(2)
+            : kind === 'expired'
+              ? expiredPlan(2)
+              : executedPlan(2);
+        plan = updated;
+        after =
+          kind === 'executed'
+            ? executedImportDetail({ plan: updated })
+            : importDetail({ plan: updated });
+        if (kind === 'cancelled')
+          held.resolve(Response.json({ plan: updated }));
+        else if (kind === 'expired')
+          held.resolve(
+            Response.json(
+              { reason: 'plan-expired', plan: updated },
+              { status: 410 },
+            ),
+          );
+        else
+          held.resolve(
+            Response.json(
+              { reason: 'plan-conflict', plan: updated },
+              { status: 409 },
+            ),
+          );
+        expect(await pending, `${path} ${kind}`).toBe(kind === 'cancelled');
+        for (let i = 0; i < 8; i += 1) await flush();
+        expect(
+          reads,
+          `${path} ${kind} post-outcome read`,
+        ).toBeGreaterThanOrEqual(3);
+        expect(grid.store.plan()?.state, `${path} ${kind}`).toBe(
+          kind === 'cancelled'
+            ? 'cancelled'
+            : kind === 'expired'
+              ? 'expired'
+              : 'executed',
+        );
+        expect(grid.store.detailFresh(), `${path} ${kind}`).toBe(true);
+        if (kind === 'executed') {
+          expect(grid.store.step(), `${path} ${kind}`).toBe('results');
+          expect(grid.store.detailFresh(), `${path} ${kind}`).toBe(true);
+        } else {
+          expect(grid.store.step(), `${path} ${kind}`).toBe('report');
+        }
+        if (kind === 'expired')
+          expect(grid.store.actionError(), `${path} ${kind}`).toBe(
+            'The plan expired. Validate again.',
+          );
+      }
+    }
+  });
+
+  it('reconciles Execute outcomes after Back/Forward and re-import before the reply (finding 1)', async () => {
+    for (const path of ['history', 'reopen'] as const) {
+      for (const kind of [
+        'plan-expired',
+        'conflict-executed',
+        'scope',
+        'category',
+        'executed-ok',
+      ] as const) {
+        const held = deferred<Response>();
+        let reads = 0;
+        let after = importDetail();
+        const grid = setup({
+          actions: IMPORT_ACTIONS,
+          respond: (pathName, body) => {
+            if (pathName === '/api/jobs/IMP-001') {
+              reads += 1;
+              return Response.json(after);
+            }
+            if (pathName.startsWith('/api/users/imports/IMP-001/report')) {
+              return Response.json(reportFor(pathName));
+            }
+            if (pathName.endsWith('/execute')) return held.promise;
+            return importResponder()(pathName, body);
+          },
+        });
+        grid.store.openLanding('IMP-001');
+        await flush();
+        await flush();
+        grid.store.openConfirm();
+        expect(grid.store.step()).toBe('confirm');
+        grid.store.typedPhrase.set('SUSPEND');
+        const pending = grid.store.execute();
+        await flush();
+        expect(callsTo(grid.request, '/execute')).toHaveLength(1);
+        if (path === 'history') {
+          grid.store.abandonLanding();
+          grid.store.openLanding('IMP-001');
+        } else {
+          grid.store.close();
+          grid.store.openImport();
+        }
+        await flush();
+        await flush();
+        expect(reads, `${path} ${kind} pre-reply reads`).toBe(2);
+        expect(grid.store.step(), `${path} ${kind}`).toBe('confirm');
+        expect(grid.store.detailFresh(), `${path} ${kind}`).toBe(true);
+        if (kind === 'plan-expired') {
+          const updated = expiredPlan(2);
+          after = importDetail({ plan: updated });
+          held.resolve(
+            Response.json(
+              { reason: 'plan-expired', plan: updated },
+              { status: 410 },
+            ),
+          );
+        } else if (kind === 'conflict-executed') {
+          const updated = executedPlan(2);
+          after = executedImportDetail({ plan: updated });
+          held.resolve(
+            Response.json(
+              { reason: 'plan-conflict', plan: updated },
+              { status: 409 },
+            ),
+          );
+        } else if (kind === 'scope' || kind === 'category') {
+          after = importDetail();
+          held.resolve(
+            Response.json(
+              {
+                reason: kind === 'scope' ? 'scope-changed' : 'category-changed',
+              },
+              { status: 409 },
+            ),
+          );
+        } else {
+          const updated = { ...IMPORT_PLAN(), state: 'executed' as const };
+          after = executedImportDetail({ plan: updated });
+          held.resolve(executedAnswer());
+        }
+        expect(await pending, `${path} ${kind}`).toBe(kind === 'executed-ok');
+        for (let i = 0; i < 10; i += 1) await flush();
+        expect(
+          reads,
+          `${path} ${kind} post-outcome read`,
+        ).toBeGreaterThanOrEqual(3);
+        expect(grid.store.detailFresh(), `${path} ${kind}`).toBe(true);
+        expect(grid.store.executeOutcomePending(), `${path} ${kind}`).toBe(
+          false,
+        );
+        if (kind === 'executed-ok' || kind === 'conflict-executed') {
+          expect(grid.store.step(), `${path} ${kind}`).toBe('results');
+          expect(grid.store.plan()?.state, `${path} ${kind}`).toBe('executed');
+          expect(grid.store.actionError(), `${path} ${kind}`).toBe('');
+        } else if (kind === 'plan-expired') {
+          expect(grid.store.step(), `${path} ${kind}`).toBe('report');
+          expect(grid.store.plan()?.state, `${path} ${kind}`).toBe('expired');
+          expect(grid.store.actionError(), `${path} ${kind}`).not.toBe('');
+        } else {
+          expect(grid.store.step(), `${path} ${kind}`).toBe('report');
+          expect(grid.store.executeScopeChanged(), `${path} ${kind}`).toBe(
+            true,
+          );
+          expect(grid.store.actionError(), `${path} ${kind}`).not.toBe('');
+          expect(grid.store.executeError(), `${path} ${kind}`).toBe('');
+        }
+      }
+    }
+  });
+
+  it('reconciles a source-expired Validate again after Back/Forward and re-import before the reply (finding 1)', async () => {
+    for (const path of ['history', 'reopen'] as const) {
+      const held = deferred<Response>();
+      let reads = 0;
+      const expired = expiredPlan(1);
+      const grid = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (pathName, body) => {
+          if (pathName === '/api/jobs/IMP-001') {
+            reads += 1;
+            return Response.json(importDetail({ plan: expired }));
+          }
+          if (pathName.startsWith('/api/users/imports/IMP-001/report')) {
+            return Response.json({ ...reportFor(pathName), plan: expired });
+          }
+          if (pathName.endsWith('/revalidate')) return held.promise;
+          return importResponder()(pathName, body);
+        },
+      });
+      grid.store.openLanding('IMP-001');
+      await flush();
+      await flush();
+      expect(grid.store.plan()?.state).toBe('expired');
+      const pending = grid.store.revalidate();
+      await flush();
+      expect(callsTo(grid.request, '/revalidate')).toHaveLength(1);
+      if (path === 'history') {
+        grid.store.abandonLanding();
+        grid.store.openLanding('IMP-001');
+      } else {
+        grid.store.close();
+        grid.store.openImport();
+      }
+      await flush();
+      await flush();
+      expect(reads, `${path} pre-reply reads`).toBe(2);
+      expect(grid.store.step(), path).toBe('report');
+      held.resolve(
+        Response.json({ reason: 'source-expired' }, { status: 410 }),
+      );
+      expect(await pending, path).toBe(false);
+      for (let i = 0; i < 8; i += 1) await flush();
+      expect(reads, `${path} post-outcome read`).toBeGreaterThanOrEqual(3);
+      expect(grid.store.sourceExpired(), path).toBe(true);
+      expect(grid.store.step(), path).toBe('report');
+      expect(grid.store.detailFresh(), path).toBe(true);
+      expect(grid.store.actionError(), path).not.toBe('');
+    }
+  });
+
+  it('clears every cached or pending row when a background report tab refuses, in both orders (finding 2)', async () => {
+    const refusalAnswer = (code: '403' | '404' | 'scope') =>
+      code === '403'
+        ? Response.json({ reason: 'forbidden' }, { status: 403 })
+        : code === '404'
+          ? Response.json({ reason: 'not-found' }, { status: 404 })
+          : Response.json({ reason: 'scope-changed' }, { status: 409 });
+    const until = async (check: () => boolean) => {
+      for (let i = 0; i < 40; i += 1) {
+        if (check()) return;
+        await flush();
+      }
+    };
+    for (const refusalView of ['proposed', 'rejected', 'warnings'] as const) {
+      for (const code of ['403', '404', 'scope'] as const) {
+        for (const order of ['refusal-held', 'sibling-held'] as const) {
+          const heldRefusal = deferred<Response>();
+          const heldSibling = deferred<Response>();
+          let refreshing = false;
+          const fake = new FakeSource();
+          const grid = setup({
+            actions: IMPORT_ACTIONS,
+            respond: (pathName, body) => {
+              if (pathName === '/api/jobs/IMP-001')
+                return Response.json(
+                  importDetail({ revision: refreshing ? 5 : 4 }),
+                );
+              if (pathName.startsWith('/api/users/imports/IMP-001/report')) {
+                const url = new URL(pathName, 'http://x');
+                const view = url.searchParams.get('view') ?? 'proposed';
+                if (!refreshing) return Response.json(reportFor(pathName));
+                if (order === 'refusal-held' && view === refusalView)
+                  return heldRefusal.promise;
+                if (order === 'sibling-held') {
+                  if (view === refusalView) return refusalAnswer(code);
+                  const holdView =
+                    refusalView !== 'proposed' ? 'proposed' : 'rejected';
+                  if (view === holdView) return heldSibling.promise;
+                }
+                return Response.json(
+                  importReport(
+                    view === 'proposed'
+                      ? { plan: IMPORT_PLAN() }
+                      : { view, total: 0, rows: [], plan: IMPORT_PLAN() },
+                  ),
+                );
+              }
+              return importResponder()(pathName, body);
+            },
+          });
+          grid.store.eventSource = () => fake as never;
+          grid.store.openLanding('IMP-001');
+          await flush();
+          await flush();
+          expect(
+            grid.store.reportLines().length,
+            'initial rows',
+          ).toBeGreaterThan(0);
+          refreshing = true;
+          vi.useFakeTimers();
+          fake.emit('job-changed', importPlanEvent(5));
+          await vi.advanceTimersByTimeAsync(250);
+          vi.useRealTimers();
+          await flush();
+          await flush();
+          if (order === 'refusal-held') {
+            await until(() => {
+              if (refusalView === 'proposed')
+                return (
+                  grid.store.reportTotals().rejected !== null &&
+                  grid.store.reportTotals().warnings !== null
+                );
+              if (refusalView === 'warnings')
+                return (
+                  grid.store.reportLines().length > 0 &&
+                  grid.store.reportTotals().rejected !== null
+                );
+              return (
+                grid.store.reportLines().length > 0 &&
+                grid.store.reportTotals().warnings !== null
+              );
+            });
+            heldRefusal.resolve(refusalAnswer(code));
+          } else {
+            await until(() => {
+              if (code === 'scope') return grid.store.executeScopeChanged();
+              return grid.store.reportError() !== '';
+            });
+            expect(
+              grid.store.reportLines().length,
+              'cleared before held sibling',
+            ).toBe(0);
+            heldSibling.resolve(
+              Response.json(
+                refusalView === 'proposed'
+                  ? importReport({ view: 'rejected', total: 0, rows: [] })
+                  : importReport({ plan: IMPORT_PLAN() }),
+              ),
+            );
+          }
+          for (let i = 0; i < 8; i += 1) await flush();
+          const label = `${refusalView} ${code} ${order}`;
+          expect(grid.store.reportLines(), label).toEqual([]);
+          expect(grid.store.reportCounts(), label).toBeNull();
+          expect(grid.store.plan(), label).toBeNull();
+          if (code === 'scope') {
+            expect(grid.store.executeScopeChanged(), label).toBe(true);
+            expect(grid.store.actionError(), label).not.toBe('');
+            expect(grid.store.reportError(), label).toBe('');
+          } else {
+            expect(grid.store.actionError(), label).toBe('');
+            expect(grid.store.reportError(), label).not.toBe('');
+          }
+        }
+      }
+    }
+  });
+
+  it('keeps report rows on a network failure alone (finding 2)', async () => {
+    let refreshing = false;
+    const fake = new FakeSource();
+    const grid = setup({
+      actions: IMPORT_ACTIONS,
+      respond: (pathName, body) => {
+        if (pathName === '/api/jobs/IMP-001')
+          return Response.json(importDetail({ revision: refreshing ? 5 : 4 }));
+        if (pathName.startsWith('/api/users/imports/IMP-001/report')) {
+          if (refreshing) throw new Error('network down');
+          return Response.json(reportFor(pathName));
+        }
+        return importResponder()(pathName, body);
+      },
+    });
+    grid.store.eventSource = () => fake as never;
+    grid.store.openLanding('IMP-001');
+    await flush();
+    await flush();
+    const rows = grid.store.reportLines().length;
+    expect(rows).toBeGreaterThan(0);
+    refreshing = true;
+    vi.useFakeTimers();
+    fake.emit('job-changed', importPlanEvent(5));
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    for (let i = 0; i < 6; i += 1) await flush();
+    expect(grid.store.reportLines().length).toBe(rows);
+    expect(grid.store.reportError()).not.toBe('');
+    expect(grid.store.actionError()).toBe('');
+  });
+
+  it('ignores duplicate and older job events at each step and during a held read (finding 4)', async () => {
+    const control = async (
+      step: 'review' | 'confirm' | 'expired',
+    ): Promise<void> => {
+      const fake = new FakeSource();
+      let reads = 0;
+      let hold = false;
+      const held = deferred<Response>();
+      let plan = step === 'expired' ? expiredPlan(1) : { ...IMPORT_PLAN() };
+      let revision = 4;
+      const grid = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (pathName, body) => {
+          if (pathName === '/api/jobs/IMP-001') {
+            reads += 1;
+            if (hold) return held.promise;
+            return Response.json(importDetail({ revision, plan }));
+          }
+          if (pathName.startsWith('/api/users/imports/IMP-001/report')) {
+            return Response.json({ ...reportFor(pathName), plan });
+          }
+          return importResponder()(pathName, body);
+        },
+      });
+      grid.store.eventSource = () => fake as never;
+      grid.store.openLanding('IMP-001');
+      await flush();
+      await flush();
+      if (step === 'confirm') {
+        grid.store.openConfirm();
+        expect(grid.store.step()).toBe('confirm');
+      }
+      expect(reads).toBe(1);
+      vi.useFakeTimers();
+      fake.emit('job-changed', importPlanEvent(4));
+      fake.emit('job-changed', importPlanEvent(3));
+      await vi.advanceTimersByTimeAsync(300);
+      vi.useRealTimers();
+      expect(reads, `${step} equal/older`).toBe(1);
+      expect(grid.store.detailFresh(), `${step} fresh`).toBe(true);
+      expect(grid.store.detailRefreshing(), `${step} refreshing`).toBe(false);
+      expect(grid.store.actionError(), `${step} error`).toBe('');
+      // A redundant event that arrives while a newer read is held leaves one pending read.
+      hold = true;
+      vi.useFakeTimers();
+      fake.emit('job-changed', importPlanEvent(5));
+      await vi.advanceTimersByTimeAsync(250);
+      vi.useRealTimers();
+      expect(reads, `${step} newer`).toBe(2);
+      expect(grid.store.detailRefreshing(), `${step} held`).toBe(true);
+      vi.useFakeTimers();
+      fake.emit('job-changed', importPlanEvent(4));
+      await vi.advanceTimersByTimeAsync(300);
+      vi.useRealTimers();
+      expect(reads, `${step} redundant during held`).toBe(2);
+      revision = 5;
+      if (step === 'expired') plan = expiredPlan(2);
+      hold = false;
+      held.resolve(Response.json(importDetail({ revision, plan })));
+      for (let i = 0; i < 6; i += 1) await flush();
+      expect(grid.store.detailRefreshing(), `${step} settled`).toBe(false);
+      expect(grid.store.detailFresh(), `${step} settled fresh`).toBe(true);
+      if (step === 'review') {
+        expect(await grid.store.cancelImport()).toBe(true);
+        expect(callsTo(grid.request, '/cancel')).toHaveLength(1);
+      } else if (step === 'confirm') {
+        grid.store.typedPhrase.set('SUSPEND');
+        expect(await grid.store.execute()).toBe(true);
+        expect(callsTo(grid.request, '/execute')).toHaveLength(1);
+      } else {
+        expect(await grid.store.revalidate()).toBe(true);
+        expect(callsTo(grid.request, '/revalidate')).toHaveLength(1);
+      }
+    };
+    await control('review');
+    await control('confirm');
+    await control('expired');
+  });
+
+  it('holds Execute and shows one uncertainty notice during each uncertain post-outcome read (finding 5)', async () => {
+    for (const kind of ['503', 'invalid', 'lost'] as const) {
+      const held = deferred<Response>();
+      let holdRead = false;
+      const grid = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (pathName, body) => {
+          if (pathName === '/api/jobs/IMP-001' && holdRead) return held.promise;
+          if (pathName.endsWith('/execute')) {
+            if (kind === '503')
+              return Response.json({ reason: 'unavailable' }, { status: 503 });
+            if (kind === 'invalid') return Response.json({ wrong: true });
+            throw new Error('network lost');
+          }
+          return importResponder()(pathName, body);
+        },
+      });
+      grid.store.openLanding('IMP-001');
+      await flush();
+      await flush();
+      grid.store.typedPhrase.set('SUSPEND');
+      holdRead = true;
+      expect(await grid.store.execute(), kind).toBe(false);
+      await flush();
+      expect(callsTo(grid.request, '/execute'), kind).toHaveLength(1);
+      expect(
+        callsTo(grid.request, '/api/jobs/IMP-001'),
+        `${kind} held read`,
+      ).toHaveLength(2);
+      expect(grid.store.detailFresh(), kind).toBe(false);
+      expect(grid.store.executeUncertain(), kind).toBe(true);
+      expect(grid.store.executeOutcomePending(), kind).toBe(true);
+      expect(grid.store.executeError(), kind).not.toBe('');
+      expect(grid.store.actionError(), kind).toBe('');
+      expect(await grid.store.execute(), kind).toBe(false);
+      expect(callsTo(grid.request, '/execute'), kind).toHaveLength(1);
+      held.resolve(Response.json(executedImportDetail()));
+      for (let i = 0; i < 10; i += 1) await flush();
+      expect(grid.store.step(), kind).toBe('results');
+      expect(grid.store.executeUncertain(), kind).toBe(false);
+      expect(grid.store.executeOutcomePending(), kind).toBe(false);
+      expect(grid.store.detailFresh(), kind).toBe(true);
+    }
+    // A held 503 reread that returns the same open plan restores the open plan view.
+    const heldOpen = deferred<Response>();
+    let reads = 0;
+    let holdOpen = false;
+    const grid = setup({
+      actions: IMPORT_ACTIONS,
+      respond: (pathName, body) => {
+        if (pathName === '/api/jobs/IMP-001') {
+          reads += 1;
+          if (holdOpen && reads > 1) return heldOpen.promise;
+          return Response.json(importDetail());
+        }
+        if (pathName.endsWith('/execute'))
+          return Response.json({ reason: 'unavailable' }, { status: 503 });
+        return importResponder()(pathName, body);
+      },
+    });
+    grid.store.openLanding('IMP-001');
+    await flush();
+    await flush();
+    grid.store.typedPhrase.set('SUSPEND');
+    holdOpen = true;
+    expect(await grid.store.execute()).toBe(false);
+    await flush();
+    expect(grid.store.executeUncertain()).toBe(true);
+    expect(grid.store.detailFresh()).toBe(false);
+    heldOpen.resolve(Response.json(importDetail()));
+    for (let i = 0; i < 8; i += 1) await flush();
+    expect(grid.store.step()).toBe('report');
+    expect(grid.store.plan()?.state).toBe('open');
+    expect(grid.store.executeUncertain()).toBe(false);
+    expect(grid.store.executeOutcomePending()).toBe(false);
+    expect(grid.store.detailFresh()).toBe(true);
+    expect(grid.store.executeError()).not.toBe('');
+  });
+
+  it('blocks every import send for each independent coverage loss and connection-key change (finding F)', async () => {
+    const terms: {
+      name: string;
+      mutate: (grid: ReturnType<typeof setup>) => void;
+      expected: string;
+    }[] = [
+      {
+        name: 'users:read coverage',
+        mutate: (g) =>
+          g.session.update((s) => ({
+            ...s,
+            identity: {
+              ...s.identity,
+              assetCoverage: s.identity.assetCoverage.filter(
+                (entry) => entry.action !== 'users:read',
+              ),
+            },
+          })),
+        expected: 'You do not have permission to import users.',
+      },
+      {
+        name: 'users:write coverage',
+        mutate: (g) =>
+          g.session.update((s) => ({
+            ...s,
+            identity: {
+              ...s.identity,
+              assetCoverage: s.identity.assetCoverage.filter(
+                (entry) => entry.action !== 'users:write',
+              ),
+            },
+          })),
+        expected: 'You do not have permission to import users.',
+      },
+      {
+        name: 'users:bulk-actions coverage',
+        mutate: (g) =>
+          g.session.update((s) => ({
+            ...s,
+            identity: {
+              ...s.identity,
+              assetCoverage: s.identity.assetCoverage.filter(
+                (entry) => entry.action !== 'users:bulk-actions',
+              ),
+            },
+          })),
+        expected: 'You do not have permission to import users.',
+      },
+      {
+        name: 'connection key',
+        mutate: (g) => g.connection.set({ customerId: 'C0123', generation: 9 }),
+        expected: 'The Google connection changed. Import the file again.',
+      },
+    ];
+    for (const term of terms) {
+      // Upload.
+      {
+        const grid = setup({
+          actions: IMPORT_ACTIONS,
+          respond: importResponder(),
+        });
+        grid.store.openImport();
+        await grid.store.chooseImportFile(importFile());
+        await flush();
+        term.mutate(grid);
+        const before = callsTo(grid.request, '/api/users/imports').length;
+        expect(await grid.store.startValidation(), `${term.name} upload`).toBe(
+          false,
+        );
+        expect(
+          callsTo(grid.request, '/api/users/imports').length,
+          term.name,
+        ).toBe(before);
+        expect(grid.store.uploadError(), `${term.name} upload`).toBe(
+          term.expected,
+        );
+      }
+      // Cancel import.
+      {
+        const grid = await openImportPlan();
+        term.mutate(grid);
+        const before = callsTo(grid.request, '/cancel').length;
+        expect(await grid.store.cancelImport(), `${term.name} cancel`).toBe(
+          false,
+        );
+        expect(callsTo(grid.request, '/cancel').length, term.name).toBe(before);
+        expect(grid.store.actionError(), `${term.name} cancel`).toBe(
+          term.expected,
+        );
+      }
+      // Validate again.
+      {
+        const grid = await openImportPlan();
+        term.mutate(grid);
+        const before = callsTo(grid.request, '/revalidate').length;
+        expect(await grid.store.revalidate(), `${term.name} revalidate`).toBe(
+          false,
+        );
+        expect(callsTo(grid.request, '/revalidate').length, term.name).toBe(
+          before,
+        );
+        expect(grid.store.actionError(), `${term.name} revalidate`).toBe(
+          term.expected,
+        );
+      }
+      // Execute.
+      {
+        const grid = await openImportPlan();
+        grid.store.typedPhrase.set('SUSPEND');
+        term.mutate(grid);
+        const before = callsTo(grid.request, '/execute').length;
+        expect(await grid.store.execute(), `${term.name} execute`).toBe(false);
+        expect(callsTo(grid.request, '/execute').length, term.name).toBe(
+          before,
+        );
+        expect(grid.store.executeError(), `${term.name} execute`).toBe(
+          term.expected,
+        );
+      }
+    }
+  });
+
+  it('gives the second person their own import for every held request kind (finding F)', async () => {
+    const other = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const pageOne = () =>
+      importReport({
+        view: 'proposed',
+        page: 1,
+        pageCount: 2,
+        total: 2,
+        counts: {
+          rows: 2,
+          unchanged: 0,
+          noChangeNeeded: 0,
+          proposed: 2,
+          rejected: 0,
+        },
+        rows: [
+          {
+            ...importReport().rows[0],
+            row: 12,
+            userId: 'u-11',
+            userName: 'Page Two',
+            primaryEmail: 'page.two@example.org',
+          },
+        ],
+      });
+    for (const kind of [
+      'upload',
+      'detail',
+      'page',
+      'cancel',
+      'revalidate',
+      'execute',
+    ] as const) {
+      const held = deferred<Response>();
+      const heldDetail = deferred<Response>();
+      const grid = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (pathName, body) => {
+          if (pathName === '/api/jobs/IMP-001') {
+            if (kind === 'detail') return heldDetail.promise;
+            return Response.json(importDetail());
+          }
+          if (pathName.startsWith('/api/users/imports/IMP-001/report')) {
+            const url = new URL(pathName, 'http://x');
+            const view = url.searchParams.get('view') ?? 'proposed';
+            const page = Number(url.searchParams.get('page') ?? '0');
+            if (kind === 'page' && view === 'proposed') {
+              if (page === 1) return held.promise;
+              return Response.json(
+                importReport({
+                  view: 'proposed',
+                  page: 0,
+                  pageCount: 2,
+                  total: 2,
+                  counts: {
+                    rows: 2,
+                    unchanged: 0,
+                    noChangeNeeded: 0,
+                    proposed: 2,
+                    rejected: 0,
+                  },
+                }),
+              );
+            }
+            return Response.json(reportFor(pathName));
+          }
+          if (pathName.startsWith('/api/users/imports/IMP-002/report')) {
+            const base = reportFor(pathName.replace('IMP-002', 'IMP-001'));
+            return Response.json({ ...base, displayId: 'IMP-002' });
+          }
+          if (pathName === '/api/jobs/IMP-002')
+            return Response.json(
+              importDetail({
+                displayId: 'IMP-002',
+                requestedBy: { id: other, displayName: 'Other Admin' },
+              }),
+            );
+          if (
+            (pathName.startsWith('/api/users/imports?') ||
+              pathName === '/api/users/imports') &&
+            kind === 'upload'
+          )
+            return held.promise;
+          if (pathName.endsWith('/cancel') && kind === 'cancel')
+            return held.promise;
+          if (pathName.endsWith('/revalidate') && kind === 'revalidate')
+            return held.promise;
+          if (pathName.endsWith('/execute') && kind === 'execute')
+            return held.promise;
+          return importResponder()(pathName, body);
+        },
+      });
+      let pending: Promise<unknown> | null = null;
+      if (kind === 'upload') {
+        grid.store.openImport();
+        await grid.store.chooseImportFile(importFile());
+        await flush();
+        pending = grid.store.startValidation();
+        await flush();
+        expect(callsTo(grid.request, '/api/users/imports'), kind).toHaveLength(
+          1,
+        );
+      } else if (kind === 'detail') {
+        grid.store.openLanding('IMP-001');
+        await flush();
+        expect(callsTo(grid.request, '/api/jobs/IMP-001'), kind).toHaveLength(
+          1,
+        );
+      } else {
+        grid.store.openLanding('IMP-001');
+        await flush();
+        await flush();
+        if (kind === 'page') {
+          pending = grid.store.nextReportPage();
+          await flush();
+          expect(callsTo(grid.request, 'page=1'), kind).toHaveLength(1);
+        } else if (kind === 'cancel') {
+          pending = grid.store.cancelImport();
+          await flush();
+          expect(callsTo(grid.request, '/cancel'), kind).toHaveLength(1);
+        } else if (kind === 'revalidate') {
+          pending = grid.store.revalidate();
+          await flush();
+          expect(callsTo(grid.request, '/revalidate'), kind).toHaveLength(1);
+        } else {
+          grid.store.openConfirm();
+          grid.store.typedPhrase.set('SUSPEND');
+          pending = grid.store.execute();
+          await flush();
+          expect(callsTo(grid.request, '/execute'), kind).toHaveLength(1);
+        }
+      }
+      grid.session.update((session) => ({
+        ...session,
+        identity: {
+          ...session.identity,
+          id: other,
+          displayName: 'Other Admin',
+        },
+      }));
+      TestBed.flushEffects();
+      if (kind === 'upload')
+        held.resolve(
+          Response.json(
+            {
+              jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+              displayId: 'IMP-001',
+              status: 'accepted',
+              mode: 'sync-changes',
+              name: 'users.csv',
+              sizeBytes: 120,
+            },
+            { status: 201 },
+          ),
+        );
+      else if (kind === 'detail')
+        heldDetail.resolve(Response.json(importDetail()));
+      else if (kind === 'page') held.resolve(Response.json(pageOne()));
+      else if (kind === 'cancel')
+        held.resolve(Response.json({ plan: cancelledPlan(2) }));
+      else if (kind === 'revalidate')
+        held.resolve(
+          Response.json(
+            {
+              jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+              displayId: 'IMP-002',
+              status: 'accepted',
+              mode: 'sync-changes',
+              name: 'users.csv',
+              sizeBytes: 120,
+            },
+            { status: 201 },
+          ),
+        );
+      else held.resolve(executedAnswer());
+      if (pending) await pending;
+      for (let i = 0; i < 4; i += 1) await flush();
+      expect(grid.store.open(), kind).toBe(false);
+      expect(grid.store.activeImport(), `${kind} reset`).toBeNull();
+      grid.store.openLanding('IMP-002');
+      await flush();
+      await flush();
+      expect(grid.store.open(), kind).toBe(true);
+      expect(grid.store.displayId(), kind).toBe('IMP-002');
+      expect(grid.store.activeImport(), kind).toBe('IMP-002');
+      expect(grid.store.step(), kind).toBe('report');
+      expect(grid.store.plan()?.state, kind).toBe('open');
+    }
+  });
+
+  it('ignores held import requests after a replacement import (finding F)', async () => {
+    const pageOne = () =>
+      importReport({
+        view: 'proposed',
+        page: 1,
+        pageCount: 2,
+        total: 2,
+        counts: {
+          rows: 2,
+          unchanged: 0,
+          noChangeNeeded: 0,
+          proposed: 2,
+          rejected: 0,
+        },
+        rows: [
+          {
+            ...importReport().rows[0],
+            row: 12,
+            userId: 'u-11',
+            userName: 'Page Two',
+            primaryEmail: 'page.two@example.org',
+          },
+        ],
+      });
+    for (const kind of [
+      'upload',
+      'detail',
+      'page',
+      'cancel',
+      'revalidate',
+      'execute',
+    ] as const) {
+      const held = deferred<Response>();
+      const heldDetail = deferred<Response>();
+      const grid = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (pathName, body) => {
+          if (pathName === '/api/jobs/IMP-001') {
+            if (kind === 'detail') return heldDetail.promise;
+            return Response.json(importDetail());
+          }
+          if (pathName.startsWith('/api/users/imports/IMP-001/report')) {
+            const url = new URL(pathName, 'http://x');
+            const view = url.searchParams.get('view') ?? 'proposed';
+            const page = Number(url.searchParams.get('page') ?? '0');
+            if (kind === 'page' && view === 'proposed') {
+              if (page === 1) return held.promise;
+              return Response.json(
+                importReport({
+                  view: 'proposed',
+                  page: 0,
+                  pageCount: 2,
+                  total: 2,
+                  counts: {
+                    rows: 2,
+                    unchanged: 0,
+                    noChangeNeeded: 0,
+                    proposed: 2,
+                    rejected: 0,
+                  },
+                }),
+              );
+            }
+            return Response.json(reportFor(pathName));
+          }
+          if (
+            (pathName.startsWith('/api/users/imports?') ||
+              pathName === '/api/users/imports') &&
+            kind === 'upload'
+          )
+            return held.promise;
+          if (pathName.endsWith('/cancel') && kind === 'cancel')
+            return held.promise;
+          if (pathName.endsWith('/revalidate') && kind === 'revalidate')
+            return held.promise;
+          if (pathName.endsWith('/execute') && kind === 'execute')
+            return held.promise;
+          return importResponder()(pathName, body);
+        },
+      });
+      let pending: Promise<unknown> | null = null;
+      if (kind === 'upload') {
+        grid.store.openImport();
+        await grid.store.chooseImportFile(importFile());
+        await flush();
+        pending = grid.store.startValidation();
+        await flush();
+        expect(callsTo(grid.request, '/api/users/imports'), kind).toHaveLength(
+          1,
+        );
+      } else if (kind === 'detail') {
+        grid.store.openLanding('IMP-001');
+        await flush();
+        expect(callsTo(grid.request, '/api/jobs/IMP-001'), kind).toHaveLength(
+          1,
+        );
+      } else {
+        grid.store.openLanding('IMP-001');
+        await flush();
+        await flush();
+        if (kind === 'page') {
+          pending = grid.store.nextReportPage();
+          await flush();
+          expect(callsTo(grid.request, 'page=1'), kind).toHaveLength(1);
+        } else if (kind === 'cancel') {
+          pending = grid.store.cancelImport();
+          await flush();
+          expect(callsTo(grid.request, '/cancel'), kind).toHaveLength(1);
+        } else if (kind === 'revalidate') {
+          pending = grid.store.revalidate();
+          await flush();
+          expect(callsTo(grid.request, '/revalidate'), kind).toHaveLength(1);
+        } else {
+          grid.store.openConfirm();
+          grid.store.typedPhrase.set('SUSPEND');
+          pending = grid.store.execute();
+          await flush();
+          expect(callsTo(grid.request, '/execute'), kind).toHaveLength(1);
+        }
+      }
+      grid.store.importAgain();
+      expect(grid.store.step(), kind).toBe('import');
+      expect(grid.store.activeImport(), kind).toBeNull();
+      if (kind === 'upload')
+        held.resolve(
+          Response.json(
+            {
+              jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+              displayId: 'IMP-002',
+              status: 'accepted',
+              mode: 'sync-changes',
+              name: 'users.csv',
+              sizeBytes: 120,
+            },
+            { status: 201 },
+          ),
+        );
+      else if (kind === 'detail')
+        heldDetail.resolve(Response.json(importDetail()));
+      else if (kind === 'page') held.resolve(Response.json(pageOne()));
+      else if (kind === 'cancel')
+        held.resolve(Response.json({ plan: cancelledPlan(2) }));
+      else if (kind === 'revalidate')
+        held.resolve(
+          Response.json(
+            {
+              jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+              displayId: 'IMP-002',
+              status: 'accepted',
+              mode: 'sync-changes',
+              name: 'users.csv',
+              sizeBytes: 120,
+            },
+            { status: 201 },
+          ),
+        );
+      else held.resolve(executedAnswer());
+      if (pending) {
+        const settled = await pending;
+        if (kind !== 'page') expect(settled, kind).toBe(false);
+      }
+      for (let i = 0; i < 4; i += 1) await flush();
+      expect(grid.store.step(), kind).toBe('import');
+      expect(grid.store.activeImport(), kind).toBeNull();
+      expect(grid.store.displayId(), kind).toBeNull();
+      expect(grid.store.plan(), kind).toBeNull();
+      expect(grid.store.reportLines(), kind).toEqual([]);
+      expect(grid.store.actionError(), kind).toBe('');
+      expect(grid.store.uploading(), kind).toBe(false);
+    }
+  });
+
+  it('keeps exited held import responses out of the closed view (finding F)', async () => {
+    for (const kind of [
+      'detail',
+      'page',
+      'cancel',
+      'revalidate',
+      'execute',
+    ] as const) {
+      const held = deferred<Response>();
+      const pageOne = () =>
+        importReport({
+          view: 'proposed',
+          page: 1,
+          pageCount: 2,
+          total: 2,
+          counts: {
+            rows: 2,
+            unchanged: 0,
+            noChangeNeeded: 0,
+            proposed: 2,
+            rejected: 0,
+          },
+          rows: [
+            {
+              ...importReport().rows[0],
+              row: 12,
+              userId: 'u-11',
+              userName: 'Page Two',
+              primaryEmail: 'page.two@example.org',
+            },
+          ],
+        });
+      const grid = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (pathName, body) => {
+          if (pathName === '/api/jobs/IMP-001') {
+            if (kind === 'detail') return held.promise;
+            return Response.json(importDetail());
+          }
+          if (pathName.startsWith('/api/users/imports/IMP-001/report')) {
+            const url = new URL(pathName, 'http://x');
+            const view = url.searchParams.get('view') ?? 'proposed';
+            const page = Number(url.searchParams.get('page') ?? '0');
+            if (kind === 'page' && view === 'proposed') {
+              if (page === 1) return held.promise;
+              return Response.json(
+                importReport({
+                  view: 'proposed',
+                  page: 0,
+                  pageCount: 2,
+                  total: 2,
+                  counts: {
+                    rows: 2,
+                    unchanged: 0,
+                    noChangeNeeded: 0,
+                    proposed: 2,
+                    rejected: 0,
+                  },
+                }),
+              );
+            }
+            return Response.json(reportFor(pathName));
+          }
+          if (pathName.endsWith('/cancel') && kind === 'cancel')
+            return held.promise;
+          if (pathName.endsWith('/revalidate') && kind === 'revalidate')
+            return held.promise;
+          if (pathName.endsWith('/execute') && kind === 'execute')
+            return held.promise;
+          return importResponder()(pathName, body);
+        },
+      });
+      let pending: Promise<unknown> | null = null;
+      if (kind === 'detail') {
+        grid.store.openLanding('IMP-001');
+        await flush();
+        expect(callsTo(grid.request, '/api/jobs/IMP-001'), kind).toHaveLength(
+          1,
+        );
+      } else {
+        grid.store.openLanding('IMP-001');
+        await flush();
+        await flush();
+        if (kind === 'page') {
+          pending = grid.store.nextReportPage();
+          await flush();
+          expect(callsTo(grid.request, 'page=1'), kind).toHaveLength(1);
+        } else if (kind === 'cancel') {
+          pending = grid.store.cancelImport();
+          await flush();
+          expect(callsTo(grid.request, '/cancel'), kind).toHaveLength(1);
+        } else if (kind === 'revalidate') {
+          pending = grid.store.revalidate();
+          await flush();
+          expect(callsTo(grid.request, '/revalidate'), kind).toHaveLength(1);
+        } else {
+          grid.store.openConfirm();
+          grid.store.typedPhrase.set('SUSPEND');
+          pending = grid.store.execute();
+          await flush();
+          expect(callsTo(grid.request, '/execute'), kind).toHaveLength(1);
+        }
+      }
+      grid.store.leaveView();
+      expect(grid.store.open(), kind).toBe(false);
+      expect(grid.store.displayId(), kind).toBeNull();
+      if (kind === 'detail') held.resolve(Response.json(importDetail()));
+      else if (kind === 'page') held.resolve(Response.json(pageOne()));
+      else if (kind === 'cancel')
+        held.resolve(Response.json({ plan: cancelledPlan(2) }));
+      else if (kind === 'revalidate')
+        held.resolve(
+          Response.json(
+            {
+              jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+              displayId: 'IMP-002',
+              status: 'accepted',
+              mode: 'sync-changes',
+              name: 'users.csv',
+              sizeBytes: 120,
+            },
+            { status: 201 },
+          ),
+        );
+      else held.resolve(executedAnswer());
+      if (pending) await pending;
+      for (let i = 0; i < 4; i += 1) await flush();
+      expect(grid.store.open(), kind).toBe(false);
+      expect(grid.store.displayId(), kind).toBeNull();
+      expect(grid.store.step(), kind).not.toBe('results');
+      expect(grid.store.actionBusy(), kind).toBe(false);
+    }
   });
 });

@@ -13,7 +13,7 @@ import {
   userSelectionSpecSchema,
   type JobDetail,
 } from '@campus/application-contracts';
-import { installLiveStreams } from './live-streams';
+import { installLiveStreams, liveStreams } from './live-streams';
 import { settleMenu } from './menu-settling';
 
 test.use({
@@ -129,32 +129,59 @@ const importDetail = (): JobDetail =>
     executionCounts: null,
   });
 
+/** The strict Jobs summary of a user import detail, without detail-only fields. */
+const importSummaryOf = (d: JobDetail) => ({
+  jobId: d.jobId,
+  displayId: d.displayId,
+  revision: d.revision,
+  action: d.action,
+  status: d.status,
+  entityType: d.entityType,
+  scope: d.scope,
+  requestedBy: d.requestedBy,
+  createdAt: d.createdAt,
+  startedAt: d.startedAt,
+  finishedAt: d.finishedAt,
+  progress: d.progress,
+  phase: d.phase,
+  exportSummary: d.exportSummary,
+  importSummary: d.importSummary,
+  failure: d.failure,
+  cancelRequest: d.cancelRequest,
+});
+
 const reportBody = (
   view: string,
-  planState: 'open' | 'expired' = 'open',
+  planState: 'open' | 'expired' | 'cancelled' = 'open',
   moveOnly = false,
   long = false,
+  page = 0,
 ) => {
+  const longRows = (pageIndex: number) =>
+    Array.from({ length: pageIndex === 0 ? 10 : 4 }, (_, offset) => {
+      const index = pageIndex * 10 + offset;
+      return {
+        row: index + 2,
+        userId: `1100000000000000000${String(index + 1).padStart(2, '0')}`,
+        userName: `Example User ${index + 1}`,
+        primaryEmail: `example.user${index + 1}@example.org`,
+        googleRole: index < 2 ? 'super' : null,
+        changes: [
+          {
+            type: 'status',
+            currentValue: 'active',
+            newValue: 'suspended',
+          },
+        ],
+        reasons: [],
+        warnings: [],
+        notRun: null,
+      };
+    });
   const rows =
     view === 'proposed'
       ? long
-        ? Array.from({ length: 10 }, (_, index) => ({
-            row: index + 2,
-            userId: `1100000000000000000${String(index + 1).padStart(2, '0')}`,
-            userName: `Example User ${index + 1}`,
-            primaryEmail: `example.user${index + 1}@example.org`,
-            googleRole: index < 2 ? 'super' : null,
-            changes: [
-              {
-                type: 'status',
-                currentValue: 'active',
-                newValue: 'suspended',
-              },
-            ],
-            reasons: [],
-            warnings: [],
-            notRun: null,
-          }))
+        ? longRows(page)
         : [
             {
               row: 2,
@@ -185,7 +212,7 @@ const reportBody = (
     jobId: IMP_JOB,
     displayId: 'IMP-001',
     view,
-    page: 0,
+    page: long ? page : 0,
     pageCount: long ? 2 : 1,
     total: view === 'proposed' ? (long ? 14 : rows.length) : 0,
     rows,
@@ -210,7 +237,9 @@ const reportBody = (
       suspendedAdministrators: long ? 1 : 0,
       suspendedNames: moveOnly
         ? []
-        : rows.slice(0, 5).map((row) => row.userName),
+        : long
+          ? Array.from({ length: 5 }, (_, index) => `Example User ${index + 1}`)
+          : rows.slice(0, 5).map((row) => row.userName),
     },
     plan: plan(planState),
   };
@@ -237,27 +266,42 @@ class ImportCampus {
   paths: string[] = [];
   uploadPosts: { query: URLSearchParams; body: string | null }[] = [];
   reportReads = 0;
+  pageOneReads = 0;
+  jobDetailReads = 0;
   executePosts = 0;
   cancelPosts = 0;
   revalidatePosts = 0;
   stopPosts = 0;
   resultsReads = 0;
+  revision = 4;
+  person = PERSON;
+  theme: 'light' | 'dark' = 'light';
+  activityRecent: ReturnType<typeof importSummaryOf>[] = [];
   executed = false;
   running = false;
   stopped = false;
   expired = false;
+  cancelled = false;
   moveOnly = false;
   longReport = false;
   uploadRefusal = false;
   executeRefusal = false;
   cancelRefusal = false;
+  cancelAccessReload = false;
   revalidateRefusal = false;
+  holdUpload: Promise<void> | null = null;
+  holdDetail: Promise<void> | null = null;
+  holdPage: Promise<void> | null = null;
+  holdCancel: Promise<void> | null = null;
+  holdRevalidate: Promise<void> | null = null;
   holdExecute: Promise<void> | null = null;
   executeStarted: (() => void) | null = null;
+  detailStarted: (() => void) | null = null;
+  pageStarted: (() => void) | null = null;
 
   session = () => ({
     identity: {
-      ...PERSON,
+      ...this.person,
       permissionVersion: 1,
       permissions: [],
       grants: this.grants.map((action) => ({
@@ -265,12 +309,14 @@ class ImportCampus {
         scope: { kind: 'platform' },
       })),
       assetCoverage: this.grants
-        .filter((action) => action.startsWith('users:'))
+        .filter(
+          (action) => action.startsWith('users:') || action === 'jobs:read',
+        )
         .map((action) => ({
           action,
           coverage: 'all',
         })),
-      preferences: { theme: 'light', navigationCollapsed: false },
+      preferences: { theme: this.theme, navigationCollapsed: false },
     },
     csrfToken: 'a'.repeat(64),
     expiresAt: at(60),
@@ -369,7 +415,11 @@ class ImportCampus {
       return json({
         running: { count: 0, jobs: [] },
         waiting: { count: 0, jobs: [] },
-        recent: { count: 0, jobs: [], nextExpiryAt: null },
+        recent: {
+          count: this.activityRecent.length,
+          jobs: this.activityRecent,
+          nextExpiryAt: null,
+        },
         attention: false,
         seenAt: at(0),
         observedAt: at(0),
@@ -379,6 +429,7 @@ class ImportCampus {
         query: url.searchParams,
         body: request.postData(),
       });
+      if (this.holdUpload) await this.holdUpload;
       if (this.uploadRefusal)
         return json({ reason: 'connection-required' }, 409);
       return json(
@@ -400,13 +451,30 @@ class ImportCampus {
     }
     if (path === '/api/users/imports/IMP-001/cancel') {
       this.cancelPosts += 1;
+      if (this.holdCancel) await this.holdCancel;
+      if (this.cancelAccessReload)
+        return json({ reason: 'access-reloaded' }, 409);
       if (this.cancelRefusal) return json({}, 500);
+      this.cancelled = true;
       return json({ plan: plan('cancelled') });
     }
     if (path === '/api/jobs/IMP-001') {
+      this.jobDetailReads += 1;
+      this.detailStarted?.();
+      if (this.holdDetail) await this.holdDetail;
+      const detail = () => ({ ...importDetail(), revision: this.revision });
+      if (this.cancelled)
+        return json({
+          ...detail(),
+          plan: plan('cancelled'),
+          importSummary: {
+            ...importDetail().importSummary!,
+            planState: 'cancelled',
+          },
+        });
       if (this.expired)
         return json({
-          ...importDetail(),
+          ...detail(),
           plan: plan('expired'),
           importSummary: {
             ...importDetail().importSummary!,
@@ -415,7 +483,7 @@ class ImportCampus {
         });
       if (this.running)
         return json({
-          ...importDetail(),
+          ...detail(),
           status: this.stopped ? 'cancelled' : 'running',
           finishedAt: this.stopped ? at(0) : null,
           plan: null,
@@ -442,9 +510,9 @@ class ImportCampus {
             pending: this.stopped ? 0 : 10,
           },
         });
-      if (!this.executed) return json(importDetail());
+      if (!this.executed) return json(detail());
       return json({
-        ...importDetail(),
+        ...detail(),
         status: 'completed',
         plan: plan('executed'),
         planJobs: [
@@ -491,19 +559,29 @@ class ImportCampus {
     }
     if (path.startsWith('/api/users/imports/IMP-001/report')) {
       this.reportReads += 1;
+      const page = Number(url.searchParams.get('page') ?? '0');
+      if (page === 1) {
+        this.pageOneReads += 1;
+        this.pageStarted?.();
+        if (this.holdPage) await this.holdPage;
+      }
       return json(
         reportBody(
           url.searchParams.get('view') ?? 'proposed',
-          this.expired ? 'expired' : 'open',
+          this.cancelled ? 'cancelled' : this.expired ? 'expired' : 'open',
           this.moveOnly,
           this.longReport,
+          page,
         ),
       );
     }
     if (path === '/api/users/imports/IMP-001/revalidate') {
       this.revalidatePosts += 1;
+      if (this.holdRevalidate) await this.holdRevalidate;
       if (this.revalidateRefusal)
         return json({ reason: 'source-expired' }, 410);
+      this.expired = false;
+      this.running = true;
       return json(
         {
           jobId: IMP_JOB,
@@ -594,7 +672,7 @@ async function openImport(
   if (!keyboard) {
     await bulk.click();
   } else {
-    await bulk.focus();
+    await tabTo(page, bulk, 140);
     await page.keyboard.press('Enter');
   }
   const menu = page.getByRole('menu');
@@ -644,6 +722,28 @@ async function openImport(
   await expect(
     panel.getByRole('heading', { name: 'Import users', level: 2 }),
   ).toBeVisible();
+  return { campus, panel };
+}
+
+async function openImportLanding(
+  page: Page,
+  campus: ImportCampus,
+  path = '/users?job=IMP-001',
+  scheme: 'light' | 'dark' = 'light',
+) {
+  await page.clock.setFixedTime(
+    new Date(Date.parse('2026-11-01T14:42:00.000Z')),
+  );
+  await page.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
+  await installLiveStreams(page);
+  await page.route('**/api/**', (route) => campus.answer(route));
+  await page.goto('/users');
+  await expect(
+    page.getByRole('gridcell', { name: 'Aaliyah Brooks', exact: true }),
+  ).toBeVisible();
+  await page.goto(path);
+  const panel = dialog(page);
+  await expect(panel).toBeVisible();
   return { campus, panel };
 }
 
@@ -751,6 +851,7 @@ test('a keyboard-only pass uses the chooser, opens confirm on Enter, and ignores
 }) => {
   const campus = new ImportCampus();
   campus.moveOnly = true;
+  campus.running = true;
   const { panel } = await openImport(page, campus, true);
   await expect(panel.getByRole('dialog')).toHaveCount(0);
   const browse = panel.getByRole('button', { name: 'Choose CSV file' });
@@ -762,11 +863,24 @@ test('a keyboard-only pass uses the chooser, opens confirm on Enter, and ignores
   const start = button(panel, 'Start validation');
   await tabTo(page, start);
   await page.keyboard.press('Enter');
+  await expect(button(panel, 'Stop validation')).toBeVisible();
+  await expect(panel).toContainText('Rows read');
+  await expect(panel).toContainText('Edited rows');
+  await liveStreams(page).waitForOpen('/api/events');
+  campus.running = false;
+  campus.revision = 5;
+  await liveStreams(page).send('/api/events', 'job-changed', {
+    type: 'job-changed',
+    jobId: IMP_JOB,
+    displayId: 'IMP-001',
+    revision: 5,
+    requestedBy: PERSON.id,
+  });
   await expect(
     panel.getByRole('tab', { name: /^Proposed changes/ }),
   ).toBeVisible();
   const execute = button(panel, /^Execute 1 change/);
-  await tabTo(page, execute);
+  await tabTo(page, execute, 80);
   await page.keyboard.down('Enter');
   await page.keyboard.down('Enter');
   await page.keyboard.down('Enter');
@@ -837,6 +951,51 @@ test('double click Start validation after an immediate refusal sends one upload'
     'Connect Google Workspace before you import users.',
   );
   expect(campus.uploadPosts).toHaveLength(1);
+});
+
+test('double click Cancel import on an immediate success sends one cancel and shows Import again', async ({
+  page,
+}) => {
+  const { campus, panel } = await openImport(page);
+  await chooseAndValidate(panel, campus);
+  await doubleClickAt(page, button(panel, 'Cancel import'));
+  await expect(button(panel, 'Import again')).toBeEnabled();
+  expect(campus.cancelPosts).toBe(1);
+});
+
+test('double click Validate again on an immediate success sends one request and enters validation', async ({
+  page,
+}) => {
+  const campus = new ImportCampus();
+  campus.expired = true;
+  const { panel } = await openImport(page, campus);
+  await chooseAndValidate(panel, campus);
+  const again = button(panel, 'Validate again');
+  await expect(again).toBeEnabled();
+  await doubleClickAt(page, again);
+  await expect(button(panel, 'Stop validation')).toBeVisible();
+  expect(campus.revalidatePosts).toBe(1);
+});
+
+test('move-only coordinate double click opens confirmation and sends one Execute to a ready button', async ({
+  page,
+}) => {
+  const campus = new ImportCampus();
+  campus.moveOnly = true;
+  const { panel } = await openImport(page, campus);
+  await chooseAndValidate(panel, campus);
+  const reviewExecute = button(panel, /^Execute 1 change/);
+  await expect(reviewExecute).toBeEnabled();
+  await doubleClickAt(page, reviewExecute);
+  const confirm = panel.locator('.step.confirm');
+  await expect(confirm).toBeVisible();
+  expect(campus.executePosts).toBe(0);
+  const confirmButton = button(panel, /^Execute 1 change/);
+  await expect(confirmButton).toBeEnabled();
+  await expect(confirmButton).not.toHaveClass(/destructive/);
+  await doubleClickAt(page, confirmButton);
+  await expect(panel.getByRole('tab', { name: /^All changes/ })).toBeVisible();
+  expect(campus.executePosts).toBe(1);
 });
 
 test('double click Cancel import after an immediate refusal sends one cancel', async ({
@@ -928,6 +1087,157 @@ test('a held Execute answer after Close does not reopen the dialog or open resul
   expect(campus.resultsReads).toBe(0);
 });
 
+test('closing a landed import drops only its job parameter and keeps other query parameters', async ({
+  page,
+}) => {
+  const campus = new ImportCampus();
+  const { panel } = await openImportLanding(
+    page,
+    campus,
+    '/users?keep=yes&job=IMP-001',
+  );
+  await expect(
+    panel.getByRole('tab', { name: /^Proposed changes/ }),
+  ).toBeVisible();
+  await panel
+    .getByRole('button', { name: 'Close', exact: true })
+    .first()
+    .click();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(page).toHaveURL(/\/users\?keep=yes$/);
+});
+
+test('a held Cancel outcome across real Back and Forward reconciles when the answer returns', async ({
+  page,
+}) => {
+  const campus = new ImportCampus();
+  campus.grants = [...campus.grants, 'jobs:read'];
+  campus.moveOnly = true;
+  campus.activityRecent = [importSummaryOf(importDetail())];
+  await page.clock.setFixedTime(
+    new Date(Date.parse('2026-11-01T14:42:00.000Z')),
+  );
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
+  await installLiveStreams(page);
+  await page.route('**/api/**', (route) => campus.answer(route));
+  await page.goto('/users');
+  await expect(
+    page.getByRole('gridcell', { name: 'Aaliyah Brooks', exact: true }),
+  ).toBeVisible();
+  const activity = page.getByRole('button', { name: /^Activity:/ });
+  await expect(activity).toBeEnabled();
+  await activity.click();
+  const row = page.locator('a.row[href="/users?job=IMP-001"]');
+  await expect(row).toHaveCount(1);
+  await row.click();
+  await expect(page).toHaveURL(/\/users\?job=IMP-001$/);
+  const panel = dialog(page);
+  await expect(panel).toBeVisible();
+  await expect(
+    panel.getByRole('tab', { name: /^Proposed changes/ }),
+  ).toBeVisible();
+  await expect(button(panel, 'Cancel import')).toBeEnabled();
+  let releaseCancel!: () => void;
+  campus.holdCancel = new Promise<void>((resolve) => {
+    releaseCancel = resolve;
+  });
+  await button(panel, 'Cancel import').click();
+  await expect.poll(() => campus.cancelPosts).toBe(1);
+  await page.goBack();
+  await expect(page).toHaveURL(/\/users$/);
+  await expect(
+    page.getByRole('gridcell', { name: 'Aaliyah Brooks', exact: true }),
+  ).toBeVisible();
+  await expect(dialog(page)).toHaveCount(0);
+  const readsBeforeForward = campus.jobDetailReads;
+  await page.goForward();
+  await expect(page).toHaveURL(/\/users\?job=IMP-001$/);
+  await expect
+    .poll(() => campus.jobDetailReads)
+    .toBeGreaterThan(readsBeforeForward);
+  const reopened = dialog(page);
+  await expect(reopened).toBeVisible();
+  await expect(button(reopened, 'Cancel import')).toBeDisabled();
+  await expect(button(reopened, /^Execute 1 change/)).toBeDisabled();
+  releaseCancel();
+  await expect(button(reopened, 'Import again')).toBeEnabled();
+  await expect(button(reopened, 'Cancel import')).toHaveCount(0);
+  expect(campus.cancelPosts).toBe(1);
+});
+
+test('a held report page turn stays on page one and a closed view ignores the late page', async ({
+  page,
+}) => {
+  const campus = new ImportCampus();
+  campus.longReport = true;
+  let releasePage!: () => void;
+  campus.holdPage = new Promise<void>((resolve) => {
+    releasePage = resolve;
+  });
+  const { panel } = await openImport(page, campus);
+  await chooseAndValidate(panel, campus);
+  await expect(panel.locator('.report-table tbody a.device-link')).toHaveCount(
+    10,
+  );
+  await expect(panel).toContainText('Rows 1–10 of 14 proposed changes');
+  const pageOne = page.waitForResponse(
+    (response) =>
+      response.url().includes('/api/users/imports/IMP-001/report') &&
+      response.url().includes('page=1'),
+  );
+  await panel.getByRole('button', { name: 'Next results page' }).click();
+  await expect.poll(() => campus.pageOneReads).toBe(1);
+  await expect(panel.locator('.report-table tbody a.device-link')).toHaveCount(
+    10,
+  );
+  await expect(panel).toContainText('Rows 1–10 of 14 proposed changes');
+  await expect(panel).not.toContainText('Example User 11');
+  await panel
+    .getByRole('button', { name: 'Close', exact: true })
+    .first()
+    .click();
+  await expect(dialog(page)).toHaveCount(0);
+  releasePage();
+  await pageOne;
+  await expect(dialog(page)).toHaveCount(0);
+  await page.getByRole('button', { name: 'Bulk Actions', exact: true }).click();
+  const menu = page.getByRole('menu');
+  await expect(menu).toBeVisible();
+  await settleMenu(menu);
+  await menu.getByRole('menuitem', { name: 'Import', exact: true }).click();
+  const reopened = dialog(page);
+  await expect(reopened).toBeVisible();
+  await expect(reopened).toContainText('Rows 1–10 of 14 proposed changes');
+  await expect(reopened).toContainText('Example User 1');
+  await expect(reopened).not.toContainText('Example User 11');
+});
+
+test('a held Cancel answer after the signed-in person changes closes the work on a bare job link', async ({
+  page,
+}) => {
+  const campus = new ImportCampus();
+  campus.moveOnly = true;
+  const { panel } = await openImportLanding(page, campus, '/users?job=IMP-001');
+  await expect(
+    panel.getByRole('tab', { name: /^Proposed changes/ }),
+  ).toBeVisible();
+  let releaseCancel!: () => void;
+  campus.holdCancel = new Promise<void>((resolve) => {
+    releaseCancel = resolve;
+  });
+  await button(panel, 'Cancel import').click();
+  await expect.poll(() => campus.cancelPosts).toBe(1);
+  campus.person = {
+    id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    displayName: 'Other Admin',
+  };
+  campus.cancelAccessReload = true;
+  releaseCancel();
+  await expect(page).toHaveURL(/\/login/);
+  await expect(dialog(page)).toHaveCount(0);
+  expect(campus.cancelPosts).toBe(1);
+});
+
 test('a 14-change review and its results keep rows and eye links operable at 1440x500 in both themes (finding E)', async ({
   page,
 }) => {
@@ -935,7 +1245,15 @@ test('a 14-change review and its results keep rows and eye links operable at 144
     await page.setViewportSize({ width: 1440, height: 500 });
     const campus = new ImportCampus();
     campus.longReport = true;
+    campus.theme = scheme;
     const { panel } = await openImport(page, campus, false, scheme);
+    await expect(page.locator('html')).toHaveAttribute('data-theme', scheme);
+    const background = await panel.evaluate(
+      (element) => getComputedStyle(element).backgroundColor,
+    );
+    expect(background, scheme).toBe(
+      scheme === 'dark' ? 'rgb(30, 30, 30)' : 'rgb(255, 255, 255)',
+    );
     await chooseAndValidate(panel, campus);
     await expect(
       panel.getByRole('tab', { name: /^Proposed changes/ }),

@@ -471,6 +471,7 @@ function setup(
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   TestBed.resetTestingModule();
 });
 
@@ -999,6 +1000,157 @@ describe('UserImportDialog (S5-F3)', () => {
       checked: radio.classList.contains('mat-mdc-radio-checked'),
       disabled: radio.getAttribute('aria-disabled') === 'true',
     }));
+  const chooseMode = (panel: HTMLElement | null, label: string) => {
+    const radio = [
+      ...(panel?.querySelectorAll<HTMLElement>('mat-radio-button') ?? []),
+    ].find((candidate) => candidate.textContent?.includes(label));
+    if (!radio) throw new Error(`No mode radio ${label}.`);
+    const input = radio.querySelector<HTMLInputElement>('input');
+    if (!input) throw new Error(`No mode input ${label}.`);
+    input.click();
+  };
+  const emitJob = (store: UserExportStore, revision: number) =>
+    (
+      store as unknown as {
+        onEvent: (data: string) => void;
+      }
+    ).onEvent(
+      JSON.stringify({
+        type: 'job-changed',
+        jobId: JOB,
+        displayId: 'IMP-001',
+        revision,
+        requestedBy: PERSON,
+      }),
+    );
+  const executedImportDetail = (
+    plan: NonNullable<JobDetail['plan']> = importPlan('executed'),
+    notRun = 0,
+  ): JobDetail =>
+    importDetail({
+      status: 'completed',
+      plan,
+      planJobs: [
+        {
+          jobId: '22222222-2222-4222-8222-222222222222',
+          displayId: 'CHG-001',
+          revision: 1,
+          action: 'apply-user-import',
+          status: 'completed',
+          entityType: 'user',
+          scope: { kind: 'rows', deviceCount: 14 },
+          requestedBy: { id: PERSON, displayName: 'Ada Admin' },
+          createdAt: new Date().toISOString(),
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          progress: {
+            total: 14,
+            succeeded: 12,
+            failed: 0,
+            unknown: 0,
+            skipped: 0,
+            expired: 0,
+            cancelled: 0,
+            pending: 0,
+          },
+          phase: null,
+          exportSummary: null,
+          importSummary: null,
+          failure: null,
+          cancelRequest: null,
+        },
+      ],
+      executionCounts: {
+        succeeded: 12,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 0,
+        notRun,
+      },
+    });
+  const moveReport = () =>
+    importReport('proposed', {
+      rows: [
+        {
+          row: 2,
+          userId: 'u-1',
+          userName: 'Aaron Whitfield',
+          primaryEmail: 'aaron@example.org',
+          googleRole: null,
+          changes: [
+            {
+              type: 'org-unit',
+              currentValue: '/Staff',
+              newValue: '/Staff/District Office',
+            },
+          ],
+          reasons: [],
+          warnings: [],
+          notRun: null,
+        },
+      ],
+      summary: {
+        changes: 1,
+        attributeChanges: 0,
+        attributeUsers: 0,
+        moves: 1,
+        reactivations: 0,
+        suspensions: 0,
+        googleAdministrators: 0,
+        suspendedAdministrators: 0,
+        suspendedNames: [],
+      },
+    });
+  const notRunRowsReport = () =>
+    importReport('not-run', {
+      total: 2,
+      pageCount: 1,
+      rows: [
+        {
+          row: 3,
+          userId: 'u-2',
+          userName: 'Aiden Murphy',
+          primaryEmail: 'aiden@example.org',
+          googleRole: null,
+          changes: [],
+          reasons: [],
+          warnings: [],
+          notRun: {
+            reason: 'changed-after-validation',
+            text: 'Value changed after validation',
+          },
+        },
+        {
+          row: 4,
+          userId: 'u-3',
+          userName: 'Alex Chen',
+          primaryEmail: 'alex@example.org',
+          googleRole: null,
+          changes: [],
+          reasons: [],
+          warnings: [],
+          notRun: {
+            reason: 'no-change-needed',
+            text: 'Value already matches',
+          },
+        },
+      ],
+      summary: {
+        changes: 14,
+        attributeChanges: 12,
+        attributeUsers: 10,
+        moves: 2,
+        reactivations: 0,
+        suspensions: 0,
+        googleAdministrators: 0,
+        suspendedAdministrators: 0,
+        suspendedNames: [],
+      },
+      plan: importPlan('executed'),
+    });
 
   it('shows both contract modes with Sync changes selected and rechecks the header on a mode change (guards 1 and 5)', async () => {
     const { store, render, panel, button, text } = setup({
@@ -1023,53 +1175,85 @@ describe('UserImportDialog (S5-F3)', () => {
     );
     expect(button('Start validation')?.disabled).toBe(true);
     // Sync all rows ignores Checksum and accepts the same file.
-    store.setImportMode('sync-all-rows');
+    chooseMode(panel(), 'Sync all rows');
     await settle(render);
+    expect(radioLabels(panel())).toEqual([
+      { label: 'Sync changes', checked: false, disabled: false },
+      { label: 'Sync all rows', checked: true, disabled: false },
+    ]);
     expect(panel()?.querySelector('.check-line.ok')?.textContent).toContain(
       'Header check passed.',
     );
     expect(button('Start validation')?.disabled).toBe(false);
     // Choosing Sync changes again rechecks the same file and refuses it again.
-    store.setImportMode('sync-changes');
+    chooseMode(panel(), 'Sync changes');
     await settle(render);
+    expect(radioLabels(panel())).toEqual([
+      { label: 'Sync changes', checked: true, disabled: false },
+      { label: 'Sync all rows', checked: false, disabled: false },
+    ]);
     expect(panel()?.querySelector('.check-line.bad')?.textContent).toContain(
       'Checksum',
     );
     expect(button('Start validation')?.disabled).toBe(true);
   });
 
-  it('sends the raw CSV as text/csv with mode and name alone in the query (acceptance 1)', async () => {
-    const { store, render, button, request } = setup({
-      actions: IMPORT_ACTIONS,
-    });
-    store.openImport();
-    store.setImportMode('sync-all-rows');
-    await render();
-    const file = fileOf(noChecksum, 'users.csv');
-    await store.chooseImportFile(file);
-    await settle(render);
-    button('Start validation')?.click();
-    await settle(render, 6);
-    const calls = request.mock.calls as unknown as [
-      string,
-      unknown?,
-      { raw: File; contentType: string; timeoutMs: number }?,
-    ][];
-    const call = calls.find(([path]) =>
-      String(path).startsWith('/api/users/imports?'),
-    );
-    expect(call?.[0]).toBe(
-      '/api/users/imports?mode=sync-all-rows&name=users.csv',
-    );
-    const options = call?.[2];
-    expect(options).toBeDefined();
-    if (!options) throw new Error('No upload request options.');
-    expect(options.contentType).toBe('text/csv');
-    expect(options.raw).toBe(file);
-    expect(new TextDecoder().decode(await options.raw.arrayBuffer())).toBe(
-      noChecksum,
-    );
-    expect(store.step()).toBe('report');
+  it('sends the raw CSV as text/csv with mode and name alone in the query for both modes (acceptance 1)', async () => {
+    const withChecksum =
+      'User ID,Name,Primary email,Current status,New status,Organization unit,Checksum\r\n' +
+      'u-1,Ada Example,ada@example.org,ACTIVE,SUSPENDED,,x\r\n';
+    for (const scenario of [
+      {
+        mode: 'sync-changes',
+        label: 'Sync changes',
+        text: withChecksum,
+      },
+      {
+        mode: 'sync-all-rows',
+        label: 'Sync all rows',
+        text: noChecksum,
+      },
+    ] as const) {
+      const { store, render, panel, button, request } = setup({
+        actions: IMPORT_ACTIONS,
+      });
+      store.openImport();
+      await render();
+      chooseMode(panel(), scenario.label);
+      await settle(render);
+      expect(
+        radioLabels(panel()).find((radio) => radio.label === scenario.label)
+          ?.checked,
+        scenario.mode,
+      ).toBe(true);
+      const file = fileOf(scenario.text, 'users.csv');
+      await store.chooseImportFile(file);
+      await settle(render);
+      expect(button('Start validation')?.disabled, scenario.mode).toBe(false);
+      button('Start validation')?.click();
+      await settle(render, 6);
+      const calls = request.mock.calls as unknown as [
+        string,
+        unknown?,
+        { raw: File; contentType: string; timeoutMs: number }?,
+      ][];
+      const call = calls.find(([path]) =>
+        String(path).startsWith('/api/users/imports?'),
+      );
+      expect(call?.[0], scenario.mode).toBe(
+        `/api/users/imports?mode=${scenario.mode}&name=users.csv`,
+      );
+      const options = call?.[2];
+      expect(options, scenario.mode).toBeDefined();
+      if (!options) throw new Error('No upload request options.');
+      expect(options.contentType, scenario.mode).toBe('text/csv');
+      expect(options.raw, scenario.mode).toBe(file);
+      expect(
+        new TextDecoder().decode(await options.raw.arrayBuffer()),
+        scenario.mode,
+      ).toBe(scenario.text);
+      expect(store.step(), scenario.mode).toBe('report');
+    }
   });
 
   it('binds the contract modes, refuses an oversized file and refuses a refused header (guard 5)', async () => {
@@ -1639,9 +1823,11 @@ describe('UserImportDialog (S5-F3)', () => {
     expect(review.button('Cancel import')?.disabled).toBe(false);
     expect(review.button('Execute 1 change')?.disabled).toBe(false);
     hold = true;
+    vi.useFakeTimers();
     emitRefresh(review.store, 5);
-    await new Promise((resolve) => setTimeout(resolve, 320));
-    await settle(review.render, 4);
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    await settle(review.render, 6);
     expect(review.store.detailRefreshing()).toBe(true);
     expect(review.button('Cancel import')?.disabled).toBe(true);
     expect(review.button('Execute 1 change')?.disabled).toBe(true);
@@ -1666,9 +1852,11 @@ describe('UserImportDialog (S5-F3)', () => {
     await settle(confirm.render, 4);
     expect(confirm.button('Execute 1 change')?.disabled).toBe(false);
     hold = true;
+    vi.useFakeTimers();
     emitRefresh(confirm.store, 5);
-    await new Promise((resolve) => setTimeout(resolve, 320));
-    await settle(confirm.render, 4);
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    await settle(confirm.render, 6);
     expect(confirm.store.detailRefreshing()).toBe(true);
     expect(confirm.button('Execute 1 change')?.disabled).toBe(true);
     release(Response.json(importDetail({ revision: 5 })));
@@ -1678,8 +1866,8 @@ describe('UserImportDialog (S5-F3)', () => {
     expect(confirm.button('Execute 1 change')?.disabled).toBe(false);
   });
 
-  it('reconciles the Cancel import refusal plan in the rendered review (finding D)', async () => {
-    for (const kind of ['expired', 'cancelled'] as const) {
+  it('reconciles the Cancel import refusal plan in the rendered review (finding D, finding 3)', async () => {
+    for (const kind of ['expired', 'cancelled', 'executed'] as const) {
       let plan: {
         planId: string;
         revision: number;
@@ -1692,7 +1880,11 @@ describe('UserImportDialog (S5-F3)', () => {
         actions: IMPORT_ACTIONS,
         respond: (path) => {
           if (path === '/api/jobs/IMP-001')
-            return Response.json(importDetail({ plan }));
+            return Response.json(
+              kind === 'executed' && plan.state === 'executed'
+                ? executedImportDetail(plan)
+                : importDetail({ plan }),
+            );
           if (path.startsWith('/api/users/imports/IMP-001/report')) {
             const url = new URL(path, 'http://x');
             const view = url.searchParams.get('view') ?? 'proposed';
@@ -1702,16 +1894,18 @@ describe('UserImportDialog (S5-F3)', () => {
             plan =
               kind === 'expired'
                 ? { ...importPlan(), revision: 2, state: 'expired' }
-                : {
-                    ...importPlan(),
-                    revision: 2,
-                    state: 'cancelled',
-                    changedBy: {
-                      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-                      displayName: 'Ada Admin',
-                    },
-                    changedAt: new Date().toISOString(),
-                  };
+                : kind === 'executed'
+                  ? { ...importPlan(), revision: 2, state: 'executed' }
+                  : {
+                      ...importPlan(),
+                      revision: 2,
+                      state: 'cancelled',
+                      changedBy: {
+                        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+                        displayName: 'Ada Admin',
+                      },
+                      changedAt: new Date().toISOString(),
+                    };
             return Response.json(
               {
                 reason: kind === 'expired' ? 'plan-expired' : 'plan-conflict',
@@ -1726,7 +1920,22 @@ describe('UserImportDialog (S5-F3)', () => {
       store.openLanding('IMP-001');
       await settle(render, 8);
       button('Cancel import')?.click();
-      await settle(render, 8);
+      await settle(render, 10);
+      if (kind === 'executed') {
+        expect(store.step(), kind).toBe('results');
+        expect(store.plan()?.state, kind).toBe('executed');
+        const tabs = [
+          ...(panel()?.querySelectorAll<HTMLButtonElement>(
+            '.report-tabs button',
+          ) ?? []),
+        ].map((tab) => tab.textContent?.replace(/\s+/g, ' ').trim());
+        expect(tabs.some((label) => label?.startsWith('All changes'))).toBe(
+          true,
+        );
+        expect(tabs.some((label) => label?.startsWith('Failed'))).toBe(true);
+        expect(text()).toContain('Aaron Whitfield');
+        continue;
+      }
       const chip = panel()?.querySelector('[data-plan]');
       expect(chip?.getAttribute('data-plan'), kind).toBe(kind);
       expect(button('Cancel import'), kind).toBeUndefined();
@@ -1880,10 +2089,18 @@ describe('UserImportDialog (S5-F3)', () => {
       expect(failed.button('Cancel import')?.disabled, testCase.name).toBe(
         false,
       );
+      const initialRows =
+        failed.panel()?.querySelectorAll('.report-table tbody tr').length ?? 0;
+      expect(initialRows, testCase.name).toBeGreaterThan(0);
       failing = true;
       failed.store.openLanding('IMP-001');
       await settle(failed.render, 8);
       expect(failed.panel(), testCase.name).not.toBeNull();
+      const remainingRows =
+        failed.panel()?.querySelectorAll('.report-table tbody tr').length ?? 0;
+      expect(remainingRows, `${testCase.name} rows`).toBe(
+        testCase.name === 'network' ? initialRows : 0,
+      );
       const planActions = [
         ...(failed.panel()?.querySelectorAll<HTMLButtonElement>('button') ??
           []),
@@ -1958,5 +2175,737 @@ describe('UserImportDialog (S5-F3)', () => {
     );
     expect(nothing.store.plan()?.state).toBe('open');
     expect(nothing.button('Back to review')).toBeTruthy();
+  });
+
+  it('shows failed and stopped validation with reasons, notes and Import again (finding 5)', async () => {
+    const failedDetail = importDetail({
+      status: 'failed',
+      finishedAt: new Date().toISOString(),
+      plan: null,
+      failure: 'storage-unavailable',
+      importSummary: {
+        mode: 'sync-changes',
+        planState: null,
+        proposed: 0,
+        rejected: 0,
+        refusal: null,
+      },
+      importSource: {
+        name: 'users.csv',
+        sourceType: 'csv',
+        sizeBytes: 120,
+        rowsRead: 0,
+        candidateRows: 0,
+        tabTitle: null,
+        refusalText: null,
+      },
+    });
+    const failed = setup({
+      actions: IMPORT_ACTIONS,
+      importDetail: failedDetail,
+    });
+    failed.store.openLanding('IMP-001');
+    await settle(failed.render, 8);
+    expect(failed.store.step()).toBe('validation');
+    expect(failed.text()).toContain('No report');
+    expect(failed.text()).toContain(
+      'Campus Commander could not store the validation report.',
+    );
+    expect(failed.text()).toContain('Import the file again.');
+    expect(failed.text()).toContain(
+      'Validation stopped before any row check. No report and no plan exist. Nothing reached Google.',
+    );
+    expect(
+      failed.panel()?.querySelector('.action-note.error[role="alert"]'),
+    ).not.toBeNull();
+    expect(failed.button('Stop validation')).toBeUndefined();
+    expect(failed.button('Close')?.disabled ?? true).toBe(false);
+    expect(failed.button('Import again')?.disabled ?? true).toBe(false);
+    failed.button('Import again')?.click();
+    await settle(failed.render, 4);
+    expect(failed.store.step()).toBe('import');
+    expect(failed.panel()?.querySelector('input[type="file"]')).not.toBeNull();
+
+    const stoppedDetail = importDetail({
+      status: 'cancelled',
+      finishedAt: new Date().toISOString(),
+      plan: null,
+      cancelRequest: {
+        by: { id: PERSON, displayName: 'Ada Admin' },
+        at: new Date().toISOString(),
+      },
+      phase: { name: 'refresh', done: 3, total: 10 },
+      importSummary: {
+        mode: 'sync-changes',
+        planState: null,
+        proposed: 0,
+        rejected: 0,
+        refusal: null,
+      },
+      importSource: {
+        name: 'users.csv',
+        sourceType: 'csv',
+        sizeBytes: 120,
+        rowsRead: 3,
+        candidateRows: 10,
+        tabTitle: null,
+        refusalText: null,
+      },
+    });
+    const stopped = setup({
+      actions: IMPORT_ACTIONS,
+      importDetail: stoppedDetail,
+    });
+    stopped.store.openLanding('IMP-001');
+    await settle(stopped.render, 8);
+    expect(stopped.store.step()).toBe('validation');
+    expect(stopped.text()).toContain('No report');
+    expect(stopped.text()).toContain(
+      'Validation stopped. No report and no plan exist. Nothing reached Google.',
+    );
+    expect(stopped.text()).toContain('Cancellation requested by Ada Admin');
+    expect(stopped.text()).toContain(
+      'The 3 user reads that finished before the stop stay stored.',
+    );
+    expect(stopped.button('Stop validation')).toBeUndefined();
+    expect(stopped.button('Import again')?.disabled ?? true).toBe(false);
+    stopped.button('Import again')?.click();
+    await settle(stopped.render, 4);
+    expect(stopped.store.step()).toBe('import');
+  });
+
+  it('stops a validation before the upload receipt and cancels once the receipt arrives (finding 5)', async () => {
+    const running = importDetail({
+      status: 'running',
+      finishedAt: null,
+      plan: null,
+      importSummary: {
+        mode: 'sync-all-rows',
+        planState: null,
+        proposed: 0,
+        rejected: 0,
+        refusal: null,
+      },
+      importSource: {
+        name: 'users.csv',
+        sourceType: 'csv',
+        sizeBytes: 120,
+        rowsRead: 0,
+        candidateRows: 0,
+        tabTitle: null,
+        refusalText: null,
+      },
+    });
+    let holdUpload = true;
+    let releaseUpload: (value: Response) => void = () => undefined;
+    const { store, render, panel, button, request } = setup({
+      actions: IMPORT_ACTIONS,
+      respond: (path) => {
+        if (path.startsWith('/api/users/imports?') && holdUpload)
+          return new Promise<Response>((resolve) => {
+            releaseUpload = resolve;
+          });
+        if (path === '/api/jobs/IMP-001/cancel')
+          return Response.json({ status: 'cancel-accepted' });
+        if (path === '/api/jobs/IMP-001') return Response.json(running);
+        return undefined;
+      },
+    });
+    store.openImport();
+    await render();
+    chooseMode(panel(), 'Sync all rows');
+    await settle(render);
+    const file = fileOf(noChecksum, 'users.csv');
+    await store.chooseImportFile(file);
+    await settle(render);
+    expect(button('Start validation')?.disabled).toBe(false);
+    button('Start validation')?.click();
+    await settle(render, 3);
+    expect(store.step()).toBe('validation');
+    expect(
+      request.mock.calls.filter(([path]) => String(path).endsWith('/cancel')),
+    ).toHaveLength(0);
+    const stop = button('Stop validation');
+    expect(stop?.disabled).toBe(false);
+    stop?.click();
+    await settle(render, 3);
+    expect(
+      request.mock.calls.filter(([path]) => String(path).endsWith('/cancel')),
+    ).toHaveLength(0);
+    expect(store.stopRequested()).toBe(true);
+    holdUpload = false;
+    releaseUpload(
+      Response.json(
+        {
+          jobId: JOB,
+          displayId: 'IMP-001',
+          status: 'accepted',
+          mode: 'sync-all-rows',
+          name: 'users.csv',
+          sizeBytes: 120,
+        },
+        { status: 201 },
+      ),
+    );
+    await settle(render, 10);
+    expect(
+      request.mock.calls.filter(([path]) => String(path).endsWith('/cancel')),
+    ).toHaveLength(1);
+    expect(store.stopRequested()).toBe(false);
+    expect(store.step()).toBe('validation');
+  });
+
+  it('disables Execute and sends nothing when the plan expires while confirmation is open (guard 13)', async () => {
+    const { store, render, panel, button, text, request } = setup({
+      actions: IMPORT_ACTIONS,
+    });
+    store.openLanding('IMP-001');
+    await settle(render, 8);
+    button('Execute 1 change')?.click();
+    await settle(render, 4);
+    expect(store.step()).toBe('confirm');
+    const input = panel()?.querySelector<HTMLInputElement>('input');
+    if (!input) throw new Error('No confirm phrase input.');
+    input.value = 'SUSPEND';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await settle(render, 4);
+    expect(button('Execute 1 change')?.disabled).toBe(false);
+    store.plan.set({
+      ...store.plan()!,
+      expiresAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    await settle(render, 4);
+    expect(store.step()).toBe('confirm');
+    expect(text()).toContain('Expired');
+    const confirm = button('Execute 1 change');
+    expect(confirm?.disabled).toBe(true);
+    confirm?.click();
+    await settle(render, 4);
+    expect(
+      request.mock.calls.filter(([path]) => String(path).endsWith('/execute')),
+    ).toHaveLength(0);
+  });
+
+  it('keeps the selected Not run tab, reasons and row pager across a held late detail (finding 5)', async () => {
+    const executed = executedImportDetail(importPlan('executed'), 2);
+    let holdDetail = false;
+    let releaseDetail: (value: Response) => void = () => undefined;
+    const { store, render, panel, text } = setup({
+      actions: IMPORT_ACTIONS,
+      importDetail: executed,
+      importReport: (view) =>
+        view === 'not-run' ? notRunRowsReport() : importReport(view),
+      respond: (path) => {
+        if (path === '/api/jobs/IMP-001' && holdDetail)
+          return new Promise<Response>((resolve) => {
+            releaseDetail = resolve;
+          });
+        return undefined;
+      },
+    });
+    store.openLanding('IMP-001');
+    await settle(render, 8);
+    expect(store.step()).toBe('results');
+    const findNotRun = () =>
+      [
+        ...(panel()?.querySelectorAll<HTMLButtonElement>(
+          '.report-tabs button',
+        ) ?? []),
+      ].find((tab) => tab.textContent?.includes('Not run'));
+    expect(findNotRun()).toBeTruthy();
+    holdDetail = true;
+    vi.useFakeTimers();
+    emitJob(store, executed.revision + 1);
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    await settle(render, 3);
+    findNotRun()?.click();
+    await settle(render, 3);
+    releaseDetail(
+      Response.json(executedImportDetail(importPlan('executed'), 2)),
+    );
+    await settle(render, 10);
+    expect(store.reportView()).toBe('not-run');
+    expect(text()).toContain('Value changed after validation');
+    expect(text()).toContain('Value already matches');
+    expect(text()).toContain('Rows 1–2 of 2 rows');
+    expect(findNotRun()?.className).toContain('mdc-tab--active');
+  });
+
+  it('reconciles Cancel and Execute outcomes in the rendered dialog after reentry (finding 1)', async () => {
+    // Cancel success with Back/Forward before the POST reply and a held post-outcome detail.
+    let releaseCancel: (value: Response) => void = () => undefined;
+    let releasePostDetail: (value: Response) => void = () => undefined;
+    let stage: 'pre' | 'post' = 'pre';
+    let reads = 0;
+    const cancel = setup({
+      actions: IMPORT_ACTIONS,
+      respond: (path) => {
+        if (path === '/api/users/imports/IMP-001/cancel')
+          return new Promise<Response>((resolve) => {
+            releaseCancel = resolve;
+          });
+        if (path === '/api/jobs/IMP-001') {
+          reads += 1;
+          if (stage === 'post')
+            return new Promise<Response>((resolve) => {
+              releasePostDetail = resolve;
+            });
+        }
+        return undefined;
+      },
+    });
+    cancel.store.openLanding('IMP-001');
+    await settle(cancel.render, 8);
+    expect(reads).toBe(1);
+    cancel.button('Cancel import')?.click();
+    await settle(cancel.render, 3);
+    expect(
+      cancel.request.mock.calls.filter(([path]) =>
+        String(path).endsWith('/cancel'),
+      ),
+    ).toHaveLength(1);
+    cancel.store.abandonLanding();
+    cancel.store.openLanding('IMP-001');
+    await settle(cancel.render, 6);
+    expect(reads).toBe(2);
+    expect(cancel.button('Cancel import')?.disabled).toBe(true);
+    expect(cancel.button('Execute 1 change')?.disabled).toBe(true);
+    const cancelled = {
+      ...importPlan(),
+      revision: 2,
+      state: 'cancelled' as const,
+      changedBy: { id: PERSON, displayName: 'Ada Admin' },
+      changedAt: new Date().toISOString(),
+    };
+    stage = 'post';
+    releaseCancel(Response.json({ plan: cancelled }));
+    await settle(cancel.render, 4);
+    expect(reads).toBe(3);
+    releasePostDetail(
+      Response.json(
+        importDetail({
+          plan: cancelled,
+          importSummary: {
+            mode: 'sync-changes',
+            planState: 'cancelled',
+            proposed: 1,
+            rejected: 0,
+            refusal: null,
+          },
+        }),
+      ),
+    );
+    await settle(cancel.render, 10);
+    expect(cancel.store.plan()?.state).toBe('cancelled');
+    expect(
+      cancel.panel()?.querySelector('[data-plan]')?.getAttribute('data-plan'),
+    ).toBe('cancelled');
+    expect(cancel.button('Import again')).toBeTruthy();
+    expect(cancel.button('Cancel import')).toBeUndefined();
+
+    // Execute category-changed after Escape and Bulk Actions -> Import before the reply.
+    let releaseExecute: (value: Response) => void = () => undefined;
+    let releaseExecuteDetail: (value: Response) => void = () => undefined;
+    let execStage: 'pre' | 'post' = 'pre';
+    let execReads = 0;
+    const execute = setup({
+      actions: IMPORT_ACTIONS,
+      importReport: () => moveReport(),
+      respond: (path) => {
+        if (path === '/api/users/imports/IMP-001/execute')
+          return new Promise<Response>((resolve) => {
+            releaseExecute = resolve;
+          });
+        if (path === '/api/jobs/IMP-001') {
+          execReads += 1;
+          if (execStage === 'post')
+            return new Promise<Response>((resolve) => {
+              releaseExecuteDetail = resolve;
+            });
+        }
+        return undefined;
+      },
+    });
+    execute.store.openLanding('IMP-001');
+    await settle(execute.render, 8);
+    execute.button('Execute 1 change')?.click();
+    await settle(execute.render, 4);
+    expect(execute.store.step()).toBe('confirm');
+    execute.button('Execute 1 change')?.click();
+    await settle(execute.render, 3);
+    expect(
+      execute.request.mock.calls.filter(([path]) =>
+        String(path).endsWith('/execute'),
+      ),
+    ).toHaveLength(1);
+    execute.store.close();
+    await execute.render();
+    expect(execute.store.open()).toBe(false);
+    execute.store.openImport();
+    await settle(execute.render, 6);
+    expect(execute.store.step()).toBe('confirm');
+    expect(execReads).toBe(2);
+    execStage = 'post';
+    releaseExecute(
+      Response.json({ reason: 'category-changed' }, { status: 409 }),
+    );
+    await settle(execute.render, 4);
+    expect(execReads).toBe(3);
+    releaseExecuteDetail(Response.json(importDetail()));
+    await settle(execute.render, 10);
+    expect(execute.store.step()).toBe('report');
+    expect(execute.text()).toContain(
+      'The attributes changed after this check. Check the file again.',
+    );
+    expect(execute.button('Validate again')?.disabled ?? true).toBe(false);
+    expect(execute.button('Execute 1 change')?.disabled ?? true).toBe(true);
+    const notices = [
+      ...(execute.panel()?.querySelectorAll('[role="alert"]') ?? []),
+    ].filter((element) =>
+      element.textContent?.includes(
+        'The attributes changed after this check. Check the file again.',
+      ),
+    );
+    expect(notices).toHaveLength(1);
+  });
+
+  it('clears rows, links and plan buttons when a background report tab refuses, in both orders (finding 2)', async () => {
+    const proposedRows = [
+      {
+        row: 2,
+        userId: 'u-1',
+        userName: 'Aaron Whitfield',
+        primaryEmail: 'aaron@example.org',
+        googleRole: null,
+        changes: [
+          { type: 'status', currentValue: 'active', newValue: 'suspended' },
+        ],
+        reasons: [],
+        warnings: [],
+        notRun: null,
+      },
+      {
+        row: 3,
+        userId: 'u-2',
+        userName: 'Aiden Murphy',
+        primaryEmail: 'aiden@example.org',
+        googleRole: null,
+        changes: [
+          { type: 'status', currentValue: 'active', newValue: 'suspended' },
+        ],
+        reasons: [],
+        warnings: [],
+        notRun: null,
+      },
+    ];
+    const rejectedRows = [
+      {
+        row: 4,
+        userId: 'u-3',
+        userName: 'Alex Chen',
+        primaryEmail: 'alex@example.org',
+        googleRole: null,
+        changes: [],
+        reasons: [
+          {
+            code: 'user-id-duplicate',
+            column: 'User ID',
+            submittedValue: 'u-3',
+            text: 'Another row uses this User ID.',
+          },
+        ],
+        warnings: [],
+        notRun: null,
+      },
+    ];
+    const warningRows = [
+      {
+        row: 5,
+        userId: 'u-4',
+        userName: 'Avery Patel',
+        primaryEmail: 'avery@example.org',
+        googleRole: null,
+        changes: [
+          { type: 'status', currentValue: 'active', newValue: 'suspended' },
+        ],
+        reasons: [],
+        warnings: [
+          'This user is a Google administrator. Review the change before you execute.',
+        ],
+        notRun: null,
+      },
+    ];
+    const reportOf = (view: string) =>
+      importReport(view, {
+        total:
+          view === 'proposed'
+            ? 2
+            : view === 'rejected' || view === 'warnings'
+              ? 1
+              : 0,
+        pageCount: 1,
+        rows:
+          view === 'proposed'
+            ? proposedRows
+            : view === 'rejected'
+              ? rejectedRows
+              : view === 'warnings'
+                ? warningRows
+                : [],
+        counts: {
+          rows: 3,
+          unchanged: 0,
+          noChangeNeeded: 0,
+          proposed: 2,
+          rejected: 1,
+        },
+        summary: {
+          changes: 4,
+          attributeChanges: 0,
+          attributeUsers: 0,
+          moves: 0,
+          reactivations: 0,
+          suspensions: 4,
+          googleAdministrators: 1,
+          suspendedAdministrators: 1,
+          suspendedNames: ['Aaron Whitfield', 'Aiden Murphy', 'Avery Patel'],
+        },
+      });
+    const refusalOf = (code: '403' | '404' | 'scope') =>
+      code === '403'
+        ? Response.json({ reason: 'forbidden' }, { status: 403 })
+        : code === '404'
+          ? Response.json({ reason: 'job-not-found' }, { status: 404 })
+          : Response.json({ reason: 'scope-changed' }, { status: 409 });
+    for (const scenario of [
+      {
+        view: 'warnings',
+        code: '403' as const,
+        order: 'refusal-held' as const,
+        notice: 'You do not have permission to read this import.',
+      },
+      {
+        view: 'warnings',
+        code: '404' as const,
+        order: 'sibling-held' as const,
+        notice: 'The import state is unavailable.',
+      },
+      {
+        view: 'rejected',
+        code: 'scope' as const,
+        order: 'refusal-held' as const,
+        notice: 'Your access changed after this check. Check the file again.',
+      },
+      {
+        view: 'proposed',
+        code: 'scope' as const,
+        order: 'sibling-held' as const,
+        notice: 'Your access changed after this check. Check the file again.',
+      },
+    ]) {
+      let refreshing = false;
+      let releaseRefusal: (value: Response) => void = () => undefined;
+      let releaseSibling: (value: Response) => void = () => undefined;
+      const label = `${scenario.view} ${scenario.code} ${scenario.order}`;
+      const dialog = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (path) => {
+          if (path === '/api/jobs/IMP-001' && refreshing)
+            return Response.json(importDetail({ revision: 5 }));
+          if (path.startsWith('/api/users/imports/IMP-001/report')) {
+            const url = new URL(path, 'http://x');
+            const view = url.searchParams.get('view') ?? 'proposed';
+            if (!refreshing) return Response.json(reportOf(view));
+            if (view === scenario.view && scenario.order === 'refusal-held') {
+              return new Promise<Response>((resolve) => {
+                releaseRefusal = resolve;
+              });
+            }
+            if (view === scenario.view) return refusalOf(scenario.code);
+            if (
+              scenario.order === 'sibling-held' &&
+              view === (scenario.view === 'proposed' ? 'rejected' : 'proposed')
+            ) {
+              return new Promise<Response>((resolve) => {
+                releaseSibling = resolve;
+              });
+            }
+            return Response.json(reportOf(view));
+          }
+          return undefined;
+        },
+      });
+      dialog.store.openLanding('IMP-001');
+      await settle(dialog.render, 8);
+      expect(
+        dialog.panel()?.querySelectorAll('.report-table tbody tr').length ?? 0,
+        `${label} initial rows`,
+      ).toBeGreaterThan(0);
+      expect(
+        dialog.panel()?.querySelectorAll('.report-table a[href]').length ?? 0,
+        `${label} initial links`,
+      ).toBeGreaterThan(0);
+      expect(
+        [...(dialog.panel()?.querySelectorAll('a,button') ?? [])].some(
+          (element) => element.textContent?.includes('Download rejected rows'),
+        ),
+        `${label} initial download`,
+      ).toBe(true);
+      expect(dialog.button('Cancel import')?.disabled, label).toBe(false);
+      expect(dialog.button('Execute 4 changes')?.disabled, label).toBe(false);
+      refreshing = true;
+      vi.useFakeTimers();
+      emitJob(dialog.store, 5);
+      await vi.advanceTimersByTimeAsync(250);
+      vi.useRealTimers();
+      await settle(dialog.render, 6);
+      if (scenario.order === 'refusal-held') {
+        expect(releaseRefusal, label).toBeDefined();
+        releaseRefusal(refusalOf(scenario.code));
+        await settle(dialog.render, 10);
+      } else {
+        expect(releaseSibling, label).toBeDefined();
+        expect(dialog.store.reportLines(), `${label} cleared`).toEqual([]);
+        releaseSibling(
+          Response.json(
+            reportOf(scenario.view === 'proposed' ? 'rejected' : 'proposed'),
+          ),
+        );
+        await settle(dialog.render, 10);
+      }
+      expect(
+        dialog.panel()?.querySelectorAll('.report-table tbody tr').length ?? 0,
+        `${label} rows`,
+      ).toBe(0);
+      expect(
+        dialog.panel()?.querySelectorAll('.report-table a[href]').length ?? 0,
+        `${label} links`,
+      ).toBe(0);
+      expect(
+        [...(dialog.panel()?.querySelectorAll('a,button') ?? [])].filter(
+          (element) => element.textContent?.includes('Download rejected rows'),
+        ),
+        `${label} download`,
+      ).toHaveLength(0);
+      expect(dialog.button('Cancel import'), label).toBeUndefined();
+      const execute = dialog.button('Execute 4 changes');
+      if (execute) expect(execute.disabled, label).toBe(true);
+      const alerts = [
+        ...(dialog.panel()?.querySelectorAll('[role="alert"]') ?? []),
+      ].filter((element) => (element.textContent?.trim() ?? '') !== '');
+      expect(alerts.length, label).toBe(1);
+      expect(alerts[0]?.textContent, label).toContain(scenario.notice);
+    }
+
+    // A network failure alone retains the rows with its sentence.
+    let refreshing = false;
+    const offline = setup({
+      actions: IMPORT_ACTIONS,
+      importReport: () => moveReport(),
+      respond: (path) => {
+        if (path === '/api/jobs/IMP-001' && refreshing)
+          return Response.json(importDetail({ revision: 5 }));
+        if (path.startsWith('/api/users/imports/IMP-001/report') && refreshing)
+          throw new Error('offline');
+        return undefined;
+      },
+    });
+    offline.store.openLanding('IMP-001');
+    await settle(offline.render, 8);
+    const rowCount =
+      offline.panel()?.querySelectorAll('.report-table tbody tr').length ?? 0;
+    expect(rowCount).toBeGreaterThan(0);
+    refreshing = true;
+    vi.useFakeTimers();
+    emitJob(offline.store, 5);
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    await settle(offline.render, 10);
+    expect(
+      offline.panel()?.querySelectorAll('.report-table tbody tr').length,
+    ).toBe(rowCount);
+    expect(offline.store.actionError()).toBe('');
+  });
+
+  it('ignores duplicate and older job events at each rendered step and during a held read (finding 4)', async () => {
+    for (const step of ['review', 'confirm', 'expired'] as const) {
+      const plan =
+        step === 'expired'
+          ? {
+              ...importPlan('open', new Date(Date.now() - 1000).toISOString()),
+              state: 'expired' as const,
+              revision: 1,
+            }
+          : importPlan();
+      const detailOf = (revision: number) => importDetail({ revision, plan });
+      let reads = 0;
+      let hold = false;
+      let release: (value: Response) => void = () => undefined;
+      const dialog = setup({
+        actions: IMPORT_ACTIONS,
+        importReport: (view) =>
+          view === 'proposed'
+            ? { ...moveReport(), plan }
+            : { ...importReport(view), plan },
+        importDetail: detailOf(4),
+        respond: (path) => {
+          if (path === '/api/jobs/IMP-001') {
+            reads += 1;
+            if (hold)
+              return new Promise<Response>((resolve) => {
+                release = resolve;
+              });
+            return Response.json(detailOf(4));
+          }
+          return undefined;
+        },
+      });
+      dialog.store.openLanding('IMP-001');
+      await settle(dialog.render, 8);
+      if (step === 'confirm') {
+        dialog.button('Execute 1 change')?.click();
+        await settle(dialog.render, 4);
+        expect(dialog.store.step(), step).toBe('confirm');
+      }
+      const control = () =>
+        step === 'review'
+          ? dialog.button('Cancel import')
+          : step === 'confirm'
+            ? dialog.button('Execute 1 change')
+            : dialog.button('Validate again');
+      expect(control()?.disabled, `${step} initial`).toBe(false);
+      expect(reads, `${step} initial reads`).toBe(1);
+      vi.useFakeTimers();
+      emitJob(dialog.store, 4);
+      emitJob(dialog.store, 3);
+      await vi.advanceTimersByTimeAsync(300);
+      vi.useRealTimers();
+      await settle(dialog.render, 4);
+      expect(reads, `${step} equal/older reads`).toBe(1);
+      expect(control()?.disabled, `${step} equal/older`).toBe(false);
+      expect(
+        dialog.panel()?.querySelectorAll('[role="alert"]').length ?? 0,
+        `${step} equal/older alerts`,
+      ).toBe(0);
+      hold = true;
+      vi.useFakeTimers();
+      emitJob(dialog.store, 5);
+      await vi.advanceTimersByTimeAsync(250);
+      vi.useRealTimers();
+      await settle(dialog.render, 4);
+      expect(reads, `${step} newer reads`).toBe(2);
+      expect(control()?.disabled, `${step} held`).toBe(true);
+      vi.useFakeTimers();
+      emitJob(dialog.store, 4);
+      await vi.advanceTimersByTimeAsync(300);
+      vi.useRealTimers();
+      expect(reads, `${step} redundant during held`).toBe(2);
+      hold = false;
+      release(Response.json(detailOf(5)));
+      await settle(dialog.render, 8);
+      expect(control()?.disabled, `${step} restored`).toBe(false);
+      expect(dialog.store.actionError(), step).toBe('');
+    }
   });
 });
