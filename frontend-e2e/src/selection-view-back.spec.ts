@@ -1,3 +1,5 @@
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { installLiveStreams } from './live-streams';
 
@@ -453,6 +455,15 @@ for (const grid of [devices, users])
       expect(await sawRowText(page)).toBe(false);
       expect(server.queries.length).toBeGreaterThan(0);
       expect(server.queries.every((body) => body?.selection)).toBe(true);
+      if (process.env['CC_SCREENSHOT_DIR']) {
+        mkdirSync(process.env['CC_SCREENSHOT_DIR'], { recursive: true });
+        await page.screenshot({
+          path: join(
+            process.env['CC_SCREENSHOT_DIR'],
+            `${grid.name.toLowerCase()}-back-selected-view.png`,
+          ),
+        });
+      }
     });
 
     test('enters Show All Selected when the selection spec arrives before the selection answer', async ({
