@@ -1,3 +1,4 @@
+import 'reflect-metadata';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -49,6 +50,8 @@ registerHooks({
     return { format: 'module', shortCircuit: true, source: code };
   },
 });
+
+const { DatabaseService } = await import('../database/database.service.ts');
 
 const HOUR = 3_600_000;
 const NOW = Date.UTC(2024, 0, 1, 12, 0, 0);
@@ -2178,7 +2181,8 @@ test('S5-B8 limits bytes the exact whole file passes and one byte more refuses u
   }
 });
 
-test('S5-B8 limits a settings change between build and write refuses before either import file', async () => {
+/** The 10,000-user fixture whose whole jobConfig is 41,943,040 bytes at settings 500 and 250. */
+function exactCap10k() {
   const categories = [
     category('Team', 'etag-1', [
       { fieldName: 'dept', fieldType: 'STRING', multiValued: false },
@@ -2289,11 +2293,58 @@ test('S5-B8 limits a settings change between build and write refuses before eith
       roundSize,
     });
   };
+  return { categories, options, count, batchSize, roundSize, worldOf };
+}
 
+/** A pool over the fake database that records whether a client held the session lock at release. */
+function poolOverFakeDatabase(fake, options = {}) {
+  const statements = [];
+  const idle = [];
+  const destroyed = [];
+  const pool = {
+    async query(text, values) {
+      statements.push({ where: 'pool', text, values });
+      return await fake.query(text, values);
+    },
+    async connect() {
+      let held = false;
+      const client = {
+        get held() {
+          return held;
+        },
+        async query(text, values = []) {
+          statements.push({ where: 'client', text, values });
+          if (text.includes('pg_advisory_lock(')) {
+            if (options.lockThrows) throw options.lockThrows;
+            held = true;
+            return { rows: [] };
+          }
+          if (text.includes('pg_advisory_unlock(')) {
+            if (options.unlockThrows) throw options.unlockThrows;
+            held = false;
+            return { rows: [{ pg_advisory_unlock: true }] };
+          }
+          if (text === 'BEGIN' || text === 'COMMIT' || text === 'ROLLBACK')
+            return { rows: [] };
+          return await fake.query(text, values);
+        },
+        release(error) {
+          if (error) destroyed.push({ error, held });
+          else idle.push({ held });
+        },
+      };
+      return client;
+    },
+  };
+  return { pool, statements, idle, destroyed };
+}
+
+test('S5-B8 limits a settings change between build and write refuses before either import file', async () => {
   // Control: the exact limit passes under the settings of the build.
-  const control = worldOf();
+  const fixture = exactCap10k();
+  const control = fixture.worldOf();
   const answer = await control.execute();
-  assert.equal(answer.receipt.userCount, count);
+  assert.equal(answer.receipt.userCount, fixture.count);
   assert.equal(
     Buffer.byteLength(
       control.store.text(jobConfigPath(answer.receipt.jobId)),
@@ -2306,7 +2357,7 @@ test('S5-B8 limits a settings change between build and write refuses before eith
   // A settings save between the build and the write transaction widens `batchSize` from three
   // digits to four, so the exact-limit input no longer fits. The near-limit path checks under the
   // session lock before it writes either import file.
-  const changed = worldOf();
+  const changed = fixture.worldOf();
   const originalTransaction = changed.database.transaction.bind(
     changed.database,
   );
@@ -2329,6 +2380,86 @@ test('S5-B8 limits a settings change between build and write refuses before eith
       entry.text.includes('cc.execute_import_plan'),
     ),
     false,
+  );
+});
+
+test('S5-B8 one start an unlock error after commit answers 503 with no start and keeps the receipt', async () => {
+  const fixture = exactCap10k();
+  const world = fixture.worldOf();
+  const state = poolOverFakeDatabase(world.database, {
+    unlockThrows: new Error('unlock answer lost'),
+  });
+  const database = new DatabaseService({ deployment: undefined });
+  database.pool = state.pool;
+  const service = new UserImportExecute(database, world.jobStart, world.store, {
+    clock: () => NOW,
+  });
+  const run = (target) =>
+    target.execute(
+      world.session,
+      world.current,
+      'IMP-001',
+      world.request,
+      CORRELATION,
+    );
+
+  // The write commits, then the unlock fails. No start leaves, no jobConfig is written, and the
+  // client is discarded with the lock still held at release.
+  const error = await rejectsWithStatus(run(service), 503);
+  assert.equal(reasonOf(error), 'job-store-unavailable');
+  assert.equal(world.starts.length, 0);
+  const createdJob = firstCreateJobId(world.database);
+  assert.ok(createdJob, 'The committed transaction created the job row.');
+  assert.equal(
+    world.database.queries.some((entry) =>
+      entry.text.includes('cc.execute_import_plan'),
+    ),
+    true,
+  );
+  assert.equal(world.store.files.has(jobConfigPath(createdJob)), false);
+  assert.equal(world.store.files.has(importUsersPath(createdJob)), true);
+  assert.equal(world.store.files.has(importNotRunPath(createdJob)), true);
+  assert.equal(state.destroyed.length, 1);
+  assert.equal(state.destroyed[0].held, true);
+  assert.equal(
+    state.idle.some((entry) => entry.held),
+    false,
+  );
+
+  // The next Execute reads the stored receipt. It starts nothing and keeps the one job row.
+  world.setup.lockOutcomes = [
+    {
+      outcome: 'executed',
+      plan: {
+        planId: PLAN,
+        revision: 2,
+        state: 'executed',
+        expiresAt: new Date(NOW + HOUR).toISOString(),
+        changedBy: ACTOR,
+        changedAt: new Date(NOW).toISOString(),
+      },
+      applyJob: {
+        jobId: createdJob,
+        displayId: 'CHG-001',
+        targetCount: fixture.count,
+      },
+    },
+  ];
+  const retryState = poolOverFakeDatabase(world.database);
+  database.pool = retryState.pool;
+  const retry = await run(service);
+  assert.equal(retry.receipt.jobId, createdJob);
+  assert.equal(retry.receipt.userCount, fixture.count);
+  assert.equal(retry.receipt.status, 'accepted');
+  assert.equal(world.starts.length, 0);
+  assert.equal(world.store.files.has(jobConfigPath(createdJob)), false);
+  assert.equal(retryState.idle.length, 1);
+  assert.equal(retryState.idle[0].held, false);
+  assert.equal(
+    world.database.queries.filter((entry) =>
+      entry.text.includes('cc.create_job'),
+    ).length,
+    1,
   );
 });
 

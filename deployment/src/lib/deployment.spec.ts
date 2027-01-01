@@ -494,7 +494,7 @@ describe('Installer batch concurrency', () => {
   });
 
   it.each(profiles)(
-    'gives the %s worker 768 MiB and a batch concurrency of 4 (R89)',
+    'S5-B8 gives the %s worker 768 MiB and a batch concurrency of 4 (R89)',
     (profile) => {
       const placement = parseDeploymentConfig(fixture(profile)).services.workers
         .placement;

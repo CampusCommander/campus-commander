@@ -845,6 +845,14 @@ export async function qualifyUserImportRoutes({
         WHERE p.job_id=$1${activeOnly ? ' AND p.deleted_at IS NULL AND j.deleted_at IS NULL' : ''}`,
       [planJobId],
     );
+  const applyJobCount = async (who) =>
+    (
+      await adminRow(
+        `SELECT count(*)::int AS n FROM cc.jobs
+          WHERE requested_by=$1 AND type='userImportApply'`,
+        [who.id],
+      )
+    ).n;
   const statsOf = async (who) => ({
     jobs: (
       await adminRow(
@@ -3927,13 +3935,28 @@ export async function qualifyUserImportRoutes({
         const page = await rowsOf(actor, changeRow.display_id);
         assert.equal(page.rows.length, 1);
         assert.equal(page.rows[0].userId, control);
+        const detailText = JSON.stringify(detail);
+        const pageText = JSON.stringify(page);
+        assert.equal(
+          detail.displayId,
+          answered.answer.receipt.displayId,
+          'The job detail names the change job.',
+        );
+        assert.ok(
+          detailText.includes(answered.answer.receipt.displayId),
+          'The change job display ID appears in the job detail.',
+        );
+        assert.ok(
+          pageText.includes(control),
+          'The running user ID appears in the rows answer.',
+        );
         const changeText = JSON.stringify({
           answered: answered.answer,
           config,
           usersFile,
           notRunFile,
-          detail: detail.answer,
-          page: page.answer,
+          detail,
+          page,
         });
         assert.ok(
           changeText.includes(control),
@@ -4441,6 +4464,7 @@ export async function qualifyUserImportRoutes({
           typedPhrase: USER_IMPORT_CONFIRM_PHRASE,
         };
         const startsBefore1 = starts.length;
+        const applyBefore1 = await applyJobCount(racer);
         const [oneA, oneB] = await Promise.all([
           execute(racer, first.displayId, body1),
           execute(racer, first.displayId, body1),
@@ -4451,6 +4475,11 @@ export async function qualifyUserImportRoutes({
         let linked = await linkedApplyJobs(first.jobId);
         assert.equal(linked.length, 1, 'One plan gives one change job row.');
         assert.equal(linked[0].job_id, oneA.answer.receipt.jobId);
+        assert.equal(
+          await applyJobCount(racer),
+          applyBefore1 + 1,
+          'One service pair adds one apply job row for the requester.',
+        );
         assert.equal(starts.length, startsBefore1 + 1, 'Two calls start once.');
         assert.equal(starts.at(-1).jobId, oneA.answer.receipt.jobId);
         assert.equal(
@@ -4478,6 +4507,7 @@ export async function qualifyUserImportRoutes({
           clock: () => Date.now(),
         });
         const startsBefore2 = starts.length;
+        const applyBefore2 = await applyJobCount(racer);
         const [httpAnswer, serviceAnswer] = await Promise.all([
           execute(racer, second.displayId, body2),
           otherService.execute(
@@ -4498,6 +4528,11 @@ export async function qualifyUserImportRoutes({
         assert.equal(linked.length, 1, 'Two services make one job row.');
         assert.equal(linked[0].job_id, httpAnswer.answer.receipt.jobId);
         assert.equal(
+          await applyJobCount(racer),
+          applyBefore2 + 1,
+          'Two services add one apply job row for the requester.',
+        );
+        assert.equal(
           starts.length,
           startsBefore2 + 1,
           'Two services start once.',
@@ -4514,6 +4549,156 @@ export async function qualifyUserImportRoutes({
           ),
           true,
         );
+      },
+    );
+
+    await check(
+      'S5-B8 session lock an uncertain lock request discards its client and no idle client keeps the lock',
+      async () => {
+        const grantedLocks = async () =>
+          (
+            await adminRow(
+              `SELECT count(*)::int AS n FROM pg_locks
+                WHERE locktype='advisory'
+                  AND ((classid::bigint << 32) | objid::bigint) = 7240173008`,
+            )
+          ).n;
+        // The password of `connectionParameters` is non-enumerable, so name each field.
+        const {
+          host: dbHost,
+          port: dbPort,
+          user: dbUser,
+          password: dbPassword,
+          database: dbName,
+        } = runtime.connectionParameters;
+        const connection = {
+          host: dbHost,
+          port: dbPort,
+          user: dbUser,
+          password: dbPassword,
+          database: dbName,
+        };
+        // The holder keeps the access lock while the service waits for it and times out.
+        const holder = await connect('postgres', 'cc-app');
+        const lockPool = new Pool({
+          ...connection,
+          max: 1,
+          query_timeout: 400,
+          statement_timeout: 5000,
+          idle_in_transaction_session_timeout: 5000,
+          application_name: 'ur-lock-uncertain',
+        });
+        lockPool.on('error', () => undefined);
+        const lockDatabase = new DatabaseService({ deployment: undefined });
+        lockDatabase.pool = lockPool;
+        try {
+          await holder.query('SELECT pg_advisory_lock(7240173008)');
+          let ran = false;
+          let failure = null;
+          try {
+            await lockDatabase.transaction(
+              async () => {
+                ran = true;
+              },
+              { sessionLockKey: '7240173008' },
+            );
+          } catch (error) {
+            failure = error;
+          }
+          assert.ok(failure, 'The uncertain lock request answers an error.');
+          assert.equal(failure.message, 'Query read timeout');
+          assert.equal(ran, false, 'The transaction callback never runs.');
+          assert.equal(
+            lockPool.idleCount,
+            0,
+            'No client waits idle in the pool.',
+          );
+          assert.equal(lockPool.totalCount, 0, 'The client is discarded.');
+          // Releasing the holder ends the closed waiter: the backend exits and takes no lock.
+          await holder.query('SELECT pg_advisory_unlock(7240173008)');
+          let settled = false;
+          for (let attempt = 0; attempt < 800 && !settled; attempt += 1) {
+            const row = await adminRow(
+              `SELECT count(*)::int AS n FROM pg_stat_activity
+                WHERE application_name='ur-lock-uncertain'`,
+            );
+            settled = row.n === 0 && (await grantedLocks()) === 0;
+            if (!settled)
+              await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          assert.equal(
+            settled,
+            true,
+            'The discarded session is closed and holds no lock.',
+          );
+        } finally {
+          await holder
+            .query('SELECT pg_advisory_unlock(7240173008)')
+            .catch(() => undefined);
+          await close(holder);
+          await lockPool.end().catch(() => undefined);
+        }
+        // A commit, a rollback, and a thrown beforeBegin each unlock and return one clean client.
+        const normalPool = new Pool({
+          ...connection,
+          max: 1,
+          application_name: 'ur-lock-normal',
+        });
+        normalPool.on('error', () => undefined);
+        const normalDatabase = new DatabaseService({ deployment: undefined });
+        normalDatabase.pool = normalPool;
+        try {
+          for (const [label, work, beforeBegin] of [
+            [
+              'commit',
+              async (client) => (await client.query('SELECT 1 AS one')).rows[0],
+              undefined,
+            ],
+            [
+              'rollback',
+              async () => {
+                throw new Error('rollback case');
+              },
+              undefined,
+            ],
+            [
+              'beforeBegin',
+              async () => 'never',
+              async () => {
+                throw new Error('beforeBegin case');
+              },
+            ],
+          ]) {
+            const outcome = await normalDatabase
+              .transaction(work, {
+                sessionLockKey: '7240173008',
+                ...(beforeBegin === undefined ? {} : { beforeBegin }),
+              })
+              .then(
+                (value) => ({ value }),
+                (error) => ({ error }),
+              );
+            if (label === 'commit') assert.equal(outcome.value.one, 1);
+            else assert.equal(outcome.error?.message, `${label} case`);
+            assert.equal(
+              normalPool.idleCount,
+              1,
+              `${label}: one clean client.`,
+            );
+            assert.equal(
+              normalPool.totalCount,
+              1,
+              `${label}: no extra client.`,
+            );
+            assert.equal(
+              await grantedLocks(),
+              0,
+              `${label}: no client holds the access lock.`,
+            );
+          }
+        } finally {
+          await normalPool.end();
+        }
       },
     );
 
