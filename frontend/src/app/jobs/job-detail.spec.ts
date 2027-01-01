@@ -4620,10 +4620,11 @@ describe('user import jobs', () => {
       { action: 'jobs:read', coverage: 'scoped' as const },
       { action: 'users:read', coverage: 'scoped' as const },
     ];
-    // A root assignment with descendants covers every unit; still no platform grant.
+    // A root assignment with descendants covers every unit through scoped coverage;
+    // still no platform grant.
     const globalRead = [
-      { action: 'jobs:read', coverage: 'all' as const },
-      { action: 'users:read', coverage: 'all' as const },
+      { action: 'jobs:read', coverage: 'scoped' as const },
+      { action: 'users:read', coverage: 'scoped' as const },
     ];
 
     // Requester: both pages, the change link, cancel by canCancel, and the eye with User Read.
@@ -4698,7 +4699,8 @@ describe('user import jobs', () => {
     expect(cancelButton(scopedChg)).toBeNull();
     expect(button(scopedChg, 'Cancel pending work')).toBeUndefined();
 
-    // Job Read in every unit: both pages, the link, the eye, and no cancel without Job Manage.
+    // Job Read from a root assignment covering every unit: both pages, the link, the eye,
+    // and no cancel without Job Manage.
     const globalImp = setup({
       job: runningValidation({ canCancel: false }),
       grants: [],

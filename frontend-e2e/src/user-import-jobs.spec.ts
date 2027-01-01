@@ -640,7 +640,8 @@ function sessionIdentity(profile: Profile) {
         preferences,
       };
     case 'global':
-      // A root assignment with descendants covers every unit; still no platform grant.
+      // A root assignment with descendants covers every unit through scoped coverage;
+      // still no platform grant.
       return {
         ...globalReader,
         permissionVersion: 1,
@@ -648,7 +649,7 @@ function sessionIdentity(profile: Profile) {
         grants: [],
         assetCoverage: ['jobs:read', 'users:read'].map((action) => ({
           action,
-          coverage: 'all' as const,
+          coverage: 'scoped' as const,
         })),
         preferences,
       };
@@ -1084,8 +1085,8 @@ test('shows both pages with the answers the API gives each of the four persons',
     page.getByRole('button', { name: 'Cancel pending work', exact: true }),
   ).toHaveCount(0);
 
-  // Job Read in every unit: both pages and the link, the eye, and no cancel
-  // without Job Manage while work remains.
+  // Job Read from a root assignment covering every unit: both pages and the link,
+  // the eye, and no cancel without Job Manage while work remains.
   state.profile = 'global';
   await page.goto('/jobs/IMP-001');
   await expect(
