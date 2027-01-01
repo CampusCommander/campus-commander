@@ -978,15 +978,18 @@ export async function qualifyUserImportRoutes({
           const before = await statsOf(A);
           const filesBefore = await filesUnder();
           const startsBefore = starts.length;
+          const savedConnection = await adminRow(
+            'SELECT to_jsonb(c) AS row FROM cc.google_connection c WHERE singleton',
+          );
           let refused;
           try {
-            await admin(
-              'UPDATE cc.google_connection SET active=false WHERE singleton',
-            );
+            await admin('DELETE FROM cc.google_connection WHERE singleton');
             refused = await upload(A, csvMain);
           } finally {
             await admin(
-              'UPDATE cc.google_connection SET active=true WHERE singleton',
+              `INSERT INTO cc.google_connection
+               SELECT r.* FROM jsonb_populate_record(NULL::cc.google_connection,$1::jsonb) r`,
+              [savedConnection.row],
             );
           }
           assert.equal(refused.status, 409, refused.text);
@@ -1845,7 +1848,7 @@ export async function qualifyUserImportRoutes({
         );
         await refuse('job-not-found', report(A, 'IMP-999999', 'proposed'));
         await refuse('job-not-found', rejectedFile(A, 'IMP-999999'));
-        await refuse('additional permission', report(D, displayId, 'proposed'));
+        await refuse('forbidden', report(D, displayId, 'proposed'));
         await refuse(
           'plan-conflict',
           cancel(A, displayId, {
