@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -3877,6 +3884,35 @@ async function exportReadersWithoutFileRule(directory) {
   return offenders;
 }
 
+const userImportRead = /\bcc\.read_import_job\b/;
+
+/**
+ * The files under `api/src/app/users/` that call `cc.read_import_job` without calling
+ * `jobFileVisibleSql`. The device import routes use the function with their own file rule, so the
+ * walk stays inside the user routes (card S5-B7 guard 44).
+ */
+async function userImportReadersWithoutFileRule(directory) {
+  const offenders = [];
+  const walk = async (path) => {
+    for (const entry of await readdir(path, { withFileTypes: true })) {
+      const full = join(path, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+        continue;
+      }
+      if (entry.name.includes('.test.') || !entry.name.endsWith('.ts'))
+        continue;
+      const relative = full.slice(directory.length).replaceAll('\\', '/');
+      if (!relative.startsWith('/app/users/')) continue;
+      const text = await readFile(full, 'utf8');
+      if (userImportRead.test(text) && !jobFileVisibleCall.test(text))
+        offenders.push(full);
+    }
+  };
+  await walk(directory);
+  return offenders;
+}
+
 test('no source file under api/src repeats the job visibility SQL, writes its own path test, or keeps jobReadable', async () => {
   const sourceRoot = fileURLToPath(new URL('../../', import.meta.url));
   const visibilityFile = fileURLToPath(
@@ -3912,6 +3948,9 @@ test('no source file under api/src repeats the job visibility SQL, writes its ow
   await walk(sourceRoot);
   // S5-B3/S5-B5: the read of an export execution and the one file rule share a statement.
   const readWithoutRule = await exportReadersWithoutFileRule(sourceRoot);
+  // S5-B7: a user import read keeps the file rule in the same statement too.
+  const importReadWithoutRule =
+    await userImportReadersWithoutFileRule(sourceRoot);
   assert.deepEqual(
     named,
     [],
@@ -3922,6 +3961,10 @@ test('no source file under api/src repeats the job visibility SQL, writes its ow
   assert.ok(
     isDeepStrictEqual(readWithoutRule, []),
     'Every API caller of an export read calls jobFileVisibleSql in the same statement.',
+  );
+  assert.ok(
+    isDeepStrictEqual(importReadWithoutRule, []),
+    'Every user import caller of cc.read_import_job calls jobFileVisibleSql in the same statement.',
   );
 });
 
@@ -3969,6 +4012,44 @@ test('S5-B5 source check a planted caller of the read function without jobFileVi
         offenders.sort(),
       ),
       'The source check flags a caller of a read function without a jobFileVisibleSql call.',
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('S5-B7 source check a planted user import reader without jobFileVisibleSql fails', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'cc-jobs-user-import-'));
+  try {
+    const users = join(directory, 'app', 'users');
+    await mkdir(users, { recursive: true });
+    const planted = [
+      ['bare.ts', "export const sql = 'SELECT cc.read_import_job($1)';\\n"],
+      [
+        'named.ts',
+        "import { jobFileVisibleSql } from './job-visibility';\\nexport const sql = 'SELECT cc.read_import_job($1)';\\n",
+      ],
+    ];
+    const offenders = [];
+    for (const [name, text] of planted) {
+      const path = join(users, name);
+      await writeFile(path, text);
+      offenders.push(path);
+    }
+    await writeFile(
+      join(users, 'called.ts'),
+      "import { jobFileVisibleSql } from './job-visibility';\\nexport const sql = `SELECT cc.read_import_job($1) WHERE ${jobFileVisibleSql({})}`;\\n",
+    );
+    await writeFile(
+      join(directory, 'app', 'other.ts'),
+      "export const sql = 'SELECT cc.read_import_job($1)';\\n",
+    );
+    assert.ok(
+      isDeepStrictEqual(
+        (await userImportReadersWithoutFileRule(directory)).sort(),
+        offenders.sort(),
+      ),
+      'The S5-B7 source check flags a user route that reads imports without the file rule.',
     );
   } finally {
     await rm(directory, { recursive: true, force: true });

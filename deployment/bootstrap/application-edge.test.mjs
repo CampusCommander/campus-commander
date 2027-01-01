@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   importUploadLimit,
   proxyApplication,
+  requestDeadline,
   userPreviewBodyLimit,
 } from './application-edge.mjs';
 
@@ -1222,6 +1223,7 @@ test('the three file routes pass the attachment header and every other route dro
     for (const path of [
       '/api/devices/exports/EXP-001/file',
       '/api/devices/imports/IMP-001/rejected',
+      '/api/users/imports/IMP-001/rejected',
       '/api/audit/reports/RPT-001/file',
     ]) {
       const response = await fetch(`${origin(edge)}${path}`);
@@ -1235,6 +1237,7 @@ test('the three file routes pass the attachment header and every other route dro
     for (const [method, path] of [
       ['GET', '/api/jobs'],
       ['GET', '/api/devices/imports/IMP-001/report'],
+      ['GET', '/api/users/imports/IMP-001/report'],
       ['GET', '/api/jobs/IMP-001'],
       ['POST', '/api/devices/exports'],
       ['POST', '/api/devices/imports/IMP-001/cancel'],
@@ -1254,11 +1257,14 @@ test('the three file routes pass the attachment header and every other route dro
       );
     }
     // The edge keeps dropping the header on its own answers.
-    const missing = await fetch(
-      `${origin(edge)}/api/devices/exports/EXP-001/file/extra`,
-    );
-    assert.equal(missing.status, 404);
-    assert.equal(missing.headers.get('content-disposition'), null);
+    for (const path of [
+      '/api/devices/exports/EXP-001/file/extra',
+      '/api/users/imports/IMP-001/unknown',
+    ]) {
+      const missing = await fetch(`${origin(edge)}${path}`);
+      assert.equal(missing.status, 404, path);
+      assert.equal(missing.headers.get('content-disposition'), null, path);
+    }
   } finally {
     for (const server of [edge, api, frontend])
       if (server) {
@@ -1734,6 +1740,253 @@ test('S5-B6 the edge admits the user import rows read', async () => {
     assert.deepEqual(reached, [`GET ${path}`]);
   });
 });
+
+test('S5-B7 user import routes report and rejected open an IMP ID alone and the file keeps its attachment header', async () => {
+  await withUserExportEdge(async ({ origin, reached }) => {
+    for (const [method, path] of [
+      ['GET', '/api/users/imports/IMP-001/report?view=proposed&page=1'],
+      ['HEAD', '/api/users/imports/IMP-001/report?view=rejected&page=2'],
+      ['GET', '/api/users/imports/IMP-001/rejected'],
+      ['HEAD', '/api/users/imports/IMP-1234/rejected'],
+    ]) {
+      const response = await fetch(`${origin}${path}`, { method });
+      assert.equal(response.status, 200, `${method} ${path}`);
+      await response.arrayBuffer();
+    }
+    const report = await fetch(
+      `${origin}/api/users/imports/IMP-001/report?view=proposed&page=1`,
+    );
+    assert.equal(
+      report.headers.get('content-disposition'),
+      null,
+      'The report keeps no attachment header.',
+    );
+    await report.arrayBuffer();
+    const rejected = await fetch(
+      `${origin}/api/users/imports/IMP-001/rejected`,
+    );
+    assert.match(
+      rejected.headers.get('content-disposition') ?? '',
+      /^attachment; filename="users-for-editing-EXP-001\.csv"$/,
+      'The rejected rows keep the attachment header.',
+    );
+    await rejected.arrayBuffer();
+    for (const [method, path, status] of [
+      ['GET', '/api/users/imports/EXP-001/report', 404],
+      ['GET', '/api/users/imports/EXP-001/rejected', 404],
+      ['GET', '/api/users/imports/DEV-001/report', 404],
+      [
+        'GET',
+        '/api/users/imports/11111111-1111-4111-8111-111111111111/report',
+        404,
+      ],
+      ['GET', '/api/users/imports/IMP-001/report/extra', 404],
+      ['GET', '/api/users/imports/IMP-001/rejected/extra', 404],
+      ['GET', '/api/users/imports/IMP-1/report', 404],
+      ['GET', '/api/users/imports/IMP-01/report', 404],
+      ['GET', '/api/users/imports/imp-001/report', 404],
+      ['GET', '/api/users/imports/IMP-001/REPORT', 404],
+      ['POST', '/api/users/imports/IMP-001/report', 405],
+      ['POST', '/api/users/imports/IMP-001/rejected', 405],
+    ]) {
+      const response = await fetch(`${origin}${path}`, { method });
+      assert.equal(response.status, status, `${method} ${path}`);
+      await response.arrayBuffer();
+    }
+    assert.ok(
+      isDeepStrictEqual(reached, [
+        'GET /api/users/imports/IMP-001/report?view=proposed&page=1',
+        'HEAD /api/users/imports/IMP-001/report?view=rejected&page=2',
+        'GET /api/users/imports/IMP-001/rejected',
+        'HEAD /api/users/imports/IMP-1234/rejected',
+        'GET /api/users/imports/IMP-001/report?view=proposed&page=1',
+        'GET /api/users/imports/IMP-001/rejected',
+      ]),
+      'Only the admitted report and rejected reads reach the API.',
+    );
+  });
+});
+
+test('S5-B7 user import routes cancel and revalidate take POST under 4,096 bytes and keep execute and drive closed', async () => {
+  await withUserExportEdge(async ({ origin, reached }) => {
+    for (const [method, path, body] of [
+      [
+        'POST',
+        '/api/users/imports/IMP-001/cancel',
+        JSON.stringify({
+          planId: '11111111-1111-4111-8111-111111111111',
+          planRevision: 1,
+        }),
+      ],
+      ['POST', '/api/users/imports/IMP-1234/revalidate', '{}'],
+      ['POST', '/api/users/imports/IMP-001/revalidate', ' '.repeat(4096)],
+    ]) {
+      const response = await fetch(`${origin}${path}`, {
+        method,
+        headers: { 'content-type': 'application/json' },
+        body,
+      });
+      assert.equal(response.status, 200, `${method} ${path}`);
+      await response.arrayBuffer();
+    }
+    const oversized = ' '.repeat(4097);
+    for (const path of [
+      '/api/users/imports/IMP-001/cancel',
+      '/api/users/imports/IMP-001/revalidate',
+    ]) {
+      const response = await fetch(`${origin}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: oversized,
+      });
+      assert.equal(response.status, 413, `POST ${path} 4,097 bytes`);
+    }
+    for (const [method, path, status] of [
+      ['GET', '/api/users/imports/IMP-001/cancel', 405],
+      ['HEAD', '/api/users/imports/IMP-001/cancel', 405],
+      ['GET', '/api/users/imports/IMP-001/revalidate', 405],
+      ['HEAD', '/api/users/imports/IMP-001/revalidate', 405],
+      ['POST', '/api/users/imports/EXP-001/cancel', 404],
+      ['POST', '/api/users/imports/IMP-001/execute', 404],
+      ['GET', '/api/users/imports/IMP-001/execute', 404],
+      ['POST', '/api/users/imports/IMP-001/drive', 404],
+      ['GET', '/api/users/imports/IMP-001/drive', 404],
+      ['POST', '/api/users/imports/IMP-001/file', 404],
+      ['GET', '/api/users/imports/IMP-001/file', 404],
+      ['POST', '/api/users/imports/IMP-001', 404],
+      ['POST', '/api/users/imports/IMP-001/cancel/extra', 404],
+    ]) {
+      const response = await fetch(`${origin}${path}`, { method });
+      assert.equal(response.status, status, `${method} ${path}`);
+      await response.arrayBuffer();
+    }
+    assert.ok(
+      isDeepStrictEqual(reached, [
+        'POST /api/users/imports/IMP-001/cancel',
+        'POST /api/users/imports/IMP-1234/revalidate',
+        'POST /api/users/imports/IMP-001/revalidate',
+      ]),
+      'Only the admitted cancel and revalidate writes reach the API.',
+    );
+  });
+});
+
+test('S5-B7 user import routes imports is no user ID', async () => {
+  await withUserExportEdge(async ({ origin, reached }) => {
+    for (const [method, path, status] of [
+      ['GET', '/api/users/imports', 405],
+      ['HEAD', '/api/users/imports', 405],
+      ['POST', '/api/users/imports/IMP-001/cancel/extra', 404],
+      ['GET', '/api/users/imports/account-actions', 404],
+      ['POST', '/api/users/imports/account-actions', 404],
+      ['GET', '/api/users/imports/IMP-001/account-actions', 404],
+    ]) {
+      const response = await fetch(`${origin}${path}`, { method });
+      assert.equal(response.status, status, `${method} ${path}`);
+      await response.arrayBuffer();
+    }
+    assert.ok(
+      isDeepStrictEqual(reached, []),
+      'No request whose first segment is imports reaches the API as a user route.',
+    );
+  });
+});
+
+test(
+  'S5-B7 user import routes both upload paths stream their body, stop at the limit, and take the long deadline',
+  { timeout: 240000 },
+  async () => {
+    const listen = (server) =>
+      new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = (server) => `http://127.0.0.1:${server.address().port}`;
+    const deadlines = { request: 100, importUpload: 9000, events: 100 };
+    for (const path of ['/api/devices/imports', '/api/users/imports']) {
+      assert.equal(requestDeadline('POST', path, deadlines), 9000, path);
+      assert.equal(
+        requestDeadline('POST', `${path}?mode=sync-changes`, deadlines),
+        9000,
+        path,
+      );
+      assert.equal(requestDeadline('GET', path, deadlines), 100, path);
+    }
+    const received = [];
+    const api = http.createServer((request, response) => {
+      const entry = { url: request.url, size: 0, complete: false };
+      received.push(entry);
+      request.on('data', (chunk) => (entry.size += chunk.length));
+      request.on('end', () => {
+        entry.complete = true;
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end('api');
+      });
+    });
+    const frontend = http.createServer((request, response) =>
+      response.end('frontend'),
+    );
+    let edge;
+    try {
+      await listen(api);
+      await listen(frontend);
+      edge = http.createServer((request, response) =>
+        proxyApplication(
+          request,
+          response,
+          {
+            frontend: { url: new URL(origin(frontend)) },
+            api: { url: new URL(origin(api)) },
+          },
+          origin(edge),
+          3,
+        ),
+      );
+      await listen(edge);
+      for (const path of ['/api/devices/imports', '/api/users/imports']) {
+        const query = '?mode=sync-changes&name=users-2026-12-31.csv';
+        const accepted = await streamPost(
+          origin(edge),
+          `${path}${query}`,
+          importUploadLimit,
+          {
+            first: 65536,
+            between: () =>
+              until(
+                () => received.at(-1)?.size > 0,
+                `${path} received no byte before the upload ended.`,
+              ),
+          },
+        );
+        assert.equal(accepted.status, 200, path);
+        const upload = received.at(-1);
+        assert.equal(upload.url, `${path}${query}`, path);
+        assert.equal(upload.complete, true, `${path} completed`);
+        assert.equal(upload.size, importUploadLimit, path);
+        const refused = await streamPost(
+          origin(edge),
+          `${path}${query}`,
+          importUploadLimit + 1,
+        );
+        assert.equal(refused.status, 413, path);
+        assert.equal(
+          refused.body,
+          'The request exceeds the size limit.\n',
+          path,
+        );
+        const partial = received.at(-1);
+        assert.ok(
+          partial.size <= importUploadLimit,
+          `${path} received ${partial.size} bytes of the refused upload.`,
+        );
+        assert.equal(partial.complete, false, path);
+      }
+    } finally {
+      for (const server of [edge, api, frontend])
+        if (server) {
+          server.closeAllConnections();
+          await new Promise((resolve) => server.close(resolve));
+        }
+    }
+  },
+);
 
 test('S5-B5 user export routes the write route takes POST and only POST', async () => {
   await withUserExportEdge(async ({ origin, reached }) => {

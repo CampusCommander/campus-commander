@@ -106,7 +106,7 @@ const deviceRead = /^\/api\/devices\/[A-Za-z0-9_-]{1,128}$/;
 // actions of one user. The two preview words, the picker word, and the reset word are never a
 // user ID.
 const userRead =
-  /^\/api\/users\/(?:sync|org-units|account-org-units|attribute-categories|attribute-categories\/plans\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|(?:attribute|account)-previews\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:\/targets)?|(?!(?:attribute-previews|account-previews|account-org-units|password-resets|exports)(?:\/|$))[A-Za-z0-9_-]{1,128}(?:\/account-actions)?)$/;
+  /^\/api\/users\/(?:sync|org-units|account-org-units|attribute-categories|attribute-categories\/plans\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|(?:attribute|account)-previews\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:\/targets)?|(?!(?:attribute-previews|account-previews|account-org-units|password-resets|exports|imports)(?:\/|$))[A-Za-z0-9_-]{1,128}(?:\/account-actions)?)$/;
 // Users S4-R2: the password reset of one user, and the outcome of one reset by its request ID. The
 // POST stays outside userWrite, whose bodies get 98,304 bytes. It keeps the default 4,096-byte cap.
 const passwordResetWrite = '/api/users/password-resets';
@@ -154,8 +154,19 @@ const deviceImportRejected = new RegExp(
 const deviceImportWrite = new RegExp(
   `^/api/devices/imports(?:/${importDisplayIdPath}/(?:revalidate|execute|cancel)|/drive)?$`,
 );
-// The one path that streams its body. Every other POST buffers its body under a cap.
-export const importUploadPath = '/api/devices/imports';
+// Users S5-B7: the user import validation routes without Execute. `report` and `rejected` are
+// reads; `cancel`, `revalidate`, and the upload are POST alone. `execute` and `drive` stay closed.
+const userImportReport = new RegExp(
+  `^/api/users/imports/${importDisplayIdPath}/report$`,
+);
+const userImportRejected = new RegExp(
+  `^/api/users/imports/${importDisplayIdPath}/rejected$`,
+);
+const userImportWrite = new RegExp(
+  `^/api/users/imports(?:/${importDisplayIdPath}/(?:cancel|revalidate))?$`,
+);
+// The two paths that stream their body. Every other POST buffers its body under a cap.
+export const importUploadPath = ['/api/devices/imports', '/api/users/imports'];
 // The cap of the streamed upload: 1 GiB, the bound of design section 4.
 export const importUploadLimit = 1073741824;
 /**
@@ -227,7 +238,8 @@ function responseHeaders(incoming, api, download = false) {
  * deadline, because neither method uploads a file.
  */
 export function requestDeadline(method, path, deadlines = requestDeadlines) {
-  return method === 'POST' && (path ?? '').split('?')[0] === importUploadPath
+  return method === 'POST' &&
+    importUploadPath.includes((path ?? '').split('?')[0])
     ? deadlines.importUpload
     : deadlines.request;
 }
@@ -290,7 +302,9 @@ export async function proxyApplication(
         userExportFile.test(pathname) ||
         deviceExportFile.test(pathname) ||
         deviceImportReport.test(pathname) ||
-        deviceImportRejected.test(pathname)));
+        deviceImportRejected.test(pathname) ||
+        userImportReport.test(pathname) ||
+        userImportRejected.test(pathname)));
   const writable =
     postRoutes.has(pathname) ||
     (phase === 3 &&
@@ -314,7 +328,8 @@ export async function proxyApplication(
         deviceUpdateEdit.test(pathname) ||
         deviceActionWrite.test(pathname) ||
         deviceExportWrite.test(pathname) ||
-        deviceImportWrite.test(pathname)));
+        deviceImportWrite.test(pathname) ||
+        userImportWrite.test(pathname)));
   const api = readable || writable;
   const page =
     pages.has(pathname) ||
@@ -336,7 +351,8 @@ export async function proxyApplication(
   if (!methodAllowed) return finish(response, 405, 'Method unavailable.\n');
   // The import upload streams its file to the API. Every other POST buffers its body under a
   // cap, so a refusal answers before any upstream request starts.
-  const upload = request.method === 'POST' && pathname === importUploadPath;
+  const upload =
+    request.method === 'POST' && importUploadPath.includes(pathname);
   let body;
   if (request.method === 'POST' && !upload) {
     const limit =
@@ -421,6 +437,7 @@ export async function proxyApplication(
           deviceExportFile.test(pathname) ||
             userExportFile.test(pathname) ||
             deviceImportRejected.test(pathname) ||
+            userImportRejected.test(pathname) ||
             auditReportFile.test(pathname),
         ),
       );
