@@ -87,8 +87,8 @@ export interface UserImportDependencies extends SyncStepDependencies {
 }
 
 /**
- * The most bytes of one batch file. A start value: S5-W2b measures `validateRows` with two batches of
- * this size at the same time.
+ * The most bytes of one batch file. A start value: S5-W2b sizes it, and the validation runs one
+ * batch call at a time (eng-lead ruling R88).
  */
 export const USER_IMPORT_BATCH_MAX_BYTES = 16 * 1024 ** 2;
 
@@ -417,10 +417,10 @@ async function planBatches(context: JobPlanContext): Promise<JobBatchPlan> {
 export const USER_IMPORT_VALIDATE_TYPE = 'userImportValidate';
 
 /**
- * The batch calls of one validation that run at one time (design section 12, S5-B7). One batch
- * file ends at 16 MiB, so the worker holds two of them at one time.
+ * The batch calls of one validation that run at one time (design section 12, eng-lead ruling
+ * R88). One 16 MiB batch and the finalize of another import fit the worker container memory.
  */
-export const USER_IMPORT_VALIDATE_CONCURRENCY = 2;
+export const USER_IMPORT_VALIDATE_CONCURRENCY = 1;
 
 /** One candidate per batch, as S5-W2a plans it. */
 const SELECT_STALE = 'selectStale';

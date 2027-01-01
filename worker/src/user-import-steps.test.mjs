@@ -4616,8 +4616,8 @@ test('S5-B7 registration the worker registers the user import validation type an
   assert.equal(steps.includes('userImportApply'), false);
 });
 
-test('S5-B7 batchConcurrency three batch calls run two at a time', async () => {
-  assert.equal(USER_IMPORT_VALIDATE_CONCURRENCY, 2);
+test('S5-B7 batchConcurrency three batch calls run one at a time', async () => {
+  assert.equal(USER_IMPORT_VALIDATE_CONCURRENCY, 1);
   const run = await startImport({
     production: true,
     file: candidateFile(3),
@@ -4644,14 +4644,15 @@ test('S5-B7 batchConcurrency three batch calls run two at a time', async () => {
   };
   const calls = split.batches.map((number) => run.batch('selectStale', number));
   const deadline = Date.now() + 1000;
-  while (entered < 2 && Date.now() < deadline)
+  while (entered < 1 && Date.now() < deadline)
     await new Promise((resolve) => setTimeout(resolve, 5));
+  await new Promise((resolve) => setTimeout(resolve, 50));
   const whileHolding = entered;
   holding = false;
   for (const release of gates) release();
   const answers = await Promise.all(calls);
-  assert.equal(whileHolding, 2, 'Two batch calls run at a time.');
-  assert.equal(mostActive, 2, 'No third batch call enters while two run.');
+  assert.equal(whileHolding, 1, 'One batch call runs at a time.');
+  assert.equal(mostActive, 1, 'No second batch call enters while one runs.');
   assert.equal(entered, 3, 'Every batch call ran.');
   for (const answer of answers) assert.equal(answer.outcome, 'succeeded');
 });
