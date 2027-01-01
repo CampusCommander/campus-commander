@@ -2204,7 +2204,9 @@ test('S5-B8 limits a settings change between build and write refuses before eith
   // digits to four, so the exact-limit input no longer fits. The near-limit path checks under the
   // session lock before it writes either import file.
   const changed = worldOf();
-  const originalTransaction = changed.database.transaction.bind(changed.database);
+  const originalTransaction = changed.database.transaction.bind(
+    changed.database,
+  );
   changed.database.transaction = async (work, transactionOptions) => {
     if (changed.database.txCount === 1) changed.setup.batchSize = 1000;
     return await originalTransaction(work, transactionOptions);

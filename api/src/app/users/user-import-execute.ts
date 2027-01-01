@@ -859,19 +859,25 @@ export class UserImportExecute {
   ): Promise<{ batchSize: number; roundSize: number }> {
     let settings: Record<string, unknown>;
     try {
-      settings = await this.call<Record<string, unknown>>(
-        client,
-        settingsSql,
-        [customerId],
-      );
+      settings = await this.call<Record<string, unknown>>(client, settingsSql, [
+        customerId,
+      ]);
     } catch (error) {
       throw storeFaultOf(error);
     }
     const batchSize = Number(settings['jobBatchSize']);
     const roundSize = Number(settings['googleBatchLimit']);
-    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > MAX_BATCH_SIZE)
+    if (
+      !Number.isInteger(batchSize) ||
+      batchSize < 1 ||
+      batchSize > MAX_BATCH_SIZE
+    )
       throw new Error('The job settings answer no job batch size.');
-    if (!Number.isInteger(roundSize) || roundSize < 1 || roundSize > MAX_ROUND_SIZE)
+    if (
+      !Number.isInteger(roundSize) ||
+      roundSize < 1 ||
+      roundSize > MAX_ROUND_SIZE
+    )
       throw new Error('The job settings answer no Google batch limit.');
     return { batchSize, roundSize };
   }
@@ -1393,7 +1399,8 @@ export class UserImportExecute {
     const dataParts = joinDataParts(itemParts, recordedParts, dataBytes);
     const fields = this.fieldsOf(options, usedFields);
     const targetPaths = jobTargetPaths(runningIds, recorded, destinations);
-    const nearLimit = worstZeroConfigBytes + fieldsExtra + dataBytes >
+    const nearLimit =
+      worstZeroConfigBytes + fieldsExtra + dataBytes >
       USER_IMPORT_EXECUTE_LIMITS.bytes;
     return {
       jobId,

@@ -4095,11 +4095,7 @@ export async function qualifyUserImportRoutes({
               false,
               `An omitted name appears in the ${name} body.`,
             );
-          for (const hidden of [
-            last,
-            staff,
-            'changed-after-validation',
-          ])
+          for (const hidden of [last, staff, 'changed-after-validation'])
             assert.equal(
               text.includes(hidden),
               false,
@@ -4110,8 +4106,7 @@ export async function qualifyUserImportRoutes({
           const numbers = [];
           const walk = (item) => {
             if (typeof item === 'number') numbers.push(item);
-            else if (Array.isArray(item))
-              for (const child of item) walk(child);
+            else if (Array.isArray(item)) for (const child of item) walk(child);
             else if (item !== null && typeof item === 'object')
               for (const child of Object.values(item)) walk(child);
           };
@@ -4120,7 +4115,11 @@ export async function qualifyUserImportRoutes({
         };
         const detailNumbers = numbersOf(detail);
         const pageNumbers = numbersOf(page);
-        assert.equal(detailNumbers.includes(1), true, 'The running count is 1.');
+        assert.equal(
+          detailNumbers.includes(1),
+          true,
+          'The running count is 1.',
+        );
         assert.equal(pageNumbers.includes(1), true, 'The running count is 1.');
         for (const [name, answer] of [
           ['report', reportRefused.answer],
@@ -4688,8 +4687,9 @@ export async function qualifyUserImportRoutes({
             );
             const value = answer.rows[0]?.result ?? null;
             const pending = execute(racer, plan.displayId, executeBody(plan));
-            await waitFor(`${statement.label} first: Execute waits`, async () =>
-              await blockedBy(session.pid, 'ur-race-api'),
+            await waitFor(
+              `${statement.label} first: Execute waits`,
+              async () => await blockedBy(session.pid, 'ur-race-api'),
             );
             await session.client.query('COMMIT');
             return { executed: await pending, value };
@@ -4772,7 +4772,9 @@ export async function qualifyUserImportRoutes({
           }
         }
         for (const executeFirst of [false, true]) {
-          const plan = await makePlan(`Abandon linked ${executeFirst ? 'E' : 'C'}`);
+          const plan = await makePlan(
+            `Abandon linked ${executeFirst ? 'E' : 'C'}`,
+          );
           const initialJobs = await countApplyJobs();
           const initialStarts = starts.length;
           const initial = await execute(
@@ -4801,11 +4803,7 @@ export async function qualifyUserImportRoutes({
               await blocker.client.query(
                 'SELECT 1 FROM cc.google_connection WHERE singleton FOR UPDATE',
               );
-              const pending = execute(
-                racer,
-                plan.displayId,
-                executeBody(plan),
-              );
+              const pending = execute(racer, plan.displayId, executeBody(plan));
               const executePid = await waitFor(
                 'repeat Execute waits on the connection row blocker',
                 async () => await blockedBy(blocker.pid, 'ur-race-api'),
@@ -4865,19 +4863,11 @@ export async function qualifyUserImportRoutes({
                 abandonStatement.text,
                 abandonStatement.values,
               );
-              assert.equal(
-                abandonAnswer.rows[0].result.outcome,
-                'abandoned',
-              );
-              const pending = execute(
-                racer,
-                plan.displayId,
-                executeBody(plan),
-              );
+              assert.equal(abandonAnswer.rows[0].result.outcome, 'abandoned');
+              const pending = execute(racer, plan.displayId, executeBody(plan));
               await waitFor(
                 'repeat Execute waits on the abandoning transaction',
-                async () =>
-                  await blockedBy(competitor.pid, 'ur-race-api'),
+                async () => await blockedBy(competitor.pid, 'ur-race-api'),
               );
               await competitor.client.query('COMMIT');
               const executed = await pending;
@@ -4971,12 +4961,7 @@ export async function qualifyUserImportRoutes({
           const statement = {
             label: 'category cache write',
             text: 'SELECT cc.replace_user_attribute_categories($1::uuid,$2::integer,$3::text,$4::jsonb,clock_timestamp()) AS result',
-            values: [
-              racer.id,
-              1,
-              customer,
-              JSON.stringify(categoriesPayload),
-            ],
+            values: [racer.id, 1, customer, JSON.stringify(categoriesPayload)],
           };
           const race = executeFirst
             ? await runExecuteFirst(plan, statement)
@@ -5137,15 +5122,14 @@ export async function qualifyUserImportRoutes({
           'The recorded target unit stands in the job targets.',
         );
         assert.ok(
-          sendConfig.data.users.some(
-            (item) =>
-              isDeepStrictEqual(item[destUser]?.changes, [
-                {
-                  type: 'org-unit',
-                  currentValue: inside,
-                  newValue: dest,
-                },
-              ]),
+          sendConfig.data.users.some((item) =>
+            isDeepStrictEqual(item[destUser]?.changes, [
+              {
+                type: 'org-unit',
+                currentValue: inside,
+                newValue: dest,
+              },
+            ]),
           ),
           'The planned destination is the user move.',
         );
@@ -5393,7 +5377,10 @@ export async function qualifyUserImportRoutes({
           ).n,
           0,
         );
-        await revalidateState(lostAnswer.displayId, 'lost start answer executed plan');
+        await revalidateState(
+          lostAnswer.displayId,
+          'lost start answer executed plan',
+        );
         const lostStartsAfterRevalidate = starts.length;
         const lostNext = await execute(
           faultActor,
@@ -5479,7 +5466,10 @@ export async function qualifyUserImportRoutes({
           await jobStore.exists(importNotRunPath(commitJobId)),
           true,
         );
-        await revalidateState(lostCommit.displayId, 'lost commit answer executed plan');
+        await revalidateState(
+          lostCommit.displayId,
+          'lost commit answer executed plan',
+        );
 
         // 5. The removal fails after a definite refusal: the row stays, the plan stays
         // executed, no start leaves, and the next Execute reads the stored receipt.
@@ -5552,7 +5542,10 @@ export async function qualifyUserImportRoutes({
         assert.equal(abandonNext.answer.receipt.jobId, abandonJobId);
         assert.equal(starts.length, startsBefore);
         assert.equal((await linkedApplyJobs(lostAbandon.jobId)).length, 1);
-        await revalidateState(lostAbandon.displayId, 'failed removal executed plan');
+        await revalidateState(
+          lostAbandon.displayId,
+          'failed removal executed plan',
+        );
       },
     );
 
@@ -6022,7 +6015,11 @@ export async function qualifyUserImportRoutes({
         );
         recordRefusal(
           'nothing to run',
-          await execute(markerActor, nothingPlan.displayId, bodyOf(nothingPlan)),
+          await execute(
+            markerActor,
+            nothingPlan.displayId,
+            bodyOf(nothingPlan),
+          ),
         );
         assert.equal(refusals.at(-1).status, 409);
         assert.equal(refusals.at(-1).body.reason, 'nothing-to-run');
@@ -6084,7 +6081,10 @@ export async function qualifyUserImportRoutes({
         assert.equal(refusals.at(-1).status, 413);
         assert.equal(refusals.at(-1).body.reason, 'selection-too-large');
         assert.equal(starts.length, limitStarts);
-        assert.equal((await linkedApplyJobs(limitUploaded.answer.jobId)).length, 0);
+        assert.equal(
+          (await linkedApplyJobs(limitUploaded.answer.jobId)).length,
+          0,
+        );
         // The log sink finds its control line and holds no marker.
         log(`control-line ${changeJobId}`);
         const window = logs.slice(logStart);

@@ -496,8 +496,8 @@ describe('Installer batch concurrency', () => {
   it.each(profiles)(
     'gives the %s worker 768 MiB and a batch concurrency of 4 (R89)',
     (profile) => {
-      const placement =
-        parseDeploymentConfig(fixture(profile)).services.workers.placement;
+      const placement = parseDeploymentConfig(fixture(profile)).services.workers
+        .placement;
       expect(placement.kind).toBe('local');
       if (placement.kind !== 'local')
         throw new Error('The worker placement is local.');
