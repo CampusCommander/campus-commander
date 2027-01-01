@@ -1076,10 +1076,12 @@ export class DeviceGrid implements OnInit {
 
   /** The selection footer makes the status bar taller and the body shorter. Show the row again. */
   private selectionReady(service: SsrmSelectionService): void {
+    const selectionView = this.selectionView;
+    if (!selectionView?.acceptsReady()) return;
     const provider = this.selection().provider;
     if (this.api && provider instanceof EntitySelectionProvider)
       provider.attach(service, this.api);
-    this.selectionView?.ready(service, this.selectedView());
+    selectionView.ready(service, this.selectedView());
     this.reveal();
     this.pendingRow = null;
   }

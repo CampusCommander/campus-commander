@@ -112,6 +112,8 @@ export class SelectionView<TRow> {
   private service: SsrmSelectionService | null = null;
   private state: ViewState = 'idle';
   private owner: string | null = null;
+  private readonly startPerson: string | null;
+  private closed = false;
 
   constructor(
     provider: ServerSideSelectionProvider,
@@ -120,16 +122,28 @@ export class SelectionView<TRow> {
   ) {
     this.provider = new SelectionSpecSource(provider);
     this.provider.listen((answer) => this.specAnswered(answer));
+    this.startPerson = person();
+  }
+
+  /**
+   * True while a readiness answer still belongs to this grid and this person.
+   * A service that reports ready after the grid closed, or after another person signed in,
+   * is obsolete: the grid does not store it, attach it, or wait for its spec.
+   */
+  acceptsReady(): boolean {
+    return !this.closed && this.startPerson === this.person();
   }
 
   /** The selection service is ready. A wanted view opens after the spec is known. */
   ready(service: SsrmSelectionService, wanted: boolean): void {
+    if (!this.acceptsReady()) return;
     this.service = service;
     if (wanted) this.apply(true);
   }
 
   /** The page wants Show All Selected, or leaves it. */
   apply(wanted: boolean): void {
+    if (this.closed) return;
     const service = this.service;
     if (!wanted) {
       const wasWaiting = this.state === 'waiting';
@@ -179,15 +193,16 @@ export class SelectionView<TRow> {
     }
   }
 
-  /** The grid closed. A late spec answer changes nothing. */
+  /** The grid closed. A late readiness or spec answer changes nothing. */
   cancel(): void {
+    this.closed = true;
     this.state = 'idle';
     this.owner = null;
     this.service = null;
   }
 
   private specAnswered(answer: SelectionSpecAnswer): void {
-    if (this.state !== 'waiting') return;
+    if (this.closed || this.state !== 'waiting') return;
     if (this.owner !== this.person()) {
       this.state = 'idle';
       this.owner = null;
