@@ -1043,6 +1043,12 @@ export async function qualifyUserImportRoutes({
                 [who.roles[0].role, action],
               );
               await recompute(who);
+              // `users:bulk-actions` includes `users:read`, so the scope path restores read.
+              // Clear the path of the named action alone to remove that one coverage.
+              await admin(
+                'DELETE FROM cc.access_scope_paths WHERE principal_id=$1 AND action=$2',
+                [who.id, action],
+              );
             }
             return await savedCreate.apply(jobStart, args);
           };
