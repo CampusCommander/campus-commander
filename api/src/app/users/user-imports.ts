@@ -123,6 +123,10 @@ const REVALIDATE_JOB_NAMESPACE = Buffer.from(
   'hex',
 );
 
+/** A repeated request waits this many turns and this long for the first jobConfig publication. */
+const REPEAT_WAIT_ATTEMPTS = 40;
+const REPEAT_WAIT_MILLIS = 25;
+
 /** The answer of `cc.read_import_job` with the requester that the function names. */
 const userImportReadJobSchema = readImportJobSchema.extend({
   requestedBy: z.uuid(),
@@ -208,6 +212,20 @@ interface BatchRange {
   count: number;
   lo: number;
   hi: number;
+}
+
+interface UploadCsvMapping {
+  indexOf: (number | undefined)[];
+  kindAt: (UserEditCellKind | undefined)[];
+}
+
+interface OpenUploadCsv {
+  iterator: AsyncIterator<Buffer>;
+  decoder: TextDecoder;
+  reader: ReturnType<typeof createCsvReader>;
+  pending: CsvRecord[];
+  ended: boolean;
+  mapping: UploadCsvMapping;
 }
 
 interface LaterJobRow {
@@ -450,25 +468,28 @@ export class UserImports {
       visible.actorRevision,
     );
     const ready = this.readyExecution(visible.job);
-    await this.outputsOf(visible.job.jobId, ready.executionId, ready.status);
+    const outputs = await this.outputsOf(
+      visible.job.jobId,
+      ready.executionId,
+      ready.status,
+    );
+    if (outputs.counts === null)
+      throw storeFaultOf(new Error('The results file holds no counts.'));
     const options = await this.optionsOf(visible.job.jobId);
     const index = await this.stepIndex(visible.job.jobId, ready.executionId);
-    let present: boolean;
-    try {
-      present = await this.files.exists(options.source.path);
-    } catch (error) {
-      throw storeFaultOf(error);
-    }
-    if (!present)
-      throw storeFaultOf(new Error('The stored upload of the job is missing.'));
+    const source = await this.openUploadCsv(options);
+    const csv = this.rejectedCsv(
+      visible.job.jobId,
+      ready.executionId,
+      index,
+      options,
+      outputs.counts.rejected,
+      source,
+    );
+    const first = await csv.next();
     return {
       name: `user-import-${visible.job.displayId}-rejected.csv`,
-      chunks: this.rejectedCsv(
-        visible.job.jobId,
-        ready.executionId,
-        index,
-        options,
-      ),
+      chunks: this.chunksFrom(csv, first),
     };
   }
 
@@ -537,7 +558,8 @@ export class UserImports {
     const stored = await this.optionsOf(job.jobId);
     const derivedId = userImportRevalidateJobId(job.jobId);
     const existing = await this.laterJob(current.customerId, derivedId);
-    if (existing !== null) return await this.receiptOfExisting(existing);
+    if (existing !== null)
+      return await this.waitForExistingReceipt(current.customerId, existing);
     let present: boolean;
     try {
       present = await this.files.exists(stored.source.path);
@@ -572,24 +594,10 @@ export class UserImports {
           ? (fault as { code?: unknown }).code
           : undefined;
       if (code === '23505') {
-        let raced = await this.laterJob(current.customerId, derivedId);
-        for (
-          let attempt = 0;
-          attempt < 40 && raced !== null && !raced.deleted;
-          attempt += 1
-        ) {
-          try {
-            return await this.receiptOfExisting(raced);
-          } catch (raceError) {
-            if (!(raceError instanceof ServiceUnavailableException))
-              throw raceError;
-            await new Promise((resolve) => setTimeout(resolve, 25));
-            raced = await this.laterJob(current.customerId, derivedId);
-          }
-        }
+        const raced = await this.laterJob(current.customerId, derivedId);
         if (raced === null)
           throw new GoneException({ reason: 'source-expired' });
-        return await this.receiptOfExisting(raced);
+        return await this.waitForExistingReceipt(current.customerId, raced);
       }
       throw error;
     }
@@ -747,6 +755,8 @@ export class UserImports {
   ): void {
     if (job.requestedBy !== session.identity.id) return;
     if (job.plan?.state === 'executed') return;
+    // A job without an execution answers report-not-ready in readyExecution.
+    if (job.execution === null) return;
     if (
       executionRevision === null ||
       actorRevision === null ||
@@ -830,8 +840,9 @@ export class UserImports {
     summary: UserImportSummary,
   ): Promise<UserImportReportRow[]> {
     const index = await this.stepIndex(jobId, executionId);
-    if (view === 'proposed')
-      return await this.proposedPage(
+    const expected = Math.min(USER_IMPORT_PAGE_SIZE, total - offset);
+    if (view === 'proposed') {
+      const rows = await this.proposedPage(
         jobId,
         executionId,
         index,
@@ -839,13 +850,33 @@ export class UserImports {
         total,
         summary,
       );
+      const changes = rows.reduce((sum, row) => sum + row.changes.length, 0);
+      if (changes !== expected)
+        throw storeFaultOf(
+          new Error('The proposed rows do not match the results.'),
+        );
+      return rows;
+    }
+    const indexed = index.batches.reduce((sum, batch) => sum + batch[view], 0);
+    if (indexed > total)
+      throw storeFaultOf(
+        new Error('The report index outruns the results file.'),
+      );
     const window = { offset, limit: USER_IMPORT_PAGE_SIZE };
     const rows: UserImportReportRow[] = [];
     const entries =
       view === 'rejected'
         ? this.rejectedEntries(jobId, executionId, index, window)
         : this.warningEntries(jobId, executionId, index, window);
-    for await (const row of entries) rows.push(row);
+    try {
+      for await (const row of entries) rows.push(row);
+    } finally {
+      await entries.return(undefined);
+    }
+    if (rows.length !== expected)
+      throw storeFaultOf(
+        new Error('The report page rows do not match the results.'),
+      );
     return rows;
   }
 
@@ -900,6 +931,7 @@ export class UserImports {
     } catch (error) {
       throw storeFaultOf(error);
     }
+    const iterator = stream[Symbol.asyncIterator]();
     const decoder = new TextDecoder('utf-8', { fatal: true });
     let buffer = '';
     const parse = (line: string): SourceRecordValue | null => {
@@ -925,8 +957,15 @@ export class UserImports {
       }
     };
     try {
-      for await (const chunk of stream) {
-        buffer += decode(chunk);
+      while (true) {
+        let chunk: IteratorResult<Buffer>;
+        try {
+          chunk = await iterator.next();
+        } catch (error) {
+          throw storeFaultOf(error);
+        }
+        if (chunk.done === true) break;
+        buffer += decode(chunk.value);
         let index = buffer.indexOf('\n');
         while (index >= 0) {
           const line = buffer.slice(0, index);
@@ -936,13 +975,20 @@ export class UserImports {
           index = buffer.indexOf('\n');
         }
       }
+      buffer += decode(undefined);
+      for (const line of buffer.split('\n')) {
+        const record = parse(line);
+        if (record !== null) yield record;
+      }
     } catch (error) {
+      if (error instanceof ServiceUnavailableException) throw error;
       throw storeFaultOf(error);
-    }
-    buffer += decode(undefined);
-    for (const line of buffer.split('\n')) {
-      const record = parse(line);
-      if (record !== null) yield record;
+    } finally {
+      try {
+        await iterator.return?.();
+      } catch {
+        // The underlying stream is already closed or failing.
+      }
     }
   }
 
@@ -1196,121 +1242,141 @@ export class UserImports {
       executionId,
       sourceEntry,
     );
-    const first = await sourceIterator.next();
-    let pending: MergedEntry | null = first.done === true ? null : first.value;
-    let position = 0;
-    let picked = 0;
-    let batchIndex = 0;
-    let batchEntries: MergedEntry[] | null = null;
-    let batchAt = 0;
-    const wanted = (): boolean =>
-      window === undefined ||
-      (position >= window.offset && picked < window.limit);
-    const emit = function* (
-      entry: MergedEntry,
-    ): Generator<UserImportReportRow> {
-      if (wanted()) {
-        picked += 1;
-        position += 1;
-        yield entry.make();
-      } else {
-        position += 1;
-      }
-    };
-    while (true) {
-      if (window !== undefined && picked >= window.limit) return;
-      const range = ranges[batchIndex];
-      if (range === undefined) {
-        if (pending === null) return;
-        yield* emit(pending);
-        const next = await sourceIterator.next();
-        pending = next.done === true ? null : next.value;
-        continue;
-      }
-      if (pending === null) {
-        if (
-          batchEntries === null &&
-          window !== undefined &&
-          position + range.count <= window.offset
-        ) {
-          position += range.count;
-          batchIndex += 1;
-          continue;
+    try {
+      const first = await sourceIterator.next();
+      let pending: MergedEntry | null =
+        first.done === true ? null : first.value;
+      let position = 0;
+      let picked = 0;
+      let batchIndex = 0;
+      let batchEntries: MergedEntry[] | null = null;
+      let batchAt = 0;
+      const wanted = (): boolean =>
+        window === undefined ||
+        (position >= window.offset && picked < window.limit);
+      const emit = function* (
+        entry: MergedEntry,
+      ): Generator<UserImportReportRow> {
+        if (wanted()) {
+          picked += 1;
+          position += 1;
+          yield entry.make();
+        } else {
+          position += 1;
         }
-        if (batchEntries === null) {
-          batchEntries = await openBatch(range.batch, range.count);
-          batchAt = 0;
-        }
-        while (batchAt < batchEntries.length) {
-          if (window !== undefined && picked >= window.limit) return;
-          yield* emit(batchEntries[batchAt]);
-          batchAt += 1;
-        }
-        batchEntries = null;
-        batchAt = 0;
-        batchIndex += 1;
-        continue;
-      }
-      const pendingKey = rowKey(pending.row);
-      if (pendingKey < range.lo) {
-        yield* emit(pending);
-        const next = await sourceIterator.next();
-        pending = next.done === true ? null : next.value;
-        continue;
-      }
-      if (pendingKey >= range.hi) {
-        if (
-          batchEntries === null &&
-          window !== undefined &&
-          position + range.count <= window.offset
-        ) {
-          position += range.count;
-          batchIndex += 1;
-          continue;
-        }
-        if (batchEntries === null) {
-          batchEntries = await openBatch(range.batch, range.count);
-          batchAt = 0;
-        }
-        while (batchAt < batchEntries.length) {
-          if (window !== undefined && picked >= window.limit) return;
-          yield* emit(batchEntries[batchAt]);
-          batchAt += 1;
-        }
-        batchEntries = null;
-        batchAt = 0;
-        batchIndex += 1;
-        continue;
-      }
-      // The source record stands inside the row range of the batch: merge them by row.
-      if (batchEntries === null) {
-        batchEntries = await openBatch(range.batch, range.count);
-        batchAt = 0;
-      }
+      };
+      const batchBeforePage = (count: number): boolean =>
+        window !== undefined && position + count <= window.offset;
       while (true) {
         if (window !== undefined && picked >= window.limit) return;
-        const entry = batchEntries[batchAt] ?? null;
-        const sourceHere =
-          pending !== null && rowKey(pending.row) < range.hi ? pending : null;
-        if (entry === null && sourceHere === null) break;
-        const takeEntry =
-          entry !== null &&
-          (sourceHere === null || Number(entry.row) < rowKey(sourceHere.row));
-        if (takeEntry) {
-          yield* emit(entry as MergedEntry);
-          batchAt += 1;
-        } else {
-          yield* emit(sourceHere as MergedEntry);
+        const range = ranges[batchIndex];
+        if (range === undefined) {
+          if (pending === null) return;
+          yield* emit(pending);
           const next = await sourceIterator.next();
           pending = next.done === true ? null : next.value;
-          if (pending === null) continue;
+          continue;
         }
+        if (pending === null) {
+          if (batchBeforePage(range.count)) {
+            position += range.count;
+            batchIndex += 1;
+            continue;
+          }
+          batchEntries = await openBatch(range.batch, range.count);
+          batchAt = 0;
+          while (batchAt < batchEntries.length) {
+            if (window !== undefined && picked >= window.limit) return;
+            yield* emit(batchEntries[batchAt]);
+            batchAt += 1;
+          }
+          batchEntries = null;
+          batchAt = 0;
+          batchIndex += 1;
+          continue;
+        }
+        const pendingKey = rowKey(pending.row);
+        if (pendingKey < range.lo) {
+          yield* emit(pending);
+          const next = await sourceIterator.next();
+          pending = next.done === true ? null : next.value;
+          continue;
+        }
+        if (pendingKey >= range.hi) {
+          if (batchBeforePage(range.count)) {
+            position += range.count;
+            batchIndex += 1;
+            continue;
+          }
+          batchEntries = await openBatch(range.batch, range.count);
+          batchAt = 0;
+          while (batchAt < batchEntries.length) {
+            if (window !== undefined && picked >= window.limit) return;
+            yield* emit(batchEntries[batchAt]);
+            batchAt += 1;
+          }
+          batchEntries = null;
+          batchAt = 0;
+          batchIndex += 1;
+          continue;
+        }
+        // The source record stands inside the row range of the batch. Skip a page whose
+        // end is before the window without opening the batch file: each earlier batch
+        // contributes at most one source entry inside this range.
+        if (window !== undefined) {
+          const gap = window.offset - (position + range.count);
+          if (gap > 0) {
+            let discarded = 0;
+            while (
+              discarded < gap &&
+              pending !== null &&
+              rowKey(pending.row) < range.hi
+            ) {
+              const next = await sourceIterator.next();
+              pending = next.done === true ? null : next.value;
+              discarded += 1;
+            }
+            position += discarded;
+            if (pending === null || rowKey(pending.row) >= range.hi) {
+              position += range.count;
+              batchIndex += 1;
+              continue;
+            }
+          }
+        }
+        batchEntries = await openBatch(range.batch, range.count);
+        batchAt = 0;
+        while (true) {
+          if (window !== undefined && picked >= window.limit) return;
+          const entry = batchEntries[batchAt] ?? null;
+          const sourceHere =
+            pending !== null && rowKey(pending.row) < range.hi ? pending : null;
+          if (entry === null && sourceHere === null) break;
+          const takeEntry =
+            entry !== null &&
+            (sourceHere === null || Number(entry.row) < rowKey(sourceHere.row));
+          if (takeEntry) {
+            yield* emit(entry as MergedEntry);
+            batchAt += 1;
+          } else {
+            yield* emit(sourceHere as MergedEntry);
+            const next = await sourceIterator.next();
+            pending = next.done === true ? null : next.value;
+            if (pending === null) continue;
+          }
+        }
+        // If the source stands at or above `range.hi`, the batch is done.
+        if (pending !== null && rowKey(pending.row) < range.hi) continue;
+        batchEntries = null;
+        batchAt = 0;
+        batchIndex += 1;
       }
-      // If the source stands at or above `range.hi`, the batch is done.
-      if (pending !== null && rowKey(pending.row) < range.hi) continue;
-      batchEntries = null;
-      batchAt = 0;
-      batchIndex += 1;
+    } finally {
+      try {
+        await sourceIterator.return(undefined);
+      } catch {
+        // The source stream is already closed or failing.
+      }
     }
   }
 
@@ -1320,36 +1386,35 @@ export class UserImports {
     executionId: string,
     sourceEntry: (record: SourceRecordValue) => MergedEntry | null,
   ): AsyncGenerator<MergedEntry> {
-    for await (const record of this.sourceRecords(jobId, executionId)) {
-      const entry = sourceEntry(record);
-      if (entry !== null) yield entry;
+    const records = this.sourceRecords(jobId, executionId);
+    try {
+      while (true) {
+        const next = await records.next();
+        if (next.done === true) break;
+        const entry = sourceEntry(next.value);
+        if (entry !== null) yield entry;
+      }
+    } finally {
+      try {
+        await records.return(undefined);
+      } catch {
+        // The stream is already closed or failing.
+      }
     }
   }
 
-  /** The rejected rows file: header from the job categories, one record at a time. */
-  private async *rejectedCsv(
-    jobId: string,
-    executionId: string,
-    index: UserImportStepIndex,
+  /** Open the stored upload and validate its header before the route commits its answer. */
+  private async openUploadCsv(
     options: UserImportJobOptions,
-  ): AsyncGenerator<Buffer> {
+  ): Promise<OpenUploadCsv> {
     const columns = userEditColumns(options.categories);
-    const headers = userEditHeaders(options.categories);
-    const limitColumns = [
-      ...columns.map(({ kind, attribute }) => ({ kind, attribute })),
-      { kind: 'text' as const, attribute: null },
-      { kind: 'text' as const, attribute: null },
-    ];
-    const limitKinds: UserEditCellKind[] = limitColumns.map(({ kind }) => kind);
-    const writer = createCsvWriter();
-    yield Buffer.from(writer.start());
-    yield Buffer.from(writer.row([...headers, 'Row', 'Reason']));
     let stream: AsyncIterable<Buffer>;
     try {
       stream = await this.files.openRead(options.source.path);
     } catch (error) {
       throw storeFaultOf(error);
     }
+    const iterator = stream[Symbol.asyncIterator]();
     const decoder = new TextDecoder('utf-8', { fatal: true });
     const reader = createCsvReader();
     const decode = (chunk: Uint8Array | undefined): string => {
@@ -1361,95 +1426,237 @@ export class UserImports {
         throw storeFaultOf(error);
       }
     };
-    let mapping: {
-      indexOf: (number | undefined)[];
-      kindAt: (UserEditCellKind | undefined)[];
-    } | null = null;
-    const rejected = this.rejectedEntries(jobId, executionId, index);
-    const next = await rejected.next();
-    const rows: { row: number; cells: string[] }[] = [];
-    const take = (record: CsvRecord): void => {
-      if (mapping === null) {
-        const match = matchUserEditHeaders(record.cells, columns, options.mode);
-        if (!match.ok)
-          throw storeFaultOf(new Error('The stored upload header is invalid.'));
-        const fixed = new Map<string, number>(
-          match.match.columns.map(({ key, index }) => [key, index] as const),
-        );
-        const attributes = new Map<
-          string,
-          { index: number; attribute: (typeof columns)[number]['attribute'] }
-        >(
-          match.match.attributes.map(
-            ({ key, index, attribute }) => [key, { index, attribute }] as const,
-          ),
-        );
-        const kindOf = new Map<string, UserEditCellKind>(
-          columns.map(({ key, kind }) => [key, kind] as const),
-        );
-        const indexOf = columns.map(({ key, attribute }) =>
-          attribute === null ? fixed.get(key) : attributes.get(key)?.index,
-        );
-        const kindAt: (UserEditCellKind | undefined)[] = [];
-        for (const { key, index } of match.match.columns)
-          kindAt[index] = kindOf.get(key) ?? 'text';
-        for (const { key, index, attribute } of match.match.attributes)
-          kindAt[index] =
-            attribute === null ? 'text' : (kindOf.get(key) ?? 'text');
-        mapping = { indexOf, kindAt };
-        return;
-      }
-      const cells = mapping.indexOf.map((columnIndex) => {
-        if (columnIndex === undefined) return '';
-        const raw = record.cells[columnIndex] ?? '';
-        return userEditUnguardCell(raw, mapping?.kindAt[columnIndex] ?? 'text');
-      });
-      rows.push({ row: record.row, cells });
-    };
-    const flush = async function* (
-      pendingRows: { row: number; cells: string[] }[],
-      state: {
-        next: IteratorResult<UserImportReportRow>;
-        rejected: AsyncGenerator<UserImportReportRow>;
-      },
-    ): AsyncGenerator<Buffer> {
-      for (const row of pendingRows) {
-        while (
-          state.next.done !== true &&
-          state.next.value.row !== null &&
-          state.next.value.row < row.row
-        )
-          state.next = await state.rejected.next();
-        const texts: string[] = [];
-        while (state.next.done !== true && state.next.value.row === row.row) {
-          texts.push(...state.next.value.reasons.map((reason) => reason.text));
-          state.next = await state.rejected.next();
+    try {
+      let records: CsvRecord[] = [];
+      let ended = false;
+      while (records.length === 0) {
+        const step = await iterator.next();
+        if (step.done === true) {
+          records = [...reader.push(decode(undefined)), ...reader.end()];
+          ended = true;
+          break;
         }
-        if (texts.length === 0) continue;
-        const values = [...row.cells, String(row.row), texts.join(' ')];
-        const limited = userEditRowWithinLimit(limitColumns, values, 'report');
-        const guarded = limited.map((cell, at) =>
-          userEditGuardCell(cell, limitKinds[at] ?? 'text'),
-        );
-        yield Buffer.from(writer.row(guarded));
+        records = reader.push(decode(step.value));
+      }
+      if (records.length === 0)
+        throw storeFaultOf(new Error('The stored upload has no header row.'));
+      const header = records[0];
+      const match = matchUserEditHeaders(header.cells, columns, options.mode);
+      if (!match.ok)
+        throw storeFaultOf(new Error('The stored upload header is invalid.'));
+      const fixed = new Map<string, number>(
+        match.match.columns.map(({ key, index }) => [key, index] as const),
+      );
+      const attributes = new Map<
+        string,
+        { index: number; attribute: (typeof columns)[number]['attribute'] }
+      >(
+        match.match.attributes.map(
+          ({ key, index, attribute }) => [key, { index, attribute }] as const,
+        ),
+      );
+      const kindOf = new Map<string, UserEditCellKind>(
+        columns.map(({ key, kind }) => [key, kind] as const),
+      );
+      const indexOf = columns.map(({ key, attribute }) =>
+        attribute === null ? fixed.get(key) : attributes.get(key)?.index,
+      );
+      const kindAt: (UserEditCellKind | undefined)[] = [];
+      for (const { key, index } of match.match.columns)
+        kindAt[index] = kindOf.get(key) ?? 'text';
+      for (const { key, index, attribute } of match.match.attributes)
+        kindAt[index] =
+          attribute === null ? 'text' : (kindOf.get(key) ?? 'text');
+      return {
+        iterator,
+        decoder,
+        reader,
+        pending: records.slice(1),
+        ended,
+        mapping: { indexOf, kindAt },
+      };
+    } catch (error) {
+      try {
+        await iterator.return?.();
+      } catch {
+        // The upload stream is already closed or failing.
+      }
+      if (error instanceof ServiceUnavailableException) throw error;
+      throw storeFaultOf(error);
+    }
+  }
+
+  /** Yield the primed first chunk and close the CSV generator when the consumer stops. */
+  private async *chunksFrom(
+    csv: AsyncGenerator<Buffer>,
+    first: IteratorResult<Buffer>,
+  ): AsyncGenerator<Buffer> {
+    try {
+      if (first.done !== true) yield first.value;
+      while (true) {
+        const next = await csv.next();
+        if (next.done === true) break;
+        yield next.value;
+      }
+    } finally {
+      try {
+        await csv.return(undefined);
+      } catch {
+        // The CSV generator is already closed or failing.
+      }
+    }
+  }
+
+  /** The rejected rows file: header from the job categories, one record at a time. */
+  private async *rejectedCsv(
+    jobId: string,
+    executionId: string,
+    index: UserImportStepIndex,
+    options: UserImportJobOptions,
+    total: number,
+    source: OpenUploadCsv,
+  ): AsyncGenerator<Buffer> {
+    const columns = userEditColumns(options.categories);
+    const headers = userEditHeaders(options.categories, ['Row', 'Reason']);
+    const limitColumns = [
+      ...columns.map(({ kind, attribute }) => ({ kind, attribute })),
+      { kind: 'text' as const, attribute: null },
+      { kind: 'text' as const, attribute: null },
+    ];
+    const limitKinds: UserEditCellKind[] = limitColumns.map(({ kind }) => kind);
+    const writer = createCsvWriter();
+    const decode = (chunk: Uint8Array | undefined): string => {
+      try {
+        return chunk === undefined
+          ? source.decoder.decode()
+          : source.decoder.decode(chunk, { stream: true });
+      } catch (error) {
+        throw storeFaultOf(error);
       }
     };
-    const state = { next, rejected };
-    for await (const chunk of stream) {
-      for (const record of reader.push(decode(chunk))) {
+    const rejected = this.rejectedEntries(jobId, executionId, index);
+    let emitted = 0;
+    try {
+      const next = await rejected.next();
+      const state = { next, rejected };
+      const rows: { row: number; cells: string[] }[] = [];
+      const take = (record: CsvRecord): void => {
+        const cells = source.mapping.indexOf.map((columnIndex) => {
+          if (columnIndex === undefined) return '';
+          const raw = record.cells[columnIndex] ?? '';
+          return userEditUnguardCell(
+            raw,
+            source.mapping.kindAt[columnIndex] ?? 'text',
+          );
+        });
+        rows.push({ row: record.row, cells });
+      };
+      const flush = async function* (
+        pendingRows: { row: number; cells: string[] }[],
+        merge: typeof state,
+        onEmit: () => void,
+      ): AsyncGenerator<Buffer> {
+        for (const row of pendingRows) {
+          while (
+            merge.next.done !== true &&
+            merge.next.value.row !== null &&
+            merge.next.value.row < row.row
+          )
+            merge.next = await merge.rejected.next();
+          const texts: string[] = [];
+          while (merge.next.done !== true && merge.next.value.row === row.row) {
+            texts.push(
+              ...merge.next.value.reasons.map((reason) => reason.text),
+            );
+            merge.next = await merge.rejected.next();
+          }
+          if (texts.length === 0) continue;
+          const values = [...row.cells, String(row.row), texts.join(' ')];
+          const limited = userEditRowWithinLimit(
+            limitColumns,
+            values,
+            'report',
+          );
+          const guarded = limited.map((cell, at) =>
+            userEditGuardCell(cell, limitKinds[at] ?? 'text'),
+          );
+          onEmit();
+          yield Buffer.from(writer.row(guarded));
+        }
+      };
+      yield Buffer.from(writer.start());
+      yield Buffer.from(writer.row(headers));
+      for (const record of source.pending) {
         take(record);
-        // One record stands in memory between the upload stream and the rejected rows.
-        if (rows.length > 0) yield* flush(rows.splice(0), state);
+        if (rows.length > 0)
+          yield* flush(rows.splice(0), state, () => {
+            emitted += 1;
+          });
+      }
+      if (!source.ended) {
+        while (true) {
+          let step: IteratorResult<Buffer>;
+          try {
+            step = await source.iterator.next();
+          } catch (error) {
+            throw storeFaultOf(error);
+          }
+          if (step.done === true) break;
+          let records: CsvRecord[];
+          try {
+            records = source.reader.push(decode(step.value));
+          } catch (error) {
+            throw error instanceof ServiceUnavailableException
+              ? error
+              : storeFaultOf(error);
+          }
+          for (const record of records) {
+            take(record);
+            if (rows.length > 0)
+              yield* flush(rows.splice(0), state, () => {
+                emitted += 1;
+              });
+          }
+        }
+        let tail: CsvRecord[];
+        try {
+          tail = [
+            ...source.reader.push(decode(undefined)),
+            ...source.reader.end(),
+          ];
+        } catch (error) {
+          throw error instanceof ServiceUnavailableException
+            ? error
+            : storeFaultOf(error);
+        }
+        for (const record of tail) {
+          take(record);
+          if (rows.length > 0)
+            yield* flush(rows.splice(0), state, () => {
+              emitted += 1;
+            });
+        }
+      }
+      if (state.next.done !== true)
+        throw storeFaultOf(
+          new Error('The rejected rows outrun the stored upload.'),
+        );
+      if (emitted !== total)
+        throw storeFaultOf(
+          new Error('The rejected rows do not match the results.'),
+        );
+    } finally {
+      try {
+        await rejected.return(undefined);
+      } catch {
+        // The merged view is already closed or failing.
+      }
+      try {
+        await source.iterator.return?.();
+      } catch {
+        // The upload stream is already closed or failing.
       }
     }
-    for (const record of [...reader.push(decode(undefined)), ...reader.end()]) {
-      take(record);
-      if (rows.length > 0) yield* flush(rows.splice(0), state);
-    }
-    if (state.next.done !== true)
-      throw storeFaultOf(
-        new Error('The rejected rows outrun the stored upload.'),
-      );
   }
 
   /** The answer of the plan cancel function, mapped to the route answer or refusal. */
@@ -1519,6 +1726,32 @@ export class UserImports {
       type: String(row['type']),
       deleted: row['deleted'] === true,
     };
+  }
+
+  /** Wait for the first jobConfig publication of a repeated job in either request branch. */
+  private async waitForExistingReceipt(
+    customerId: string,
+    row: LaterJobRow,
+  ): Promise<UserImportReceipt> {
+    let current = row;
+    for (
+      let attempt = 0;
+      attempt < REPEAT_WAIT_ATTEMPTS && !current.deleted;
+      attempt += 1
+    ) {
+      try {
+        return await this.receiptOfExisting(current);
+      } catch (error) {
+        if (!(error instanceof ServiceUnavailableException)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, REPEAT_WAIT_MILLIS));
+        const next = await this.laterJob(customerId, current.jobId);
+        if (next === null)
+          throw new GoneException({ reason: 'source-expired' });
+        current = next;
+      }
+    }
+    if (current.deleted) throw new GoneException({ reason: 'source-expired' });
+    return await this.receiptOfExisting(current);
   }
 
   /** The receipt of a repeated job that an earlier request made. */

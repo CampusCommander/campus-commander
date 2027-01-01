@@ -328,16 +328,24 @@ export function userReportHeaders({
   );
 }
 
-/** The headers of the edit file, in column order and under both limits of a line. */
+/**
+ * The headers of the edit file, in column order and under both limits of a line. Trailing
+ * columns written by one route count in the line budget too (S5-B7 review round 1).
+ */
 export function userEditHeaders(
   categories: readonly UserAttributeCategory[],
+  trailing: readonly string[] = [],
 ): string[] {
-  return headersWithinLimit(
-    userEditColumns(categories).map(({ header, key, attribute }) => [
-      header,
-      attribute && `[${key}]`,
-    ]),
+  const columns: (readonly [string, string | null])[] = userEditColumns(
+    categories,
+  ).map(({ header, key, attribute }) => [
+    header,
+    attribute ? `[${key}]` : null,
+  ]);
+  const extras: (readonly [string, string | null])[] = trailing.map(
+    (header) => [header, null],
   );
+  return headersWithinLimit([...columns, ...extras]);
 }
 
 /**
