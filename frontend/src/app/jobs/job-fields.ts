@@ -449,23 +449,34 @@ export function importProgress(job: JobSummary): [string, string] {
   return [`${rows} checked`, importPlanLine(job.importSummary)];
 }
 
-/** The short label of each refusal code. The full sentence stays in the import dialog. */
-const IMPORT_REFUSAL_LABELS: Readonly<Record<string, string>> = Object.freeze({
-  'unreadable-file': 'File is not UTF-8',
-  'ragged-record': 'A row has too many columns',
-  'unterminated-quote': 'An open quote',
-  'malformed-quote': 'A misplaced quote',
-  'cell-too-long': 'A cell is too long',
-  'record-too-long': 'A row is too long',
-  'too-many-rows': 'Too many rows',
-  'header-refused': 'Header check failed',
-  'drive-file-unavailable': 'Drive file unavailable',
-  // A Drive source that Google refused, or that is over a limit (Drive slice design section 1).
-  'drive-source-unavailable': 'Drive file unavailable',
-  'source-too-large': 'File too large',
-  'rows-too-large': 'Rows too large',
-  'source-expired': 'File no longer available',
-});
+/** The short label of each user validation refusal code. The full sentence stays in the dialog. */
+const USER_IMPORT_REFUSAL_LABELS: Readonly<Record<string, string>> =
+  Object.freeze({
+    'unreadable-file': 'File is not UTF-8',
+    'ragged-record': 'A row has too many columns',
+    'unterminated-quote': 'An open quote',
+    'malformed-quote': 'A misplaced quote',
+    'cell-too-long': 'A cell is too long',
+    'record-too-long': 'A row is too long',
+    'too-many-rows': 'Too many rows',
+    'header-refused': 'Header check failed',
+    'drive-file-unavailable': 'Drive file unavailable',
+    // A Drive source that Google refused, or that is over a limit (Drive slice design section 1).
+    'drive-source-unavailable': 'Drive file unavailable',
+    'source-too-large': 'File too large',
+    'rows-too-large': 'Rows too large',
+    'source-expired': 'File no longer available',
+  });
+
+/** The validation failure labels that apply to a validation. Export-only copy is absent. */
+const VALIDATION_FAILURE_LABELS: Readonly<Partial<Record<JobFailure, string>>> =
+  Object.freeze({
+    'storage-unavailable': 'Storage unavailable',
+    'inventory-unavailable': 'Inventory unavailable',
+    'permission-changed': 'Permission changed',
+    'connection-changed': 'Connection changed',
+    'drive-unavailable': 'Drive unavailable',
+  });
 
 /**
  * The Progress cell of a user validation job (S5-F3b scope 3). The checked rows are the
@@ -522,12 +533,14 @@ function userImportFailureLine(
   job: Pick<JobSummary, 'importSummary' | 'failure'>,
 ): string {
   const refusal = job.importSummary?.refusal ?? null;
-  if (refusal !== null)
-    return IMPORT_REFUSAL_LABELS[refusal] ?? 'Validation failed';
-  if (job.failure !== null) {
-    const label = exportFailureLabel(job.failure);
-    if (label !== 'Export failed') return label;
-  }
+  if (refusal)
+    return Object.hasOwn(USER_IMPORT_REFUSAL_LABELS, refusal)
+      ? USER_IMPORT_REFUSAL_LABELS[refusal]!
+      : 'Validation failed';
+  if (job.failure !== null)
+    return Object.hasOwn(VALIDATION_FAILURE_LABELS, job.failure)
+      ? VALIDATION_FAILURE_LABELS[job.failure]!
+      : 'Validation failed';
   return 'Validation failed';
 }
 
@@ -553,12 +566,37 @@ export function importPlanLine(summary: JobImportSummary | null): string {
   return 'Validated';
 }
 
-/** The short grid line of a refused validation (state 26, behavior 7). */
+/** The short grid line of a refused device validation (state 26, behavior 7). */
 export function importRefusalLabel(summary: JobImportSummary | null): string {
-  const refusal = summary?.refusal ?? null;
-  if (!refusal) return 'Validation failed';
-  // The summary may carry the short reason of the stored refusal instead of a code.
-  return IMPORT_REFUSAL_LABELS[refusal] ?? refusal;
+  switch (summary?.refusal) {
+    case 'unreadable-file':
+      return 'File is not UTF-8';
+    case 'ragged-record':
+      return 'A row has too many columns';
+    case 'unterminated-quote':
+      return 'An open quote';
+    case 'malformed-quote':
+      return 'A misplaced quote';
+    case 'cell-too-long':
+      return 'A cell is too long';
+    case 'record-too-long':
+      return 'A row is too long';
+    case 'too-many-rows':
+      return 'Too many rows';
+    case 'header-refused':
+      return 'Header check failed';
+    // A Drive source that Google refused, or that is over a limit (Drive slice design section 1).
+    case 'drive-file-unavailable':
+    case 'drive-source-unavailable':
+      return 'Drive file unavailable';
+    case 'source-too-large':
+      return 'File too large';
+    case 'rows-too-large':
+      return 'Rows too large';
+    default:
+      // The summary may carry the short reason of the stored refusal instead of a code.
+      return summary?.refusal ?? 'Validation failed';
+  }
 }
 
 /** The short failure of an export row (design section 9, state 26). */

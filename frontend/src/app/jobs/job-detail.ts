@@ -532,7 +532,11 @@ export class JobDetailPage implements OnChanges, OnDestroy {
   });
   /** The change lines of the user import result table (S5-F3b scope 6). */
   protected readonly userImportRows = computed<readonly UserImportResultRow[]>(
-    () => userImportResultRows(this.store.userImportRows()),
+    () =>
+      userImportResultRows(this.store.userImportRows(), {
+        page: this.store.shownIndex(),
+        pageCount: this.store.userImportPageCount(),
+      }),
   );
   /** The value result table of UM state 10. */
   protected readonly valueRows = computed<readonly ValueResultRow[]>(() =>

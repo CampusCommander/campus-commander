@@ -84,7 +84,7 @@
     @if (reason(); as reason) {
     <p class="identity-meta">{{ reason }}</p>
     } @if (userImportSource(); as line) {
-    <p class="identity-meta">{{ line }}</p>
+    <p class="identity-meta user-import-source">{{ line }}</p>
     } @if (userImportPlan(); as line) {
     <p class="identity-meta">{{ line }}</p>
     } @if (userImportChanges(); as link) {
@@ -523,7 +523,7 @@
                 <td class="wrap-value">
                   @if (row.first) {{{ row.row.primaryEmail }}}
                 </td>
-                <td>
+                <td class="wrap-value">
                   <span [class]="'change-chip tone-' + row.tone">
                     <span class="dot" aria-hidden="true"></span>
                     <span class="change-text">

@@ -215,3 +215,26 @@
   line-height: 16px;
   white-space: nowrap;
 }
+
+/* A long source name wraps inside the identity card (S5-F3b review). */
+.user-import-source {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A long attribute category stays inside its chip and column (S5-F3b review). */
+.user-import-table .change-chip {
+  max-width: 100%;
+  white-space: normal;
+}
+.user-import-table .change-chip .change-text {
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.user-import-table .change-chip .change-key {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

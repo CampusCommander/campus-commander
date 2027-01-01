@@ -380,6 +380,7 @@ function attributeCategory(key: string): string {
 function userImportChip(
   change: UserImportChange,
   labels: ReadonlyMap<string, number>,
+  keepCategory: boolean,
 ): { label: string; tone: OutcomeTone; hint: string | null } {
   switch (change.type) {
     case 'status':
@@ -393,7 +394,7 @@ function userImportChip(
         label: change.label,
         tone: 'neutral',
         hint:
-          (labels.get(change.label) ?? 0) > 1
+          keepCategory || (labels.get(change.label) ?? 0) > 1
             ? attributeCategory(change.attribute)
             : null,
       };
@@ -449,9 +450,20 @@ function userImportNote(row: UserImportChangeRow): string | null {
   return null;
 }
 
-/** One page of user import change rows, flattened to one line per change of a user. */
+/** The position of a page in its answer. A page edge may continue the same user. */
+export interface UserImportPagePosition {
+  page: number;
+  pageCount: number;
+}
+
+/**
+ * One page of user import change rows, flattened to one line per change of a user.
+ * A user whose changes cross a page edge keeps the category of every attribute change on
+ * both sides of the edge, because the matching label may sit on the other page.
+ */
 export function userImportResultRows(
   rows: readonly UserImportChangeRow[],
+  position?: UserImportPagePosition,
 ): readonly UserImportResultRow[] {
   const result: UserImportResultRow[] = [];
   rows.forEach((row, rowIndex) => {
@@ -462,11 +474,16 @@ export function userImportResultRows(
           change.label,
           (attributeLabels.get(change.label) ?? 0) + 1,
         );
+    const atEdge =
+      position !== undefined &&
+      ((position.page > 0 && rowIndex === 0) ||
+        (position.page + 1 < position.pageCount &&
+          rowIndex === rows.length - 1));
     const outcomeLabel = OUTCOME_LABELS[row.outcome];
     const tone = outcomeTone(row.outcome);
     const note = userImportNote(row);
     row.changes.forEach((change, changeIndex) => {
-      const chip = userImportChip(change, attributeLabels);
+      const chip = userImportChip(change, attributeLabels, atEdge);
       const values = userImportValues(change);
       result.push({
         key: `${rowIndex}-${row.row}-${changeIndex}`,
