@@ -418,7 +418,8 @@ export const USER_IMPORT_VALIDATE_TYPE = 'userImportValidate';
 
 /**
  * The batch calls of one validation that run at one time (design section 12, eng-lead ruling
- * R88). One 16 MiB batch and the finalize of another import fit the worker container memory.
+ * R88). One 16 MiB batch and the finalize of another import fit the 768 MiB worker container
+ * memory (eng-lead ruling R89).
  */
 export const USER_IMPORT_VALIDATE_CONCURRENCY = 1;
 

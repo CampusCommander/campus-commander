@@ -492,6 +492,19 @@ describe('Installer batch concurrency', () => {
     expect(kestraWorkerThreads(64)).toBe(68);
     expect(kestraWorkerThreads(96)).toBe(100);
   });
+
+  it.each(profiles)(
+    'gives the %s worker 768 MiB and a batch concurrency of 4 (R89)',
+    (profile) => {
+      const placement =
+        parseDeploymentConfig(fixture(profile)).services.workers.placement;
+      expect(placement.kind).toBe('local');
+      if (placement.kind !== 'local')
+        throw new Error('The worker placement is local.');
+      expect(placement.resources.memoryLimitMiB).toBe(768);
+      expect(jobBatchConcurrency(placement.resources)).toBe(4);
+    },
+  );
 });
 
 describe('pre-start CLI', () => {

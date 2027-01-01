@@ -14,7 +14,7 @@ import { batchPath, batchResultsPath, jobConfigPath } from '@campus/job-files';
 
 export const megabyte = 2 ** 20;
 export const batchSize = 500;
-/** The heap of the worker container. Without the second flag, Node takes 448 MB or more. */
+/** The heap flags of this test. Without the second flag, Node takes 448 MB or more. */
 export const workerHeap = [
   '--max-old-space-size=256',
   '--max-semi-space-size=1',

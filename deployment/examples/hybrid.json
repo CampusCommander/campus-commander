@@ -109,7 +109,7 @@
           "cpuRequestMillis": 100,
           "cpuLimitMillis": 500,
           "memoryRequestMiB": 128,
-          "memoryLimitMiB": 512
+          "memoryLimitMiB": 768
         }
       },
       "endpoint": {

@@ -1,9 +1,9 @@
 /**
  * The memory of a running import and of a held batch overlap (card t_b3b7e9d9). Four real
  * `updateApiData` calls of one `userImportApply` execution hold at `writeImports` while the
- * `finalize` of another import runs. The worker container has 512 MB, so Node has a heap of
- * 259 MB there. The job files use made-up users with `example.org` addresses, and Google is a
- * double.
+ * `finalize` of another import runs. The worker container has 768 MiB (R89); this committed case
+ * keeps the tighter 256 MB heap flags of the former 512 MiB container. The job files use made-up
+ * users with `example.org` addresses, and Google is a double.
  */
 import assert from 'node:assert/strict';
 import { rm } from 'node:fs/promises';

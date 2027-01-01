@@ -300,7 +300,9 @@ export type UserImportNotRunFile = z.infer<typeof userImportNotRunFileSchema>;
  * The limits of one user import Execute (card S5-B8 scope 4; design section 12). The card lowers
  * the design byte cap and counts from R71, whose runs held ASCII text alone: one character above
  * U+00FF doubles the worker string of `readJson`, and a read of 50,000 users with 10 changes and
- * one such character ends the worker at 66 MB of heap.
+ * one such character ends the worker at 66 MB of heap. Eng-lead ruling R89 keeps these three
+ * limits and raises the worker container to 768 MiB; a 512 MiB container holds them at 557,276 to
+ * 558,224 KiB peak RSS in the container measurement.
  */
 export const USER_IMPORT_EXECUTE_LIMITS = Object.freeze({
   /** The running users of one change job. */
