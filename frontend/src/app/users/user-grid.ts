@@ -102,6 +102,7 @@ import {
   showRow,
 } from './user-grid-options';
 import { EntitySelectionProvider } from '../entity-kit/entity-selection';
+import { SelectionView } from '../entity-kit/entity-selection-view';
 import {
   USER_GRID_ID,
   userDescriptor,
@@ -364,6 +365,8 @@ export class UserGrid implements OnInit {
   /** The attribute set that the grid already holds, so one read sets the columns once. */
   private appliedColumns = '';
   private selectionService: SsrmSelectionService | null = null;
+  /** Keeps Show All Selected through a late selection spec answer (DETAIL-01). */
+  private selectionView: SelectionView<UserRow> | null = null;
   /** The grid shows the pending view: flat rows of the draft's users (DRAFT-02). */
   private pending = false;
   /** The rows of the pending view, so refreshed records reach its cache. */
@@ -462,6 +465,11 @@ export class UserGrid implements OnInit {
       const wanted = this.selectedView();
       untracked(() => this.applySelectionView(wanted));
     });
+    // Another person signs in: the wait for the selection spec ends (DETAIL-01).
+    effect(() => {
+      this.principal();
+      untracked(() => this.selectionView?.personChanged());
+    });
     // An expired selection re-resolves the loaded rows and their counts (R10).
     effect(() => {
       const revision = this.selectionRevision();
@@ -498,6 +506,13 @@ export class UserGrid implements OnInit {
   }
 
   ngOnInit(): void {
+    const selectionView = new SelectionView<UserRow>(
+      this.selection().provider,
+      () => this.api,
+      () => this.principal(),
+    );
+    this.selectionView = selectionView;
+    this.destroyRef.onDestroy(() => selectionView.cancel());
     // E3: an in-memory state opens the grid. Only a first start reads the saved layout,
     // once, and it applies before the first row read (E11).
     this.savedLayout = this.state()
@@ -570,7 +585,7 @@ export class UserGrid implements OnInit {
       cacheBlockSize: 100,
       maxBlocksInCache: 10,
       ...userGridFeatures({
-        provider: this.selection().provider,
+        provider: selectionView.provider,
         tabId: this.selection().tabId,
         footer: this.footer,
         status: this.status,
@@ -1374,31 +1389,17 @@ export class UserGrid implements OnInit {
 
   /** The selection footer makes the status bar taller. Follow a later Show All Selected. */
   private selectionReady(service: SsrmSelectionService): void {
+    const selectionView = this.selectionView;
+    if (!selectionView?.acceptsReady()) return;
     this.selectionService = service;
     const provider = this.selection().provider;
     if (this.api && provider instanceof EntitySelectionProvider)
       provider.attach(service, this.api);
-    if (this.selectedView() && !service.isViewActive()) {
-      service.enterViewMode();
-      if (!service.isViewActive()) {
-        this.api?.setGridOption('ssrmSelectionViewActive', false);
-        this.api?.refreshServerSide();
-      }
-    }
+    selectionView.ready(service, this.selectedView());
   }
 
   private applySelectionView(wanted: boolean): void {
-    const service = this.selectionService;
-    if (!service) return;
-    if (wanted && !service.isViewActive()) {
-      service.enterViewMode();
-      if (!service.isViewActive()) {
-        this.api?.setGridOption('ssrmSelectionViewActive', false);
-        this.api?.refreshServerSide();
-      }
-    } else if (!wanted && service.isViewActive()) {
-      service.exitViewMode();
-    }
+    this.selectionView?.apply(wanted);
   }
 
   /**
