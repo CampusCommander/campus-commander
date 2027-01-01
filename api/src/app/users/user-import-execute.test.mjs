@@ -17,7 +17,7 @@ import {
   resultsPath,
   stepIndexPath,
 } from '@campus/job-files';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import esbuild from 'esbuild';
@@ -346,6 +346,7 @@ class FakeDatabase {
           {
             result: {
               googleBatchLimit: this.setup.roundSize ?? 100,
+              jobBatchSize: this.setup.batchSize ?? 1000,
               ...(this.setup.settings ?? {}),
             },
           },
@@ -360,7 +361,7 @@ class FakeDatabase {
             result: {
               jobId: values[3],
               displayId: 'CHG-001',
-              batchSize: 1000,
+              batchSize: this.setup.batchSize ?? 1000,
               createdAt: new Date(NOW).toISOString(),
               batchConcurrency: 1,
             },
@@ -457,6 +458,8 @@ function setupExecute(overrides = {}) {
     };
     live.set(entry.userId, {
       orgUnitPath: fixture.orgUnitPath ?? entry.value.orgUnitPath,
+      primaryEmail: fixture.primaryEmail ?? entry.value.primaryEmail,
+      fullName: fixture.fullName ?? entry.value.userName,
       suspended: fixture.suspended ?? false,
       archived: fixture.archived ?? false,
       customSchemas,
@@ -518,6 +521,7 @@ function setupExecute(overrides = {}) {
     live,
     removed: overrides.removed,
     roundSize: overrides.roundSize ?? 100,
+    batchSize: overrides.batchSize ?? 1000,
     createThrows: overrides.createThrows,
     settingsThrows: overrides.settingsThrows,
     etagThrows: overrides.etagThrows,
@@ -603,9 +607,9 @@ test('S5-B8 one start the basic Execute writes both import files, the config, an
   assert.equal(answer.notRunCount, 0);
   assert.equal(answer.plan.state, 'executed');
   const jobId = answer.receipt.jobId;
-  assert.ok(world.store.exists(importUsersPath(jobId)));
-  assert.ok(world.store.exists(importNotRunPath(jobId)));
-  assert.ok(world.store.exists(jobConfigPath(jobId)));
+  assert.equal(await world.store.exists(importUsersPath(jobId)), true);
+  assert.equal(await world.store.exists(importNotRunPath(jobId)), true);
+  assert.equal(await world.store.exists(jobConfigPath(jobId)), true);
   assert.equal(world.starts.length, 1);
   assert.equal(world.database.abandons.length, 0);
   const config = JSON.parse(world.store.text(jobConfigPath(jobId)));
@@ -1059,6 +1063,8 @@ function runAndTest(testChanges, options = {}) {
       'user-1',
       {
         orgUnitPath: '/Students',
+        primaryEmail: 'user2@example.org',
+        fullName: 'User 2',
         suspended: false,
         archived: false,
         customSchemas: { Team: { dept: 'sales' } },
@@ -1068,6 +1074,8 @@ function runAndTest(testChanges, options = {}) {
       'user-2',
       {
         orgUnitPath: '/Students',
+        primaryEmail: 'user3@example.org',
+        fullName: 'User 3',
         suspended: false,
         archived: false,
         customSchemas: { Team: { dept: 'sales' } },
@@ -1253,12 +1261,25 @@ test('S5-B8 compare one changed value takes the whole row out and an archived us
     testLive: { archived: true, suspended: false },
   });
   const archivedAnswer = await archived.execute();
-  assert.equal(archivedAnswer.receipt.userCount, 1);
-  assert.equal(archivedAnswer.notRunCount, 1);
+  assert.equal(archivedAnswer.receipt.userCount, 2);
+  assert.equal(archivedAnswer.notRunCount, 0);
   assert.ok(
-    isDeepStrictEqual(notRunOf(archived, archivedAnswer.receipt.jobId).rows, [
-      { batch: 0, row: 3, reason: 'changed-after-validation' },
-    ]),
+    isDeepStrictEqual(
+      notRunOf(archived, archivedAnswer.receipt.jobId).rows,
+      [],
+    ),
+  );
+  const archivedStatus = runAndTest([statusChange('active', 'suspended')], {
+    testLive: { archived: true, suspended: false },
+  });
+  const archivedStatusAnswer = await archivedStatus.execute();
+  assert.equal(archivedStatusAnswer.receipt.userCount, 1);
+  assert.equal(archivedStatusAnswer.notRunCount, 1);
+  assert.ok(
+    isDeepStrictEqual(
+      notRunOf(archivedStatus, archivedStatusAnswer.receipt.jobId).rows,
+      [{ batch: 0, row: 3, reason: 'changed-after-validation' }],
+    ),
   );
 });
 
@@ -1398,6 +1419,8 @@ test('S5-B8 items a kept list entry keeps type and customType, a new one leaves 
       'user-1',
       {
         orgUnitPath: '/Students',
+        primaryEmail: 'user2@example.org',
+        fullName: 'User 2',
         suspended: false,
         archived: false,
         customSchemas: {
@@ -1415,6 +1438,8 @@ test('S5-B8 items a kept list entry keeps type and customType, a new one leaves 
       'user-2',
       {
         orgUnitPath: '/Students',
+        primaryEmail: 'user3@example.org',
+        fullName: 'User 3',
         suspended: false,
         archived: false,
         customSchemas: {
@@ -1509,6 +1534,8 @@ test('S5-B8 not run the file holds its rows in file order with no user facts and
       'user-1',
       {
         orgUnitPath: '/Students',
+        primaryEmail: 'user2@example.org',
+        fullName: 'User 2',
         suspended: false,
         archived: false,
         customSchemas: { Team: { dept: 'sales' } },
@@ -1518,6 +1545,8 @@ test('S5-B8 not run the file holds its rows in file order with no user facts and
       'user-2',
       {
         orgUnitPath: '/Students',
+        primaryEmail: 'user3@example.org',
+        fullName: 'User 3',
         suspended: false,
         archived: false,
         customSchemas: { Team: { dept: 'other' } },
@@ -1527,6 +1556,8 @@ test('S5-B8 not run the file holds its rows in file order with no user facts and
       'user-4',
       {
         orgUnitPath: '/Staff',
+        primaryEmail: 'user6@example.org',
+        fullName: 'User 6',
         suspended: false,
         archived: false,
         customSchemas: { Team: { dept: 'sales' } },
@@ -1542,15 +1573,15 @@ test('S5-B8 not run the file holds its rows in file order with no user facts and
   assert.equal(answer.receipt.userCount, 1);
   const jobId = answer.receipt.jobId;
   const file = notRunOf(world, jobId);
+  // Row 5 holds no proposal, so Execute keeps it out in every batch layout.
   assert.ok(
     isDeepStrictEqual(file.rows, [
       { batch: 0, row: 3, reason: 'changed-after-validation' },
-      { batch: 1, row: 5, reason: 'no-change-needed' },
       { batch: 1, row: 6, reason: 'changed-after-validation' },
     ]),
   );
   assert.equal(answer.notRunCount, file.rows.length);
-  assert.equal(file.rows.length, 3);
+  assert.equal(file.rows.length, 2);
   const users = importUsersOf(world, jobId);
   assert.equal(users.notRun, 3);
   const text = world.store.text(importNotRunPath(jobId));
@@ -1635,7 +1666,7 @@ test('S5-B8 one start a lost answer or a lost commit answer leaves no removal an
   assert.equal(lostStart.database.abandons.length, 0);
   assert.equal(lostStart.starts.length, 1);
   const jobId = firstCreateJobId(lostStart.database);
-  assert.ok(lostStart.store.exists(jobConfigPath(jobId)));
+  assert.equal(await lostStart.store.exists(jobConfigPath(jobId)), true);
   lostStart.setup.lockOutcomes = [
     (values, database) => executedLockAnswerFor(database),
   ];
@@ -1652,8 +1683,11 @@ test('S5-B8 one start a lost answer or a lost commit answer leaves no removal an
   assert.equal(reasonOf(commitError), 'job-store-unavailable');
   assert.equal(lostCommit.starts.length, 0);
   const commitJob = firstCreateJobId(lostCommit.database);
-  assert.ok(lostCommit.store.exists(importUsersPath(commitJob)));
-  assert.ok(lostCommit.store.exists(importNotRunPath(commitJob)));
+  assert.equal(await lostCommit.store.exists(importUsersPath(commitJob)), true);
+  assert.equal(
+    await lostCommit.store.exists(importNotRunPath(commitJob)),
+    true,
+  );
   lostCommit.setup.commitThrows = undefined;
   lostCommit.setup.lockOutcomes = [
     (values, database) => executedLockAnswerFor(database),
@@ -1678,26 +1712,45 @@ test('S5-B8 one start a lost answer or a lost commit answer leaves no removal an
   assert.equal(failedRemoval.starts.length, 1);
 });
 
-test('S5-B8 one caller only user-import-execute.ts names the plan functions, proven with a planted line', () => {
+test('S5-B8 one caller only user-import-execute.ts names the plan functions and starts userImportApply', async () => {
   const pattern = /\bcc\.(?:lock_import_plan|execute_import_plan)\b/;
   for (const line of [
     'SELECT cc.lock_import_plan($1,$2,$3,$4,$5,$6,$7,$8,$9) AS result',
     'SELECT cc.execute_import_plan($1,$2,$3,$4,$5,$6,$7,$8) AS result',
   ])
     assert.equal(pattern.test(line), true, `The search catches ${line}.`);
-  const usersDir = new URL('./', import.meta.url);
-  const source = readFileSync(
+  const appDir = fileURLToPath(new URL('../', import.meta.url));
+  const production = readdirSync(appDir, { recursive: true })
+    .map((name) => String(name).replaceAll('\\', '/'))
+    .filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts'));
+  const callers = [];
+  const starters = [];
+  for (const name of production) {
+    const source = readFileSync(`${appDir}/${name}`, 'utf8');
+    // The device import Execute names the same two SQL functions; under `US/` only the user
+    // Execute names them.
+    if (name.startsWith('users/') && pattern.test(source)) callers.push(name);
+    if (/type:\s*'userImportApply'/.test(source)) starters.push(name);
+  }
+  assert.ok(
+    isDeepStrictEqual(callers, ['users/user-import-execute.ts']),
+    callers.join(', '),
+  );
+  assert.ok(
+    isDeepStrictEqual(starters, ['users/user-import-execute.ts']),
+    starters.join(', '),
+  );
+  const usersSource = readFileSync(
     new URL('./user-imports.ts', import.meta.url),
     'utf8',
   );
-  assert.equal(pattern.test(source), false);
-  assert.equal(/\bcc\.users\b/.test(source), false);
+  assert.equal(pattern.test(usersSource), false);
+  assert.equal(/\bcc\.users\b/.test(usersSource), false);
   const executeSource = readFileSync(
     new URL('./user-import-execute.ts', import.meta.url),
     'utf8',
   );
   assert.equal(pattern.test(executeSource), true);
-  assert.ok(usersDir);
 });
 
 test('S5-B8 one list every user of 50,000 stands in jobConfig.json, recorded, and importUsers.json in one order', async () => {
@@ -1716,6 +1769,8 @@ test('S5-B8 one list every user of 50,000 stands in jobConfig.json, recorded, an
   for (const userId of users)
     live.set(userId, {
       orgUnitPath: '/Students',
+      primaryEmail: `user${Number(userId.slice('user-'.length)) + 2}@example.org`,
+      fullName: `User ${Number(userId.slice('user-'.length)) + 2}`,
       suspended: false,
       archived: false,
       customSchemas: { Team: { dept: 'sales' } },
@@ -1763,6 +1818,8 @@ test('S5-B8 limits 50,001 users answer 413 and write no file, row, or start', as
     );
     live.set(userId, {
       orgUnitPath: '/Students',
+      primaryEmail: `user${index + 2}@example.org`,
+      fullName: `User ${index + 2}`,
       suspended: false,
       archived: false,
       customSchemas: { Team: { dept: 'sales' } },
@@ -1810,17 +1867,27 @@ test('S5-B8 limits changes 250,000 run and one more change answers 413 with no f
     for (const fieldName of fields) team[fieldName] = 'sales';
     return {
       orgUnitPath: '/Students',
+      primaryEmail: `${userId}@example.org`,
+      fullName: `Name ${userId}`,
       suspended: false,
       archived: false,
       customSchemas: { Team: team },
     };
   };
-  const worldOf = (count) => {
+  const worldOf = (count, lastChanges = 100) => {
     const entries = new Map();
     const live = new Map();
     for (let index = 0; index < count; index += 1) {
       const userId = `user-${index}`;
-      entries.set(userId, validatedRow(index + 2, changesFor()));
+      const changes =
+        index === count - 1 && lastChanges !== 100
+          ? fields
+              .slice(0, lastChanges)
+              .map((fieldName) =>
+                attrChange('Team', fieldName, 'sales', 'design'),
+              )
+          : changesFor();
+      entries.set(userId, validatedRow(index + 2, changes));
       live.set(userId, liveOf(userId));
     }
     return setupExecute({
@@ -1836,7 +1903,9 @@ test('S5-B8 limits changes 250,000 run and one more change answers 413 with no f
   assert.equal(answer.notRunCount, 0);
   assert.equal(atLimit.starts.length, 1);
 
-  const above = worldOf(2501);
+  // 2,500 users with 100 changes each hold 250,000 changes; one more change on a new row is
+  // 250,001 changes.
+  const above = worldOf(2501, 1);
   const error = await rejectsWithStatus(above.execute(), 413);
   assert.equal(reasonOf(error), 'selection-too-large');
   assert.equal(above.store.writes.length, 0);
@@ -1849,7 +1918,7 @@ test('S5-B8 limits changes 250,000 run and one more change answers 413 with no f
   );
 });
 
-test('S5-B8 limits bytes at 41,943,040 pass and one byte more answers 413 with no file, row, or start', async () => {
+test('S5-B8 limits bytes the exact whole file passes and one byte more refuses under default and narrow settings', async () => {
   const categories = [
     category('Team', 'etag-1', [
       { fieldName: 'dept', fieldType: 'STRING', multiValued: false },
@@ -1862,122 +1931,441 @@ test('S5-B8 limits bytes at 41,943,040 pass and one byte more answers 413 with n
     JSON.stringify({ users: [], recorded: {} }),
     'utf8',
   );
-  const probe = setupExecute({ categories, options });
-  const frameBytes = probe.jobStart.jobConfigBytes(
-    {
-      session: probe.session,
-      customerId: CUSTOMER,
-      type: 'userImportApply',
-      options: {
-        roundSize: 100,
-        fields: [
-          {
-            schemaName: 'Team',
-            fieldName: 'dept',
-            fieldType: 'STRING',
-            multiValued: false,
-          },
-        ],
+  for (const [profile, batchSize, roundSize] of [
+    ['default settings 500/250', 500, 250],
+    ['narrow settings 7/2', 7, 2],
+  ]) {
+    const probe = setupExecute({ categories, options, batchSize, roundSize });
+    const frameBytes = probe.jobStart.jobConfigBytes(
+      {
+        session: probe.session,
+        customerId: CUSTOMER,
+        type: 'userImportApply',
+        options: {
+          roundSize,
+          fields: [
+            {
+              schemaName: 'Team',
+              fieldName: 'dept',
+              fieldType: 'STRING',
+              multiValued: false,
+            },
+          ],
+        },
+        data: {},
+        dataParts: { byteLength: 0 },
+        targetCount: count,
+        action: 'apply-user-import',
+        targetOrgUnitPaths: ['/Students'],
+        correlationId: CORRELATION,
       },
-      data: {},
-      dataParts: { byteLength: 0 },
-      targetCount: count,
-      action: 'apply-user-import',
-      targetOrgUnitPaths: ['/Students'],
-      correlationId: CORRELATION,
-    },
-    '1970-01-01T00:00:00.000Z',
-  );
-  const bytesFor = (names) => {
-    let itemBytes = 0;
-    let recordedBytes = 0;
-    for (let index = 0; index < count; index += 1) {
-      const userId = `user-${index}`;
-      const row = validatedRow(
-        index + 2,
-        [attrChange('Team', 'dept', current, 'd')],
-        { userName: names[index] },
-      );
-      itemBytes += Buffer.byteLength(
-        JSON.stringify({
-          [userId]: {
-            row: row.row,
-            primaryEmail: row.primaryEmail,
-            changes: row.changes,
-          },
-        }),
-        'utf8',
-      );
-      recordedBytes += Buffer.byteLength(
-        `${JSON.stringify(userId)}:${JSON.stringify({
-          orgUnitPath: row.orgUnitPath,
-          name: row.userName,
-        })}`,
-        'utf8',
-      );
-    }
-    return (
-      frameBytes + emptyDataBytes + itemBytes + recordedBytes + 2 * (count - 1)
+      '1970-01-01T00:00:00.000Z',
+      batchSize,
     );
-  };
-  const base = bytesFor(Array.from({ length: count }, () => ''));
-  const need = USER_IMPORT_EXECUTE_LIMITS.bytes - base;
-  const each = Math.floor(need / count);
-  const rest = need % count;
-  assert.ok(each >= 0 && each + 1 <= 4096);
-  const namesAtLimit = Array.from({ length: count }, (_, index) =>
-    'n'.repeat(each + (index < rest ? 1 : 0)),
-  );
-  assert.equal(bytesFor(namesAtLimit), USER_IMPORT_EXECUTE_LIMITS.bytes);
-
-  const worldOf = (names) => {
-    const entries = new Map();
-    const live = new Map();
-    for (let index = 0; index < count; index += 1) {
-      const userId = `user-${index}`;
-      entries.set(
-        userId,
-        validatedRow(index + 2, [attrChange('Team', 'dept', current, 'd')], {
-          userName: names[index],
-        }),
+    const bytesFor = (names) => {
+      let itemBytes = 0;
+      let recordedBytes = 0;
+      for (let index = 0; index < count; index += 1) {
+        const userId = `user-${index}`;
+        const row = validatedRow(
+          index + 2,
+          [attrChange('Team', 'dept', current, 'd')],
+          { userName: names[index] },
+        );
+        itemBytes += Buffer.byteLength(
+          JSON.stringify({
+            [userId]: {
+              row: row.row,
+              primaryEmail: row.primaryEmail,
+              changes: row.changes,
+            },
+          }),
+          'utf8',
+        );
+        recordedBytes += Buffer.byteLength(
+          `${JSON.stringify(userId)}:${JSON.stringify({
+            orgUnitPath: row.orgUnitPath,
+            name: row.userName,
+          })}`,
+          'utf8',
+        );
+      }
+      return (
+        frameBytes +
+        emptyDataBytes +
+        itemBytes +
+        recordedBytes +
+        2 * (count - 1)
       );
-      live.set(userId, {
-        orgUnitPath: '/Students',
+    };
+    const base = bytesFor(Array.from({ length: count }, () => ''));
+    const need = USER_IMPORT_EXECUTE_LIMITS.bytes - base;
+    const each = Math.floor(need / count);
+    const rest = need % count;
+    assert.ok(each >= 0 && each + 1 <= 4096, profile);
+    const namesAtLimit = Array.from({ length: count }, (_, index) =>
+      'n'.repeat(each + (index < rest ? 1 : 0)),
+    );
+    assert.equal(
+      bytesFor(namesAtLimit),
+      USER_IMPORT_EXECUTE_LIMITS.bytes,
+      profile,
+    );
+
+    const worldOf = (names) => {
+      const entries = new Map();
+      const live = new Map();
+      for (let index = 0; index < count; index += 1) {
+        const userId = `user-${index}`;
+        const row = validatedRow(
+          index + 2,
+          [attrChange('Team', 'dept', current, 'd')],
+          { userName: names[index] },
+        );
+        entries.set(userId, row);
+        live.set(userId, {
+          orgUnitPath: '/Students',
+          primaryEmail: row.primaryEmail,
+          fullName: names[index],
+          suspended: false,
+          archived: false,
+          customSchemas: { Team: { dept: current } },
+        });
+      }
+      return setupExecute({
+        rows: [{ batch: 0, entries }],
+        live,
+        categories,
+        options,
+        batchSize,
+        roundSize,
+      });
+    };
+    const atLimit = worldOf(namesAtLimit);
+    const answer = await atLimit.execute();
+    assert.equal(answer.receipt.userCount, count, profile);
+    const configText = atLimit.store.text(jobConfigPath(answer.receipt.jobId));
+    assert.equal(
+      Buffer.byteLength(configText, 'utf8'),
+      USER_IMPORT_EXECUTE_LIMITS.bytes,
+      profile,
+    );
+
+    const namesAbove = namesAtLimit.slice();
+    const at = namesAbove.findIndex((name) => name.length < 4096);
+    assert.ok(at >= 0, profile);
+    namesAbove[at] = `${namesAbove[at]}n`;
+    assert.equal(
+      bytesFor(namesAbove),
+      USER_IMPORT_EXECUTE_LIMITS.bytes + 1,
+      profile,
+    );
+    const above = worldOf(namesAbove);
+    const error = await rejectsWithStatus(above.execute(), 413);
+    assert.equal(reasonOf(error), 'selection-too-large', profile);
+    assert.equal(above.store.writes.length, 0, profile);
+    assert.equal(above.starts.length, 0, profile);
+    assert.equal(
+      above.database.queries.some((entry) =>
+        entry.text.includes('cc.create_job'),
+      ),
+      false,
+      profile,
+    );
+  }
+});
+
+test('S5-B8 compare an intervening move, rename, and address change uses the Execute-time cache row', async () => {
+  const allUnits = [
+    { action: 'users:read', coverage: 'all' },
+    { action: 'users:write', coverage: 'all' },
+    { action: 'users:bulk-actions', coverage: 'all' },
+  ];
+  const rows = [
+    {
+      batch: 0,
+      entries: new Map([
+        [
+          'user-1',
+          validatedRow(2, [attrChange('Team', 'dept', 'sales', 'design')], {
+            userName: 'Validated Name',
+            primaryEmail: 'validated@example.org',
+            orgUnitPath: '/Students',
+          }),
+        ],
+        [
+          'user-2',
+          validatedRow(3, [attrChange('Team', 'dept', 'sales', 'design')], {
+            userName: 'Validated Two',
+            primaryEmail: 'validated2@example.org',
+            orgUnitPath: '/Students',
+          }),
+        ],
+      ]),
+    },
+  ];
+  const live = new Map([
+    [
+      'user-1',
+      {
+        orgUnitPath: '/Students/Current',
+        primaryEmail: 'current@example.org',
+        fullName: 'Current Name',
         suspended: false,
         archived: false,
-        customSchemas: { Team: { dept: current } },
-      });
-    }
-    return setupExecute({
-      rows: [{ batch: 0, entries }],
-      live,
-      categories,
-      options,
-    });
-  };
-  const atLimit = worldOf(namesAtLimit);
-  const answer = await atLimit.execute();
-  assert.equal(answer.receipt.userCount, count);
-  const configText = atLimit.store.text(jobConfigPath(answer.receipt.jobId));
+        customSchemas: { Team: { dept: 'sales' } },
+      },
+    ],
+    [
+      'user-2',
+      {
+        orgUnitPath: '/Students',
+        primaryEmail: 'validated2@example.org',
+        fullName: 'Validated Two',
+        suspended: false,
+        archived: false,
+        customSchemas: { Team: { dept: 'sales' } },
+      },
+    ],
+  ]);
+  // All-unit coverage records the Execute-time unit, name, and address of the running user.
+  const unscoped = setupExecute({
+    rows,
+    live,
+    assetCoverage: allUnits,
+  });
+  const answer = await unscoped.execute();
+  assert.equal(answer.receipt.userCount, 2);
+  const jobId = answer.receipt.jobId;
+  const config = configOf(unscoped, jobId);
   assert.equal(
-    Buffer.byteLength(configText, 'utf8'),
-    USER_IMPORT_EXECUTE_LIMITS.bytes,
+    config.data.users[0]['user-1'].primaryEmail,
+    'current@example.org',
+  );
+  assert.ok(
+    isDeepStrictEqual(config.data.recorded['user-1'], {
+      orgUnitPath: '/Students/Current',
+      name: 'Current Name',
+    }),
+  );
+  assert.ok(
+    isDeepStrictEqual(importUsersOf(unscoped, jobId).users, [
+      { userId: 'user-1', userName: 'Current Name', changes: 1 },
+      { userId: 'user-2', userName: 'Validated Two', changes: 1 },
+    ]),
+  );
+  const created = unscoped.database.queries.find((entry) =>
+    entry.text.includes('cc.create_job'),
+  );
+  assert.ok(
+    isDeepStrictEqual(created.values[7], ['/Students/Current', '/Students']),
+  );
+  const serialized = `${JSON.stringify(answer)}${unscoped.store.text(jobConfigPath(jobId))}${unscoped.store.text(importUsersPath(jobId))}${unscoped.store.text(importNotRunPath(jobId))}${JSON.stringify(unscoped.starts)}`;
+  assert.equal(serialized.includes('Validated Name'), false);
+  assert.equal(serialized.includes('validated@example.org'), false);
+  assert.equal(
+    serialized.includes('"user-1":{"orgUnitPath":"/Students/Current"'),
+    true,
   );
 
-  const namesAbove = namesAtLimit.slice();
-  const at = namesAbove.findIndex((name) => name.length < 4096);
-  assert.ok(at >= 0);
-  namesAbove[at] = `${namesAbove[at]}n`;
-  assert.equal(bytesFor(namesAbove), USER_IMPORT_EXECUTE_LIMITS.bytes + 1);
-  const above = worldOf(namesAbove);
-  const error = await rejectsWithStatus(above.execute(), 413);
-  assert.equal(reasonOf(error), 'selection-too-large');
-  assert.equal(above.store.writes.length, 0);
-  assert.equal(above.starts.length, 0);
+  // The scoped person still compares the validated unit path: the moved user drops out and
+  // neither its new unit nor its new identity reaches an answer or a file.
+  const scoped = setupExecute({ rows, live });
+  const scopedAnswer = await scoped.execute();
+  assert.equal(scopedAnswer.receipt.userCount, 1);
+  assert.equal(scopedAnswer.notRunCount, 1);
+  assert.ok(
+    isDeepStrictEqual(notRunOf(scoped, scopedAnswer.receipt.jobId).rows, [
+      { batch: 0, row: 2, reason: 'changed-after-validation' },
+    ]),
+  );
+  const scopedSerialized = `${JSON.stringify(scopedAnswer)}${scoped.store.text(jobConfigPath(scopedAnswer.receipt.jobId))}${scoped.store.text(importUsersPath(scopedAnswer.receipt.jobId))}${scoped.store.text(importNotRunPath(scopedAnswer.receipt.jobId))}${JSON.stringify(scoped.starts)}`;
+  assert.equal(scopedSerialized.includes('/Students/Current'), false);
+  assert.equal(scopedSerialized.includes('Current Name'), false);
+  assert.equal(scopedSerialized.includes('current@example.org'), false);
+});
+
+test('S5-B8 not run a row without a proposal stays out in one batch and in two batches', async () => {
+  const rowOne = validatedRow(2, [
+    attrChange('Team', 'dept', 'sales', 'design'),
+  ]);
+  const rowTwo = validatedRow(3, []);
+  const liveOf = (userId, row) => ({
+    orgUnitPath: '/Students',
+    primaryEmail: row.primaryEmail,
+    fullName: row.userName,
+    suspended: false,
+    archived: false,
+    customSchemas: { Team: { dept: 'sales' } },
+  });
+  const runs = [];
+  for (const layout of [
+    [
+      {
+        batch: 0,
+        entries: new Map([
+          ['user-1', rowOne],
+          ['user-2', rowTwo],
+        ]),
+      },
+    ],
+    [
+      { batch: 0, entries: new Map([['user-1', rowOne]]) },
+      { batch: 1, entries: new Map([['user-2', rowTwo]]) },
+    ],
+  ]) {
+    const live = new Map([
+      ['user-1', liveOf('user-1', rowOne)],
+      ['user-2', liveOf('user-2', rowTwo)],
+    ]);
+    const world = setupExecute({ rows: layout, live });
+    const answer = await world.execute();
+    assert.equal(answer.receipt.userCount, 1);
+    assert.equal(answer.notRunCount, 0);
+    assert.ok(
+      isDeepStrictEqual(notRunOf(world, answer.receipt.jobId).rows, []),
+    );
+    assert.equal(importUsersOf(world, answer.receipt.jobId).notRun, 0);
+    runs.push(answer);
+  }
+  assert.equal(runs[0].receipt.action, runs[1].receipt.action);
+  assert.equal(runs[0].receipt.status, runs[1].receipt.status);
+  assert.equal(runs[0].receipt.userCount, runs[1].receipt.userCount);
+  assert.equal(runs[0].notRunCount, runs[1].notRunCount);
+  assert.ok(isDeepStrictEqual(runs[0].plan, runs[1].plan));
+});
+
+test('S5-B8 turn an expired waiter that wakes after the release answers 503 and the limit is inclusive', async () => {
+  const rows = [
+    {
+      batch: 0,
+      entries: new Map([
+        [
+          'user-1',
+          validatedRow(2, [attrChange('Team', 'dept', 'sales', 'design')]),
+        ],
+      ]),
+    },
+  ];
+  for (const [elapsed, accepted] of [
+    [25_001, false],
+    [30_000, false],
+    [25_000, true],
+    [24_999, true],
+  ]) {
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const world = setupExecute({
+      rows,
+      startWaits: [gate],
+      lockOutcomes: [
+        undefined,
+        undefined,
+        (values, database) => executedLockAnswerFor(database),
+      ],
+    });
+    const holder = world.execute();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const waiting = world.execute();
+    world.setClock(NOW + elapsed);
+    release();
+    if (!accepted) {
+      const error = await rejectsWithStatus(waiting, 503);
+      assert.equal(reasonOf(error), 'job-store-unavailable');
+      await holder;
+      // The holder ran the plan test and the write transaction; the expired waiter ran none.
+      assert.equal(world.database.txCount, 2);
+    } else {
+      const [first, second] = await Promise.all([holder, waiting]);
+      assert.ok(isDeepStrictEqual(first, second));
+      // The waiter ran the short plan test and answered the stored receipt.
+      assert.equal(world.database.txCount, 3);
+    }
+    assert.equal(world.starts.length, 1);
+  }
+});
+
+test('S5-B8 plan answers nothing-to-run, a missing batch, and the write-stage refusals', async () => {
+  const rows = [
+    {
+      batch: 0,
+      entries: new Map([
+        [
+          'user-1',
+          validatedRow(2, [attrChange('Team', 'dept', 'sales', 'design')]),
+        ],
+      ]),
+    },
+  ];
+  const live = new Map([
+    [
+      'user-1',
+      {
+        orgUnitPath: '/Students',
+        primaryEmail: 'user2@example.org',
+        fullName: 'User 2',
+        suspended: false,
+        archived: false,
+        customSchemas: { Team: { dept: 'design' } },
+      },
+    ],
+  ]);
+  const nothing = setupExecute({ rows, live });
+  const nothingError = await rejectsWithStatus(nothing.execute(), 409);
+  assert.equal(reasonOf(nothingError), 'nothing-to-run');
+  assert.equal(nothing.store.writes.length, 0);
+  assert.equal(nothing.starts.length, 0);
+  assert.equal(nothing.database.txCount, 1);
   assert.equal(
-    above.database.queries.some((entry) =>
+    nothing.database.queries.some((entry) =>
       entry.text.includes('cc.create_job'),
     ),
     false,
   );
+
+  const missing = setupExecute({ rows });
+  missing.store.files.delete(
+    batchResultsPath(VALIDATION_JOB, EXECUTION, 'validateRows', 0),
+  );
+  const missingError = await rejectsWithStatus(missing.execute(), 503);
+  assert.equal(reasonOf(missingError), 'job-store-unavailable');
+  assert.equal(missing.store.writes.length, 0);
+  assert.equal(missing.starts.length, 0);
+
+  const planBody = {
+    planId: PLAN,
+    revision: 1,
+    state: 'open',
+    expiresAt: new Date(NOW + HOUR).toISOString(),
+    changedBy: null,
+    changedAt: null,
+  };
+  const cases = [
+    [{ outcome: 'scope-changed' }, 409, 'scope-changed'],
+    [{ outcome: 'conflict', plan: planBody }, 409, 'plan-conflict'],
+    [
+      { outcome: 'expired', plan: planBody, expiresAt: planBody.expiresAt },
+      410,
+      'plan-expired',
+    ],
+    [{ outcome: 'not-found' }, 404, 'job-not-found'],
+    [{ outcome: 'forbidden' }, 403, undefined],
+  ];
+  for (const [outcome, status, reason] of cases) {
+    const world = setupExecute({ rows, executePlanOutcome: outcome });
+    const error = await rejectsWithStatus(world.execute(), status);
+    if (reason !== undefined) assert.equal(reasonOf(error), reason);
+    assert.equal(world.starts.length, 0);
+    assert.equal(world.database.abandons.length, 0);
+    const writeTx = world.database.changes;
+    assert.equal(writeTx.at(-1), 'rollback');
+    assert.equal(
+      world.database.queries.some((entry) =>
+        entry.text.includes('cc.execute_import_plan'),
+      ),
+      true,
+    );
+  }
 });

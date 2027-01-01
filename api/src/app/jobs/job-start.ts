@@ -517,15 +517,25 @@ export class JobStart {
    * and batch size, so the answer is an upper bound of the real file. The created time of
    * `cc.create_job` is the 24-character ISO form, so a sample of that width is exact for its
    * variable part. With `dataParts`, the text of `data` counts its bytes, and the framing around
-   * it has the width of the widest created row (card S5-B8, R72).
+   * it has the width of the widest created row (card S5-B8, R72). A caller that knows the job
+   * settings passes the exact `batchSize`, so its answer is the exact whole-file size.
    */
-  jobConfigBytes(input: JobStartInput, createdOn: string): number {
+  jobConfigBytes(
+    input: JobStartInput,
+    createdOn: string,
+    batchSize = 1000,
+  ): number {
     if (input.dataParts === undefined)
       return Buffer.byteLength(
-        `${JSON.stringify(this.configOf(createdOn, input, '0'.repeat(36), 1000))}\n`,
+        `${JSON.stringify(this.configOf(createdOn, input, '0'.repeat(36), batchSize))}\n`,
         'utf8',
       );
-    const framing = this.configFraming(createdOn, input, '0'.repeat(36), 1000);
+    const framing = this.configFraming(
+      createdOn,
+      input,
+      '0'.repeat(36),
+      batchSize,
+    );
     return (
       Buffer.byteLength(framing.prefix, 'utf8') +
       input.dataParts.byteLength +

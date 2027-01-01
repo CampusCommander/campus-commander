@@ -25,6 +25,7 @@ import {
   userImportJobUsersSchema,
   userImportNotRunFileSchema,
   userImportStepIndexSchema,
+  userRowSchema,
   type UserAttributeField,
   type UserAttributeScalar,
   type UserImportApplyField,
@@ -123,9 +124,12 @@ const categoryEtagsSql = `SELECT schema_name AS "schemaName", etag
 /**
  * The live users of one batch. A scoped person joins the validated unit path, so the values of a
  * user who left the access never reach the API. The unit path test and `removed_at` stand in the
- * query, and no answer tells the current value of a hidden user.
+ * query, and no answer tells the current value of a hidden user. The cached email, name, and unit
+ * path are the Execute-time identity of the running item, its `recorded` entry, its import-user
+ * entry, and its target OrgUnits (card S5-B8 scope 4).
  */
 const liveUsersSql = `SELECT u.user_id AS "userId",u.org_unit_path AS "orgUnitPath",
+  u.primary_email AS "primaryEmail",u.full_name AS "fullName",
   u.suspended,u.archived,u.custom_schemas AS "customSchemas"
   FROM cc.users u
   WHERE u.customer_id=$1 AND u.user_id = ANY($2::text[]) AND u.removed_at IS NULL
@@ -137,9 +141,6 @@ const abandonJobSql =
 
 /** The widest created time of the jobConfig capacity check (job-start.ts). */
 const CAPACITY_CREATED_ON = '1970-01-01T00:00:00.000Z';
-
-/** The widest `roundSize` of the jobConfig byte bound (1 to 250). */
-const WIDEST_ROUND_SIZE = 250;
 
 /** A request waits at most this long for the one Execute turn of the API process. */
 const TURN_WAIT_MILLIS = 25_000;
@@ -154,10 +155,12 @@ const applyPointerSchema = z.object({
   targetCount: z.number().int().min(0),
 });
 
-/** The live user row of the compare. */
+/** The live user row of the compare, with the cached identity at Execute. */
 const liveUserSchema = z.strictObject({
   userId: z.string().min(1).max(128),
   orgUnitPath: z.string().min(1).max(4096),
+  primaryEmail: userRowSchema.shape.primaryEmail,
+  fullName: userRowSchema.shape.fullName,
   suspended: z.boolean(),
   archived: z.boolean(),
   customSchemas: userCustomSchemasSchema,
@@ -449,16 +452,21 @@ export class UserImportExecute {
   /** Hold the one Execute turn of the process, and release it after each fault. */
   private async inTurn<T>(work: () => Promise<T>): Promise<T> {
     const started = this.clock();
-    while (this.turnHeld) {
+    for (;;) {
+      // Check the wait after waking and before granting the turn: a holder that releases after
+      // the limit must not admit a waiter that already waited too long.
       if (this.clock() - started > TURN_WAIT_MILLIS)
         throw new ServiceUnavailableException({
           reason: 'job-store-unavailable',
         });
+      if (!this.turnHeld) {
+        this.turnHeld = true;
+        break;
+      }
       await new Promise<void>((resolve) => {
         setTimeout(resolve, TURN_POLL_MILLIS);
       });
     }
-    this.turnHeld = true;
     try {
       return await work();
     } finally {
@@ -606,6 +614,17 @@ export class UserImportExecute {
           dataParts: built.dataParts,
         });
         const creation = await this.jobStart.create(client, start);
+        // The build used the job settings of its own read. A settings save between the two reads
+        // can widen the digits of `batchSize` or `roundSize`; the exact final file bounds the
+        // limit before the plan is written.
+        if (
+          this.jobStart.jobConfigBytes(
+            start,
+            creation.createdAt,
+            creation.batchSize,
+          ) > USER_IMPORT_EXECUTE_LIMITS.bytes
+        )
+          throw new PayloadTooLargeException({ reason: 'selection-too-large' });
         const written = await this.call<Record<string, unknown>>(
           client,
           executeImportPlanSql,
@@ -784,6 +803,29 @@ export class UserImportExecute {
     } catch {
       // The start fault is the answer. A kept row still names the job that never started.
     }
+  }
+
+  /** Read the job settings that bound the jobConfig bytes before the build (1..1000, 1..250). */
+  private async capacitySettingsOf(
+    customerId: string,
+  ): Promise<{ batchSize: number; roundSize: number }> {
+    let settings: Record<string, unknown>;
+    try {
+      settings = await this.call<Record<string, unknown>>(
+        this.database.connection,
+        settingsSql,
+        [customerId],
+      );
+    } catch (error) {
+      throw storeFaultOf(error);
+    }
+    const batchSize = Number(settings['jobBatchSize']);
+    const roundSize = Number(settings['googleBatchLimit']);
+    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 1000)
+      throw new Error('The job settings answer no job batch size.');
+    if (!Number.isInteger(roundSize) || roundSize < 1 || roundSize > 250)
+      throw new Error('The job settings answer no Google batch limit.');
+    return { batchSize, roundSize };
   }
 
   /** Read one job setting that the write transaction freezes as `roundSize`. */
@@ -1029,20 +1071,23 @@ export class UserImportExecute {
     let itemBytesSum = 0;
     let recordedBytesSum = 0;
     let fieldsExtra = 0;
-    // The config bound holds the widest round size, with the exact values of this request.
+    // The config bound uses the settings that `cc.create_job` and `roundSizeOf` read, so the
+    // estimate equals the whole file: the digits of `batchSize` and `roundSize` count exactly.
+    const capacitySettings = await this.capacitySettingsOf(customerId);
     const zeroConfigBytes = this.jobStart.jobConfigBytes(
       this.startInput({
         session,
         customerId,
         correlationId,
         jobId,
-        roundSize: WIDEST_ROUND_SIZE,
+        roundSize: capacitySettings.roundSize,
         fields: [],
         targetPaths: null,
         targetCount: 1,
         dataParts: new Uint8Array(0),
       }),
       CAPACITY_CREATED_ON,
+      capacitySettings.batchSize,
     );
     const addNotRun = (
       batch: number,
@@ -1065,10 +1110,14 @@ export class UserImportExecute {
             throw storeFaultOf(
               new Error('The validation batch holds an invalid user ID.'),
             );
+          // A row without a proposal is already counted in `noChangeNeeded`; Execute keeps it
+          // out in every batch layout. A row whose proposal is satisfied at Execute still stays
+          // out below with `no-change-needed`.
+          if (row.changes.length === 0) continue;
           entries.push({ userId, row });
         }
       }
-      const changed = entries.filter((entry) => entry.row.changes.length > 0);
+      const changed = entries;
       let live: Map<string, LiveUser>;
       if (changed.length === 0) {
         live = new Map();
@@ -1099,17 +1148,8 @@ export class UserImportExecute {
       }
       for (const { userId, row } of entries) {
         seenChanges += row.changes.length;
-        if (row.changes.length === 0) {
-          addNotRun(batch, row.row, 'no-change-needed');
-          continue;
-        }
         const current = live.get(userId);
         if (current === undefined) {
-          addNotRun(batch, row.row, 'changed-after-validation');
-          continue;
-        }
-        // Validation rejects an archived stored user, so a row that is archived now differs.
-        if (current.archived) {
           addNotRun(batch, row.row, 'changed-after-validation');
           continue;
         }
@@ -1178,7 +1218,7 @@ export class UserImportExecute {
           );
         const entry = {
           row: row.row,
-          primaryEmail: row.primaryEmail,
+          primaryEmail: current.primaryEmail,
           changes: open,
         };
         const itemParsed = userImportJobItemSchema.safeParse({
@@ -1187,8 +1227,8 @@ export class UserImportExecute {
         if (!itemParsed.success) throw storeFaultOf(itemParsed.error);
         const itemBytes = jsonBytes({ [userId]: entry });
         const recordedValue = {
-          orgUnitPath: row.orgUnitPath,
-          name: row.userName,
+          orgUnitPath: current.orgUnitPath,
+          name: current.fullName,
         };
         const recordedEntry = Buffer.from(
           `${JSON.stringify(userId)}:${JSON.stringify(recordedValue)}`,
@@ -1196,7 +1236,7 @@ export class UserImportExecute {
         );
         const usersEntryValue = {
           userId,
-          userName: row.userName,
+          userName: current.fullName,
           changes: open.length,
         };
         const parsedUsersEntry =
