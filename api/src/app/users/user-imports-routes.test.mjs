@@ -2,7 +2,14 @@ import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import {
+  chmod,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -2033,6 +2040,69 @@ test('S5-B7 report rejected and warnings pages hold ten entries each and not-run
     false,
   );
   assert.equal(world.openReads.length, 0);
+});
+
+test('S5-B7 report closes each source reader on an early page and on a read error', async () => {
+  const warningRows = [];
+  for (let index = 0; index < 11; index += 1)
+    warningRows.push({
+      k: 'warning',
+      row: null,
+      deviceId: null,
+      warning: `Warning ${index + 1}`,
+    });
+  const warned = await seedRows([], {
+    job: jobOf({ plan: null }),
+    outputs: outputsOf({
+      counts: {
+        rows: 0,
+        unchanged: 0,
+        noChangeNeeded: 0,
+        proposed: 0,
+        rejected: 0,
+      },
+      warnings: 11,
+    }),
+    sourceRecords: warningRows,
+  });
+  world.visibleRow = visibleRowFor(warned.job);
+  const openRead = files.openRead;
+  let opens = 0;
+  let closes = 0;
+  files.openRead = async (filePath) => {
+    const stream = await openRead(filePath);
+    if (!filePath.includes('batch1.json')) return stream;
+    opens += 1;
+    return (async function* () {
+      try {
+        yield* stream;
+      } finally {
+        closes += 1;
+      }
+    })();
+  };
+  try {
+    const page = await report('IMP-001', '?view=warnings&page=0');
+    assert.equal(page.status, 200, page.text);
+    assert.equal(page.json.rows.length, 10);
+    assert.equal(opens, 1);
+    assert.equal(closes, 1, 'An early page closes the source reader.');
+    const brokenBatch = path.join(
+      dir,
+      'jobs',
+      batchPath(warned.jobId, warned.executionId, 'readSource', 1),
+    );
+    await chmod(brokenBatch, 0o644);
+    await writeFile(brokenBatch, '{broken', 'utf8');
+    opens = 0;
+    closes = 0;
+    const broken = await report('IMP-001', '?view=warnings&page=0');
+    assert.equal(broken.status, 503, broken.text);
+    assert.equal(opens, 1);
+    assert.equal(closes, 1, 'A read error closes the source reader.');
+  } finally {
+    files.openRead = openRead;
+  }
 });
 
 test('S5-B7 report the plan is null without a proposed row and no person read runs', async () => {
