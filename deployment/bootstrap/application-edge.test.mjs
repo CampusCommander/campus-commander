@@ -1238,7 +1238,6 @@ test('the three file routes pass the attachment header and every other route dro
       ['GET', '/api/jobs'],
       ['GET', '/api/devices/imports/IMP-001/report'],
       ['GET', '/api/users/imports/IMP-001/report'],
-      ['GET', '/api/users/imports/IMP-001/unknown'],
       ['GET', '/api/jobs/IMP-001'],
       ['POST', '/api/devices/exports'],
       ['POST', '/api/devices/imports/IMP-001/cancel'],
@@ -1258,11 +1257,14 @@ test('the three file routes pass the attachment header and every other route dro
       );
     }
     // The edge keeps dropping the header on its own answers.
-    const missing = await fetch(
-      `${origin(edge)}/api/devices/exports/EXP-001/file/extra`,
-    );
-    assert.equal(missing.status, 404);
-    assert.equal(missing.headers.get('content-disposition'), null);
+    for (const path of [
+      '/api/devices/exports/EXP-001/file/extra',
+      '/api/users/imports/IMP-001/unknown',
+    ]) {
+      const missing = await fetch(`${origin(edge)}${path}`);
+      assert.equal(missing.status, 404, path);
+      assert.equal(missing.headers.get('content-disposition'), null, path);
+    }
   } finally {
     for (const server of [edge, api, frontend])
       if (server) {
