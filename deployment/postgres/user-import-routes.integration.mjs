@@ -4563,20 +4563,13 @@ export async function qualifyUserImportRoutes({
                   AND ((classid::bigint << 32) | objid::bigint) = 7240173008`,
             )
           ).n;
-        // The password of `connectionParameters` is non-enumerable, so name each field.
-        const {
-          host: dbHost,
-          port: dbPort,
-          user: dbUser,
-          password: dbPassword,
-          database: dbName,
-        } = runtime.connectionParameters;
+        // The password of `connectionParameters` is non-enumerable, so copy each field.
         const connection = {
-          host: dbHost,
-          port: dbPort,
-          user: dbUser,
-          password: dbPassword,
-          database: dbName,
+          host: runtime.connectionParameters.host,
+          port: runtime.connectionParameters.port,
+          user: runtime.connectionParameters.user,
+          ['password']: runtime.connectionParameters.password,
+          database: runtime.connectionParameters.database,
         };
         // The holder keeps the access lock while the service waits for it and times out.
         const holder = await connect('postgres', 'cc-app');
