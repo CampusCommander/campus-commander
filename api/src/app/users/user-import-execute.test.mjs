@@ -281,12 +281,12 @@ class FakeDatabase {
     return this.txDepth > 0;
   }
 
-  async transaction(work) {
-    this.txDepth += 1;
-    this.txCount += 1;
-    const transactionNumber = this.txCount;
-    this.changes.push('begin');
+  async transaction(work, options = {}) {
+    const transactionNumber = ++this.txCount;
     try {
+      if (options.beforeBegin) await options.beforeBegin(this.txClient);
+      this.txDepth += 1;
+      this.changes.push('begin');
       const answer = await work(this.txClient);
       if (this.setup.commitThrows && transactionNumber === 2)
         throw this.setup.commitThrows;
@@ -296,7 +296,7 @@ class FakeDatabase {
       this.changes.push('rollback');
       throw error;
     } finally {
-      this.txDepth -= 1;
+      if (this.txDepth > 0) this.txDepth -= 1;
     }
   }
 
@@ -2075,6 +2075,158 @@ test('S5-B8 limits bytes the exact whole file passes and one byte more refuses u
   }
 });
 
+test('S5-B8 limits a settings change between build and write refuses before either import file', async () => {
+  const categories = [
+    category('Team', 'etag-1', [
+      { fieldName: 'dept', fieldType: 'STRING', multiValued: false },
+    ]),
+  ];
+  const options = optionsOf(categories);
+  const count = 10_000;
+  const current = 'c'.repeat(500);
+  const emptyDataBytes = Buffer.byteLength(
+    JSON.stringify({ users: [], recorded: {} }),
+    'utf8',
+  );
+  const batchSize = 500;
+  const roundSize = 250;
+  const probe = setupExecute({ categories, options, batchSize, roundSize });
+  const frameBytes = probe.jobStart.jobConfigBytes(
+    {
+      session: probe.session,
+      customerId: CUSTOMER,
+      type: 'userImportApply',
+      options: {
+        roundSize,
+        fields: [
+          {
+            schemaName: 'Team',
+            fieldName: 'dept',
+            fieldType: 'STRING',
+            multiValued: false,
+          },
+        ],
+      },
+      data: {},
+      dataParts: { byteLength: 0 },
+      targetCount: count,
+      action: 'apply-user-import',
+      targetOrgUnitPaths: ['/Students'],
+      correlationId: CORRELATION,
+    },
+    '1970-01-01T00:00:00.000Z',
+    batchSize,
+  );
+  const bytesFor = (names) => {
+    let itemBytes = 0;
+    let recordedBytes = 0;
+    for (let index = 0; index < count; index += 1) {
+      const userId = `user-${index}`;
+      const row = validatedRow(
+        index + 2,
+        [attrChange('Team', 'dept', current, 'd')],
+        { userName: names[index] },
+      );
+      itemBytes += Buffer.byteLength(
+        JSON.stringify({
+          [userId]: {
+            row: row.row,
+            primaryEmail: row.primaryEmail,
+            changes: row.changes,
+          },
+        }),
+        'utf8',
+      );
+      recordedBytes += Buffer.byteLength(
+        `${JSON.stringify(userId)}:${JSON.stringify({
+          orgUnitPath: row.orgUnitPath,
+          name: row.userName,
+        })}`,
+        'utf8',
+      );
+    }
+    return (
+      frameBytes + emptyDataBytes + itemBytes + recordedBytes + 2 * (count - 1)
+    );
+  };
+  const base = bytesFor(Array.from({ length: count }, () => ''));
+  const need = USER_IMPORT_EXECUTE_LIMITS.bytes - base;
+  const each = Math.floor(need / count);
+  const rest = need % count;
+  const namesAtLimit = Array.from({ length: count }, (_, index) =>
+    'n'.repeat(each + (index < rest ? 1 : 0)),
+  );
+  assert.equal(bytesFor(namesAtLimit), USER_IMPORT_EXECUTE_LIMITS.bytes);
+  const worldOf = () => {
+    const entries = new Map();
+    const live = new Map();
+    for (let index = 0; index < count; index += 1) {
+      const userId = `user-${index}`;
+      const row = validatedRow(
+        index + 2,
+        [attrChange('Team', 'dept', current, 'd')],
+        { userName: namesAtLimit[index] },
+      );
+      entries.set(userId, row);
+      live.set(userId, {
+        orgUnitPath: '/Students',
+        primaryEmail: row.primaryEmail,
+        fullName: namesAtLimit[index],
+        suspended: false,
+        archived: false,
+        customSchemas: { Team: { dept: current } },
+      });
+    }
+    return setupExecute({
+      rows: [{ batch: 0, entries }],
+      live,
+      categories,
+      options,
+      batchSize,
+      roundSize,
+    });
+  };
+
+  // Control: the exact limit passes under the settings of the build.
+  const control = worldOf();
+  const answer = await control.execute();
+  assert.equal(answer.receipt.userCount, count);
+  assert.equal(
+    Buffer.byteLength(
+      control.store.text(jobConfigPath(answer.receipt.jobId)),
+      'utf8',
+    ),
+    USER_IMPORT_EXECUTE_LIMITS.bytes,
+  );
+  assert.equal(control.starts.length, 1);
+
+  // A settings save between the build and the write transaction widens `batchSize` from three
+  // digits to four, so the exact-limit input no longer fits. The near-limit path checks under the
+  // session lock before it writes either import file.
+  const changed = worldOf();
+  const originalTransaction = changed.database.transaction.bind(changed.database);
+  changed.database.transaction = async (work, transactionOptions) => {
+    if (changed.database.txCount === 1) changed.setup.batchSize = 1000;
+    return await originalTransaction(work, transactionOptions);
+  };
+  const error = await rejectsWithStatus(changed.execute(), 413);
+  assert.equal(reasonOf(error), 'selection-too-large');
+  assert.equal(changed.store.writes.length, 0);
+  assert.equal(changed.starts.length, 0);
+  assert.equal(
+    changed.database.queries.some((entry) =>
+      entry.text.includes('cc.create_job'),
+    ),
+    false,
+  );
+  assert.equal(
+    changed.database.queries.some((entry) =>
+      entry.text.includes('cc.execute_import_plan'),
+    ),
+    false,
+  );
+});
+
 test('S5-B8 compare an intervening move, rename, and address change uses the Execute-time cache row', async () => {
   const allUnits = [
     { action: 'users:read', coverage: 'all' },
@@ -2366,6 +2518,32 @@ test('S5-B8 plan answers nothing-to-run, a missing batch, and the write-stage re
         entry.text.includes('cc.execute_import_plan'),
       ),
       true,
+    );
+  }
+
+  // The write transaction's own `cc.lock_import_plan` call refuses each outcome after the plan
+  // test returned `locked`: no create, no plan write, no start, and the transaction rolls back.
+  for (const [outcome, status, reason] of cases) {
+    const world = setupExecute({
+      rows,
+      lockOutcomes: [{ outcome: 'locked', plan: planBody }, outcome],
+    });
+    const error = await rejectsWithStatus(world.execute(), status);
+    if (reason !== undefined) assert.equal(reasonOf(error), reason);
+    assert.equal(world.starts.length, 0);
+    assert.equal(world.database.abandons.length, 0);
+    assert.equal(world.database.changes.at(-1), 'rollback');
+    assert.equal(
+      world.database.queries.some((entry) =>
+        entry.text.includes('cc.create_job'),
+      ),
+      false,
+    );
+    assert.equal(
+      world.database.queries.some((entry) =>
+        entry.text.includes('cc.execute_import_plan'),
+      ),
+      false,
     );
   }
 });

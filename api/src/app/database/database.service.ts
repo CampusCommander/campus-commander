@@ -87,10 +87,19 @@ export class DatabaseService implements OnApplicationShutdown {
    * `replayable: true` states the caller rule: the callback uses only its client, calls no
    * service, and writes no file. Its statements set no mark, and the request is marked right
    * before `COMMIT` is sent, so a lost `COMMIT` answer keeps its refusal (design section 3.9).
+   *
+   * `sessionLockKey` takes that session advisory lock before `beforeBegin` and holds it until
+   * after `COMMIT` or `ROLLBACK`. `beforeBegin` runs outside a transaction on the same client, so
+   * it may wait for another connection only while it holds the lock, and it may write a file. No
+   * transaction is open during `beforeBegin`.
    */
   async transaction<T>(
     run: (client: PoolClient) => Promise<T>,
-    options: { replayable?: boolean } = {},
+    options: {
+      replayable?: boolean;
+      sessionLockKey?: string;
+      beforeBegin?: (client: PoolClient) => Promise<void>;
+    } = {},
   ): Promise<T> {
     const pool = this.pool;
     if (!pool)
@@ -98,7 +107,17 @@ export class DatabaseService implements OnApplicationShutdown {
         'The application database is unavailable.',
       );
     const client = await pool.connect();
+    let sessionLocked = false;
     try {
+      if (options.sessionLockKey !== undefined) {
+        await client.query('SELECT pg_advisory_lock($1::bigint)', [
+          options.sessionLockKey,
+        ]);
+        sessionLocked = true;
+      }
+      if (options.beforeBegin !== undefined) {
+        await options.beforeBegin(this.marked(client) as PoolClient);
+      }
       await client.query('BEGIN');
       const result = options.replayable
         ? await withoutMark(() => run(this.marked(client) as PoolClient))
@@ -110,7 +129,19 @@ export class DatabaseService implements OnApplicationShutdown {
       await client.query('ROLLBACK').catch(() => undefined);
       throw error;
     } finally {
-      client.release();
+      let unlockFailed = false;
+      if (sessionLocked) {
+        try {
+          await client.query('SELECT pg_advisory_unlock($1::bigint)', [
+            options.sessionLockKey,
+          ]);
+        } catch {
+          unlockFailed = true;
+        }
+      }
+      if (unlockFailed)
+        client.release(new Error('The session lock could not be released.'));
+      else client.release();
     }
   }
 

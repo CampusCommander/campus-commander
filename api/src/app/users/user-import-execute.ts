@@ -83,12 +83,22 @@ import {
  * statement and an idle transaction after five seconds. The write transaction locks the plan row
  * and then the attributes category lock before it creates the row and marks the plan executed. No
  * transaction reads or writes a file. Both import files stand before the commit, so an executed
- * plan always holds them.
+ * plan always holds them. When the jobConfig is close to the byte limit, the build's worst-case
+ * settings digits decide that the file write and the write transaction need one settings snapshot.
+ * That path takes the access advisory lock as a session lock before the file write and keeps it
+ * through the transaction on the same connection, with no transaction open during the file write.
  */
 
 export interface ExecuteDatabase {
   connection: QueryClient;
-  transaction<T>(run: (client: QueryClient) => Promise<T>): Promise<T>;
+  transaction<T>(
+    run: (client: QueryClient) => Promise<T>,
+    options?: {
+      replayable?: boolean;
+      sessionLockKey?: string;
+      beforeBegin?: (client: QueryClient) => Promise<void>;
+    },
+  ): Promise<T>;
 }
 
 /** One Execute service: the clock of the plan status answer and of the turn wait. */
@@ -141,6 +151,13 @@ const abandonJobSql =
 
 /** The widest created time of the jobConfig capacity check (job-start.ts). */
 const CAPACITY_CREATED_ON = '1970-01-01T00:00:00.000Z';
+
+/** The access lock of migration 092, taken as a session lock on the near-limit path. */
+const ACCESS_LOCK_KEY = '7240173008';
+
+/** The widest digits of `cc.job_settings`: jobBatchSize 1..1000, googleBatchLimit 1..250. */
+const MAX_BATCH_SIZE = 1000;
+const MAX_ROUND_SIZE = 250;
 
 /** A request waits at most this long for the one Execute turn of the API process. */
 const TURN_WAIT_MILLIS = 25_000;
@@ -195,6 +212,8 @@ interface BuiltApply {
   fields: UserImportApplyField[];
   targetPaths: string[] | null;
   dataParts: Buffer;
+  /** Whether the widest settings digits could push the file over the byte limit. */
+  nearLimit: boolean;
 }
 
 /** The short plan test outcome of (c). */
@@ -417,7 +436,9 @@ export class UserImportExecute {
       });
       if (built.runningCount === 0)
         throw new ConflictException({ reason: 'nothing-to-run' });
-      await this.writeImportFiles(built);
+      // A near-limit file waits for the settings snapshot of the write transaction: its
+      // `beforeBegin` step checks the exact bytes under the session lock and writes both files.
+      if (!built.nearLimit) await this.writeImportFiles(built);
       const written = await this.writeTransaction({
         session,
         customerId: current.customerId,
@@ -573,6 +594,43 @@ export class UserImportExecute {
     } = args;
     const actor = session.identity.id;
     const version = session.identity.permissionVersion;
+    // A near-limit file takes the access advisory lock as a session lock before it writes, so no
+    // settings save can change the digits of `batchSize` or `roundSize` between the exact byte
+    // check and `cc.create_job`. The lock is released after COMMIT or ROLLBACK. No transaction is
+    // open while the file write runs.
+    const writeOptions: {
+      sessionLockKey?: string;
+      beforeBegin?: (client: QueryClient) => Promise<void>;
+    } = built.nearLimit
+      ? {
+          sessionLockKey: ACCESS_LOCK_KEY,
+          beforeBegin: async (client) => {
+            const settings = await this.settingsOf(client, customerId);
+            const preflight = this.startInput({
+              session,
+              customerId,
+              correlationId,
+              jobId: built.jobId,
+              roundSize: settings.roundSize,
+              fields: built.fields,
+              targetPaths: built.targetPaths,
+              targetCount: built.runningCount,
+              dataParts: built.dataParts,
+            });
+            if (
+              this.jobStart.jobConfigBytes(
+                preflight,
+                CAPACITY_CREATED_ON,
+                settings.batchSize,
+              ) > USER_IMPORT_EXECUTE_LIMITS.bytes
+            )
+              throw new PayloadTooLargeException({
+                reason: 'selection-too-large',
+              });
+            await this.writeImportFiles(built);
+          },
+        }
+      : {};
     let outcome: WriteOutcome;
     try {
       outcome = await this.database.transaction(async (client) => {
@@ -614,17 +672,6 @@ export class UserImportExecute {
           dataParts: built.dataParts,
         });
         const creation = await this.jobStart.create(client, start);
-        // The build used the job settings of its own read. A settings save between the two reads
-        // can widen the digits of `batchSize` or `roundSize`; the exact final file bounds the
-        // limit before the plan is written.
-        if (
-          this.jobStart.jobConfigBytes(
-            start,
-            creation.createdAt,
-            creation.batchSize,
-          ) > USER_IMPORT_EXECUTE_LIMITS.bytes
-        )
-          throw new PayloadTooLargeException({ reason: 'selection-too-large' });
         const written = await this.call<Record<string, unknown>>(
           client,
           executeImportPlanSql,
@@ -658,7 +705,7 @@ export class UserImportExecute {
           notRunCount: built.notRunCount,
         });
         return { creation, start, answer };
-      });
+      }, writeOptions);
     } catch (error) {
       if (error instanceof PlanAlreadyExecuted) {
         try {
@@ -805,14 +852,15 @@ export class UserImportExecute {
     }
   }
 
-  /** Read the job settings that bound the jobConfig bytes before the build (1..1000, 1..250). */
-  private async capacitySettingsOf(
+  /** Read both job settings that bound the jobConfig bytes (jobBatchSize 1..1000, googleBatchLimit 1..250). */
+  private async settingsOf(
+    client: QueryClient,
     customerId: string,
   ): Promise<{ batchSize: number; roundSize: number }> {
     let settings: Record<string, unknown>;
     try {
       settings = await this.call<Record<string, unknown>>(
-        this.database.connection,
+        client,
         settingsSql,
         [customerId],
       );
@@ -821,11 +869,18 @@ export class UserImportExecute {
     }
     const batchSize = Number(settings['jobBatchSize']);
     const roundSize = Number(settings['googleBatchLimit']);
-    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 1000)
+    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > MAX_BATCH_SIZE)
       throw new Error('The job settings answer no job batch size.');
-    if (!Number.isInteger(roundSize) || roundSize < 1 || roundSize > 250)
+    if (!Number.isInteger(roundSize) || roundSize < 1 || roundSize > MAX_ROUND_SIZE)
       throw new Error('The job settings answer no Google batch limit.');
     return { batchSize, roundSize };
+  }
+
+  /** Read the job settings that bound the jobConfig bytes before the build. */
+  private async capacitySettingsOf(
+    customerId: string,
+  ): Promise<{ batchSize: number; roundSize: number }> {
+    return await this.settingsOf(this.database.connection, customerId);
   }
 
   /** Read one job setting that the write transaction freezes as `roundSize`. */
@@ -833,15 +888,7 @@ export class UserImportExecute {
     client: QueryClient,
     customerId: string,
   ): Promise<number> {
-    const settings = await this.call<Record<string, unknown>>(
-      client,
-      settingsSql,
-      [customerId],
-    );
-    const roundSize = Number(settings['googleBatchLimit']);
-    if (!Number.isInteger(roundSize) || roundSize < 1 || roundSize > 250)
-      throw new Error('The job settings answer no Google batch limit.');
-    return roundSize;
+    return (await this.settingsOf(client, customerId)).roundSize;
   }
 
   /** The results file of the validation execution. */
@@ -1071,8 +1118,6 @@ export class UserImportExecute {
     let itemBytesSum = 0;
     let recordedBytesSum = 0;
     let fieldsExtra = 0;
-    // The config bound uses the settings that `cc.create_job` and `roundSizeOf` read, so the
-    // estimate equals the whole file: the digits of `batchSize` and `roundSize` count exactly.
     const capacitySettings = await this.capacitySettingsOf(customerId);
     const zeroConfigBytes = this.jobStart.jobConfigBytes(
       this.startInput({
@@ -1088,6 +1133,25 @@ export class UserImportExecute {
       }),
       CAPACITY_CREATED_ON,
       capacitySettings.batchSize,
+    );
+    // The widest digits of `jobBatchSize` and `googleBatchLimit`. A build that fits this bound
+    // cannot cross the byte limit when a settings save changes the digits later. A build that fits
+    // only its current digits takes the near-limit path, where the write transaction checks the
+    // exact bytes under the access advisory lock before either import file exists.
+    const worstZeroConfigBytes = this.jobStart.jobConfigBytes(
+      this.startInput({
+        session,
+        customerId,
+        correlationId,
+        jobId,
+        roundSize: MAX_ROUND_SIZE,
+        fields: [],
+        targetPaths: null,
+        targetCount: 1,
+        dataParts: new Uint8Array(0),
+      }),
+      CAPACITY_CREATED_ON,
+      MAX_BATCH_SIZE,
     );
     const addNotRun = (
       batch: number,
@@ -1329,6 +1393,8 @@ export class UserImportExecute {
     const dataParts = joinDataParts(itemParts, recordedParts, dataBytes);
     const fields = this.fieldsOf(options, usedFields);
     const targetPaths = jobTargetPaths(runningIds, recorded, destinations);
+    const nearLimit = worstZeroConfigBytes + fieldsExtra + dataBytes >
+      USER_IMPORT_EXECUTE_LIMITS.bytes;
     return {
       jobId,
       itemParts,
@@ -1342,6 +1408,7 @@ export class UserImportExecute {
       fields,
       targetPaths,
       dataParts,
+      nearLimit,
     };
   }
 
