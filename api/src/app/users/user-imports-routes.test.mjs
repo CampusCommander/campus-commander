@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
 import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -16,6 +17,7 @@ import {
   userEditColumns,
   userEditHeaders,
   userImportJobOptionsSchema,
+  USER_EDIT_LINE_MAX_BYTES,
   USER_IMPORT_REJECTION_TEXTS,
 } from '@campus/application-contracts';
 import {
@@ -117,6 +119,10 @@ const categoriesOf = (category = CATEGORY) => ({
 
 const settled = (text, values, message) =>
   assert.ok(isDeepStrictEqual(text, values), message);
+const filesIn = async (root) =>
+  (await readdir(root, { recursive: true, withFileTypes: true }))
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name);
 
 let world;
 let app;
@@ -199,9 +205,11 @@ const jobOf = (over = {}) => ({
   applyJob: null,
 });
 
-function answer(text, values) {
+async function answer(text, values) {
   if (text.includes('cc.create_job(')) {
     world.createAttempts += 1;
+    const attempt = world.createAttempts;
+    if (world.beforeCreate) await world.beforeCreate({ attempt, values });
     if (world.createThrows) {
       world.onCreateThrow?.();
       throw world.createThrows;
@@ -214,6 +222,8 @@ function answer(text, values) {
       batchConcurrency: 2,
     };
     world.created.push({ values, answer });
+    world.order.push('create-row');
+    if (world.afterCreate) await world.afterCreate({ attempt, values, answer });
     return { rows: [{ result: answer }] };
   }
   if (text.includes('cc.abandon_job')) {
@@ -257,7 +267,7 @@ const database = {
   connection: {
     query: async (text, values = []) => {
       statements.push({ text, values });
-      return answer(text, values);
+      return await answer(text, values);
     },
   },
   transaction: async (run) => run(database.connection),
@@ -343,10 +353,28 @@ before(async () => {
     write: async (filePath, source, maxBytes) => {
       world.order.push('store-write');
       world.writeMaxBytes.push(maxBytes);
+      world.writeStarts.push({
+        path: filePath,
+        created: world.created.length,
+      });
       if (world.storageFault) throw new Error('The store is unavailable.');
       const cap =
         world.writeCap === null ? maxBytes : Math.min(maxBytes, world.writeCap);
-      return await activeStore.write(filePath, source, cap);
+      let firstByte = false;
+      const observed = (async function* () {
+        for await (const chunk of source) {
+          if (!firstByte) {
+            firstByte = true;
+            world.order.push('first-byte');
+            world.firstBytes.push({
+              path: filePath,
+              created: world.created.length,
+            });
+          }
+          yield chunk;
+        }
+      })();
+      return await activeStore.write(filePath, observed, cap);
     },
   };
   auth = {
@@ -420,6 +448,8 @@ beforeEach(async () => {
     createAttempts: 0,
     createThrows: null,
     onCreateThrow: null,
+    beforeCreate: null,
+    afterCreate: null,
     abandonThrows: null,
     readThrows: null,
     cancelThrows: null,
@@ -428,6 +458,8 @@ beforeEach(async () => {
     storageFault: false,
     writeCap: null,
     writeMaxBytes: [],
+    writeStarts: [],
+    firstBytes: [],
     filesDown: false,
     existsAnswer: null,
     visibleReads: [],
@@ -729,10 +761,77 @@ test('S5-B7 coverage the cancel and the repeat each check the three actions alon
       assert.equal(statements.length, 0, `${name} ${missing}`);
       assert.equal(world.reads.length, 0, `${name} ${missing}`);
     }
+  const all = ['users:read', 'users:write', 'users:bulk-actions'];
+  const expectedOrder = [
+    'sync',
+    'coverage users:read',
+    'coverage users:write',
+    'coverage users:bulk-actions',
+  ];
+  world.allowed = new Set(all);
+  world.job = jobOf({ plan: null, execution: null });
+  world.visibleRow = visibleRowFor(world.job);
+  world.coverageChecks = [];
+  world.order = [];
+  const cancelled = await cancel('IMP-001', body);
+  assert.equal(cancelled.status, 201, cancelled.text);
+  settled(
+    world.coverageChecks,
+    all,
+    'The cancel checks the three actions in order.',
+  );
+  settled(
+    world.order.slice(0, 4),
+    expectedOrder,
+    'The cancel checks the three actions in order after the connection read.',
+  );
+  await seedRevalidate();
+  world.allowed = new Set(all);
+  world.coverageChecks = [];
+  world.order = [];
+  world.created = [];
+  world.starts = [];
+  world.createAttempts = 0;
+  world.laterRow = null;
+  const repeated = await revalidate('IMP-001');
+  assert.equal(repeated.status, 201, repeated.text);
+  settled(
+    world.coverageChecks,
+    all,
+    'The repeat checks the three actions in order.',
+  );
+  settled(
+    world.order.slice(0, 4),
+    expectedOrder,
+    'The repeat checks the three actions in order after the connection read.',
+  );
 });
 
 test('S5-B7 coverage the report and the file check users read alone', async () => {
-  const seeded = await seedJob();
+  const uploadText = fileOf([
+    userEditHeaders([CATEGORY]),
+    templateRow(CATEGORY, {
+      userId: 'u-2',
+      name: 'User',
+      primaryEmail: 'u2@example.org',
+      currentStatus: 'ACTIVE',
+      newStatus: 'SUSPENDED',
+      orgUnitPath: '/Students',
+      'Student_Data.Field0': 'Room A',
+      checksum: '',
+    }),
+  ]);
+  const seeded = await seedRows(
+    [
+      {
+        kind: 'refused',
+        row: 2,
+        userId: 'u-2',
+        reasons: [refusedReason()],
+      },
+    ],
+    { job: jobOf({ plan: null }), perBatch: 1, uploadText },
+  );
   world.job = seeded.job;
   world.visibleRow = visibleRowFor(seeded.job);
   for (const [name, call] of [
@@ -753,6 +852,14 @@ test('S5-B7 coverage the report and the file check users read alone', async () =
     world.coverageChecks,
     ['users:read'],
     'The report checks users:read alone.',
+  );
+  world.coverageChecks = [];
+  const fileAnswer = await download('IMP-001');
+  assert.equal(fileAnswer.status, 200, fileAnswer.text);
+  settled(
+    world.coverageChecks,
+    ['users:read'],
+    'The rejected rows file checks users:read alone.',
   );
 });
 
@@ -811,29 +918,34 @@ test('S5-B7 upload the body type is text/csv alone and every other type fails be
 test('S5-B7 upload the order is sync, the three checks, categories, the job row, the write, and the start', async () => {
   const answer = await upload('?mode=sync-changes&name=users.csv', 'h\n');
   assert.equal(answer.status, 201);
-  const order = world.order
-    .filter((entry) => entry !== 'store-write')
-    .slice(0, 5);
   settled(
-    order,
+    world.order,
     [
       'sync',
       'coverage users:read',
       'coverage users:write',
       'coverage users:bulk-actions',
       'categories',
+      'create-row',
+      'store-write',
+      'first-byte',
+      'orchestration',
     ],
-    'The read order stands before the job row.',
+    'The read order stands before the job row, and the job row before the first stored byte.',
   );
   assert.equal(world.created.length, 1, 'The job row exists.');
-  const createdAt = world.order.indexOf('categories');
-  const writeAt = world.order.indexOf('store-write');
-  const startAt = world.order.indexOf('orchestration');
-  assert.ok(
-    createdAt < writeAt,
-    'The categories read stands before the first stored byte.',
+  assert.equal(world.writeStarts.length, 1);
+  assert.equal(
+    world.writeStarts[0].created,
+    1,
+    'The job row exists before the store call.',
   );
-  assert.ok(writeAt < startAt, 'The upload stands before the start.');
+  assert.equal(
+    world.firstBytes.length,
+    1,
+    'The first stored byte follows the job row.',
+  );
+  assert.equal(world.firstBytes[0].created, 1);
   assert.equal(statements.length, 1, 'One create_job call runs.');
   assert.equal(statements[0].text.includes('cc.create_job('), true);
 });
@@ -846,6 +958,82 @@ test('S5-B7 upload a categories fault starts no job row and stores no file', asy
   assert.equal(world.created.length, 0);
   assert.equal(world.order.includes('store-write'), false);
   assert.equal(world.starts.length, 0);
+  assert.equal(statements.length, 0);
+});
+
+test('S5-B7 upload a missing connection answers 409 connection-required and writes nothing', async () => {
+  world.syncMode = 'none';
+  world.order = [];
+  const answer = await upload('?mode=sync-changes&name=users.csv', 'h\n');
+  assert.equal(answer.status, 409);
+  assert.equal(answer.json['reason'], 'connection-required');
+  settled(world.order, ['sync'], 'The connection read refuses the upload.');
+  assert.equal(world.created.length, 0);
+  assert.equal(statements.length, 0);
+  assert.equal(world.starts.length, 0);
+  assert.equal(world.order.includes('store-write'), false);
+  settled(await filesIn(dir), [], 'No file stands.');
+});
+
+test('S5-B7 upload a create refusal leaves no row, file, or start', async () => {
+  world.createThrows = new ForbiddenException({ reason: 'forbidden' });
+  world.order = [];
+  const answer = await upload('?mode=sync-changes&name=users.csv', 'h\n');
+  assert.equal(answer.status, 403);
+  assert.equal(answer.json['reason'], 'forbidden');
+  assert.equal(world.createAttempts, 1);
+  assert.equal(world.created.length, 0);
+  assert.equal(world.abandoned.length, 0);
+  assert.equal(world.order.includes('store-write'), false);
+  assert.equal(world.starts.length, 0);
+  settled(await filesIn(dir), [], 'No file stands.');
+});
+
+test('S5-B7 upload an interrupted body abandons the row and leaves no upload or config', async () => {
+  const body = {
+    async *[Symbol.asyncIterator]() {
+      yield Buffer.from('id,name\n');
+      throw new Error('The client stopped halfway.');
+    },
+  };
+  await assert.rejects(
+    () =>
+      service.upload(
+        session,
+        world.sync,
+        { mode: 'sync-changes', name: 'users.csv' },
+        world.categories,
+        body,
+        correlationId,
+      ),
+    (error) => {
+      assert.equal(error.getStatus(), 503);
+      assert.equal(error.getResponse().reason, 'storage-unavailable');
+      return true;
+    },
+  );
+  assert.equal(world.created.length, 1);
+  const jobId = world.created[0].answer.jobId;
+  settled(world.abandoned, [jobId], 'The interrupted upload abandons its row.');
+  assert.equal(
+    world.starts.length,
+    0,
+    'The interrupted upload starts nothing.',
+  );
+  const createAt = world.order.indexOf('create-row');
+  const byteAt = world.order.indexOf('first-byte');
+  assert.ok(
+    createAt >= 0 && byteAt > createAt,
+    'The job row stands before the first received byte.',
+  );
+  assert.equal(await activeStore.exists(uploadPath(jobId)), false);
+  assert.equal(await activeStore.exists(jobConfigPath(jobId)), false);
+  const remaining = await filesIn(dir);
+  assert.equal(
+    remaining.some((name) => name.includes(jobId)),
+    false,
+    'The refused job folder holds no file.',
+  );
 });
 
 test('S5-B7 upload the store limit passes one byte below a lowered limit and refuses one byte above', async () => {
@@ -860,23 +1048,35 @@ test('S5-B7 upload the store limit passes one byte below a lowered limit and ref
   // The next upload is refused at one byte above the lowered cap.
   world.created = [];
   world.abandoned = [];
+  world.writeMaxBytes = [];
   const above = await upload(
     '?mode=sync-changes&name=users.csv',
     'a'.repeat(65),
   );
   assert.equal(above.status, 503);
   assert.equal(above.json['reason'], 'storage-unavailable');
-  assert.equal(world.abandoned.length, 1);
+  assert.equal(world.created.length, 1);
+  const refusedJobId = world.created[0].answer.jobId;
+  assert.equal(world.writeMaxBytes[0], UPLOAD_MAX);
+  settled(
+    world.abandoned,
+    [refusedJobId],
+    'The store limit abandons the row it created.',
+  );
   assert.equal(world.starts.length, 1, 'The refused upload starts nothing.');
+  assert.equal(world.writeStarts.length, 2);
   assert.equal(
-    statements.some(({ text }) => text.includes('cc.create_job(')),
-    true,
+    statements.filter(({ text }) => text.includes('cc.create_job(')).length,
+    2,
   );
   // The staging file is removed by the store, so the refused job folder holds no upload.csv.
-  const files = await readdir(dir, { recursive: true });
+  assert.equal(await activeStore.exists(uploadPath(refusedJobId)), false);
+  assert.equal(await activeStore.exists(jobConfigPath(refusedJobId)), false);
+  const files = await filesIn(dir);
   assert.equal(
-    files.some((name) => name.includes(above.json?.jobId ?? 'not-a-job')),
+    files.some((name) => name.includes(refusedJobId)),
     false,
+    'The refused job folder holds no file.',
   );
 });
 
@@ -885,23 +1085,33 @@ test('S5-B7 upload a store fault removes the row, answers 503 storage-unavailabl
   const answer = await upload('?mode=sync-changes&name=users.csv', 'h\n');
   assert.equal(answer.status, 503);
   assert.equal(answer.json['reason'], 'storage-unavailable');
-  assert.equal(world.abandoned.length, 1);
-  assert.equal(world.starts.length, 0);
+  assert.equal(world.created.length, 1);
   const jobId = world.created[0].answer.jobId;
+  settled(world.abandoned, [jobId], 'The store fault abandons its own row.');
+  assert.equal(world.starts.length, 0);
   assert.equal(await activeStore.exists(uploadPath(jobId)), false);
+  assert.equal(await activeStore.exists(jobConfigPath(jobId)), false);
+  const remaining = await filesIn(dir);
+  assert.equal(
+    remaining.some((name) => name.includes(jobId)),
+    false,
+    'The store fault leaves no file.',
+  );
 });
 
 test('S5-B7 upload a definite start refusal removes the row and an uncertain fault keeps it', async () => {
   world.startFails = 'definite';
   const definite = await upload('?mode=sync-changes&name=users.csv', 'h\n');
   assert.equal(definite.status, 503);
-  assert.equal(world.abandoned.length, 1);
-  assert.equal(world.starts.length, 0);
-  assert.equal(
-    world.abandoned[0],
-    world.created[0].answer.jobId,
+  assert.equal(world.created.length, 1);
+  const definiteId = world.created[0].answer.jobId;
+  settled(
+    world.abandoned,
+    [definiteId],
     'The definite refusal abandons its own row.',
   );
+  assert.equal(world.starts.length, 0);
+  assert.equal(await activeStore.exists(jobConfigPath(definiteId)), true);
   // An uncertain refusal keeps the row and abandons nothing.
   world.created = [];
   world.abandoned = [];
@@ -910,6 +1120,11 @@ test('S5-B7 upload a definite start refusal removes the row and an uncertain fau
   assert.equal(uncertain.status, 503);
   assert.equal(world.abandoned.length, 0);
   assert.equal(world.created.length, 1);
+  assert.equal(world.starts.length, 0);
+  assert.equal(
+    await activeStore.exists(jobConfigPath(world.created[0].answer.jobId)),
+    true,
+  );
 });
 
 test('S5-B7 upload the mode is the action, no target OrgUnit stands, and the options pass their schema', async () => {
@@ -1195,11 +1410,21 @@ test('S5-B7 report the scope compare is the requester alone, skips the state exe
   const changed = await report('IMP-001');
   assert.equal(changed.status, 409);
   assert.equal(changed.json['reason'], 'scope-changed');
-  // A NULL execution revision or NULL actor revision refuses the requester.
+  // A NULL execution revision or NULL actor revision refuses the requester on both routes.
   world.visibleRow = visibleRowFor(seeded.job, null, 1);
-  assert.equal((await report('IMP-001')).status, 409);
+  let nullAnswer = await report('IMP-001');
+  assert.equal(nullAnswer.status, 409);
+  assert.equal(nullAnswer.json['reason'], 'scope-changed');
+  nullAnswer = await download('IMP-001');
+  assert.equal(nullAnswer.status, 409);
+  assert.equal(nullAnswer.json['reason'], 'scope-changed');
   world.visibleRow = visibleRowFor(seeded.job, 1, null);
-  assert.equal((await report('IMP-001')).status, 409);
+  nullAnswer = await report('IMP-001');
+  assert.equal(nullAnswer.status, 409);
+  assert.equal(nullAnswer.json['reason'], 'scope-changed');
+  nullAnswer = await download('IMP-001');
+  assert.equal(nullAnswer.status, 409);
+  assert.equal(nullAnswer.json['reason'], 'scope-changed');
   // A person who is not the requester does not compare, and reads the report.
   world.visibleRow = visibleRowFor(
     { ...seeded.job, requestedBy: otherActor },
@@ -1251,6 +1476,13 @@ test('S5-B7 report report-not-ready answers 409 with the job status before any f
     assert.equal(answer.json['reason'], 'report-not-ready', status);
     assert.equal(answer.json['status'], status, status);
     assert.equal(world.readJsonPaths.length, 0, status);
+    if (status === 'accepted') {
+      const fileAnswer = await download('IMP-001');
+      assert.equal(fileAnswer.status, 409);
+      assert.equal(fileAnswer.json['reason'], 'report-not-ready');
+      assert.equal(fileAnswer.json['status'], 'accepted');
+      assert.equal(world.readJsonPaths.length, 0);
+    }
   }
   // A completed execution without a plan row is reportable only with a plan; a null execution
   // of a completed plan never reports ready.
@@ -1343,6 +1575,233 @@ test('S5-B7 report a missing or wrong job file answers 503 and never a guess', a
     { success: 'wrong', failure: [] },
   );
   answer = await report('IMP-001');
+  assert.equal(answer.status, 503);
+  assert.equal(answer.json['reason'], 'job-store-unavailable');
+});
+
+test('S5-B7 report and file refuse incomplete results and a missing or wrong upload before success', async () => {
+  const headers = userEditHeaders([CATEGORY]);
+  const uploadText = fileOf([
+    headers,
+    templateRow(CATEGORY, {
+      userId: 'u-2',
+      name: 'User 2',
+      primaryEmail: 'u2@example.org',
+      currentStatus: 'ACTIVE',
+      newStatus: 'SUSPENDED',
+      orgUnitPath: '/Students',
+      'Student_Data.Field0': 'Room A',
+      checksum: '',
+    }),
+    templateRow(CATEGORY, {
+      userId: 'u-3',
+      name: 'User 3',
+      primaryEmail: 'u3@example.org',
+      currentStatus: 'ACTIVE',
+      newStatus: 'SUSPENDED',
+      orgUnitPath: '/Students',
+      'Student_Data.Field0': 'Room A',
+      checksum: '',
+    }),
+  ]);
+  const sourceRejected = {
+    k: 'rejected',
+    row: 3,
+    deviceIdCell: 'ID-u-3',
+    reasons: [
+      {
+        code: 'user-unknown',
+        column: 'User ID',
+        submittedValue: 'ID-u-3',
+        reason: USER_IMPORT_REJECTION_TEXTS['user-unknown'],
+      },
+    ],
+  };
+  const rejectedOutputs = outputsOf({
+    counts: {
+      rows: 1,
+      unchanged: 0,
+      noChangeNeeded: 0,
+      proposed: 0,
+      rejected: 1,
+    },
+    summary: emptySummary(),
+    warnings: 0,
+  });
+  // A matching source entry gives one report row and one CSV row.
+  const matched = await seedRows([], {
+    job: jobOf({ plan: null }),
+    outputs: rejectedOutputs,
+    sourceRecords: [sourceRejected],
+    uploadText,
+  });
+  world.visibleRow = visibleRowFor(matched.job);
+  const matchedReport = await report('IMP-001', '?view=rejected');
+  reportRowSchemaCheck(matchedReport);
+  assert.equal(matchedReport.json.total, 1);
+  assert.equal(matchedReport.json.rows.length, 1);
+  const matchedFile = await downloadText();
+  const matchedRecords = csvRecords(matchedFile.text);
+  assert.equal(matchedRecords.length, 2);
+  assert.equal(matchedRecords[1][matchedRecords[1].length - 2], '\t3');
+  assert.equal(
+    matchedRecords[1][matchedRecords[1].length - 1],
+    USER_IMPORT_REJECTION_TEXTS['user-unknown'],
+  );
+  // The same outputs with an empty source give 503 on the report and fail the transfer.
+  const missingSource = await seedRows([], {
+    job: jobOf({ plan: null }),
+    outputs: rejectedOutputs,
+    sourceRecords: [],
+    uploadText,
+  });
+  world.visibleRow = visibleRowFor(missingSource.job);
+  const noRows = await report('IMP-001', '?view=rejected');
+  assert.equal(noRows.status, 503);
+  assert.equal(noRows.json['reason'], 'job-store-unavailable');
+  let transferCompleted = false;
+  let transferStatus = 0;
+  await new Promise((resolve) => {
+    let finished = false;
+    const done = (completed) => {
+      if (finished) return;
+      finished = true;
+      transferCompleted = completed;
+      resolve();
+    };
+    const outgoing = httpRequest(
+      `${origin}/api/users/imports/IMP-001/rejected`,
+      {
+        method: 'GET',
+        agent: false,
+        headers: {
+          origin,
+          'x-csrf-token': session.csrfToken,
+        },
+      },
+      (incoming) => {
+        transferStatus = incoming.statusCode ?? 0;
+        incoming.resume();
+        incoming.on('end', () => done(true));
+        incoming.on('error', () => done(false));
+        incoming.on('close', () => {
+          if (!incoming.complete) done(false);
+        });
+      },
+    );
+    outgoing.on('error', () => done(false));
+    outgoing.end();
+  });
+  assert.equal(
+    transferCompleted,
+    false,
+    `The inconsistent transfer must not complete with ${transferStatus}.`,
+  );
+  // Declared warnings with an empty source give 503 on the warnings view.
+  const warned = await seedRows([], {
+    job: jobOf({ plan: null }),
+    outputs: outputsOf({
+      counts: {
+        rows: 0,
+        unchanged: 0,
+        noChangeNeeded: 0,
+        proposed: 0,
+        rejected: 0,
+      },
+      warnings: 11,
+    }),
+    sourceRecords: [],
+  });
+  world.visibleRow = visibleRowFor(warned.job);
+  const noWarnings = await report('IMP-001', '?view=warnings');
+  assert.equal(noWarnings.status, 503);
+  assert.equal(noWarnings.json['reason'], 'job-store-unavailable');
+  // A missing upload, a wrong header, a missing source file, and a missing batch file answer
+  // 503 before the download commits its headers.
+  const missingUpload = await seedRows(
+    [{ kind: 'refused', row: 2, userId: 'u-2', reasons: [refusedReason()] }],
+    { job: jobOf({ plan: null }), perBatch: 1, uploadText },
+  );
+  world.visibleRow = visibleRowFor(missingUpload.job);
+  await rm(path.join(dir, 'jobs', uploadPath(missingUpload.jobId)), {
+    force: true,
+  });
+  let answer = await download('IMP-001');
+  assert.equal(answer.status, 503);
+  assert.equal(answer.json['reason'], 'job-store-unavailable');
+  const wrongHeader = await seedRows(
+    [{ kind: 'refused', row: 2, userId: 'u-2', reasons: [refusedReason()] }],
+    { job: jobOf({ plan: null }), perBatch: 1, uploadText: 'h\n' },
+  );
+  world.visibleRow = visibleRowFor(wrongHeader.job);
+  answer = await download('IMP-001');
+  assert.equal(answer.status, 503);
+  assert.equal(answer.json['reason'], 'job-store-unavailable');
+  const missingSourceFile = await seedRows(
+    [{ kind: 'refused', row: 2, userId: 'u-2', reasons: [refusedReason()] }],
+    { job: jobOf({ plan: null }), perBatch: 1, uploadText },
+  );
+  world.visibleRow = visibleRowFor(missingSourceFile.job);
+  await rm(
+    path.join(
+      dir,
+      'jobs',
+      batchPath(
+        missingSourceFile.jobId,
+        missingSourceFile.executionId,
+        'readSource',
+        1,
+      ),
+    ),
+    { force: true },
+  );
+  answer = await download('IMP-001');
+  assert.equal(answer.status, 503);
+  assert.equal(answer.json['reason'], 'job-store-unavailable');
+  const missingBatchFile = await seedRows(
+    [{ kind: 'refused', row: 2, userId: 'u-2', reasons: [refusedReason()] }],
+    { job: jobOf({ plan: null }), perBatch: 1, uploadText },
+  );
+  world.visibleRow = visibleRowFor(missingBatchFile.job);
+  await rm(
+    path.join(
+      dir,
+      'jobs',
+      batchResultsPath(
+        missingBatchFile.jobId,
+        missingBatchFile.executionId,
+        'validateRows',
+        0,
+      ),
+    ),
+    { force: true },
+  );
+  answer = await download('IMP-001');
+  assert.equal(answer.status, 503);
+  assert.equal(answer.json['reason'], 'job-store-unavailable');
+  // A missing validateRows batch in a later page also fails before the download starts.
+  const laterBatch = await seedRows(
+    [
+      { kind: 'refused', row: 2, userId: 'u-2', reasons: [refusedReason()] },
+      { kind: 'refused', row: 3, userId: 'u-3', reasons: [refusedReason()] },
+    ],
+    { job: jobOf({ plan: null }), perBatch: 1, uploadText },
+  );
+  world.visibleRow = visibleRowFor(laterBatch.job);
+  await rm(
+    path.join(
+      dir,
+      'jobs',
+      batchResultsPath(
+        laterBatch.jobId,
+        laterBatch.executionId,
+        'validateRows',
+        0,
+      ),
+    ),
+    { force: true },
+  );
+  answer = await download('IMP-001');
   assert.equal(answer.status, 503);
   assert.equal(answer.json['reason'], 'job-store-unavailable');
 });
@@ -1684,6 +2143,222 @@ test('S5-B7 report a page opens no upload.csv and opens at most five files toget
   );
 });
 
+test('S5-B7 report 50,000 rows with mixed source and validation rejections join every page to the job files', async () => {
+  const perBatch = 500;
+  const batchCount = 100;
+  const batchFiles = [];
+  const batches = [];
+  for (let batch = 0; batch < batchCount; batch += 1) {
+    const first = 2 + batch * perBatch;
+    const success = [];
+    const failure = [];
+    success.push({
+      [`valid-${batch}`]: validatedRow(first, {
+        userName: `Valid ${batch}`,
+        changes: [changeOf(batch + 1)],
+      }),
+    });
+    failure.push({
+      [`refused-${batch}`]: refusedRow(first + 1, [
+        {
+          code: 'user-unknown',
+          column: 'User ID',
+          submittedValue: `ID-${first + 1}`,
+          text: USER_IMPORT_REJECTION_TEXTS['user-unknown'],
+        },
+      ]),
+    });
+    success.push({
+      [`warned-${batch}`]: validatedRow(first + 3, {
+        userName: `Warned ${batch}`,
+        warnings: [`Warning ${batch}`],
+      }),
+    });
+    for (let offset = 0; offset < perBatch; offset += 1) {
+      if (offset === 0 || offset === 1 || offset === 3) continue;
+      if (offset === 2 && batch < 20) continue;
+      const row = first + offset;
+      success.push({
+        [`unchanged-${row}`]: validatedRow(row, { userName: `User ${row}` }),
+      });
+    }
+    batchFiles.push({ success, failure });
+    batches.push({
+      firstRow: first,
+      changes: 1,
+      rejected: 1,
+      warnings: 1,
+    });
+  }
+  const sourceRecords = [];
+  for (let batch = 0; batch < 20; batch += 1)
+    sourceRecords.push({
+      k: 'rejected',
+      row: 2 + batch * perBatch + 2,
+      deviceIdCell: `ID-source-${batch}`,
+      reasons: [
+        {
+          code: 'user-unknown',
+          column: 'User ID',
+          submittedValue: `ID-source-${batch}`,
+          reason: USER_IMPORT_REJECTION_TEXTS['user-unknown'],
+        },
+      ],
+    });
+  for (let index = 0; index < 3; index += 1)
+    sourceRecords.push({
+      k: 'warning',
+      row: null,
+      deviceId: null,
+      warning: `Source warning ${index + 1}`,
+    });
+  const summary = {
+    ...emptySummary(100),
+    attributeChanges: 0,
+    attributeUsers: 0,
+    suspensions: 100,
+  };
+  const job = jobOf();
+  const seeded = await seedJob({
+    job,
+    outputs: outputsOf({
+      counts: {
+        rows: 50_000,
+        unchanged: 49_780,
+        noChangeNeeded: 0,
+        proposed: 100,
+        rejected: 120,
+      },
+      summary,
+      warnings: 103,
+    }),
+    index: { version: 1, batches },
+    batches: batchFiles,
+    sourceRecords,
+  });
+  world.visibleRow = visibleRowFor(seeded.job);
+  world.readJsonPaths = [];
+  world.openReads = [];
+  const pagesOf = async (view) => {
+    const all = [];
+    let total = null;
+    let pageCount = null;
+    for (let page = 0; ; page += 1) {
+      const answer = await report('IMP-001', `?view=${view}&page=${page}`);
+      reportRowSchemaCheck(answer);
+      if (total === null) {
+        total = answer.json.total;
+        pageCount = answer.json.pageCount;
+      }
+      all.push(...answer.json.rows);
+      if (page >= pageCount - 1) break;
+    }
+    return { total, pageCount, rows: all };
+  };
+  const proposed = await pagesOf('proposed');
+  assert.equal(proposed.total, 100);
+  assert.equal(proposed.pageCount, 10);
+  assert.equal(
+    proposed.rows.reduce((sum, row) => sum + row.changes.length, 0),
+    100,
+  );
+  const rejected = await pagesOf('rejected');
+  assert.equal(rejected.total, 120);
+  assert.equal(rejected.pageCount, 12);
+  assert.equal(rejected.rows.length, 120);
+  const warnings = await pagesOf('warnings');
+  assert.equal(warnings.total, 103);
+  assert.equal(warnings.pageCount, 11);
+  assert.equal(warnings.rows.length, 103);
+  const opened = [...world.readJsonPaths, ...world.openReads];
+  assert.equal(
+    opened.some((filePath) => filePath.endsWith('/upload.csv')),
+    false,
+  );
+  // Our own count from the job files.
+  const changesFromFiles = [];
+  const rejectedFromFiles = [];
+  const warningsFromFiles = [];
+  for (let batch = 0; batch < batchCount; batch += 1) {
+    const file = JSON.parse(
+      await readFile(
+        path.join(
+          dir,
+          'jobs',
+          batchResultsPath(
+            seeded.jobId,
+            seeded.executionId,
+            'validateRows',
+            batch,
+          ),
+        ),
+        'utf8',
+      ),
+    );
+    for (const item of file.success) {
+      const value = Object.values(item)[0];
+      for (const change of value.changes)
+        changesFromFiles.push(`${value.row}:${JSON.stringify(change)}`);
+      for (const warning of value.warnings)
+        warningsFromFiles.push(`${value.row}:${warning}`);
+    }
+    for (const item of file.failure) {
+      const value = Object.values(item)[0];
+      rejectedFromFiles.push(value.row);
+    }
+  }
+  for (const record of sourceRecords) {
+    if (record.k === 'rejected') rejectedFromFiles.push(record.row);
+    if (record.k === 'warning')
+      warningsFromFiles.push(`null:${record.warning}`);
+  }
+  changesFromFiles.sort();
+  rejectedFromFiles.sort((a, b) => a - b);
+  warningsFromFiles.sort();
+  const joinedChanges = proposed.rows
+    .flatMap((row) =>
+      row.changes.map((change) => `${row.row}:${JSON.stringify(change)}`),
+    )
+    .sort();
+  assert.ok(isDeepStrictEqual(joinedChanges, changesFromFiles));
+  const joinedRejected = rejected.rows
+    .map((row) => row.row)
+    .sort((a, b) => a - b);
+  assert.ok(isDeepStrictEqual(joinedRejected, rejectedFromFiles));
+  const joinedWarnings = warnings.rows
+    .flatMap((row) => row.warnings.map((warning) => `${row.row}:${warning}`))
+    .sort();
+  assert.ok(isDeepStrictEqual(joinedWarnings, warningsFromFiles));
+  // Page 11 of rejected holds the last ten validation files and opens no earlier batch.
+  world.readJsonPaths = [];
+  world.openReads = [];
+  const late = await report('IMP-001', '?view=rejected&page=11');
+  reportRowSchemaCheck(late);
+  assert.equal(late.json.rows.length, 10);
+  const lateFiles = [...world.readJsonPaths, ...world.openReads];
+  assert.equal(
+    lateFiles.some((filePath) => filePath.endsWith('/upload.csv')),
+    false,
+  );
+  assert.ok(
+    lateFiles.length <= 13,
+    `The late page opened ${lateFiles.length} files.`,
+  );
+  assert.equal(
+    lateFiles.includes(
+      batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', 0),
+    ),
+    false,
+    'A late page skips the earlier batches.',
+  );
+  assert.equal(
+    lateFiles.includes(
+      batchResultsPath(seeded.jobId, seeded.executionId, 'validateRows', 99),
+    ),
+    true,
+  );
+});
+
 test('S5-B7 report an invalid query answers the fixed 400 and repeats no value', async () => {
   const marker = 'PLANTED_VIEW_MARKER';
   for (const query of [
@@ -1829,7 +2504,97 @@ test('S5-B7 file the headers come from the categories without a guard and the ce
   // Row and Reason take the guard too.
   assert.equal(row[row.length - 2], '\t2');
   assert.equal(row[row.length - 1], '\t=FORMULA');
-  assert.equal(createCsvReader().push(answer.text).length >= 0, true);
+  // createCsvReader reads the header and the row back with the guarded cells.
+  const reader = createCsvReader();
+  const parsed = [
+    ...reader.push(
+      answer.text.startsWith('\uFEFF') ? answer.text.slice(1) : answer.text,
+    ),
+    ...reader.end(),
+  ];
+  assert.equal(parsed.length, 2);
+  assert.ok(isDeepStrictEqual(parsed[0].cells, records[0]));
+  assert.ok(isDeepStrictEqual(parsed[1].cells, records[1]));
+});
+
+test('S5-B7 file the final header counts Row and Reason within both line limits', async () => {
+  const schemaName = 'S'.repeat(150);
+  const fields = Array.from({ length: 100 }, (_, index) =>
+    fieldOf(index, 'D'.repeat(200)),
+  ).map((field, index) => ({
+    ...field,
+    fieldName: `Field${String(index).padStart(4, '0')}`,
+  }));
+  const wide = categoryWith(fields, schemaName);
+  const columns = userEditColumns([wide]);
+  const attributeColumns = columns.filter(
+    ({ attribute }) => attribute !== null,
+  );
+  assert.equal(attributeColumns.length, 100);
+  const cells = {
+    userId: 'u-2',
+    name: 'User',
+    primaryEmail: 'u2@example.org',
+    currentStatus: 'ACTIVE',
+    newStatus: 'SUSPENDED',
+    orgUnitPath: '/Students',
+    checksum: '',
+  };
+  for (const { key } of attributeColumns) cells[key] = 'v';
+  const headers = userEditHeaders([wide]);
+  const uploadText = fileOf([headers, templateRow(wide, cells)]);
+  const job = jobOf({ plan: null });
+  const seeded = await seedRows(
+    [{ kind: 'refused', row: 2, userId: 'u-2', reasons: [refusedReason()] }],
+    {
+      job,
+      perBatch: 1,
+      uploadText,
+      configOptions: {
+        mode: 'sync-changes',
+        source: {
+          type: 'csv',
+          path: uploadPath(job.jobId),
+          name: 'users.csv',
+          sizeBytes: Buffer.byteLength(uploadText),
+        },
+        categories: [wide],
+      },
+    },
+  );
+  world.visibleRow = visibleRowFor(seeded.job);
+  const answer = await downloadText();
+  const records = csvRecords(answer.text);
+  assert.equal(records.length, 2);
+  const headerLine = answer.text
+    .split('\n')
+    .map((line) => line.replace(/^\uFEFF/, ''))[0];
+  assert.equal(records[0].length, columns.length + 2);
+  assert.equal(records[0].at(-2), 'Row');
+  assert.equal(records[0].at(-1), 'Reason');
+  // The first line is the encoded header line: count both limits on it.
+  let unitLength = 0;
+  for (let at = 0; at < records[0].length; at += 1) {
+    unitLength += records[0][at].length;
+    if (at > 0) unitLength += 1;
+  }
+  assert.ok(unitLength <= 32_758, `The header line has ${unitLength} units.`);
+  assert.ok(
+    Buffer.byteLength(headerLine, 'utf8') <= USER_EDIT_LINE_MAX_BYTES,
+    'The header line fits the byte limit.',
+  );
+  // The frozen keys stay, no header takes a guard, and the header cells come from the
+  // categories alone.
+  for (const { key } of attributeColumns)
+    assert.equal(
+      records[0].some((header) => header.endsWith(`[${key}]`)),
+      true,
+      `The header keeps the key ${key}.`,
+    );
+  assert.equal(
+    records[0].some((header) => header.startsWith('\t')),
+    false,
+  );
 });
 
 test('S5-B7 file a line above the limit loses its longest attribute cell and then its longest other cell', async () => {
@@ -1885,12 +2650,22 @@ test('S5-B7 file a line above the limit loses its longest attribute cell and the
   assert.equal(records[1][columnOf[attrKeys[0]]], '[read only]');
   for (let index = 1; index < attrKeys.length; index += 1)
     assert.equal(records[1][columnOf[attrKeys[index]]], 'b'.repeat(4_500));
-  // No output line is above the CSV record limit, and createCsvReader reads each line back.
+  // No output line is above either CSV line limit, and createCsvReader reads each line back.
   for (const line of answer.text.split('\n'))
     assert.ok(
-      Buffer.byteLength(line) <= 65_536,
-      'Each line fits the record limit.',
+      Buffer.byteLength(line) <= USER_EDIT_LINE_MAX_BYTES,
+      'Each line fits the byte limit.',
     );
+  const readBack = createCsvReader();
+  const asked = [
+    ...readBack.push(
+      answer.text.startsWith('\uFEFF') ? answer.text.slice(1) : answer.text,
+    ),
+    ...readBack.end(),
+  ];
+  assert.equal(asked.length, 2);
+  assert.ok(isDeepStrictEqual(asked[0].cells, records[0]));
+  assert.ok(isDeepStrictEqual(asked[1].cells, records[1]));
   // With short attributes, the longest fixed cell leaves.
   const fixedCells = {
     userId: 'x'.repeat(16_000),
@@ -2326,6 +3101,7 @@ test('S5-B7 validate again an ended execution in each plan state starts one name
         `${status} ${plan?.state ?? 'null'}: ${answer.text}`,
       );
       const derived = revalidateJobId(job.jobId);
+      // The helper matches an independent UUIDv5 case for a fixed job ID below.
       assert.equal(answer.json.jobId, derived);
       assert.equal(answer.json.status, 'accepted');
       assert.equal(answer.json.mode, 'sync-all-rows');
@@ -2374,6 +3150,33 @@ test('S5-B7 validate again an ended execution in each plan state starts one name
       assert.ok(categoryAt >= 0, 'The categories read runs before the start.');
       assert.equal(world.starts.length, 1);
     }
+  // An independent known UUIDv5 case for guard 28.
+  assert.equal(
+    revalidateJobId('11111111-1111-4111-8111-111111111111'),
+    '11ef0654-3db3-58ed-9b21-cc9db7b39679',
+  );
+  const knownJob = jobOf({
+    jobId: '11111111-1111-4111-8111-111111111111',
+    status: 'completed',
+  });
+  await seedRevalidate({
+    job: knownJob,
+    mode: 'sync-changes',
+    name: 'known.csv',
+    uploadText: 'h\n',
+  });
+  world.categories = categoriesOf(CATEGORY);
+  world.laterRow = null;
+  world.created = [];
+  world.starts = [];
+  world.createAttempts = 0;
+  const knownAnswer = await revalidate('IMP-001');
+  assert.equal(knownAnswer.status, 201, knownAnswer.text);
+  assert.equal(
+    knownAnswer.json.jobId,
+    '11ef0654-3db3-58ed-9b21-cc9db7b39679',
+    'The repeated job ID is an independent known UUIDv5 case.',
+  );
 });
 
 test('S5-B7 validate again returns the stored receipt when a later job exists and no second job starts', async () => {
@@ -2489,4 +3292,148 @@ test('S5-B7 validate again a lost insert race reads the stored receipt and start
   assert.equal(answer.json.sizeBytes, 11);
   assert.equal(world.createAttempts, 1, 'The lost insert ran once.');
   assert.equal(world.starts.length, 0, 'The lost race starts no second job.');
+});
+
+test('S5-B7 validate again concurrent repeats wait for the first config in both orderings', async () => {
+  const waitFor = async (ready) => {
+    for (let turn = 0; turn < 400; turn += 1) {
+      if (ready()) return;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error('The wait condition did not arrive.');
+  };
+  const run = async (ordering) => {
+    const { job } = await seedRevalidate({
+      mode: 'sync-all-rows',
+      name: 'stored.csv',
+      uploadText: 'h\n',
+    });
+    const derived = revalidateJobId(job.jobId);
+    const originalWriteJson = activeStore.writeJson;
+    let releaseConfig;
+    const configGate = new Promise((resolve) => {
+      releaseConfig = resolve;
+    });
+    let configWaitingResolve;
+    const configWaiting = new Promise((resolve) => {
+      configWaitingResolve = resolve;
+    });
+    activeStore.writeJson = async (relative, value, max) => {
+      if (relative === jobConfigPath(derived)) {
+        configWaitingResolve();
+        await configGate;
+      }
+      return await originalWriteJson.call(activeStore, relative, value, max);
+    };
+    try {
+      world.created = [];
+      world.starts = [];
+      world.createAttempts = 0;
+      world.readJsonPaths = [];
+      world.order = [];
+      world.laterRow = null;
+      let firstCreatedResolve;
+      const firstCreated = new Promise((resolve) => {
+        firstCreatedResolve = resolve;
+      });
+      world.afterCreate = async ({ answer }) => {
+        world.laterRow = {
+          job_id: answer.jobId,
+          display_id: answer.displayId,
+          type: 'userImportValidate',
+          deleted: false,
+        };
+        firstCreatedResolve();
+      };
+      let secondArrivedResolve;
+      const secondArrived = new Promise((resolve) => {
+        secondArrivedResolve = resolve;
+      });
+      if (ordering === 'race') {
+        world.beforeCreate = async ({ attempt }) => {
+          if (attempt === 1) await secondArrived;
+          else {
+            secondArrivedResolve();
+            await firstCreated;
+            throw Object.assign(new Error('duplicate key'), { code: '23505' });
+          }
+        };
+      }
+      let first;
+      let second;
+      if (ordering === 'existing') {
+        first = revalidate('IMP-001');
+        await configWaiting;
+        assert.equal(world.created.length, 1);
+        second = revalidate('IMP-001');
+      } else {
+        first = revalidate('IMP-001');
+        second = revalidate('IMP-001');
+      }
+      await waitFor(() => world.readJsonPaths.includes(jobConfigPath(derived)));
+      releaseConfig();
+      const [firstAnswer, secondAnswer] = await Promise.all([first, second]);
+      assert.equal(firstAnswer.status, 201, firstAnswer.text);
+      assert.equal(secondAnswer.status, 201, secondAnswer.text);
+      const expected = {
+        jobId: derived,
+        displayId: firstAnswer.json.displayId,
+        status: 'accepted',
+        mode: 'sync-all-rows',
+        name: 'stored.csv',
+        sizeBytes: 2,
+      };
+      assert.ok(
+        isDeepStrictEqual(
+          firstAnswer.json,
+          expected,
+          `${ordering}: the first receipt is complete.`,
+        ),
+      );
+      assert.ok(
+        isDeepStrictEqual(
+          secondAnswer.json,
+          expected,
+          `${ordering}: the second receipt is equal and complete.`,
+        ),
+      );
+      assert.equal(world.created.length, 1, `${ordering}: one job row.`);
+      assert.equal(world.starts.length, 1, `${ordering}: one start.`);
+      assert.equal(
+        world.createAttempts,
+        ordering === 'race' ? 2 : 1,
+        `${ordering}: the insert attempts.`,
+      );
+    } finally {
+      activeStore.writeJson = originalWriteJson;
+      world.beforeCreate = null;
+      world.afterCreate = null;
+    }
+  };
+  await run('existing');
+  await run('race');
+  // An alive later job whose config never appears still answers after the wait, not 503 before
+  // the first wait turn.
+  const { job } = await seedRevalidate({
+    mode: 'sync-changes',
+    name: 'never.csv',
+    uploadText: 'h\n',
+  });
+  const derived = revalidateJobId(job.jobId);
+  world.laterRow = {
+    job_id: derived,
+    display_id: 'IMP-009',
+    type: 'userImportValidate',
+    deleted: false,
+  };
+  world.readJsonPaths = [];
+  const waiting = revalidate('IMP-001');
+  await waitFor(
+    () => world.readJsonPaths.includes(jobConfigPath(derived)) >= 1,
+  );
+  // The row turns deleted while the request waits: 410 source-expired.
+  world.laterRow = { ...world.laterRow, deleted: true };
+  const expired = await waiting;
+  assert.equal(expired.status, 410, expired.text);
+  assert.equal(expired.json['reason'], 'source-expired');
 });

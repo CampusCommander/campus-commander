@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import http from 'node:http';
 import { createRequire } from 'node:module';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import 'reflect-metadata';
@@ -13,6 +13,7 @@ import {
   createCsvWriter,
   userAttributeCategoriesSchema,
   userEditColumns,
+  userEditGuardCell,
   userEditRowChecksum,
   userEditUserIdCell,
   userImportJobOptionsSchema,
@@ -74,6 +75,7 @@ export async function qualifyUserImportRoutes({
     { UserImportsController },
     { UsersService },
     { JOB_WORKFLOWS },
+    { OrchestrationStartError },
   ] = await Promise.all([
     import(`${api}/auth/auth.guard.ts`),
     import(`${api}/auth/auth.service.ts`),
@@ -91,6 +93,7 @@ export async function qualifyUserImportRoutes({
     import(`${api}/users/user-imports.controller.ts`),
     import(`${api}/users/users.service.ts`),
     import(`${api}/jobs/job-workflows.ts`),
+    import(`${api}/orchestration/orchestration-start-error.ts`),
   ]);
 
   const results = [];
@@ -433,6 +436,10 @@ export async function qualifyUserImportRoutes({
     call(caller, 'GET', `devices/imports/${displayId}/report`);
   const deviceFile = (caller, displayId) =>
     call(caller, 'GET', `devices/imports/${displayId}/rejected`);
+  const deviceCancel = (caller, displayId, body) =>
+    call(caller, 'POST', `devices/imports/${displayId}/cancel`, body);
+  const deviceRevalidate = (caller, displayId, body = {}) =>
+    call(caller, 'POST', `devices/imports/${displayId}/revalidate`, body);
   const refusal = (reason) => ({ reason });
 
   const frameDatabase = () => {
@@ -453,12 +460,43 @@ export async function qualifyUserImportRoutes({
     return db;
   };
   const googleCalls = [];
-  const reader = {
-    async userStates(_credential, ids) {
-      googleCalls.push({ method: 'GET', ids: [...ids] });
-      return { values: new Map(), missing: [...ids], failed: new Map() };
+  const reader = new Proxy(
+    {
+      async userStates(_credential, ids) {
+        return { values: new Map(), missing: [...ids], failed: new Map() };
+      },
     },
-  };
+    {
+      get(target, property, receiver) {
+        if (property === 'userStates') {
+          return async (...args) => {
+            googleCalls.push({
+              method: 'GET',
+              operation: String(property),
+              ids: [...args[1]],
+            });
+            return await target.userStates(...args);
+          };
+        }
+        if (
+          typeof property === 'string' &&
+          property !== 'then' &&
+          property !== 'constructor' &&
+          property !== 'toString'
+        ) {
+          return () => {
+            googleCalls.push({
+              method: 'WRITE',
+              operation: property,
+              ids: [],
+            });
+            throw new Error(`Unexpected Google call ${property}`);
+          };
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    },
+  );
   const noop = async () => undefined;
   const runFlow = async (jobId) => {
     const db = frameDatabase();
@@ -565,6 +603,32 @@ export async function qualifyUserImportRoutes({
     );
   const jobOf = async (jobId) =>
     await adminRow('SELECT * FROM cc.jobs WHERE job_id=$1', [jobId]);
+  const statsOf = async (who) => ({
+    jobs: (
+      await adminRow(
+        'SELECT count(*)::int AS n FROM cc.jobs WHERE requested_by=$1',
+        [who.id],
+      )
+    ).n,
+    live: (
+      await adminRow(
+        'SELECT count(*)::int AS n FROM cc.jobs WHERE requested_by=$1 AND deleted_at IS NULL',
+        [who.id],
+      )
+    ).n,
+    publications: (
+      await adminRow(
+        `SELECT count(*)::int AS n FROM cc.job_publications p
+         JOIN cc.jobs j USING(job_id) WHERE j.requested_by=$1`,
+        [who.id],
+      )
+    ).n,
+  });
+  const filesUnder = async () =>
+    (await readdir(artifactDir, { recursive: true, withFileTypes: true }))
+      .filter((entry) => entry.isFile())
+      .map((entry) => join(entry.parentPath ?? artifactDir, entry.name))
+      .sort();
 
   /** Build a CSV with fixed headers and checksums. */
   const csvFor = async (rows) => {
@@ -886,70 +950,336 @@ export async function qualifyUserImportRoutes({
           }),
         };
         for (const [name, who] of Object.entries(missing)) {
-          const countBefore = (
-            await adminRow(
-              'SELECT count(*)::int AS n FROM cc.jobs WHERE requested_by=$1',
-              [who.id],
-            )
-          ).n;
+          const before = await statsOf(who);
+          const filesBefore = await filesUnder();
           const startsBefore = starts.length;
           const refused = await upload(who, csvMain);
           assert.equal(refused.status, 403, name);
-          const after = (
-            await adminRow(
-              'SELECT count(*)::int AS n FROM cc.jobs WHERE requested_by=$1',
-              [who.id],
-            )
-          ).n;
-          assert.equal(after, countBefore, name);
+          same(before, await statsOf(who), `${name}: no job or publication.`);
+          same(filesBefore, await filesUnder(), `${name}: no file.`);
           assert.equal(starts.length, startsBefore, name);
+          const cancelRefused = await cancel(who, mainDisplayId, {
+            planId: mainExecution,
+            planRevision: 1,
+          });
+          assert.equal(cancelRefused.status, 403, `${name} cancel`);
+          const repeatRefused = await revalidate(who, mainDisplayId);
+          assert.equal(repeatRefused.status, 403, `${name} repeat`);
+          same(
+            before,
+            await statsOf(who),
+            `${name}: cancel and repeat write nothing.`,
+          );
+          same(filesBefore, await filesUnder(), `${name}: cancel no file.`);
+          assert.equal(starts.length, startsBefore, `${name} later`);
+        }
+        // A missing connection refuses before any job row, file, or start.
+        {
+          const before = await statsOf(A);
+          const filesBefore = await filesUnder();
+          const startsBefore = starts.length;
+          let refused;
+          try {
+            await admin(
+              'UPDATE cc.google_connection SET active=false WHERE singleton',
+            );
+            refused = await upload(A, csvMain);
+          } finally {
+            await admin(
+              'UPDATE cc.google_connection SET active=true WHERE singleton',
+            );
+          }
+          assert.equal(refused.status, 409, refused.text);
+          assert.equal(refused.answer.reason, 'connection-required');
+          same(
+            before,
+            await statsOf(A),
+            'No connection: no job or publication.',
+          );
+          same(filesBefore, await filesUnder(), 'No connection: no file.');
+          assert.equal(starts.length, startsBefore, 'No connection: no start.');
+        }
+        // Bad query and a wrong body type leave no job row, publication, file, or start.
+        for (const [name, query, body] of [
+          ['query', 'mode=secret-marker&name=upload.csv', csvMain],
+          ['body', 'mode=sync-changes&name=upload.csv', {}],
+        ]) {
+          const before = await statsOf(A);
+          const filesBefore = await filesUnder();
+          const startsBefore = starts.length;
+          const refused = await upload(A, body, query);
           assert.equal(
-            (
-              await cancel(who, mainDisplayId, {
-                planId: mainExecution,
-                planRevision: 1,
-              })
-            ).status,
-            403,
-            `${name} cancel`,
+            refused.status,
+            name === 'query' ? 400 : 403,
+            refused.text,
+          );
+          if (name === 'query')
+            assert.equal(refused.text.includes('secret-marker'), false);
+          same(before, await statsOf(A), `${name}: no job or publication.`);
+          same(filesBefore, await filesUnder(), `${name}: no file.`);
+          assert.equal(starts.length, startsBefore, `${name}: no start.`);
+        }
+        // Each permission taken away alone between the checks and cc.create_job.
+        for (const action of [
+          'users:read',
+          'users:write',
+          'users:bulk-actions',
+        ]) {
+          const who = await person({
+            roles: [
+              {
+                actions: ['users:read', 'users:write', 'users:bulk-actions'],
+                paths: [inside],
+              },
+            ],
+          });
+          const before = await statsOf(who);
+          const filesBefore = await filesUnder();
+          const startsBefore = starts.length;
+          const savedCreate = jobStart.create;
+          let removed = false;
+          jobStart.create = async function (...args) {
+            if (!removed) {
+              removed = true;
+              await admin(
+                'DELETE FROM cc.access_role_actions WHERE role_id=$1 AND action=$2',
+                [who.roles[0].role, action],
+              );
+              await recompute(who);
+            }
+            return await savedCreate.apply(jobStart, args);
+          };
+          let refused;
+          try {
+            refused = await upload(who, csvMain);
+          } finally {
+            jobStart.create = savedCreate;
+          }
+          assert.equal(refused.status, 403, `${action}: ${refused.text}`);
+          assert.equal(refused.answer.reason, 'permission-changed');
+          same(before, await statsOf(who), `${action}: no job or publication.`);
+          same(filesBefore, await filesUnder(), `${action}: no file.`);
+          assert.equal(starts.length, startsBefore, `${action}: no start.`);
+        }
+        // A store fault removes the row and leaves no file or start.
+        {
+          const before = await statsOf(A);
+          const startsBefore = starts.length;
+          const savedWrite = files.write;
+          let faulted = false;
+          files.write = async function (...args) {
+            if (!faulted) {
+              faulted = true;
+              throw new Error('store fault');
+            }
+            return await savedWrite.apply(files, args);
+          };
+          let refused;
+          try {
+            refused = await upload(A, csvMain);
+          } finally {
+            files.write = savedWrite;
+          }
+          assert.equal(refused.status, 503, refused.text);
+          assert.equal(refused.answer.reason, 'storage-unavailable');
+          const after = await statsOf(A);
+          assert.equal(after.jobs, before.jobs + 1, 'One row was created.');
+          assert.equal(after.live, before.live, 'The row was removed.');
+          assert.equal(
+            after.publications,
+            before.publications,
+            'No publication stays.',
+          );
+          assert.equal(starts.length, startsBefore, 'No start runs.');
+          const abandoned = await adminRow(
+            `SELECT job_id,deleted_at FROM cc.jobs WHERE requested_by=$1
+             ORDER BY created_at DESC LIMIT 1`,
+            [A.id],
+          );
+          assert.ok(abandoned?.deleted_at, 'The store fault row is removed.');
+          assert.equal(
+            await jobStore.exists(uploadPath(abandoned.job_id)),
+            false,
+            'No upload.csv stays.',
           );
           assert.equal(
-            (await revalidate(who, mainDisplayId)).status,
-            403,
-            `${name} repeat`,
+            await jobStore.exists(jobConfigPath(abandoned.job_id)),
+            false,
+            'No jobConfig.json stays.',
+          );
+          assert.equal(
+            (await filesUnder()).some((name) =>
+              name.includes(abandoned.job_id),
+            ),
+            false,
+            'The refused folder holds no file.',
           );
         }
-        // Bad query leaves no job and answers no value.
-        const bad = await upload(
-          A,
-          csvMain,
-          'mode=secret-marker&name=upload.csv',
-        );
-        assert.equal(bad.status, 400, bad.text);
-        assert.equal(bad.text.includes('secret-marker'), false);
-        // A refused upload writes no file and no start.
-        const countBefore = (
-          await adminRow(
-            'SELECT count(*)::int AS n FROM cc.jobs WHERE requested_by=$1',
+        // A definite start refusal removes the row and starts nothing. The stored upload and
+        // config stay, as scope 8 and the exclusions say (not the AC1 wording; flagged in hand-off).
+        {
+          const before = await statsOf(A);
+          const startsBefore = starts.length;
+          const savedStart = orchestration.startJobExecution;
+          orchestration.startJobExecution = async () => {
+            throw new OrchestrationStartError(true);
+          };
+          let refused;
+          try {
+            refused = await upload(A, csvMain);
+          } finally {
+            orchestration.startJobExecution = savedStart;
+          }
+          assert.equal(refused.status, 503, refused.text);
+          assert.equal(refused.answer.reason, 'orchestration-unavailable');
+          const after = await statsOf(A);
+          assert.equal(after.jobs, before.jobs + 1, 'One row was created.');
+          assert.equal(
+            after.live,
+            before.live,
+            'The definite refusal removes it.',
+          );
+          assert.equal(
+            after.publications,
+            before.publications,
+            'No publication stays.',
+          );
+          assert.equal(starts.length, startsBefore, 'No start runs.');
+          const definite = await adminRow(
+            `SELECT job_id,deleted_at FROM cc.jobs WHERE requested_by=$1
+             ORDER BY created_at DESC LIMIT 1`,
             [A.id],
-          )
-        ).n;
-        const startsBefore = starts.length;
-        const wrongBody = await call(
-          A,
-          'POST',
-          'users/imports?mode=sync-changes&name=upload.csv',
-          {},
-        );
-        assert.equal(wrongBody.status, 403, wrongBody.text);
-        assert.equal(starts.length, startsBefore);
-        const jobsAfter = (
-          await adminRow(
-            'SELECT count(*)::int AS n FROM cc.jobs WHERE requested_by=$1',
+          );
+          assert.ok(definite?.deleted_at, 'The definite fault row is removed.');
+          assert.equal(
+            await jobStore.exists(uploadPath(definite.job_id)),
+            true,
+            'The stored upload stays under scope 8.',
+          );
+          assert.equal(
+            await jobStore.exists(jobConfigPath(definite.job_id)),
+            true,
+            'The published config stays under scope 8.',
+          );
+        }
+        // An uncertain start fault keeps the live row, upload, and config, and starts nothing.
+        {
+          const before = await statsOf(A);
+          const startsBefore = starts.length;
+          const savedStart = orchestration.startJobExecution;
+          orchestration.startJobExecution = async () => {
+            throw new OrchestrationStartError(false);
+          };
+          let refused;
+          try {
+            refused = await upload(A, csvMain);
+          } finally {
+            orchestration.startJobExecution = savedStart;
+          }
+          assert.equal(refused.status, 503, refused.text);
+          assert.equal(refused.answer.reason, 'orchestration-unavailable');
+          const after = await statsOf(A);
+          assert.equal(after.jobs, before.jobs + 1, 'One row was created.');
+          assert.equal(
+            after.live,
+            before.live + 1,
+            'The uncertain row stays live.',
+          );
+          assert.equal(
+            after.publications,
+            before.publications + 1,
+            'The live row keeps its publication.',
+          );
+          assert.equal(starts.length, startsBefore, 'No start runs.');
+          const uncertain = await adminRow(
+            `SELECT job_id,deleted_at FROM cc.jobs WHERE requested_by=$1
+             ORDER BY created_at DESC LIMIT 1`,
             [A.id],
-          )
-        ).n;
-        assert.ok(jobsAfter >= countBefore);
+          );
+          assert.equal(uncertain?.deleted_at, null, 'The uncertain row stays.');
+          assert.equal(
+            await jobStore.exists(uploadPath(uncertain.job_id)),
+            true,
+            'The uncertain upload stays.',
+          );
+          assert.equal(
+            await jobStore.exists(jobConfigPath(uncertain.job_id)),
+            true,
+            'The uncertain config stays.',
+          );
+        }
+        // A body that stops halfway abandons its row and leaves no upload or config.
+        {
+          const before = await statsOf(A);
+          const startsBefore = starts.length;
+          let outgoing;
+          await new Promise((resolve) => {
+            outgoing = http.request(
+              `${origin}/api/users/imports?mode=sync-changes&name=cut.csv`,
+              {
+                method: 'POST',
+                agent: false,
+                headers: {
+                  ...A.headers,
+                  origin,
+                  'content-type': 'text/csv',
+                  'transfer-encoding': 'chunked',
+                },
+              },
+            );
+            outgoing.on('error', () => undefined);
+            outgoing.write('User ID,Name\r\nid:cut');
+            resolve();
+          });
+          // Let the route create and accept the row, then stop the body.
+          for (let turn = 0; turn < 400; turn += 1) {
+            if ((await statsOf(A)).live > before.live) break;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          outgoing.destroy();
+          for (let turn = 0; turn < 400; turn += 1) {
+            const row = await adminRow(
+              `SELECT job_id,deleted_at FROM cc.jobs WHERE requested_by=$1
+               ORDER BY created_at DESC LIMIT 1`,
+              [A.id],
+            );
+            if (row && row.deleted_at) break;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          const after = await statsOf(A);
+          assert.equal(
+            after.jobs,
+            before.jobs + 1,
+            'The cut body made one row.',
+          );
+          assert.equal(after.live, before.live, 'The cut body row is removed.');
+          assert.equal(
+            after.publications,
+            before.publications,
+            'The cut body leaves no publication.',
+          );
+          assert.equal(
+            starts.length,
+            startsBefore,
+            'The cut body starts nothing.',
+          );
+          const cut = await adminRow(
+            `SELECT job_id,deleted_at FROM cc.jobs WHERE requested_by=$1
+             ORDER BY created_at DESC LIMIT 1`,
+            [A.id],
+          );
+          assert.ok(cut?.deleted_at, 'The cut body row is abandoned.');
+          assert.equal(
+            await jobStore.exists(uploadPath(cut.job_id)),
+            false,
+            'The cut body leaves no upload.csv.',
+          );
+          assert.equal(
+            await jobStore.exists(jobConfigPath(cut.job_id)),
+            false,
+            'The cut body leaves no config.',
+          );
+        }
       },
     );
 
@@ -987,7 +1317,14 @@ export async function qualifyUserImportRoutes({
         assert.equal(denied.text, missing.text);
       }
       const auditFile = await rejectedFile(D, mainDisplayId);
+      const auditMissingFile = await rejectedFile(D, unknown);
       assert.equal(auditFile.status, 403);
+      assert.equal(
+        auditMissingFile.status,
+        403,
+        'Audit alone answers 403 on the file for an unknown ID.',
+      );
+      assert.equal(auditFile.text, auditMissingFile.text);
       // A device IMP ID on each user route, and a user IMP ID on each device route.
       const deviceDisplayId = deviceJob.display_id;
       for (const route of [
@@ -1007,12 +1344,30 @@ export async function qualifyUserImportRoutes({
       assert.equal(onDevice.status, 404, onDevice.text);
       const onDeviceFile = await deviceFile(deviceActor, mainDisplayId);
       assert.equal(onDeviceFile.status, 404, onDeviceFile.text);
+      const onDeviceCancel = await deviceCancel(deviceActor, mainDisplayId, {
+        planId: mainExecution,
+        planRevision: 1,
+      });
+      assert.equal(onDeviceCancel.status, 404, onDeviceCancel.text);
+      const onDeviceRevalidate = await deviceRevalidate(
+        deviceActor,
+        mainDisplayId,
+      );
+      assert.equal(onDeviceRevalidate.status, 404, onDeviceRevalidate.text);
 
       // G holds each right of A and of B and owns a validation job too.
-      const gJob = await jobOf((await upload(G, csvMain)).answer.jobId);
+      const gUpload = await upload(G, csvMain);
+      assert.equal(gUpload.status, 201, gUpload.text);
+      const gJob = await jobOf(gUpload.answer.jobId);
       assert.ok(gJob, 'G owns a validation job.');
-      const gRead = await report(G, mainDisplayId, 'proposed');
+      await runFlow(gJob.job_id);
+      const gDisplayId = gJob.display_id;
+      const gRead = await report(G, gDisplayId, 'proposed');
       assert.equal(gRead.status, 200, gRead.text);
+      const gFile = await rejectedFile(G, gDisplayId);
+      assert.equal(gFile.status, 200, gFile.text);
+      const gOwns = await report(G, mainDisplayId, 'proposed');
+      assert.equal(gOwns.status, 200, gOwns.text);
       assert.equal(
         (
           await cancel(G, mainDisplayId, {
@@ -1023,8 +1378,8 @@ export async function qualifyUserImportRoutes({
         404,
       );
       assert.equal((await revalidate(G, mainDisplayId)).status, 404);
-      const gDisplayId = (await jobOf(gJob.job_id)).display_id;
       assert.equal((await report(A, gDisplayId)).status, 404);
+      assert.equal((await rejectedFile(A, gDisplayId)).status, 404);
       assert.equal(
         (
           await cancel(A, gDisplayId, {
@@ -1068,6 +1423,8 @@ export async function qualifyUserImportRoutes({
       const changedFile = await rejectedFile(A, changeDisplay);
       assert.equal(changedFile.status, 409, changedFile.text);
       assert.equal(changedFile.answer.reason, 'scope-changed');
+      const stillFile = await rejectedFile(B, changeDisplay);
+      assert.equal(stillFile.status, 200, `B file: ${stillFile.text}`);
       // Cancel and repeat still work; the new job answers its report.
       const cancelledChange = await cancel(A, changeDisplay, {
         planId: changePlan.planId,
@@ -1107,6 +1464,10 @@ export async function qualifyUserImportRoutes({
       );
       const executedReport = await report(A, mainDisplayId, 'proposed');
       assert.equal(executedReport.status, 200, executedReport.text);
+      const executedFile = await rejectedFile(A, mainDisplayId);
+      assert.equal(executedFile.status, 200, executedFile.text);
+      const executedFileB = await rejectedFile(B, mainDisplayId);
+      assert.equal(executedFileB.status, 200, executedFileB.text);
     });
 
     await check('S5-B7 hidden users', async () => {
@@ -1142,6 +1503,8 @@ export async function qualifyUserImportRoutes({
           newStatus: 'SUSPENDED',
         },
       ]);
+      const uploadRecords = recordsOf(hiddenCsv);
+      const fixedColumns = userEditColumns([]);
       for (const [who, ownId, otherId, ownPath] of [
         [A, student, staffUser, inside],
         [H, staffUser, student, staff],
@@ -1155,7 +1518,7 @@ export async function qualifyUserImportRoutes({
           'proposed',
         );
         assert.equal(proposed.status, 200, proposed.text);
-        assert.deepEqual(
+        same(
           proposed.answer.rows.map((row) => row.userId),
           [ownId],
           'The own user stands as a proposed change.',
@@ -1202,8 +1565,69 @@ export async function qualifyUserImportRoutes({
         );
         const file = await rejectedFile(who, uploaded.answer.displayId);
         assert.equal(file.status, 200, file.text.slice(0, 200));
-        assert.equal(file.text.includes('Stored Staff'), false);
-        assert.equal(file.text.includes('stored.staff@example.org'), false);
+        const fileRecords = recordsOf(file.text);
+        assert.equal(
+          fileRecords.length,
+          4,
+          'The header and three rejected rows.',
+        );
+        same(
+          fileRecords[0],
+          [...fixedColumns.map(({ header }) => header), 'Row', 'Reason'],
+          'The rejected file header holds the fixed columns and Row and Reason.',
+        );
+        const csvByRow = new Map();
+        for (const record of fileRecords.slice(1)) {
+          const rowCell = record.at(-2);
+          const rowText = String(rowCell).replace(/^\t/, '');
+          csvByRow.set(Number(rowText), record);
+        }
+        assert.equal(csvByRow.size, 3, 'Each rejected row stands once.');
+        for (const row of rejected.answer.rows) {
+          const record = csvByRow.get(row.row);
+          assert.ok(record, `The file holds rejected row ${row.row}.`);
+          const submitted = uploadRecords[row.row - 1];
+          same(
+            record.slice(0, -2),
+            fixedColumns.map((column, index) =>
+              userEditGuardCell(submitted[index], column.kind),
+            ),
+            `Row ${row.row}: the file cells match the upload.`,
+          );
+          assert.equal(
+            record.at(-2),
+            userEditGuardCell(String(row.row)),
+            `Row ${row.row}: the Row cell takes the guard.`,
+          );
+          assert.equal(
+            record.at(-1),
+            userEditGuardCell(row.reasons.map(({ text }) => text).join(' ')),
+            `Row ${row.row}: the Reason cell carries the reasons.`,
+          );
+        }
+        const hiddenRecord = csvByRow.get(hidden.row);
+        const unknownRecord = csvByRow.get(unknown.row);
+        const removedRecord = csvByRow.get(removed.row);
+        assert.equal(
+          hiddenRecord.at(-1),
+          unknownRecord.at(-1),
+          'The hidden and unknown rows carry the same reason.',
+        );
+        assert.equal(
+          unknownRecord.at(-1),
+          removedRecord.at(-1),
+          'The unknown and removed rows carry the same reason.',
+        );
+        assert.notEqual(
+          hiddenRecord.at(-2),
+          unknownRecord.at(-2),
+          'The hidden and unknown rows differ in the row number cell.',
+        );
+        const storedText = who === A ? 'Stored Staff' : 'Stored Student';
+        const storedEmail =
+          who === A ? 'stored.staff@example.org' : 'stored.student@example.org';
+        assert.equal(file.text.includes(storedText), false);
+        assert.equal(file.text.includes(storedEmail), false);
         assert.equal(
           file.text.includes(
             who === A ? 'File Staff Marker' : 'File Student Marker',
@@ -1247,126 +1671,321 @@ export async function qualifyUserImportRoutes({
         headerMarker,
       ];
       const plantedUnknown = `UR-UNKNOWN-${tag}`;
-      const columns = userEditColumns([]);
-      const writer = createCsvWriter();
-      const checksum = await userEditRowChecksum({
-        userId: userEditUserIdCell(plantedUnknown),
-        newStatus: 'SUSPENDED',
-        orgUnitPath: inside,
-        attributes: [],
-      });
-      const fixed = {
-        userId: userEditUserIdCell(plantedUnknown),
-        name: nameMarker,
-        primaryEmail: `${marker.toLowerCase()}@example.org`,
-        currentStatus: 'ACTIVE',
-        newStatus: 'SUSPENDED',
-        orgUnitPath: inside,
-        checksum,
+      const schemaId = `ur-planted-${tag}`;
+      const schemaName = `URPlanted${tag}`;
+      const plantedCategory = {
+        schemaId,
+        schemaName,
+        displayName: 'UR Planted',
+        etag: `"ur-${tag}"`,
+        fields: [
+          {
+            fieldId: `fld-ur-${tag}`,
+            fieldName: 'Room',
+            displayName: 'Room',
+            fieldType: 'STRING',
+            multiValued: false,
+            indexed: true,
+            readAccessType: 'ADMINS_AND_SELF',
+            numericIndexingSpec: null,
+            holders: 0,
+          },
+        ],
+        holders: 0,
+        readAt: null,
       };
-      const plantedCsv =
-        writer.start() +
-        writer.row([...columns.map(({ header }) => header), headerMarker]) +
-        writer.row([...columns.map(({ key }) => fixed[key] ?? ''), attrMarker]);
-      const uploaded = await upload(
-        A,
-        plantedCsv,
-        `mode=sync-changes&name=${fileMarker}.csv`,
+      made.categories.push(schemaId);
+      await admin(
+        `INSERT INTO cc.user_attribute_categories(customer_id,schema_id,schema_name,display_name,
+          etag,fields,read_at)
+         VALUES($1,$2,$3,$4,$5,$6::jsonb,
+           (SELECT read_at FROM cc.user_attribute_category_state WHERE customer_id=$1))`,
+        [
+          customer,
+          schemaId,
+          schemaName,
+          plantedCategory.displayName,
+          plantedCategory.etag,
+          JSON.stringify(plantedCategory.fields),
+        ],
       );
-      assert.equal(uploaded.status, 201, uploaded.text);
-      const job = uploaded.answer.jobId;
-      await runFlow(job);
-      const row = await adminRow(
-        'SELECT to_jsonb(j)::text AS text FROM cc.jobs j WHERE j.job_id=$1',
-        [job],
-      );
-      for (const item of markers)
-        assert.equal(
-          row.text.includes(item),
-          false,
-          'The job row holds the job ID control but no marker.',
+      const logStart = logs.length;
+      const savedWrite = files.write;
+      try {
+        const columns = userEditColumns([plantedCategory]);
+        const attributeColumn = columns.find(
+          (column) => column.attribute !== null,
         );
-      assert.equal(
-        row.text.includes(job),
-        true,
-        'The job ID control stands in the same row.',
-      );
-      for (const [table, query] of [
-        [
-          'job_executions',
-          'SELECT to_jsonb(t)::text AS text FROM cc.job_executions t WHERE t.job_id=$1',
-        ],
-        [
-          'job_execution_steps',
-          'SELECT to_jsonb(t)::text AS text FROM cc.job_execution_steps t JOIN cc.job_executions e USING(execution_id) WHERE e.job_id=$1',
-        ],
-        [
-          'job_execution_batches',
-          'SELECT to_jsonb(t)::text AS text FROM cc.job_execution_batches t JOIN cc.job_executions e USING(execution_id) WHERE e.job_id=$1',
-        ],
-        [
-          'job_publications',
-          'SELECT to_jsonb(t)::text AS text FROM cc.job_publications t WHERE t.job_id=$1',
-        ],
-        [
-          'import_plans',
-          'SELECT to_jsonb(t)::text AS text FROM cc.import_plans t WHERE t.job_id=$1',
-        ],
-      ]) {
-        const rows = await admin(query, [job]);
-        for (const item of rows)
+        assert.ok(attributeColumn, 'A recognized attribute column stands.');
+        const attrKey = attributeColumn.key;
+        const ownChecksum = await userEditRowChecksum({
+          userId: userEditUserIdCell(student),
+          newStatus: 'ACTIVE',
+          orgUnitPath: inside,
+          attributes: [[attrKey, attrMarker]],
+        });
+        const ownFixed = {
+          userId: userEditUserIdCell(student),
+          name: 'File Student Planted',
+          primaryEmail: 'file.student.planted@example.org',
+          currentStatus: 'ACTIVE',
+          newStatus: 'SUSPENDED',
+          orgUnitPath: inside,
+          [attrKey]: attrMarker,
+          checksum: ownChecksum,
+        };
+        const unknownChecksum = await userEditRowChecksum({
+          userId: userEditUserIdCell(plantedUnknown),
+          newStatus: 'ACTIVE',
+          orgUnitPath: inside,
+          attributes: [[attrKey, attrMarker]],
+        });
+        const unknownFixed = {
+          userId: userEditUserIdCell(plantedUnknown),
+          name: nameMarker,
+          primaryEmail: `${marker.toLowerCase()}@example.org`,
+          currentStatus: 'ACTIVE',
+          newStatus: 'SUSPENDED',
+          orgUnitPath: inside,
+          [attrKey]: attrMarker,
+          checksum: unknownChecksum,
+        };
+        const writer = createCsvWriter();
+        const plantedCsv =
+          writer.start() +
+          writer.row([...columns.map(({ header }) => header), headerMarker]) +
+          writer.row([
+            ...columns.map(({ key }) => ownFixed[key] ?? ''),
+            'unknown-cell',
+          ]) +
+          writer.row([
+            ...columns.map(({ key }) => unknownFixed[key] ?? ''),
+            'unknown-cell',
+          ]);
+        const uploaded = await upload(
+          A,
+          plantedCsv,
+          `mode=sync-changes&name=${fileMarker}.csv`,
+        );
+        assert.equal(uploaded.status, 201, uploaded.text);
+        const job = uploaded.answer.jobId;
+        const displayId = uploaded.answer.displayId;
+        const executionId = await runFlow(job);
+        for (const view of ['proposed', 'rejected', 'warnings', 'not-run']) {
+          const viewed = await report(A, displayId, view);
+          assert.equal(viewed.status, 200, `${view}: ${viewed.text}`);
+        }
+        const proposed = await report(A, displayId, 'proposed');
+        assert.equal(proposed.status, 200, proposed.text);
+        assert.ok(proposed.answer.plan, 'The workflow holds a real plan.');
+        const file = await rejectedFile(A, displayId);
+        assert.equal(file.status, 200, file.text.slice(0, 200));
+        assert.ok(recordsOf(file.text).length >= 1);
+        const cancelled = await cancel(A, displayId, {
+          planId: proposed.answer.plan.planId,
+          planRevision: proposed.answer.plan.revision,
+        });
+        assert.equal(cancelled.status, 201, cancelled.text);
+        assert.equal(cancelled.answer.plan.state, 'cancelled');
+        const repeated = await revalidate(A, displayId);
+        assert.equal(repeated.status, 201, repeated.text);
+        assert.equal(repeated.answer.status, 'accepted');
+        assert.ok(repeated.answer.jobId);
+        // A store fault on the marked workflow writes an error answer and a real log line.
+        let faulted = false;
+        files.write = async function (...args) {
+          if (!faulted) {
+            faulted = true;
+            throw new Error('marked store fault');
+          }
+          return await savedWrite.apply(files, args);
+        };
+        let storeFault;
+        try {
+          storeFault = await upload(
+            A,
+            plantedCsv,
+            `mode=sync-changes&name=${fileMarker}.csv`,
+          );
+        } finally {
+          files.write = savedWrite;
+        }
+        assert.equal(storeFault.status, 503, storeFault.text);
+        assert.equal(storeFault.answer.reason, 'storage-unavailable');
+        // Each refusal answer carries its own reason control and no marker.
+        const refusals = [];
+        const refuse = async (expected, answerPromise) => {
+          const answer = await answerPromise;
+          assert.ok(
+            answer.status >= 400 && answer.status < 600,
+            `${expected}: ${answer.status} ${answer.text}`,
+          );
+          assert.ok(
+            answer.text.includes(expected),
+            `Control ${expected} stands in ${answer.status} ${answer.text}`,
+          );
+          refusals.push(answer);
+        };
+        await refuse(
+          'invalid-request',
+          upload(A, plantedCsv, `mode=${marker}&name=upload.csv`),
+        );
+        await refuse(
+          'invalid-request',
+          upload(
+            A,
+            plantedCsv,
+            `mode=sync-changes&name=upload.csv&x=${marker}`,
+          ),
+        );
+        await refuse('invalid-request', report(A, displayId, marker));
+        await refuse(
+          'invalid-request',
+          report(A, displayId, 'proposed', marker),
+        );
+        await refuse('job-not-found', report(A, 'IMP-999999', 'proposed'));
+        await refuse('job-not-found', rejectedFile(A, 'IMP-999999'));
+        await refuse('additional permission', report(D, displayId, 'proposed'));
+        await refuse(
+          'plan-conflict',
+          cancel(A, displayId, {
+            planId: randomUUID(),
+            planRevision: 1,
+          }),
+        );
+        {
+          const wrongBody = await call(
+            A,
+            'POST',
+            'users/imports?mode=sync-changes&name=upload.csv',
+            {},
+          );
+          assert.equal(wrongBody.status, 403, wrongBody.text);
+          assert.match(
+            wrongBody.text,
+            /forbidden|permission/i,
+            'The wrong body type carries a refusal control.',
+          );
+          refusals.push(wrongBody);
+        }
+        refusals.push(storeFault);
+        for (const answer of refusals) {
+          assert.ok(answer.text.length > 0);
           for (const planted of markers)
             assert.equal(
-              item.text.includes(planted),
+              answer.text.includes(planted),
+              false,
+              'A refusal answer repeats a marker.',
+            );
+        }
+        // Every table search finds a control row in the same table and no marker.
+        const tableText = async (table) =>
+          (
+            await adminRow(
+              `SELECT COALESCE(string_agg(to_jsonb(t)::text, E'\n'), '') AS text
+               FROM cc.${table} t`,
+            )
+          ).text ?? '';
+        for (const [table, control] of [
+          ['jobs', job],
+          ['job_executions', job],
+          ['job_execution_steps', executionId],
+          ['job_execution_batches', executionId],
+          ['job_publications', job],
+          ['import_plans', job],
+        ]) {
+          const text = await tableText(table);
+          assert.ok(
+            text.includes(control),
+            `${table} holds the control ${control}.`,
+          );
+          for (const planted of markers)
+            assert.equal(
+              text.includes(planted),
               false,
               `${table} holds the marker.`,
             );
-      }
-      const displayId = (await jobOf(job)).display_id;
-      const refusedQueries = [
-        await upload(A, plantedCsv, `mode=${marker}&name=upload.csv`),
-        await upload(
-          A,
-          plantedCsv,
-          `mode=sync-changes&name=upload.csv&x=${marker}`,
-        ),
-        await report(A, displayId, marker),
-        await report(A, displayId, 'proposed', marker),
-        await report(A, 'IMP-999999', 'proposed'),
-        await rejectedFile(A, 'IMP-999999'),
-      ];
-      for (const answer of refusedQueries) {
-        assert.ok(
-          answer.status >= 400 && answer.status < 500,
-          `${answer.status} ${answer.text}`,
-        );
-        for (const planted of markers)
-          assert.equal(
-            answer.text.includes(planted),
-            false,
-            'A refused answer repeats a marker.',
+        }
+        // The no-write check reads the actual log sink of the exception filter.
+        log(`control-line ${job}`);
+        const filtered = logs
+          .slice(logStart)
+          .filter(
+            (line) =>
+              line.includes('"status":503') &&
+              line.includes('"path":"/api/users/imports"') &&
+              line.includes('"method":"POST"'),
           );
         assert.ok(
-          answer.text.includes('invalid-request') ||
-            answer.text.includes('job-not-found') ||
-            answer.text.includes('The request is invalid'),
-          `The reason of a refusal stands in its answer: ${answer.status} ${answer.text}`,
+          filtered.length >= 1,
+          'The actual log sink records the store fault line.',
+        );
+        const allLogs = logs.slice(logStart).join('\n');
+        for (const planted of markers)
+          assert.equal(
+            allLogs.includes(planted),
+            false,
+            'The log holds a marker.',
+          );
+        assert.ok(
+          allLogs.includes(job),
+          'The log control line holds the job ID.',
+        );
+        assert.ok(
+          allLogs.includes('control-line'),
+          'The suite control line stands in the log.',
+        );
+      } finally {
+        files.write = savedWrite;
+        await admin(
+          'DELETE FROM cc.user_attribute_categories WHERE customer_id=$1 AND schema_id=$2',
+          [customer, schemaId],
         );
       }
-      logs.push(`control-line ${job}`);
-      const allLogs = logs.join('\n');
-      for (const planted of markers)
-        assert.equal(allLogs.includes(planted), false);
-      assert.ok(allLogs.includes(job), 'A control line holds the job ID.');
-      assert.ok(
-        allLogs.includes('control-line'),
-        'The suite control line stands in the log.',
-      );
     });
 
     await check('S5-B7 no write and no Execute', async () => {
-      for (const entry of googleCalls)
+      // A synthetic stale in-scope user makes the Google double take one positive read.
+      const staleUser = await addUser({ org_unit_path: inside });
+      await admin(
+        `UPDATE cc.users SET last_entity_sync=clock_timestamp()-interval '2 days'
+         WHERE customer_id=$1 AND user_id=$2`,
+        [customer, staleUser],
+      );
+      const staleCsv = await csvFor([
+        {
+          userId: staleUser,
+          name: 'Stale User',
+          email: 'stale.user@example.org',
+          path: inside,
+          newStatus: 'SUSPENDED',
+        },
+      ]);
+      const staleUpload = await upload(A, staleCsv);
+      assert.equal(staleUpload.status, 201, staleUpload.text);
+      await runFlow(staleUpload.answer.jobId);
+      assert.ok(
+        googleCalls.length > 0,
+        'The Google double took a positive read.',
+      );
+      for (const entry of googleCalls) {
         assert.equal(entry.method, 'GET', 'The Google double sees GET alone.');
+        assert.equal(
+          entry.operation,
+          'userStates',
+          'The Google double saw its read method alone.',
+        );
+      }
+      assert.equal(
+        googleCalls.some((entry) => entry.ids.includes(staleUser)),
+        true,
+        'The stale in-scope user was read from Google.',
+      );
+      assert.equal(
+        googleCalls.some((entry) => entry.ids.includes(staffUser)),
+        false,
+        'The staff user stays unread.',
+      );
       const execute = await call(
         A,
         'POST',
@@ -1374,6 +1993,24 @@ export async function qualifyUserImportRoutes({
         { planId: mainExecution, planRevision: 1 },
       );
       assert.equal(execute.status, 404, execute.text);
+      const apiOrigin = `http://127.0.0.1:${app.getHttpServer().address().port}`;
+      const direct = await fetch(
+        `${apiOrigin}/api/users/imports/${mainDisplayId}/execute`,
+        {
+          method: 'POST',
+          headers: {
+            ...A.headers,
+            origin,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            planId: mainExecution,
+            planRevision: 1,
+          }),
+        },
+      );
+      const directText = await direct.text();
+      assert.equal(direct.status, 404, `Direct API Execute: ${directText}`);
       const source = await import('node:fs/promises').then((m) =>
         m.readFile(
           new URL('../../api/src/app/users/user-imports.ts', import.meta.url),
@@ -1390,6 +2027,39 @@ export async function qualifyUserImportRoutes({
 
     await check('S5-B7 two requests', async () => {
       assert.ok(mainDisplayId);
+      // Two cancels at one time answer the same cancelled plan.
+      const cancelUpload = await upload(A, csvMain);
+      assert.equal(cancelUpload.status, 201, cancelUpload.text);
+      await runFlow(cancelUpload.answer.jobId);
+      const cancelPlan = (
+        await report(A, cancelUpload.answer.displayId, 'proposed')
+      ).answer.plan;
+      assert.ok(cancelPlan, 'The cancel job holds an open plan.');
+      const startsBeforeCancel = starts.length;
+      const cancels = await Promise.all([
+        cancel(A, cancelUpload.answer.displayId, {
+          planId: cancelPlan.planId,
+          planRevision: cancelPlan.revision,
+        }),
+        cancel(A, cancelUpload.answer.displayId, {
+          planId: cancelPlan.planId,
+          planRevision: cancelPlan.revision,
+        }),
+      ]);
+      for (const answer of cancels)
+        assert.equal(answer.status, 201, answer.text);
+      same(
+        cancels[0].answer.plan,
+        cancels[1].answer.plan,
+        'Two cancels at one time answer the same plan.',
+      );
+      assert.equal(cancels[0].answer.plan.state, 'cancelled');
+      assert.equal(cancels[0].answer.plan.revision, 2);
+      assert.equal(
+        starts.length,
+        startsBeforeCancel,
+        'A cancel starts nothing.',
+      );
       const raceUpload = await upload(A, csvMain);
       assert.equal(raceUpload.status, 201, raceUpload.text);
       await runFlow(raceUpload.answer.jobId);
@@ -1406,6 +2076,11 @@ export async function qualifyUserImportRoutes({
       ]);
       for (const answer of repeats)
         assert.equal(answer.status, 201, answer.text);
+      same(
+        repeats[0].answer,
+        repeats[1].answer,
+        'Two repeats return equal complete receipts.',
+      );
       assert.equal(repeats[0].answer.jobId, repeats[1].answer.jobId);
       assert.equal(repeats[0].answer.displayId, repeats[1].answer.displayId);
       const jobsAfter = (
