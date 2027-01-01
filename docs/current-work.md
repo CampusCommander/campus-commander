@@ -1,6 +1,6 @@
 # Current work
 
-**Not in production.** On 2026-12-22 the owner directed: "Again I want it recorded THIS IS NOT IN PRODUCTION ANYWHERE. We can change anything in any order. We do not have to worry about customer impact of changes yet." Updated: 2026-12-30. The active workflow is [Users S5 user export and import (G19)](#active-workflow-users-s5-user-export-and-import-g19).
+**Not in production.** On 2026-12-22 the owner directed: "Again I want it recorded THIS IS NOT IN PRODUCTION ANYWHERE. We can change anything in any order. We do not have to worry about customer impact of changes yet." Updated: 2026-12-31. The active workflow is [Users S5 user export and import (G19)](#active-workflow-users-s5-user-export-and-import-g19).
 The [feature map](feature-map.md) holds the status of every feature area and the v0 scope.
 
 ## Authorized now
@@ -1023,4 +1023,9 @@ The same answer allows a test with made-up files only. The question was: "Can a 
 The answer covers no live Google call and no new live scope.
 
 Earlier on 2026-12-30 the owner chose the answer "Drop the shared test environment. Rehearse both on the stock mock stack, then sign-offs, then Import." This is eng-lead wording.
-Export and Reports are on `main` (PR #609) and their rehearsal runs. Import follows after the owner signs off Export and Reports.
+
+On 2026-12-31 the owner signed off part 1 of Users S5, Export and Reports. The eng-lead offered three numbered choices in the main chat, after the rehearsal. The choices are eng-lead wording. Choice 1 was: "Accept (my recommendation): I record it and start Import."
+
+Owner, in the main chat: "1 accept, go ahead and start Import". This is the whole owner text, and it chose choice 1. The [sign-off section](workflows/user-management.md#s5-export-and-reports-sign-off--2026-12-31) of the record holds the choices, the accepted items, the evidence, and the limits.
+
+Part 2, Import, is in build.
