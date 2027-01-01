@@ -1,22 +1,32 @@
 import {
   jobAccountRowSchema,
+  userImportChangeRowsPageSchema,
   type JobAccountRow,
   type JobAttributeRow,
   type JobCategoryRow,
+  type UserImportChange,
+  type UserImportChangeRow,
+  type UserImportChangeRowsPage,
 } from '@campus/application-contracts';
 import { describe, expect, it } from 'vitest';
 import {
+  ALL_CHANGES_LABEL,
   ALL_ROWS_LABEL,
   CATEGORY_PAGE_SIZE,
   FAILED_ROWS_LABEL,
   NO_CATEGORY_CHANGES,
   NO_VALUE_RESULTS,
+  UNKNOWN_CHANGE_NOTE,
+  UNREADABLE_VALUE,
+  USER_IMPORT_PAGE_SIZE,
   VALUE_PAGE_SIZE,
   accountColumns,
   accountResultRow,
   categoryResultRow,
   categoryRowsFooter,
   jobResultKind,
+  userImportResultRows,
+  userImportValueText,
   valueEmptyText,
   valueResultRow,
   valueRowKey,
@@ -487,5 +497,379 @@ describe('result labels', () => {
     expect(NO_VALUE_RESULTS).toBe('No results recorded for this job.');
     expect(valueEmptyText('all')).toBe(NO_VALUE_RESULTS);
     expect(valueEmptyText('failed')).toBe('No failed changes.');
+  });
+});
+
+describe('user import result rows', () => {
+  const suspend: UserImportChange = {
+    type: 'status',
+    currentValue: 'active',
+    newValue: 'suspended',
+  };
+  const reactivate: UserImportChange = {
+    type: 'status',
+    currentValue: 'suspended',
+    newValue: 'active',
+  };
+  const move: UserImportChange = {
+    type: 'org-unit',
+    currentValue: '/Students/Middle School',
+    newValue: '/Alumni',
+  };
+  const attribute = (
+    key: string,
+    label: string,
+    currentValue: unknown,
+    newValue: unknown,
+  ): UserImportChange =>
+    ({
+      type: 'attribute',
+      attribute: key,
+      label,
+      currentValue,
+      newValue,
+    }) as UserImportChange;
+
+  const changeRow = (
+    changes: UserImportChange[],
+    overrides: Partial<UserImportChangeRow> = {},
+  ): UserImportChangeRow => ({
+    row: 2,
+    userId: 'synthetic-user-1',
+    userName: 'Avery Chen',
+    primaryEmail: 'avery@example.org',
+    outcome: 'succeeded',
+    failureText: null,
+    changes,
+    ...overrides,
+  });
+
+  /** A page whose totals add up, parsed by the contract so every double is valid. */
+  const pageOf = (
+    rows: UserImportChangeRow[],
+    overrides: Partial<UserImportChangeRowsPage> = {},
+  ): UserImportChangeRowsPage => {
+    const users = {
+      all: 0,
+      succeeded: 0,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      cancelled: 0,
+      pending: 0,
+    };
+    const changes = { ...users };
+    for (const row of rows) {
+      users.all++;
+      users[row.outcome]++;
+      for (let index = 0; index < row.changes.length; index++) {
+        changes.all++;
+        changes[row.outcome]++;
+      }
+    }
+    return userImportChangeRowsPageSchema.parse({
+      view: 'all',
+      page: 0,
+      pageCount: 1,
+      total: changes.all,
+      rows,
+      totals: { users, changes },
+      ...overrides,
+    });
+  };
+
+  it('reads every stored value form and marks an unreadable entry alone and in a list (23)', () => {
+    expect(userImportValueText('Band')).toBe('Band');
+    expect(userImportValueText(8)).toBe('8');
+    expect(userImportValueText(true)).toBe('Yes');
+    expect(userImportValueText(false)).toBe('No');
+    expect(userImportValueText(['Band', 'Robotics', true, 9])).toBe(
+      'Band, Robotics, Yes, 9',
+    );
+    expect(userImportValueText(null)).toBe('Not set');
+    expect(userImportValueText({ nested: { a: 1 } })).toBe(UNREADABLE_VALUE);
+    expect(userImportValueText([{ nested: { a: 1 } }])).toBe(UNREADABLE_VALUE);
+    expect(userImportValueText(['Band', { bad: 1 }])).toBe(
+      'Band, Unreadable value',
+    );
+    expect(userImportValueText([['Band']])).toBe(UNREADABLE_VALUE);
+    expect(userImportValueText([null])).toBe(UNREADABLE_VALUE);
+    expect(UNREADABLE_VALUE).toBe('Unreadable value');
+    for (const value of [{ bad: 1 }, ['Band', { bad: 1 }], [['Band']]]) {
+      const text = userImportValueText(value);
+      expect(text).not.toContain('[object Object]');
+      expect(text).not.toContain('{"');
+    }
+  });
+
+  it('shows each change as its chip and keeps the note once under the first line of the user', () => {
+    const row = changeRow([suspend, move]);
+    const lines = userImportResultRows(pageOf([row]).rows);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatchObject({
+      first: true,
+      label: 'Suspend',
+      tone: 'warning',
+      current: ['Active'],
+      next: ['Suspended'],
+      outcome: 'Succeeded',
+    });
+    expect(lines[1]).toMatchObject({
+      first: false,
+      label: 'Move',
+      tone: 'neutral',
+      current: ['/Students/', 'Middle School'],
+      next: ['/Alumni'],
+    });
+    expect(lines[0].user).toBe('Avery Chen');
+    expect(lines[1].user).toBe('Avery Chen');
+    expect(lines[0].row.primaryEmail).toBe('avery@example.org');
+    expect(lines[1].row.primaryEmail).toBe('avery@example.org');
+
+    const unknown = userImportResultRows(
+      pageOf([
+        changeRow([suspend, attribute('attr:grade.name', 'Grade', '7', '8')], {
+          outcome: 'unknown',
+          failureText: null,
+        }),
+      ]).rows,
+    );
+    expect(unknown[0].note).toBe('Google did not confirm this change.');
+    expect(unknown[0].noteTone).toBe('warning');
+    expect(unknown[1].note).toBeNull();
+    const reactivated = userImportResultRows(
+      pageOf([changeRow([reactivate])]).rows,
+    );
+    expect(reactivated[0]).toMatchObject({
+      label: 'Reactivate',
+      tone: 'success',
+      current: ['Suspended'],
+      next: ['Active'],
+    });
+  });
+
+  it('gives each of the six outcomes its chip and its own text with and without a server text', () => {
+    const cases = [
+      ['pending', 'Pending', 'neutral', null, null],
+      ['succeeded', 'Succeeded', 'success', null, null],
+      ['failed', 'Failed', 'error', null, null],
+      [
+        'unknown',
+        'Unknown',
+        'warning',
+        null,
+        'Google did not confirm this change.',
+      ],
+      ['skipped', 'Skipped', 'neutral', null, null],
+      ['cancelled', 'Cancelled', 'neutral', null, 'Not sent to Google'],
+    ] as const;
+    for (const [outcome, label, tone, failureText, note] of cases) {
+      const line = userImportResultRows(
+        pageOf([changeRow([suspend], { outcome, failureText })]).rows,
+      )[0];
+      expect(line).toMatchObject({ outcome: label, outcomeTone: tone, note });
+    }
+    const texts = [
+      ['pending', null],
+      ['succeeded', null],
+      ['failed', 'Google refused the change.'],
+      ['unknown', 'Google refused the change.'],
+      ['skipped', 'Google refused the change.'],
+      ['cancelled', 'Not sent to Google'],
+    ] as const;
+    for (const [outcome, note] of texts) {
+      const line = userImportResultRows(
+        pageOf([
+          changeRow([suspend], {
+            outcome,
+            failureText: 'Google refused the change.',
+          }),
+        ]).rows,
+      )[0];
+      expect(line.note).toBe(note);
+    }
+    const failed = userImportResultRows(
+      pageOf([changeRow([suspend], { outcome: 'failed' })]).rows,
+    )[0];
+    const unknown = userImportResultRows(
+      pageOf([changeRow([suspend], { outcome: 'unknown' })]).rows,
+    )[0];
+    expect(unknown.outcomeTone).toBe('warning');
+    expect(unknown.outcomeTone).not.toBe(failed.outcomeTone);
+    expect(unknown.outcome).toBe('Unknown');
+    expect(unknown.outcome).not.toBe(failed.outcome);
+  });
+
+  it('refuses an expired outcome in the answer schema (22)', () => {
+    const valid = pageOf([changeRow([suspend])]);
+    const raw = JSON.parse(JSON.stringify(valid));
+    raw.rows[0].outcome = 'expired';
+    expect(userImportChangeRowsPageSchema.safeParse(raw).success).toBe(false);
+    expect(
+      userImportChangeRowsPageSchema.safeParse({
+        ...JSON.parse(JSON.stringify(valid)),
+        rows: [
+          {
+            ...JSON.parse(JSON.stringify(valid.rows[0])),
+            outcome: 'expired',
+          },
+        ],
+      }).success,
+    ).toBe(false);
+  });
+
+  it('reads statuses as words, paths in slash parts, booleans, lists, and cleared values', () => {
+    const booleanLine = userImportResultRows(
+      pageOf([changeRow([attribute('attr:school.bus', 'Bus', false, true)])])
+        .rows,
+    )[0];
+    expect(booleanLine).toMatchObject({
+      label: 'Bus',
+      tone: 'neutral',
+      current: ['No'],
+      next: ['Yes'],
+      currentUnset: false,
+      nextUnset: false,
+    });
+    const listLine = userImportResultRows(
+      pageOf([
+        changeRow([
+          attribute(
+            'attr:school.clubs',
+            'Clubs',
+            ['Band'],
+            ['Band', 'Robotics'],
+          ),
+        ]),
+      ]).rows,
+    )[0];
+    expect(listLine.current).toEqual(['Band']);
+    expect(listLine.next).toEqual(['Band, Robotics']);
+    const numberLine = userImportResultRows(
+      pageOf([changeRow([attribute('attr:school.grade', 'Grade', 8, 9)])]).rows,
+    )[0];
+    expect(numberLine.current).toEqual(['8']);
+    expect(numberLine.next).toEqual(['9']);
+    const cleared = userImportResultRows(
+      pageOf([changeRow([attribute('attr:school.room', 'Room', '204', null)])])
+        .rows,
+    )[0];
+    expect(cleared).toMatchObject({
+      current: ['204'],
+      currentUnset: false,
+      next: ['Clear value'],
+      nextUnset: true,
+    });
+    const set = userImportResultRows(
+      pageOf([changeRow([attribute('attr:school.room', 'Room', null, '204')])])
+        .rows,
+    )[0];
+    expect(set).toMatchObject({
+      current: ['Not set'],
+      currentUnset: true,
+      next: ['204'],
+      nextUnset: false,
+    });
+    const bad = userImportResultRows(
+      pageOf([
+        changeRow([
+          attribute('attr:school.meta', 'Meta', { nested: 1 }, 'clean'),
+        ]),
+      ]).rows,
+    )[0];
+    expect(bad).toMatchObject({
+      current: ['Unreadable value'],
+      next: ['clean'],
+    });
+    const badList = userImportResultRows(
+      pageOf([
+        changeRow([
+          attribute('attr:school.meta', 'Meta', ['Band', { bad: 1 }], 'Band'),
+        ]),
+      ]).rows,
+    )[0];
+    expect(badList.current).toEqual(['Band, Unreadable value']);
+  });
+
+  it('names the category under the label when one user has two attributes with one label (24)', () => {
+    const lines = userImportResultRows(
+      pageOf([
+        changeRow([
+          attribute('attr:school.locker', 'Locker', 'A1', 'B2'),
+          attribute('attr:district.locker', 'Locker', 'C3', 'D4'),
+        ]),
+      ]).rows,
+    );
+    expect(lines.map((line) => line.label)).toEqual(['Locker', 'Locker']);
+    expect(lines.map((line) => line.attributeKey)).toEqual([
+      'school',
+      'district',
+    ]);
+    expect(lines.map((line) => line.tone)).toEqual(['neutral', 'neutral']);
+    const distinct = userImportResultRows(
+      pageOf([
+        changeRow([
+          attribute('attr:school.locker', 'Locker', 'A1', 'B2'),
+          attribute('attr:school.room', 'Room', 'C3', 'D4'),
+        ]),
+      ]).rows,
+    );
+    expect(distinct.map((line) => line.attributeKey)).toEqual([null, null]);
+  });
+
+  it('keeps the category on both sides of a page edge for two equal labels', () => {
+    const first = changeRow([attribute('attr:school.room', 'Room', '1', '2')], {
+      row: 2,
+    });
+    const second = changeRow(
+      [attribute('attr:district.room', 'Room', '3', '4')],
+      { row: 2 },
+    );
+    const pageOne = userImportResultRows([first], { page: 0, pageCount: 2 });
+    const pageTwo = userImportResultRows([second], { page: 1, pageCount: 2 });
+    expect(pageOne.map((line) => line.attributeKey)).toEqual(['school']);
+    expect(pageTwo.map((line) => line.attributeKey)).toEqual(['district']);
+    // Returning to the first page rebuilds the same page and keeps its hint.
+    expect(
+      userImportResultRows([first], { page: 0, pageCount: 2 })[0].attributeKey,
+    ).toBe('school');
+    // A single page has no split edge, so a unique label keeps no category.
+    expect(
+      userImportResultRows([first], { page: 0, pageCount: 1 })[0].attributeKey,
+    ).toBeNull();
+    expect(userImportResultRows([first])[0].attributeKey).toBeNull();
+  });
+
+  it('keeps the first line of a user repeated when a page holds their later change', () => {
+    const page = pageOf([
+      changeRow([attribute('attr:school.room', 'Room', '1', '2')], { row: 9 }),
+    ]);
+    const lines = userImportResultRows(page.rows);
+    expect(lines).toHaveLength(1);
+    expect(lines[0].first).toBe(true);
+    expect(lines[0].user).toBe('Avery Chen');
+    expect(lines[0].row.primaryEmail).toBe('avery@example.org');
+  });
+
+  it('labels the change footer and the All tab', () => {
+    expect(ALL_CHANGES_LABEL).toBe('All');
+    expect(USER_IMPORT_PAGE_SIZE).toBe(10);
+    expect(UNKNOWN_CHANGE_NOTE).toBe('Google did not confirm this change.');
+    expect(
+      valueRowsFooter({
+        pageIndex: 0,
+        pageSize: USER_IMPORT_PAGE_SIZE,
+        shown: 10,
+        total: 14,
+      }),
+    ).toBe('1–10 of 14 changes');
+    expect(
+      valueRowsFooter({
+        pageIndex: 1,
+        pageSize: USER_IMPORT_PAGE_SIZE,
+        shown: 4,
+        total: 14,
+      }),
+    ).toBe('11–14 of 14 changes');
   });
 });
