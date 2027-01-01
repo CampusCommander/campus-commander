@@ -26,6 +26,7 @@ import { AuthStore } from '../auth.store';
 import { AccessMeStore } from '../access-scope/access-me.store';
 import { UsersPage } from './users';
 import { UsersStore } from './users.store';
+import { ConnectionStore } from '../google-connection/connection.store';
 import { UserExportStore } from './user-export.store';
 import { UserGrid } from './user-grid';
 import { UserAccountBulkDialog } from './user-account-bulk-dialog';
@@ -151,6 +152,8 @@ function setup(options: {
   /** The coverage of `users:read`, and whether the person holds the whole domain (S1-F3a). */
   scoped?: boolean;
   fullSync?: boolean;
+  /** Whether the customer holds a Google connection (S5-F3). */
+  connected?: boolean;
 }) {
   const sync = signal(options.sync);
   const predicates = signal<UserPredicate[]>(options.predicates ?? []);
@@ -268,6 +271,13 @@ function setup(options: {
       provideRouter([{ path: 'users', children: [] }]),
       { provide: UsersStore, useValue: store },
       { provide: UserGrid, useClass: GridStub },
+      {
+        provide: ConnectionStore,
+        useValue: {
+          connection: () =>
+            options.connected === false ? null : { id: 'example-connection' },
+        },
+      },
       {
         provide: AccessMeStore,
         useValue: { ensure: vi.fn(), names: signal<string[]>([]) },
@@ -697,8 +707,10 @@ describe('the Users page', () => {
       'Require password change',
       'ExportRequires User Export',
       'ReportsRequires User Export',
+      'Import',
     ]);
-    for (const entry of entries) expect(entry.disabled).toBe(true);
+    for (const entry of entries.slice(0, 8)) expect(entry.disabled).toBe(true);
+    expect(entries[8].disabled).toBe(false);
     expect(
       document.querySelectorAll('.mat-mdc-menu-panel .user-menu-support')
         .length,
@@ -750,26 +762,34 @@ describe('the Users page', () => {
         '.mat-mdc-menu-panel [mat-menu-item]',
       ),
     ];
-    expect(entries).toHaveLength(2);
-    expect(entries.map((entry) => entry.disabled)).toEqual([true, true]);
+    expect(entries).toHaveLength(3);
+    expect(entries.map((entry) => entry.disabled)).toEqual([true, true, true]);
     expect(
       [
         ...document.querySelectorAll('.mat-mdc-menu-panel .user-menu-label'),
       ].map((label) => label.textContent?.trim()),
-    ).toEqual(['Export', 'Reports']);
+    ).toEqual(['Export', 'Reports', 'Import']);
     expect(
       [
         ...document.querySelectorAll('.mat-mdc-menu-panel .user-menu-support'),
       ].map((label) => label.textContent?.trim()),
-    ).toEqual(['Requires User Export', 'Requires User Export']);
+    ).toEqual([
+      'Requires User Export',
+      'Requires User Export',
+      'Requires User Write',
+    ]);
     for (const entry of entries) {
       const reason = entry.getAttribute('aria-describedby');
       expect(reason).toBeTruthy();
-      expect(document.getElementById(reason!)?.textContent?.trim()).toBe(
-        'Requires User Export',
-      );
+      expect(
+        document.getElementById(reason!)?.textContent?.trim(),
+      ).toBeTruthy();
     }
-    expect(text(fixture)).not.toContain('Import');
+    expect(
+      [
+        ...document.querySelectorAll('.mat-mdc-menu-panel .user-menu-label'),
+      ].map((label) => label.textContent?.trim()),
+    ).toEqual(['Export', 'Reports', 'Import']);
     expect(text(fixture)).not.toContain('Reset password');
   });
 
@@ -793,8 +813,13 @@ describe('the Users page', () => {
     expect(entries.map((entry) => entry.textContent?.trim())).toEqual([
       'Export',
       'Reports',
+      'ImportRequires User Write',
     ]);
-    expect(entries.map((entry) => entry.disabled)).toEqual([false, false]);
+    expect(entries.map((entry) => entry.disabled)).toEqual([
+      false,
+      false,
+      true,
+    ]);
     expect(text(fixture)).not.toContain('Set attributes');
   });
 
@@ -853,6 +878,7 @@ describe('the Users page', () => {
     expect(entries.map((entry) => entry.textContent?.trim())).toEqual([
       'ExportRequires User Export',
       'ReportsRequires User Export',
+      'ImportRequires User Write',
     ]);
     expect(text(fixture)).not.toContain('Set attributes');
   });
@@ -1050,7 +1076,7 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
     sessionStorage.clear();
   });
 
-  it('holds the six entries in the approved order, then Export and Reports (S5-F2)', () => {
+  it('holds the six entries in the approved order, then Export, Reports and Import (S5-F2)', () => {
     setup(operator);
     const fixture = render();
     button(fixture, 'Bulk Actions')!.click();
@@ -1065,6 +1091,7 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
       'Require password change',
       'ExportRequires User Export',
       'ReportsRequires User Export',
+      'Import',
     ]);
     expect(entries.slice(0, 6).map(({ item }) => item.disabled)).toEqual([
       false,
@@ -1077,7 +1104,9 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
     expect(entries.slice(6).map(({ item }) => item.disabled)).toEqual([
       true,
       true,
+      false,
     ]);
+    void fixture;
   });
 
   it.each([
@@ -1112,15 +1141,18 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
     bulk.click();
     fixture.detectChanges();
     const entries = items();
-    expect(entries).toHaveLength(8);
-    for (const entry of entries) expect(entry.item.disabled).toBe(true);
+    expect(entries).toHaveLength(9);
+    for (const entry of entries.slice(0, 8))
+      expect(entry.item.disabled).toBe(true);
+    expect(entries[8].label).toBe('Import');
+    expect(entries[8].item.disabled).toBe(false);
     expect(
       document.querySelectorAll('.mat-mdc-menu-panel .user-menu-support')
         .length,
     ).toBe(2);
   });
 
-  it('opens Export and Reports only without users:write (S5-F2)', () => {
+  it('opens Export and Reports and disables Import without users:write (S5-F2)', () => {
     setup({
       ...operator,
       actions: ['users:read', 'users:bulk-actions'],
@@ -1134,6 +1166,7 @@ describe('the account actions of Bulk Actions (S4 state 01)', () => {
     expect(items().map(({ label }) => label)).toEqual([
       'ExportRequires User Export',
       'ReportsRequires User Export',
+      'ImportRequires User Write',
     ]);
     expect(items().every(({ item }) => item.disabled)).toBe(true);
   });

@@ -822,9 +822,11 @@ test('keyboard opens the menu and dialog, Escape closes and returns focus to Bul
   await panel.locator('button[aria-controls="export-help"]').click();
   const help = panel.locator('app-device-export-help');
   await expect(help).toBeVisible();
-  await expect(help.locator('mat-button-toggle')).toHaveCount(2);
+  await expect(help.locator('mat-button-toggle')).toHaveCount(4);
   await expect(help).toContainText('Export and import help');
   await expect(help).toContainText('Reports');
+  await expect(help).toContainText('Import');
+  await expect(help).toContainText('Review');
   await expect(help).not.toContainText('Import a file');
   await page.keyboard.press('Escape');
   await expect(dialog(page)).toHaveCount(0);
@@ -843,12 +845,13 @@ test('without User Export the menu keeps two disabled rows with their own reason
   await expect(menu.getByRole('menuitem')).toHaveText([
     'ExportRequires User Export',
     'ReportsRequires User Export',
+    'ImportRequires User Write',
   ]);
   for (const item of await menu.getByRole('menuitem').all()) {
     await expect(item).toBeDisabled();
     await expect(item).toHaveAttribute(
       'aria-describedby',
-      /bulk-(export|report)-reason/,
+      /bulk-(export|report|import)-reason/,
     );
   }
   await page.screenshot({ path: `${shots}/06-menu-no-export.png` });

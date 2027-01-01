@@ -660,6 +660,7 @@ test.describe('the four actions', () => {
       'Require password change',
       'Export',
       'Reports',
+      'ImportConnect Google Workspace before you import users.',
     ]);
     for (const item of await menu.getByRole('menuitem').all())
       await expect(item).toBeDisabled();
@@ -676,12 +677,13 @@ test.describe('the four actions', () => {
     await expect(menu.getByRole('menuitem')).toHaveText([
       'ExportRequires User Export',
       'ReportsRequires User Export',
+      'ImportRequires User Write',
     ]);
     for (const item of await menu.getByRole('menuitem').all()) {
       await expect(item).toBeDisabled();
       await expect(item).toHaveAttribute(
         'aria-describedby',
-        /bulk-(export|report)-reason/,
+        /bulk-(export|report|import)-reason/,
       );
     }
 

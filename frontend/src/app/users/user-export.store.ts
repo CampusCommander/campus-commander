@@ -26,6 +26,13 @@ import {
   USER_EXPORT_SELECTION_EXPIRED_TEXT,
   USER_EXPORT_SESSION_ENDED_TEXT,
 } from './user-export-messages';
+import {
+  USER_IMPORT_CONNECTION_CHANGED_TEXT,
+  USER_IMPORT_CONNECT_TEXT,
+  userImportPermissionDeniedText,
+  userImportOfflineText,
+  userImportSessionEndedText,
+} from './user-import-messages';
 import { userExportProfile, type UserExportTypes } from './user-export-profile';
 import type { UserAttributeColumn } from './user-fields';
 import { UsersStore } from './users.store';
@@ -73,9 +80,18 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
   private readonly users = inject(UsersStore);
   private readonly injector = inject(Injector);
   private readonly account = inject(AuthStore);
-  private readonly userProfile = userExportProfile(() =>
-    this.users.attributes(),
+  private readonly userProfile = userExportProfile(
+    () => this.users.attributes(),
+    () => this.users.categories(),
   );
+  /** The person and connection of the open import, taken at setup or first job read. */
+  private importSnapshot: {
+    readonly personId: string;
+    readonly permissionVersion: number;
+    readonly customerId: string;
+    readonly generation: number;
+    readonly connectionKey: string | null;
+  } | null = null;
 
   /** The values of the setup step when the dialog opened. */
   private setup: ExportSetupSnapshot | null = null;
@@ -119,6 +135,7 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
     this.setup = null;
     this.landingRequest = null;
     this.uncertainStart = false;
+    this.importSnapshot = null;
     this.validLanding.set(null);
   }
 
@@ -126,16 +143,14 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
     this.uncertainStart = true;
   }
 
-  /** The page opens an export job link. Only a valid user export can raise the dialog. */
+  /** The page opens an export or import job link. Only this requester's job can raise the dialog. */
   openLanding(displayId: string): void {
-    if (
-      !jobDisplayIdSchema.safeParse(displayId).success ||
-      !displayId.startsWith('EXP-')
-    )
-      return;
+    if (!jobDisplayIdSchema.safeParse(displayId).success) return;
+    if (!displayId.startsWith('EXP-') && !displayId.startsWith('IMP-')) return;
     this.validLanding.set(null);
     this.landingRequest = displayId;
     this.uncertainStart = false;
+    if (displayId.startsWith('IMP-')) this.importSnapshot = null;
     this.openJob(displayId);
   }
 
@@ -301,11 +316,125 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
     return userExportRequestSchema.safeParse(request).success ? null : '';
   }
 
-  /** A published detail is this person's user export, of the expected purpose and CSV facts. */
+  /** The Users page import setup takes the person and connection of the open import. */
+  override openImport(): void {
+    if (!this.importSnapshot) this.importSnapshot = this.captureImport();
+    // A reopened report shows no row, link or plan button before a current read passes.
+    if (this.activeImport()) this.clearImportView();
+    super.openImport();
+  }
+
+  override importAgain(): void {
+    super.importAgain();
+    this.importSnapshot = this.captureImport();
+  }
+
+  override done(): void {
+    super.done();
+    this.importSnapshot = null;
+  }
+
+  /** Before each user import send: person, permission version, the three rights, online, connection. */
+  protected override beforeImportSend(kind: string): string | null {
+    const snapshot = this.importSnapshot;
+    if (!snapshot) return '';
+    const session = this.account.session();
+    if (this.account.interrupted?.() || !session)
+      return userImportSessionEndedText();
+    if (session.identity.id !== snapshot.personId)
+      return userImportSessionEndedText();
+    if (session.identity.permissionVersion !== snapshot.permissionVersion)
+      return userImportPermissionDeniedText();
+    if (this.users.offline()) return userImportOfflineText(kind);
+    const sync = this.users.sync();
+    if (!sync?.customerId) return USER_IMPORT_CONNECT_TEXT;
+    if (!this.importRightsNow()) return userImportPermissionDeniedText();
+    if (
+      sync.customerId !== snapshot.customerId ||
+      sync.generation !== snapshot.generation ||
+      this.connectionKey() !== snapshot.connectionKey
+    )
+      return USER_IMPORT_CONNECTION_CHANGED_TEXT;
+    return null;
+  }
+
+  /** A failed import read keeps no link or plan button; 403, 404 and scope-changed drop the rows. */
+  protected override importDetailRefused(
+    status: number | null,
+    reason: string | null,
+  ): void {
+    if (
+      status === 403 ||
+      status === 404 ||
+      (status === 409 && reason === 'scope-changed')
+    ) {
+      this.clearImportView();
+      this.job.set(null);
+      return;
+    }
+    // A network fault keeps the rows with its sentence, but no link or plan button.
+    this.clearImportViewRows(false);
+  }
+
+  private clearImportViewRows(clear: boolean): void {
+    this.detailFresh.set(false);
+    if (!clear) return;
+    this.clearImportView();
+  }
+
+  /** A published detail is this person's user export or user import validation. */
   protected override acceptDetail(
     detail: JobDetail,
     displayId: string,
   ): boolean {
+    if (displayId.startsWith('IMP-'))
+      return this.acceptImportDetail(detail, displayId);
+    if (displayId.startsWith('EXP-'))
+      return this.acceptExportDetail(detail, displayId);
+    return false;
+  }
+
+  /** Accept an import detail only for the requested IMP ID, action, user entity, requester and csv. */
+  private acceptImportDetail(detail: JobDetail, displayId: string): boolean {
+    const session = this.account.session();
+    if (!session) return false;
+    if (detail.displayId !== displayId) return false;
+    if (detail.action !== 'validate-user-import') return false;
+    if (detail.entityType !== 'user') return false;
+    if (detail.requestedBy.id !== session.identity.id) return false;
+    if (detail.importSource?.sourceType !== 'csv') return false;
+    if (!this.importSnapshot) this.importSnapshot = this.captureImport();
+    if (this.landingRequest === displayId) this.validLanding.set(displayId);
+    return true;
+  }
+
+  private captureImport(): {
+    personId: string;
+    permissionVersion: number;
+    customerId: string;
+    generation: number;
+    connectionKey: string | null;
+  } {
+    const session = this.account.session();
+    return {
+      personId: session?.identity.id ?? '',
+      permissionVersion: session?.identity.permissionVersion ?? 0,
+      customerId: this.users.sync()?.customerId ?? '',
+      generation: this.users.sync()?.generation ?? -1,
+      connectionKey: this.connectionKey(),
+    };
+  }
+
+  private importRightsNow(): boolean {
+    return (
+      covered(this.account, 'users:read') &&
+      covered(this.account, 'users:write') &&
+      covered(this.account, 'users:bulk-actions')
+    );
+  }
+
+  /** An export detail is this person's user export, of the expected purpose and CSV facts. */
+  private acceptExportDetail(detail: JobDetail, displayId: string): boolean {
     const session = this.account.session();
     if (!session) return false;
     if (detail.displayId !== displayId) return false;

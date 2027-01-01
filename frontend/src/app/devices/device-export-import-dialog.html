@@ -5,6 +5,8 @@
     class="export-dialog"
     [class.has-help]="helpOpen()"
     [class.is-wide]="wide()"
+    [class.user-import]="profile.imports?.results.hasNotRun === true"
+    [attr.data-step]="step()"
     role="dialog"
     aria-modal="true"
     aria-labelledby="export-dialog-title"
@@ -321,9 +323,10 @@
               </mat-radio-button>
             </mat-radio-group>
           </section>
+          } @if (!profile.drive && profile.imports?.sourceLabel === true) {
+          <p class="list-label" id="source-label">{{ SOURCE_LABEL }}</p>
           }
-
-          <div class="file-block">
+          <div class="file-block" aria-labelledby="source-label">
             @if (importSource() === 'drive') {
             <div class="drop-zone drive-zone">
               <span class="material-symbols-outlined" aria-hidden="true"
@@ -572,7 +575,11 @@
         </div>
         } @case ('report') {
         <div class="step report">
-          @if (counts(); as rowCounts) {
+          @if (loadError(); as error) {
+          <div class="action-note error" role="alert">
+            <p>{{ error }}</p>
+          </div>
+          } @if (counts(); as rowCounts) {
           <section class="report-counts" aria-label="Row counts">
             <dl class="count-equation" aria-label="Rows">
               @for (term of countTerms(); track term.label; let first = $first)
@@ -594,6 +601,11 @@
             </dl>
             @if (changeLine(); as line) {
             <p class="change-line">Proposed changes: {{ line }}</p>
+            } @if (adminNotice(); as notice) {
+            <p class="admin-notice">
+              <span class="warn-icon" aria-hidden="true">warning</span>
+              {{ notice }}
+            </p>
             }
             <p class="meta-line">{{ metaLine() }}</p>
           </section>
@@ -625,7 +637,7 @@
                 </button>
                 }
               </nav>
-              @if (hasRejected()) {
+              @if (canDownloadRejected()) {
               <a
                 mat-button
                 class="download-rejected"
@@ -670,6 +682,9 @@
                     } @default {
                     <col />
                     <col />
+                    @if (hasEmailColumn()) {
+                    <col />
+                    }
                     <col />
                     <col />
                     <col />
@@ -700,6 +715,11 @@
                       <th scope="col" class="col-device">
                         {{ profile.imports?.identity.column }}
                       </th>
+                      @if (hasEmailColumn()) {
+                      <th scope="col" class="col-email">
+                        {{ emailColumnLabel() }}
+                      </th>
+                      }
                       <th scope="col" class="col-change">Change</th>
                       <th scope="col" class="col-value">Current value</th>
                       <th scope="col" class="col-value">New value</th>
@@ -709,22 +729,34 @@
                   <tbody>
                     @if (lines().length === 0 && counts()) {
                     <tr class="message-row">
-                      <td [attr.colspan]="view() === 'warnings' ? 3 : 5">
+                      <td
+                        [attr.colspan]="
+                          view() === 'warnings'
+                            ? 3
+                            : view() === 'rejected'
+                              ? 5
+                              : hasEmailColumn()
+                                ? 6
+                                : 5
+                        "
+                      >
                         <div role="status">
                           <p>{{ emptyViewLine() }}</p>
                         </div>
                       </td>
                     </tr>
-                    } @for (line of lines(); track $index) {
+                    } @for (line of lines(); track $index) { @if (!(view() ===
+                    'rejected' && line.groupStart === false)) {
                     <tr>
                       <td class="col-row" data-label="Row">
-                        {{ line.row ?? '' }}
+                        {{ line.groupStart !== false ? (line.row ?? '') : '' }}
                       </td>
                       <td
                         class="col-device"
                         [attr.data-label]="profile.imports?.identity.column"
                       >
-                        @if (profile.imports?.identity.id(line); as id) {
+                        @if (line.groupStart !== false) { @if
+                        (profile.imports?.identity.id(line); as id) {
                         <span class="device-cell">
                           <a
                             class="device-link"
@@ -749,9 +781,27 @@
                           >{{ profile.imports?.identity.missing(line) ?? ''
                           }}</span
                         >
-                        }
+                        } @if (roleText(line); as role) {
+                        <span class="role-chip" [class.admin]="true"
+                          >{{ role }}</span
+                        >
+                        } @if (emailUnderName(line); as email) {
+                        <span class="user-email">{{ email }}</span>
+                        } }
                       </td>
-                      @switch (view()) { @case ('warnings') {
+                      @if (hasEmailColumn() && view() === 'proposed') {
+                      <td
+                        class="col-email"
+                        [attr.data-label]="emailColumnLabel()"
+                      >
+                        <span
+                          class="cut"
+                          [title]="line.groupStart !== false ? emailUnderName(line) : ''"
+                          >{{ line.groupStart !== false ? emailUnderName(line) :
+                          '' }}</span
+                        >
+                      </td>
+                      } @switch (view()) { @case ('warnings') {
                       <td class="col-reason" data-label="Warning">
                         <span class="warn-icon" aria-hidden="true"
                           >warning</span
@@ -816,7 +866,7 @@
                       <td class="col-value"></td>
                       } } }
                     </tr>
-                    }
+                    } }
                   </tbody>
                 </table>
               </div>
@@ -855,16 +905,29 @@
           <div class="action-note error" role="alert">
             <p>{{ error }}</p>
           </div>
+          } @if (reportActionError(); as error) {
+          <div class="action-note error" role="alert">
+            <p>{{ error }}</p>
+          </div>
           }
         </div>
         } @case ('confirm') {
         <div class="step confirm">
+          @if (loadError(); as error) {
+          <div class="action-note error" role="alert">
+            <p>{{ error }}</p>
+          </div>
+          }
           <section class="confirm-main" aria-labelledby="confirm-title">
-            <h3 id="confirm-title">{{ confirmView().title }}</h3>
+            <h3 id="confirm-title" tabindex="-1">{{ confirmView().title }}</h3>
             @if (confirmView().jobs) {
             <p>{{ confirmView().jobs }}</p>
             }
-            <ol class="seq plan" aria-label="Job that Execute creates">
+            <ol
+              class="seq plan"
+              [class.flat-list]="profile.imports?.plan.flatList === true"
+              aria-label="Job that Execute creates"
+            >
               @if (planJobLines().length) {
               <li class="seq-step">
                 <span class="phase-dot" aria-hidden="true">1</span>
@@ -897,6 +960,7 @@
           @for (one of oneWay(); track one.key) {
           <section
             class="one-way"
+            [class.one-way-user]="profile.imports?.plan.blockOneWay === true"
             [attr.aria-labelledby]="'one-way-' + one.key"
           >
             <div class="one-way-head" [id]="'one-way-' + one.key">
@@ -943,6 +1007,11 @@
         </div>
         } @case ('results') {
         <div class="step results">
+          @if (loadError(); as error) {
+          <div class="action-note error" role="alert">
+            <p>{{ error }}</p>
+          </div>
+          }
           <section
             class="report-counts rs-sum"
             aria-labelledby="rs-counts-title"
@@ -1087,13 +1156,14 @@
                     } @for (line of lines(); track $index) {
                     <tr>
                       <td class="col-row" data-label="Row">
-                        {{ line.row ?? '' }}
+                        {{ line.groupStart !== false ? (line.row ?? '') : '' }}
                       </td>
                       <td
                         class="col-device"
                         [attr.data-label]="profile.imports?.identity.column"
                       >
-                        @if (profile.imports?.identity.id(line); as id) {
+                        @if (line.groupStart !== false) { @if
+                        (profile.imports?.identity.id(line); as id) {
                         <span class="device-cell">
                           <a
                             class="device-link"
@@ -1116,7 +1186,7 @@
                           >{{ profile.imports?.identity.missing(line) ?? ''
                           }}</span
                         >
-                        }
+                        } }
                       </td>
                       @if (line.change; as change) { @let cells =
                       values(change); @let chip = this.chip(change); @let result
@@ -1166,7 +1236,13 @@
                           {{ result.chip.label }}
                         </span>
                         } @if (result.failure) {
-                        <span class="outcome-reason">{{ result.failure }}</span>
+                        <span
+                          class="outcome-reason"
+                          [class.tone-warning]="
+                            result.failureTone === 'warning'
+                          "
+                          >{{ result.failure }}</span
+                        >
                         } @for (note of result.notes; track $index) {
                         <span class="outcome-note">{{ note }}</span>
                         }
@@ -1175,7 +1251,28 @@
                       <td class="col-change"></td>
                       <td class="col-value"></td>
                       <td class="col-value"></td>
-                      <td class="col-result"></td>
+                      <td class="col-result">
+                        @if (line.result; as result) {
+                        <span
+                          class="status-chip small"
+                          [class.tone-success]="result.outcomeTone === 'success'"
+                          [class.tone-warning]="result.outcomeTone === 'warning'"
+                          [class.tone-error]="result.outcomeTone === 'error'"
+                          [class.tone-neutral]="result.outcomeTone === 'neutral'"
+                        >
+                          <span class="dot" aria-hidden="true"></span>
+                          {{ result.outcomeLabel }}
+                        </span>
+                        @if (result.note) {
+                        <span
+                          class="outcome-reason"
+                          [class.tone-warning]="
+                            result.noteTone === 'warning'
+                          "
+                          >{{ result.note }}</span
+                        >
+                        } }
+                      </td>
                       }
                     </tr>
                     }
@@ -1383,7 +1480,7 @@
       <button
         mat-stroked-button
         type="button"
-        [disabled]="actionBusy()"
+        [disabled]="actionBusy() || !detailFresh()"
         (click)="revalidate()"
       >
         {{ VALIDATE_AGAIN_LABEL }}
@@ -1395,19 +1492,24 @@
       <button
         mat-stroked-button
         type="button"
-        [disabled]="actionBusy()"
+        [disabled]="actionBusy() || !detailFresh()"
         (click)="cancelImport()"
       >
         {{ CANCEL_IMPORT_LABEL }}
       </button>
-      <button mat-flat-button type="button" (click)="openConfirm()">
+      <button
+        mat-flat-button
+        type="button"
+        [disabled]="!detailFresh()"
+        (click)="openConfirm()"
+      >
         {{ executeLabel() }}
       </button>
       } @case ('expired') {
       <button
         mat-stroked-button
         type="button"
-        [disabled]="actionBusy()"
+        [disabled]="actionBusy() || !detailFresh()"
         (click)="revalidate()"
       >
         {{ VALIDATE_AGAIN_LABEL }}
@@ -1462,10 +1564,10 @@
       </button>
       <button
         mat-flat-button
-        class="destructive"
+        [class.destructive]="needsPhrase()"
         type="button"
         [disabled]="!executeReady()"
-        (click)="execute()"
+        (click)="execute($event)"
       >
         {{ executeBusy() ? 'Executing…' : executeLabel() }}
       </button>

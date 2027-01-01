@@ -224,7 +224,7 @@ export function importUploadPath(mode: DeviceImportMode, name: string): string {
 export function importReportPath(
   imports: string,
   displayId: string,
-  view: DeviceImportReportView,
+  view: DeviceImportReportView | 'not-run',
   page: number,
 ): string {
   return `${imports}/${encodeURIComponent(displayId)}/report?view=${view}&page=${page}`;

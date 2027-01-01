@@ -1,0 +1,130 @@
+/* Users import dialog specifics (S5-F3). The shared dialog keeps its device rules. */
+
+/* The shared repair: the refused header check line carries the error color (scope 2). */
+.check-line.bad {
+  color: var(--etx);
+}
+
+.export-dialog.user-import[data-step='confirm'] {
+  width: 1120px;
+}
+
+.export-dialog.user-import .step.confirm .confirm-main,
+.export-dialog.user-import .step.confirm .one-way,
+.export-dialog.user-import .step.confirm .phrase-field,
+.export-dialog.user-import .step.confirm .error {
+  max-width: 720px;
+}
+
+/* The confirm step shows one bordered list of change kinds, without a numbered dot. */
+.export-dialog.user-import .seq.flat-list {
+  border: 1px solid var(--cc-outline-variant);
+  border-radius: var(--cc-radius-md, 12px);
+  padding: var(--sp-s, 8px) var(--sp-m, 16px);
+  margin: 0;
+  list-style: none;
+}
+
+.export-dialog.user-import .seq.flat-list .seq-step {
+  display: block;
+  padding: 0;
+}
+
+.export-dialog.user-import .seq.flat-list .seq-step > .phase-dot,
+.export-dialog.user-import .seq.flat-list .seq-step::before,
+.export-dialog.user-import .seq.flat-list .seq-step::after {
+  display: none;
+}
+
+.export-dialog.user-import .seq.flat-list .seq-jobs {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* The suspend block: neutral surface and the 3 px warning edge. */
+.export-dialog.user-import .one-way-user {
+  background: var(--cc-surface-container, var(--cc-surface));
+  border: 1px solid var(--cc-outline-variant);
+  border-left: 3px solid var(--cc-warning);
+  border-radius: var(--cc-radius-md, 12px);
+  padding: var(--sp-m, 16px);
+}
+
+.export-dialog.user-import .one-way-user .one-way-head {
+  background: transparent;
+  border: 0;
+  padding: 0 0 var(--sp-s, 8px);
+}
+
+.export-dialog.user-import .one-way-user p {
+  margin: var(--sp-xs, 4px) 0 0;
+}
+
+.export-dialog.user-import .admin-notice {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-xs, 4px);
+  color: var(--cc-warning);
+  margin: 0;
+}
+
+.export-dialog.user-import .role-chip {
+  display: inline-flex;
+  align-items: center;
+  margin-top: var(--sp-xs, 4px);
+  padding: 1px var(--sp-s, 8px);
+  border: 1px solid var(--cc-outline-variant);
+  border-radius: 999px;
+  color: var(--cc-warning);
+  font-size: var(--cc-type-label-small, 11px);
+}
+
+.export-dialog.user-import .user-email {
+  display: none;
+}
+
+.export-dialog.user-import .col-email {
+  min-width: 0;
+}
+
+.export-dialog.user-import .outcome-reason.tone-warning {
+  color: var(--cc-warning);
+}
+
+/* The jobs band has one row (state 18, 19). */
+.export-dialog.user-import .jobs-band .job-items {
+  flex-wrap: nowrap;
+}
+
+.export-dialog.user-import .jobs-band .job-item {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+/* The report and results tables keep their type size and scroll sideways on a narrow screen. */
+@media (max-width: 599px) {
+  .export-dialog.user-import .report-table-wrap {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .export-dialog.user-import .report-table {
+    font-size: var(--cc-type-body-small, 12px);
+  }
+
+  .export-dialog.user-import .user-email {
+    display: block;
+    color: var(--cc-on-surface-variant);
+    font-size: var(--cc-type-body-small, 12px);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* The counts wrap in pairs of sign and number (state 30). */
+  .export-dialog.user-import .count-equation {
+    flex-wrap: wrap;
+    row-gap: var(--sp-xs, 4px);
+  }
+}

@@ -1634,6 +1634,7 @@ test.describe('the browser states of Move to OU', () => {
       'Require password change',
       'Export',
       'Reports',
+      'ImportConnect Google Workspace before you import users.',
     ]);
     // Opening the larger menu still prepares no move.
     await expect(campus.of('prepare')).toEqual([]);

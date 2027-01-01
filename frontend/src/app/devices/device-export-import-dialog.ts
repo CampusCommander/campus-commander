@@ -210,6 +210,7 @@ const EMPTY_RESULT_CELL: ResultCellView = {
     './device-export-import-dialog.css',
     './device-import-dialog.css',
     './device-results-dialog.css',
+    '../users/user-import-dialog.css',
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
@@ -221,6 +222,11 @@ export class ExportImportDialog {
   protected readonly when = signal<WhenChoice>('now');
   protected readonly scheduleState = signal<ScheduleFormState | null>(null);
   protected readonly scheduleBody = signal<JobScheduleBody | null>(null);
+  /**
+   * An entry that enters the confirm step puts focus on the question, never on Execute. A held
+   * key or a double click on the review button therefore cannot run the plan (scope 2).
+   */
+  private confirmFocusPending = false;
   private lastOpen = false;
   private lastStep: DeviceExportDialogStep | null = null;
   constructor() {
@@ -236,7 +242,10 @@ export class ExportImportDialog {
         const entered =
           !this.lastOpen ||
           (step === 'configure' && this.lastStep !== 'configure');
-        this.lastOpen = true;
+        if (open && step === 'confirm' && this.lastStep !== 'confirm') {
+          this.confirmFocusPending = true;
+        }
+        this.lastOpen = open;
         this.lastStep = step;
         if (entered) {
           this.when.set('now');
@@ -254,6 +263,12 @@ export class ExportImportDialog {
       void this.store.submitting();
       void this.store.job()?.status;
       void this.store.helpTopic();
+      if (this.confirmFocusPending) {
+        this.confirmFocusPending = false;
+        this.host.nativeElement
+          .querySelector<HTMLElement>('#confirm-title')
+          ?.focus();
+      }
       this.keepDialogFocus();
     });
   }
@@ -265,6 +280,10 @@ export class ExportImportDialog {
     if (!root) return;
     const active = document.activeElement;
     if (active instanceof HTMLElement && root.contains(active)) return;
+    if (this.store.step() === 'confirm') {
+      root.querySelector<HTMLElement>('#confirm-title')?.focus();
+      return;
+    }
     const actions = Array.from(
       root.querySelectorAll<HTMLElement>(
         '.export-actions button:not([disabled]), .export-actions a.mdc-button',
@@ -595,10 +614,15 @@ export class ExportImportDialog {
   protected readonly SELECTED_FILE_LABEL = IMPORT_SELECTED_FILE_LABEL;
   protected readonly HEADER_PASSED_LINE = IMPORT_HEADER_PASSED_LINE;
   protected readonly START_VALIDATION_LABEL = 'Start validation';
-  protected readonly modes = DEVICE_IMPORT_MODES.map((mode) => ({
-    mode,
-    label: DEVICE_IMPORT_MODE_LABELS[mode],
-  }));
+  protected readonly modes = this.profile.imports?.plan.flatList
+    ? [
+        { mode: 'edit' as DeviceImportMode, label: 'Sync changes' },
+        { mode: 'new' as DeviceImportMode, label: 'Sync all rows' },
+      ]
+    : DEVICE_IMPORT_MODES.map((mode) => ({
+        mode,
+        label: DEVICE_IMPORT_MODE_LABELS[mode],
+      }));
   protected readonly mode = this.store.mode;
   protected readonly importFile = this.store.importFile;
   protected readonly importReady = this.store.importReady;
@@ -746,16 +770,28 @@ export class ExportImportDialog {
     const changes = this.store.reportChanges();
     return changes ? (this.profile.imports?.plan.summary(changes) ?? '') : '';
   });
+  protected readonly adminNotice = computed(() => {
+    const changes = this.store.reportChanges();
+    return changes ? (this.profile.imports?.plan.notice?.(changes) ?? '') : '';
+  });
   protected readonly refreshLine = computed(() => {
     const refresh = this.store.reportRefresh();
     return refresh ? (this.profile.imports?.texts.refresh(refresh) ?? '') : '';
   });
-  protected readonly oldestLine = computed(
-    () =>
-      this.profile.imports?.texts.oldest(
-        this.store.reportRefresh()?.oldestObservedAt ?? null,
-      ) ?? '',
-  );
+  protected readonly oldestLine = computed(() => {
+    const refresh = this.store.reportRefresh();
+    if (
+      this.profile.imports &&
+      refresh &&
+      'staleUsersRead' in refresh &&
+      refresh.staleUsersRead === 0
+    )
+      return '';
+    return (
+      this.profile.imports?.texts.oldest(refresh?.oldestObservedAt ?? null) ??
+      ''
+    );
+  });
   /** The meta line of the report: the mode note, the refresh, and the oldest observation. */
   protected readonly metaLine = computed(() =>
     [
@@ -775,23 +811,36 @@ export class ExportImportDialog {
   protected readonly VALIDATE_AGAIN_LABEL = VALIDATE_AGAIN_LABEL;
   protected readonly view = this.store.reportView;
   protected readonly lines = this.store.reportLines;
-  protected readonly pagerText = computed(() =>
-    reportPagerText(
-      this.store.reportView(),
-      this.store.reportPage(),
-      this.store.reportLines().length,
-      this.store.reportTotals()[this.store.reportView()] ?? 0,
-    ),
+  protected readonly pagerText = computed(() => {
+    const view = this.store.reportView();
+    const page = this.store.reportPage();
+    const shown = this.store.reportEntries();
+    const total = this.store.reportTotals()[view] ?? 0;
+    const custom = this.profile.imports?.reportPager;
+    return custom
+      ? custom(view, page, shown, total)
+      : reportPagerText(view as DeviceImportReportView, page, shown, total);
+  });
+  protected readonly reportEmpty = computed(
+    () =>
+      this.profile.imports?.reportEmpty?.(this.store.reportView()) ??
+      REPORT_EMPTY_LINES[this.store.reportView() as DeviceImportReportView] ??
+      '',
   );
   protected readonly tabs = computed<readonly ReportTabView[]>(() => {
     const totals = this.store.reportTotals();
     const counts = this.store.reportCounts();
-    return REPORT_TABS.map((view) => {
+    const custom = this.profile.imports?.reportTabs;
+    const views = custom ? custom.map((tab) => tab.view) : REPORT_TABS;
+    return views.map((view) => {
       const total =
         totals[view] ?? (view === 'rejected' ? counts?.rejected : null);
+      const label = custom
+        ? (custom.find((tab) => tab.view === view)?.label ?? '')
+        : REPORT_TAB_LABELS[view as DeviceImportReportView];
       return {
-        view,
-        label: REPORT_TAB_LABELS[view],
+        view: view as DeviceImportReportView,
+        label,
         // A missing count is not a count of zero (R4).
         count: total === null || total === undefined ? '' : thousands(total),
       };
@@ -805,9 +854,19 @@ export class ExportImportDialog {
   );
   protected readonly reportLoading = this.store.reportLoading;
   protected readonly reportError = this.store.reportError;
+  protected readonly reportActionError = this.store.actionError;
   protected readonly rejectedHref = this.store.rejectedHref;
+  protected readonly detailFresh = this.store.detailFresh;
+  /** The download link needs rows, a current report, and a current job read (scope 3, 5). */
   protected readonly hasRejected = computed(
-    () => (this.store.reportCounts()?.rejected ?? 0) > 0,
+    () =>
+      this.store.detailFresh() &&
+      !this.store.reportLoading() &&
+      this.store.reportError() === '' &&
+      (this.store.reportCounts()?.rejected ?? 0) > 0,
+  );
+  protected readonly canDownloadRejected = computed(
+    () => this.hasRejected() && this.store.detailFresh(),
   );
   /** The plan state of the action bar, with the expiry read from the clock (states 13 and 19). */
   protected readonly planView = computed(() => {
@@ -872,7 +931,10 @@ export class ExportImportDialog {
   protected readonly NO_UPDATE_VIEW_LINE = NO_UPDATE_VIEW_LINE;
   /** The empty line of the shown view (states 14 and 15). */
   protected readonly emptyViewLine = computed(
-    () => REPORT_EMPTY_LINES[this.view()] ?? '',
+    () =>
+      this.profile.imports?.reportEmpty?.(this.view()) ??
+      REPORT_EMPTY_LINES[this.view() as DeviceImportReportView] ??
+      '',
   );
   protected readonly pageSize = DEVICE_IMPORT_REPORT_PAGE_SIZE;
 
@@ -916,12 +978,21 @@ export class ExportImportDialog {
     };
   });
   /** Execute waits for the typed phrase when the plan holds a one-way change (section 7). */
-  protected readonly executeReady = computed(
-    () =>
+  protected readonly executeReady = computed(() => {
+    const plan = this.store.plan();
+    const fresh = this.store.detailFresh();
+    const unexpired =
+      !!plan &&
+      plan.state === 'open' &&
+      Date.parse(plan.expiresAt) > this.planNow();
+    return (
+      fresh &&
       !this.store.executeBusy() &&
-      this.store.plan()?.state === 'open' &&
-      (!this.needsPhrase() || this.phraseOk()),
-  );
+      !this.store.executeUncertain() &&
+      unexpired &&
+      (!this.needsPhrase() || this.phraseOk())
+    );
+  });
 
   /* ---------- States 17 and 17b: the execution results (design section 8) ---------- */
 
@@ -939,9 +1010,24 @@ export class ExportImportDialog {
     resultChangeUnit(this.resultSum()?.total ?? 0),
   );
   /** The jobs band of the results (states 17 and 17b). */
-  protected readonly resultJobs = computed(() =>
-    resultJobViews(this.store.planJobs()),
-  );
+  protected readonly resultJobs = computed(() => {
+    const jobs = this.store.planJobs();
+    const views = resultJobViews(jobs);
+    const users = this.store.resultUsers();
+    const progress = this.profile.imports?.results.bandProgress;
+    const percent = this.profile.imports?.results.bandPercent;
+    if (!progress && !percent) return views;
+    return views.map((view, index) => {
+      const job = jobs[index];
+      if (!job) return view;
+      return {
+        ...view,
+        action: view.action,
+        progress: progress ? progress(job, users) : view.progress,
+        percent: percent ? percent(job, users) : view.percent,
+      };
+    });
+  });
   /** The live line of state 17, and `Finished <time>` when every job is final (state 17b). */
   protected readonly resultStatus = computed(() =>
     resultEndLine(this.store.planJobs()),
@@ -955,22 +1041,42 @@ export class ExportImportDialog {
   /** The two tabs of the results, each with its count pill (design section 8, ruling 4). */
   protected readonly resultTabs = computed<readonly ReportTabView[]>(() => {
     const totals = this.store.reportTotals();
-    return RESULTS_TABS.map((view) => ({
-      view,
-      label: RESULTS_TAB_LABELS[view],
-      // Both pills count change lines: the view total of the results page. The proposed row
-      // count of `counts` names records, not changes (R2).
-      // A missing count is not a count of zero (R4).
-      count: totals[view] === null ? '' : thousands(totals[view]),
-    }));
+    const custom = this.profile.imports?.results.tabs;
+    const specs = custom
+      ? custom.map((tab) => ({
+          view: tab.view,
+          label: tab.label,
+          labelDefault: '',
+          total: totals[tab.view] ?? null,
+        }))
+      : RESULTS_TABS.map((view) => ({
+          view: view as string,
+          label: RESULTS_TAB_LABELS[view],
+          labelDefault: '',
+          total: totals[view] ?? null,
+        }));
+    return specs
+      .filter(
+        (spec) =>
+          spec.view !== 'not-run' || (spec.total !== null && spec.total > 0),
+      )
+      .map((spec) => ({
+        view: spec.view as DeviceImportReportView,
+        label: spec.label,
+        // A missing count is not a count of zero (R4).
+        count: spec.total === null ? '' : thousands(spec.total),
+      }));
   });
-  protected readonly resultPagerText = computed(() =>
-    resultPagerText(
-      this.store.reportPage(),
-      this.store.reportLines().length,
-      this.store.reportTotals()[this.store.reportView()] ?? 0,
-    ),
-  );
+  protected readonly resultPagerText = computed(() => {
+    const view = this.store.reportView();
+    const page = this.store.reportPage();
+    const shown = this.store.reportEntries();
+    const total = this.store.reportTotals()[view] ?? 0;
+    const custom = this.profile.imports?.results.pager;
+    return custom
+      ? custom(view as 'proposed' | 'failed' | 'not-run', page, shown, total)
+      : resultPagerText(page, shown, total);
+  });
   protected readonly resultEmptyLine = computed(() =>
     this.store.resultsView() === 'failed'
       ? REPORT_EMPTY_LINES.failed
@@ -996,10 +1102,28 @@ export class ExportImportDialog {
     this.store.backToReview();
   }
 
-  protected execute(): void {
+  protected execute(event?: Event): void {
+    if (event instanceof MouseEvent && event.detail > 1) return;
     if (!this.executeReady()) return;
     void this.store.execute();
   }
+
+  /** The role chip of a proposed or warning line (under the name). */
+  protected roleText(line: ExportImportTypes['line']): string {
+    return this.profile.imports?.identity.role?.(line) ?? '';
+  }
+  /** The email under the name on a narrow screen, when the view shows it. */
+  protected emailUnderName(line: ExportImportTypes['line']): string {
+    const views = this.profile.imports?.identity.emailViews ?? ['proposed'];
+    if (!views.includes(this.view())) return '';
+    return this.profile.imports?.identity.email?.(line) ?? '';
+  }
+  protected readonly hasEmailColumn = computed(
+    () => !!this.profile.imports?.identity.emailColumn,
+  );
+  protected readonly emailColumnLabel = computed(
+    () => this.profile.imports?.identity.emailColumn ?? '',
+  );
 
   /** The typed phrase field of state 16. */
   protected typed(event: Event): void {
@@ -1111,7 +1235,7 @@ export class ExportImportDialog {
     this.store.importAgain();
   }
 
-  protected setView(view: DeviceImportReportView): void {
+  protected setView(view: import('./export-import-profile').ImportView): void {
     void this.store.setReportView(view);
   }
 

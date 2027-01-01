@@ -474,7 +474,7 @@ describe('UserExportDialog (behaviors 2 and 6)', () => {
     );
   });
 
-  it('shows only Export and Reports in help and opens the current purpose', async () => {
+  it('shows the four topics in help and opens the current purpose', async () => {
     const { store, render, panel, text } = setup();
     store.openReport(48, ['fullName']);
     await render();
@@ -489,11 +489,25 @@ describe('UserExportDialog (behaviors 2 and 6)', () => {
     const topics = [
       ...(panel()?.querySelectorAll('app-device-export-help button') ?? []),
     ].map((topic) => topic.textContent?.replace(/\s+/g, ' ').trim());
-    expect(topics).toEqual(['Export', 'Reports']);
+    expect(topics).toEqual(['Export', 'Reports', 'Import', 'Review']);
     expect(text()).toContain('Reports writes the visible grid columns');
     expect(text()).toContain('A report holds at most 50,000 users.');
     expect(text()).toContain('A report cannot be imported.');
-    expect(text()).not.toContain('Import a file');
+    expect(text()).not.toContain('A file from Drive');
+    panel()
+      ?.querySelectorAll<HTMLButtonElement>('app-device-export-help button')
+      .forEach((topic) => {
+        if (topic.textContent?.trim() === 'Import') topic.click();
+      });
+    await render();
+    expect(text()).toContain('Import changes existing users only.');
+    panel()
+      ?.querySelectorAll<HTMLButtonElement>('app-device-export-help button')
+      .forEach((topic) => {
+        if (topic.textContent?.trim() === 'Review') topic.click();
+      });
+    await render();
+    expect(text()).toContain('Nothing reaches Google before Execute.');
   });
 
   it('closes on Escape without cancelling work and restores nothing dangerous', async () => {

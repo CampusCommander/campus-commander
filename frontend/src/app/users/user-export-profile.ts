@@ -1,12 +1,14 @@
 import {
   userExportReceiptSchema,
+  type UserAttributeCategories,
   type UserExportRequest,
+  type UserImportSummary,
   type UserReportColumn,
 } from '@campus/application-contracts';
 import type {
   ExportImportProfile,
   ExportImportTypes,
-  ImportLine,
+  ImportProfile,
 } from '../devices/export-import-profile';
 import {
   USER_EXPORT_HELP_TOPICS,
@@ -21,6 +23,7 @@ import {
   userExportOmittedText,
   userReportColumnLabel,
 } from './user-export-messages';
+import { userImportProfile, type UserImportLine } from './user-import-profile';
 import type { UserAttributeColumn } from './user-fields';
 
 /** The types that the user export gives the shared export store and dialog. */
@@ -28,22 +31,30 @@ export interface UserExportTypes extends ExportImportTypes {
   readonly source: Pick<UserExportRequest, 'gridId' | 'tabId' | 'sort'>;
   readonly request: UserExportRequest;
   readonly column: UserReportColumn;
-  /** The user export has no import, so these members are never read. */
-  readonly changes: never;
-  readonly refresh: { readonly oldestObservedAt: string | null };
-  readonly line: ImportLine;
+  /** The proposed changes of the user import plan. */
+  readonly changes: UserImportSummary;
+  readonly refresh: {
+    readonly staleUsersRead: number;
+    readonly oldestObservedAt: string | null;
+  };
+  readonly line: UserImportLine;
 }
 
 /** The noun of the Users grid. */
 export const USER_NOUN = Object.freeze({ one: 'user', many: 'users' });
 
 /**
- * The profile of the Users grid export. It has no import member, and turns the Sheet,
- * schedule and Drive controls off (S5-F2 scope item 2).
+ * The profile of the Users grid export and import. It turns the Sheet, schedule and Drive
+ * controls off (S5-F2 scope item 2, R24).
  */
 export function userExportProfile(
   attributes: () => readonly UserAttributeColumn[],
+  categories: () => UserAttributeCategories | null = () => null,
 ): ExportImportProfile<UserExportTypes> {
+  const imports: ImportProfile<UserExportTypes> = userImportProfile(
+    attributes,
+    categories,
+  );
   return {
     drive: false,
     sheet: false,
@@ -75,6 +86,7 @@ export function userExportProfile(
     },
     columnLabel: (column) => userReportColumnLabel(column, attributes()),
     help: USER_EXPORT_HELP_TOPICS,
+    imports,
   };
 }
 

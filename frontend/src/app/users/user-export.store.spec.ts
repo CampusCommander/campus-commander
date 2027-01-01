@@ -18,6 +18,25 @@ import { UserExportStore } from './user-export.store';
 import { UsersStore } from './users.store';
 import type { UserAttributeColumn } from './user-fields';
 
+const IMPORT_ACTIONS = [
+  'users:read',
+  'users:write',
+  'users:bulk-actions',
+  'users:export',
+] as const;
+
+// jsdom has no Blob.arrayBuffer; browsers do. The dialog header read uses it.
+if (typeof Blob.prototype.arrayBuffer !== 'function') {
+  Blob.prototype.arrayBuffer = function arrayBuffer(this: Blob) {
+    return new Promise<ArrayBuffer>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as ArrayBuffer);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsArrayBuffer(this);
+    });
+  };
+}
+
 const PERSON = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const TAB = '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10';
 const THREE = ['users:read', 'users:bulk-actions', 'users:export'] as const;
@@ -208,6 +227,7 @@ function setup(
   const attributes = signal<readonly UserAttributeColumn[]>(
     options.attributes ?? [gradeLevel, homeroom],
   );
+  const categories = signal<null>(null);
   const selectedCount = signal(options.selectedCount ?? 48);
   const selectionRevision = signal(0);
   const users: {
@@ -215,6 +235,7 @@ function setup(
     offline: typeof offline;
     view: typeof view;
     attributes: typeof attributes;
+    categories: typeof categories;
     selectedCount: typeof selectedCount;
     selection: { revision: typeof selectionRevision };
     selectionTab: string;
@@ -223,6 +244,7 @@ function setup(
     offline,
     view,
     attributes,
+    categories,
     selectedCount,
     selection: { revision: selectionRevision },
     selectionTab: TAB,
@@ -340,7 +362,7 @@ afterEach(() => {
 });
 
 describe('the user export profile (S5-F2 scope item 2)', () => {
-  it('turns off Drive, Sheets and schedule and carries no import', () => {
+  it('turns off Drive, Sheets and schedule and fills imports (S5-F3)', () => {
     const { store } = setup();
     const profile = store.profile;
     expect(profile.drive).toBe(false);
@@ -348,11 +370,17 @@ describe('the user export profile (S5-F2 scope item 2)', () => {
     expect(profile.schedule).toBe(false);
     expect(profile.plainFormat).toBe(true);
     expect(profile.fileExpires).toBe(false);
-    expect(profile.imports ?? null).toBeNull();
+    expect(profile.imports).not.toBeNull();
     expect(profile.routes.exports).toBe('/api/users/exports');
+    expect(profile.imports!.routes.imports).toBe('/api/users/imports');
     expect(profile.actions.export).toBe('export-users');
-    expect(profile.help.map((topic) => topic.id)).toEqual(['export', 'report']);
-    expect(JSON.stringify(profile.help)).not.toContain('"Import"');
+    expect(profile.imports!.actions.validate).toBe('validate-user-import');
+    expect(profile.help.map((topic) => topic.id)).toEqual([
+      'export',
+      'report',
+      'import',
+      'review',
+    ]);
   });
 
   it('builds the exact POST body for edit and report and drops extra choices', () => {
@@ -1793,5 +1821,418 @@ describe('page exit fences grid-started work (S5-F2 F5)', () => {
     expect(store.open()).toBe(true);
     expect(store.job()?.displayId).toBe('EXP-001');
     expect(posts(request)).toHaveLength(1);
+  });
+});
+
+/* ---------- S5-F3 import (Users grid) ---------- */
+
+const IMPORT_PLAN = () => ({
+  planId: '11111111-1111-4111-8111-111111111111',
+  revision: 1,
+  state: 'open' as const,
+  expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+  changedBy: null,
+  changedAt: null,
+});
+
+const importDetail = (overrides: Record<string, unknown> = {}): JobDetail =>
+  jobDetailSchema.parse({
+    ...userJob(),
+    displayId: 'IMP-001',
+    action: 'validate-user-import',
+    entityType: 'user',
+    exportFile: null,
+    exportSummary: null,
+    importSummary: {
+      mode: 'sync-changes',
+      planState: 'open',
+      proposed: 1,
+      rejected: 0,
+      refusal: null,
+    },
+    importSource: {
+      name: 'users.csv',
+      sourceType: 'csv',
+      sizeBytes: 120,
+      rowsRead: 1,
+      candidateRows: 1,
+      tabTitle: null,
+      refusalText: null,
+    },
+    plan: IMPORT_PLAN(),
+    importDisplayId: null,
+    planJobs: null,
+    executionCounts: null,
+    ...overrides,
+  });
+
+const importReport = (overrides: Record<string, unknown> = {}) => ({
+  jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+  displayId: 'IMP-001',
+  view: 'proposed',
+  page: 0,
+  pageCount: 1,
+  total: 1,
+  rows: [
+    {
+      row: 2,
+      userId: 'u-1',
+      userName: 'Ada Example',
+      primaryEmail: 'ada@example.org',
+      googleRole: null,
+      changes: [
+        { type: 'status', currentValue: 'active', newValue: 'suspended' },
+      ],
+      reasons: [],
+      warnings: [],
+      notRun: null,
+    },
+  ],
+  counts: {
+    rows: 1,
+    unchanged: 0,
+    noChangeNeeded: 0,
+    proposed: 1,
+    rejected: 0,
+  },
+  refresh: { staleUsersRead: 0, oldestObservedAt: null },
+  summary: {
+    changes: 1,
+    attributeChanges: 0,
+    attributeUsers: 0,
+    moves: 0,
+    reactivations: 0,
+    suspensions: 1,
+    googleAdministrators: 0,
+    suspendedAdministrators: 0,
+    suspendedNames: ['Ada Example'],
+  },
+  plan: IMPORT_PLAN(),
+  ...overrides,
+});
+
+const importFile = () =>
+  new File(
+    [
+      'User ID,Name,Primary email,Current status,New status,Organization unit,Checksum\r\nu-1,Ada Example,ada@example.org,ACTIVE,SUSPENDED,,x\r\n',
+    ],
+    'users.csv',
+  );
+
+const reportFor = (path: string) => {
+  const view = new URL(path, 'http://x').searchParams.get('view') ?? 'proposed';
+  if (view === 'proposed') return importReport();
+  return importReport({ view, total: 0, rows: [], pageCount: 1 });
+};
+
+const importResponder =
+  (
+    extra?: (
+      path: string,
+      body?: unknown,
+    ) => Response | Promise<Response> | undefined,
+  ) =>
+  async (path: string, body?: unknown): Promise<Response> => {
+    const handled = extra?.(path, body);
+    if (handled) return handled;
+    if (path === '/api/jobs/IMP-001') return Response.json(importDetail());
+    if (path.startsWith('/api/users/imports/IMP-001/report'))
+      return Response.json(reportFor(path));
+    if (path.startsWith('/api/users/imports?') || path === '/api/users/imports')
+      return Response.json(
+        {
+          jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+          displayId: 'IMP-001',
+          status: 'accepted',
+          mode: 'sync-changes',
+          name: 'users.csv',
+          sizeBytes: 120,
+        },
+        { status: 201 },
+      );
+    if (path.endsWith('/cancel'))
+      return Response.json({ plan: { ...IMPORT_PLAN(), state: 'cancelled' } });
+    if (path.endsWith('/revalidate'))
+      return Response.json(
+        {
+          jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+          displayId: 'IMP-001',
+          status: 'accepted',
+          mode: 'sync-changes',
+          name: 'users.csv',
+          sizeBytes: 120,
+        },
+        { status: 201 },
+      );
+    if (path.endsWith('/execute'))
+      return Response.json({
+        plan: { ...IMPORT_PLAN(), state: 'executed' },
+        receipt: {
+          jobId: '22222222-2222-4222-8222-222222222222',
+          displayId: 'CHG-001',
+          action: 'apply-user-import',
+          status: 'accepted',
+          userCount: 1,
+        },
+        notRunCount: 0,
+      });
+    return Response.json({}, { status: 404 });
+  };
+
+const openImportPlan = async () => {
+  const grid = setup({
+    actions: IMPORT_ACTIONS,
+    respond: importResponder(),
+  });
+  grid.store.openLanding('IMP-001');
+  await flush();
+  await flush();
+  expect(grid.store.open()).toBe(true);
+  expect(grid.store.step()).toBe('report');
+  return grid;
+};
+
+const callsTo = (request: ReturnType<typeof vi.fn>, suffix: string) =>
+  request.mock.calls.filter(([path]) => String(path).includes(suffix));
+
+const setRights = (
+  grid: ReturnType<typeof setup>,
+  actions: readonly string[],
+) => {
+  grid.session.update((session) => ({
+    ...session,
+    identity: {
+      ...session.identity,
+      grants: actions.map((action) => ({
+        action,
+        scope: { kind: 'platform' as const },
+      })),
+      assetCoverage: actions.map((action) => ({
+        action,
+        coverage: 'scoped' as const,
+      })),
+    },
+  }));
+};
+
+describe('import send guard (S5-F3 scope 4)', () => {
+  it('sends nothing for each term on each of the four sends', async () => {
+    const terms: {
+      name: string;
+      mutate: (grid: ReturnType<typeof setup>) => void;
+    }[] = [
+      { name: 'offline', mutate: (g) => g.offline.set(true) },
+      {
+        name: 'users:write',
+        mutate: (g) =>
+          setRights(g, ['users:read', 'users:bulk-actions', 'users:export']),
+      },
+      {
+        name: 'users:bulk-actions',
+        mutate: (g) =>
+          setRights(g, ['users:read', 'users:write', 'users:export']),
+      },
+      {
+        name: 'person',
+        mutate: (g) =>
+          g.session.update((s) => ({
+            ...s,
+            identity: {
+              ...s.identity,
+              id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            },
+          })),
+      },
+      {
+        name: 'permission version',
+        mutate: (g) =>
+          g.session.update((s) => ({
+            ...s,
+            identity: { ...s.identity, permissionVersion: 2 },
+          })),
+      },
+      {
+        name: 'connection generation',
+        mutate: (g) =>
+          g.users.sync.update((s) => (s ? { ...s, generation: 2 } : s)),
+      },
+      {
+        name: 'customer',
+        mutate: (g) =>
+          g.users.sync.update((s) => (s ? { ...s, customerId: 'C0999' } : s)),
+      },
+      { name: 'no connection', mutate: (g) => g.users.sync.set(null) },
+    ];
+    for (const term of terms) {
+      // Upload.
+      {
+        const grid = setup({
+          actions: IMPORT_ACTIONS,
+          respond: importResponder(),
+        });
+        grid.store.openImport();
+        await grid.store.chooseImportFile(importFile());
+        await flush();
+        term.mutate(grid);
+        const before = callsTo(grid.request, '/api/users/imports').length;
+        expect(await grid.store.startValidation(), term.name).toBe(false);
+        expect(callsTo(grid.request, '/api/users/imports').length).toBe(before);
+        expect(grid.store.uploadError(), term.name).not.toBe('');
+      }
+      // Cancel import.
+      {
+        const grid = await openImportPlan();
+        term.mutate(grid);
+        const before = callsTo(grid.request, '/cancel').length;
+        expect(await grid.store.cancelImport()).toBe(false);
+        expect(callsTo(grid.request, '/cancel').length).toBe(before);
+        expect(grid.store.actionError()).not.toBe('');
+      }
+      // Validate again.
+      {
+        const grid = await openImportPlan();
+        term.mutate(grid);
+        const before = callsTo(grid.request, '/revalidate').length;
+        expect(await grid.store.revalidate()).toBe(false);
+        expect(callsTo(grid.request, '/revalidate').length).toBe(before);
+        expect(grid.store.actionError()).not.toBe('');
+      }
+      // Execute.
+      {
+        const grid = await openImportPlan();
+        grid.store.typedPhrase.set('SUSPEND');
+        term.mutate(grid);
+        const before = callsTo(grid.request, '/execute').length;
+        expect(await grid.store.execute()).toBe(false);
+        expect(callsTo(grid.request, '/execute').length).toBe(before);
+        expect(grid.store.executeError()).not.toBe('');
+      }
+    }
+  });
+
+  it('accepts an immediate second click once only for the upload start', async () => {
+    const grid = setup({ actions: IMPORT_ACTIONS, respond: importResponder() });
+    grid.store.openImport();
+    await grid.store.chooseImportFile(importFile());
+    await flush();
+    const first = grid.store.startValidation();
+    const second = grid.store.startValidation();
+    expect(await Promise.all([first, second])).toEqual([true, false]);
+    expect(callsTo(grid.request, '/api/users/imports')).toHaveLength(1);
+  });
+});
+
+describe('own user import detail (S5-F3 scope 5)', () => {
+  it.each([
+    ['display ID', { displayId: 'IMP-002' }],
+    ['action', { action: 'validate-device-import' }],
+    ['entity type', { entityType: 'device' }],
+    [
+      'requester',
+      {
+        requestedBy: {
+          id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+          displayName: 'Other',
+        },
+      },
+    ],
+    [
+      'source type',
+      {
+        importSource: {
+          name: 'users.csv',
+          sourceType: 'drive-csv',
+          sizeBytes: 120,
+          rowsRead: 1,
+          candidateRows: 1,
+          tabTitle: null,
+          refusalText: null,
+        },
+      },
+    ],
+  ])('refuses an import with another %s', async (_, overrides) => {
+    const grid = setup({
+      actions: IMPORT_ACTIONS,
+      respond: importResponder((path) =>
+        path === '/api/jobs/IMP-001'
+          ? Response.json(importDetail(overrides))
+          : undefined,
+      ),
+    });
+    grid.store.openLanding('IMP-001');
+    await flush();
+    expect(grid.store.open()).toBe(false);
+    expect(grid.store.job()).toBeNull();
+    expect(grid.store.reportLines()).toEqual([]);
+    expect(grid.store.plan()).toBeNull();
+    expect(callsTo(grid.request, '/report')).toHaveLength(0);
+  });
+
+  it('opens the valid user import report of this requester', async () => {
+    const grid = await openImportPlan();
+    expect(grid.store.job()?.displayId).toBe('IMP-001');
+    expect(grid.store.plan()?.state).toBe('open');
+    expect(grid.store.reportLines().length).toBeGreaterThan(0);
+  });
+
+  it('shows no row, link or plan button on reopen before the current read passes', async () => {
+    const grid = await openImportPlan();
+    const before = grid.store.reportLines().length;
+    expect(before).toBeGreaterThan(0);
+    let release: (value: Response) => void = () => undefined;
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    let hold = true;
+    grid.request.mockImplementation(async (path: string) => {
+      if (path === '/api/jobs/IMP-001' && hold) {
+        hold = false;
+        return held;
+      }
+      return importResponder()(path);
+    });
+    grid.store.close();
+    grid.store.openImport();
+    expect(grid.store.open()).toBe(true);
+    expect(grid.store.reportLines()).toEqual([]);
+    expect(grid.store.reportCounts()).toBeNull();
+    expect(grid.store.plan()).toBeNull();
+    expect(grid.store.detailFresh()).toBe(false);
+    expect(grid.store.loading()).toBe(true);
+    release(Response.json(importDetail()));
+    await flush();
+    await flush();
+    expect(grid.store.detailFresh()).toBe(true);
+    expect(grid.store.reportLines().length).toBeGreaterThan(0);
+  });
+
+  it('reads the job again and holds Execute uncertain after a 503, invalid answer or lost answer', async () => {
+    for (const kind of ['503', 'invalid', 'lost'] as const) {
+      const grid = setup({
+        actions: IMPORT_ACTIONS,
+        respond: importResponder((path) => {
+          if (!path.endsWith('/execute')) return undefined;
+          if (kind === '503')
+            return Response.json({ reason: 'unavailable' }, { status: 503 });
+          if (kind === 'invalid') return Response.json({ wrong: true });
+          throw new Error('network lost');
+        }),
+      });
+      grid.store.openLanding('IMP-001');
+      await flush();
+      await flush();
+      expect(grid.store.step()).toBe('report');
+      grid.store.typedPhrase.set('SUSPEND');
+      const before = callsTo(grid.request, '/api/jobs/IMP-001').length;
+      expect(await grid.store.execute()).toBe(false);
+      expect(grid.store.executeUncertain()).toBe(true);
+      expect(grid.store.executeError()).not.toBe('');
+      await flush();
+      await flush();
+      expect(callsTo(grid.request, '/api/jobs/IMP-001').length).toBeGreaterThan(
+        before,
+      );
+      expect(grid.store.executeUncertain()).toBe(false);
+    }
   });
 });

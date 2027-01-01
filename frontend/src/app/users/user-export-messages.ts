@@ -18,6 +18,10 @@ import type { UpdateDeviceNote } from '../devices/device-update-messages';
 import type { ExportHelpTopic } from '../devices/device-export-messages';
 import type { HelpBlock, HelpTopic } from '../devices/export-import-profile';
 import type { UserAttributeColumn } from './user-fields';
+import {
+  USER_IMPORT_IMPORT_TOPIC,
+  USER_IMPORT_REVIEW_TOPIC,
+} from './user-import-messages';
 
 /** The menu label of the user Export entry (reuses the built label). */
 export const USER_EXPORT_ENTRY_LABEL = EXPORT_ENTRY_LABEL;
@@ -207,7 +211,7 @@ const EXPORT_HELP_COLUMNS: readonly (readonly [string, string])[] =
 const EXPORT_HELP_BLOCKS: readonly HelpBlock[] = Object.freeze([
   {
     kind: 'paragraph',
-    text: 'Export writes one row per selected user.',
+    text: 'Export writes one row per selected user. Edit the file, then import it.',
   },
   { kind: 'heading', text: 'Columns' },
   {
@@ -223,6 +227,7 @@ const EXPORT_HELP_BLOCKS: readonly HelpBlock[] = Object.freeze([
       '[clear] empties a custom attribute.',
       'New status and Organization unit cannot be cleared.',
       'A User ID starts with ID-. The prefix keeps every digit in a spreadsheet.',
+      'The Import topic lists the status codes and the forms of the attribute cells.',
     ],
   },
   { kind: 'heading', text: 'Limits' },
@@ -259,6 +264,8 @@ export const USER_EXPORT_HELP_TOPICS: readonly HelpTopic[] = Object.freeze([
     label: USER_REPORT_ENTRY_LABEL,
     blocks: REPORT_HELP_BLOCKS,
   },
+  USER_IMPORT_IMPORT_TOPIC,
+  USER_IMPORT_REVIEW_TOPIC,
 ]);
 
 /** The line about the selected users that the job leaves out, with a real count. */
