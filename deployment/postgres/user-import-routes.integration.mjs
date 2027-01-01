@@ -978,19 +978,13 @@ export async function qualifyUserImportRoutes({
           const before = await statsOf(A);
           const filesBefore = await filesUnder();
           const startsBefore = starts.length;
-          const savedConnection = await adminRow(
-            'SELECT to_jsonb(c) AS row FROM cc.google_connection c WHERE singleton',
-          );
+          const savedSync = usersService.sync;
           let refused;
           try {
-            await admin('DELETE FROM cc.google_connection WHERE singleton');
+            usersService.sync = async () => null;
             refused = await upload(A, csvMain);
           } finally {
-            await admin(
-              `INSERT INTO cc.google_connection
-               SELECT r.* FROM jsonb_populate_record(NULL::cc.google_connection,$1::jsonb) r`,
-              [savedConnection.row],
-            );
+            usersService.sync = savedSync;
           }
           assert.equal(refused.status, 409, refused.text);
           assert.equal(refused.answer.reason, 'connection-required');
