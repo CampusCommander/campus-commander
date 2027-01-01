@@ -8,6 +8,11 @@ import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { afterEach, vi } from 'vitest';
 import type { DeviceRow } from '@campus/application-contracts';
+import type {
+  SelectionSpec,
+  ServerSideSelectionProvider,
+  SsrmSelectionService,
+} from '@libregrid/server-side-selection';
 import {
   detailsKeyHandler,
   deviceColumnDefs,
@@ -478,6 +483,10 @@ function mounted(
     saved?: EntityColumnLayout;
     entries?: Record<string, string>;
   } = {},
+  selection: {
+    provider?: ServerSideSelectionProvider;
+    selectedView?: boolean;
+  } = {},
 ) {
   const storage = new LayoutStorage();
   for (const [key, value] of Object.entries(initial.entries ?? {}))
@@ -488,13 +497,12 @@ function mounted(
       JSON.stringify(initial.saved),
     );
   vi.stubGlobal(COLUMN_LAYOUT_STORAGE_GLOBAL, storage);
+  const session = signal(principal ? { identity: { id: principal } } : null);
   TestBed.configureTestingModule({
     providers: [
       {
         provide: AuthStore,
-        useValue: {
-          session: signal(principal ? { identity: { id: principal } } : null),
-        },
+        useValue: { session },
       },
       {
         provide: DevicesStore,
@@ -518,14 +526,21 @@ function mounted(
   const loadPending = vi.fn().mockResolvedValue([]);
   fixture.componentRef.setInput('loadPending', loadPending);
   fixture.componentRef.setInput('selection', {
-    provider: {} as never,
+    provider: selection.provider ?? ({} as never),
     tabId: '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
   });
+  if (selection.selectedView)
+    fixture.componentRef.setInput('selectedView', true);
   if (initial.state) fixture.componentRef.setInput('state', initial.state);
   const saveState = vi.fn();
   fixture.componentRef.setInput('saveState', saveState);
   const retryServerSideLoads = vi.fn();
-  const setGridOption = vi.fn();
+  const gridOptions: Record<string, unknown> = {
+    ssrmSelectionViewActive: selection.selectedView === true,
+  };
+  const setGridOption = vi.fn((name: string, value: unknown) => {
+    gridOptions[name] = value;
+  });
   const setFilterModel = vi.fn();
   let rowGroups = ['orgUnitPath'];
   const setRowGroupColumns = vi.fn((ids: string[]) => {
@@ -614,7 +629,7 @@ function mounted(
     resetColumnState,
     refreshServerSide,
     retryServerSideLoads,
-    getGridOption: () => false,
+    getGridOption: (name: string) => gridOptions[name] ?? false,
   };
   (fixture.componentInstance as unknown as { api: unknown }).api = api;
   fixture.detectChanges();
@@ -628,6 +643,10 @@ function mounted(
         onStateUpdated: (event: { sources: string[] }) => void;
         onGridPreDestroyed: (event: unknown) => void;
         getColumnMenuItems: (params: { defaultItems: string[] }) => string[];
+        ssrmSelection: {
+          provider: ServerSideSelectionProvider;
+          onReady: (service: SsrmSelectionService) => void;
+        };
       };
     }
   ).options;
@@ -660,6 +679,8 @@ function mounted(
     columnState: () => columnState,
     definition,
     principal,
+    session,
+    ssrmSelection: options.ssrmSelection,
   };
 }
 
@@ -1267,4 +1288,214 @@ it('D G12 keeps the entry at Reset Columns during the pending view', () => {
   fixture.detectChanges();
   vi.advanceTimersByTime(300);
   expect(storage.items.has(key)).toBe(false);
+});
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve: (value: T) => void = () => undefined;
+  let reject: (reason: unknown) => void = () => undefined;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const selectionSpec = (selectedCount: number): SelectionSpec => ({
+  terms: [],
+  selectedCount,
+});
+
+const selectionTab = {
+  gridId: 'devices',
+  tabId: '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+};
+
+/** The selection service of a grid whose spec answers one held promise. */
+function pendingSelection() {
+  const pending = deferred<SelectionSpec>();
+  const provider: ServerSideSelectionProvider = {
+    getSpec: vi.fn(() => pending.promise),
+    applyOps: vi.fn().mockResolvedValue(undefined),
+    resolveSelected: vi.fn().mockResolvedValue({}),
+  };
+  const state: { spec?: SelectionSpec; active: boolean } = { active: false };
+  const enter = vi.fn(() => {
+    if ((state.spec?.selectedCount ?? 0) > 0) state.active = true;
+  });
+  const exit = vi.fn(() => {
+    state.active = false;
+  });
+  const service = {
+    attachFooter: vi.fn(),
+    getSpec: () => state.spec,
+    isViewActive: () => state.active,
+    enterViewMode: enter,
+    exitViewMode: exit,
+    refresh: vi.fn(),
+  } as unknown as SsrmSelectionService;
+  return { pending, provider, state, service, enter, exit };
+}
+
+/** A grid that wants Show All Selected, with its selection service ready. */
+function waitingGrid(principal: string | null = null) {
+  const selection = pendingSelection();
+  const grid = mounted(
+    principal,
+    {},
+    {
+      provider: selection.provider,
+      selectedView: true,
+    },
+  );
+  grid.ready();
+  grid.setGridOption.mockClear();
+  grid.refreshServerSide.mockClear();
+  grid.ssrmSelection.onReady(selection.service);
+  return { ...selection, grid };
+}
+
+/** Reads the spec through the grid's provider, as LibreGrid would. */
+function readSpec(
+  grid: ReturnType<typeof mounted>,
+  state: { spec?: SelectionSpec },
+  pending: Deferred<SelectionSpec>,
+  spec: SelectionSpec,
+): Promise<void> {
+  const reading = grid.ssrmSelection.provider
+    .getSpec(selectionTab)
+    .then((answer) => {
+      state.spec = answer;
+    });
+  pending.resolve(spec);
+  return reading.then(() => Promise.resolve());
+}
+
+function failedSpec(
+  grid: ReturnType<typeof mounted>,
+  pending: Deferred<SelectionSpec>,
+): Promise<void> {
+  const reading = grid.ssrmSelection.provider.getSpec(selectionTab).then(
+    () => undefined,
+    () => undefined,
+  );
+  pending.reject(new Error('selection read failed'));
+  return reading.then(() => Promise.resolve());
+}
+
+const viewOptionCalls = (setGridOption: ReturnType<typeof vi.fn>) =>
+  setGridOption.mock.calls.filter(
+    ([name]) => name === 'ssrmSelectionViewActive',
+  );
+
+it('keeps Show All Selected while the selection count is unknown', async () => {
+  const { grid, state, pending, enter, service } = waitingGrid();
+  expect(enter).not.toHaveBeenCalled();
+  expect(viewOptionCalls(grid.setGridOption)).toEqual([]);
+  expect(grid.refreshServerSide).not.toHaveBeenCalled();
+
+  await readSpec(grid, state, pending, selectionSpec(2));
+
+  expect(enter).toHaveBeenCalledTimes(1);
+  expect(service.isViewActive()).toBe(true);
+  expect(viewOptionCalls(grid.setGridOption)).toEqual([]);
+  expect(grid.refreshServerSide).not.toHaveBeenCalled();
+});
+
+it('shows all records when the selection count is zero', async () => {
+  const { grid, state, pending, enter, service } = waitingGrid();
+  await readSpec(grid, state, pending, selectionSpec(0));
+
+  expect(enter).not.toHaveBeenCalled();
+  expect(service.isViewActive()).toBe(false);
+  expect(grid.setGridOption).toHaveBeenCalledWith(
+    'ssrmSelectionViewActive',
+    false,
+  );
+  expect(grid.refreshServerSide).toHaveBeenCalledTimes(1);
+});
+
+it('shows all records when the selection read fails', async () => {
+  const { grid, pending, enter, service } = waitingGrid();
+  await failedSpec(grid, pending);
+
+  expect(enter).not.toHaveBeenCalled();
+  expect(service.isViewActive()).toBe(false);
+  expect(grid.setGridOption).toHaveBeenCalledWith(
+    'ssrmSelectionViewActive',
+    false,
+  );
+  expect(grid.refreshServerSide).toHaveBeenCalledTimes(1);
+});
+
+it('changes nothing when the grid closes before the selection spec answers', async () => {
+  const { grid, state, pending, enter } = waitingGrid();
+  const reading = grid.ssrmSelection.provider.getSpec(selectionTab).then(
+    (answer) => {
+      state.spec = answer;
+    },
+    () => undefined,
+  );
+  grid.fixture.destroy();
+  pending.resolve(selectionSpec(2));
+  await reading;
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(enter).not.toHaveBeenCalled();
+  expect(viewOptionCalls(grid.setGridOption)).toEqual([]);
+  expect(grid.refreshServerSide).not.toHaveBeenCalled();
+});
+
+it('changes nothing when another person signs in before the selection spec answers', async () => {
+  const { grid, state, pending, enter } = waitingGrid('person-one');
+  const reading = grid.ssrmSelection.provider.getSpec(selectionTab).then(
+    (answer) => {
+      state.spec = answer;
+    },
+    () => undefined,
+  );
+  grid.session.set({ identity: { id: 'person-two' } });
+  grid.fixture.detectChanges();
+  pending.resolve(selectionSpec(2));
+  await reading;
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(enter).not.toHaveBeenCalled();
+  expect(viewOptionCalls(grid.setGridOption)).toEqual([]);
+  expect(grid.refreshServerSide).not.toHaveBeenCalled();
+});
+
+it('changes nothing when the person leaves the view before the selection spec answers', async () => {
+  const { grid, state, pending, enter } = waitingGrid();
+  grid.fixture.componentRef.setInput('selectedView', false);
+  grid.fixture.detectChanges();
+  expect(grid.setGridOption).toHaveBeenCalledWith(
+    'ssrmSelectionViewActive',
+    false,
+  );
+  expect(grid.refreshServerSide).toHaveBeenCalledTimes(1);
+  grid.setGridOption.mockClear();
+  grid.refreshServerSide.mockClear();
+
+  const reading = grid.ssrmSelection.provider.getSpec(selectionTab).then(
+    (answer) => {
+      state.spec = answer;
+    },
+    () => undefined,
+  );
+  pending.resolve(selectionSpec(2));
+  await reading;
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(enter).not.toHaveBeenCalled();
+  expect(viewOptionCalls(grid.setGridOption)).toEqual([]);
+  expect(grid.refreshServerSide).not.toHaveBeenCalled();
 });
