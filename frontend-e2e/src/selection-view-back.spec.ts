@@ -462,6 +462,7 @@ for (const grid of [devices, users])
             process.env['CC_SCREENSHOT_DIR'],
             `${grid.name.toLowerCase()}-back-selected-view.png`,
           ),
+          fullPage: true,
         });
       }
     });
