@@ -339,18 +339,37 @@ function joinDataParts(
   return answer;
 }
 
-/** Stream one buffer list to the store with commas between the entries. */
+/** The small pieces one streamed import file collects before a write (R90). */
+const STREAM_PIECE_BYTES = 256 * 1024;
+
+/** Stream one buffer list to the store in pieces of at least 256 KiB, and the rest at the end. */
 async function* bufferList(
   prefix: string,
   parts: readonly Buffer[],
   suffix: string,
 ): AsyncGenerator<Buffer> {
-  yield Buffer.from(prefix, 'utf8');
+  const pieces: Buffer[] = [];
+  let held = 0;
+  const append = (part: Buffer): void => {
+    if (part.byteLength === 0) return;
+    pieces.push(part);
+    held += part.byteLength;
+  };
+  const flush = function* (): Generator<Buffer> {
+    if (held === 0) return;
+    yield pieces.length === 1 ? pieces[0]! : Buffer.concat(pieces, held);
+    pieces.length = 0;
+    held = 0;
+  };
+  const comma = Buffer.from(',', 'utf8');
+  append(Buffer.from(prefix, 'utf8'));
   for (let index = 0; index < parts.length; index += 1) {
-    if (index > 0) yield Buffer.from(',', 'utf8');
-    yield parts[index]!;
+    if (index > 0) append(comma);
+    append(parts[index]!);
+    if (held >= STREAM_PIECE_BYTES) yield* flush();
   }
-  yield Buffer.from(suffix, 'utf8');
+  append(Buffer.from(suffix, 'utf8'));
+  yield* flush();
 }
 
 /** One Execute of one user import plan. */

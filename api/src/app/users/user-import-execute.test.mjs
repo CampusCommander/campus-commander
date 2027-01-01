@@ -1803,6 +1803,109 @@ test('S5-B8 one list every user of 50,000 stands in jobConfig.json, recorded, an
   assert.equal(world.starts.length, 1);
 });
 
+test('S5-B8 one list the import file sources yield at most one piece per 256 KiB and both files equal the expected JSON', async () => {
+  const count = 10_000;
+  const runningEntries = new Map();
+  const skippedEntries = new Map();
+  const live = new Map();
+  const running = [];
+  const skipped = [];
+  for (let index = 0; index < count; index += 1) {
+    const userId = `run-${index}`;
+    const row = index + 2;
+    runningEntries.set(
+      userId,
+      validatedRow(row, [attrChange('Team', 'dept', 'sales', 'design')]),
+    );
+    live.set(userId, {
+      orgUnitPath: '/Students',
+      primaryEmail: `run${row}@example.org`,
+      fullName: `User ${row}`,
+      suspended: false,
+      archived: false,
+      customSchemas: { Team: { dept: 'sales' } },
+    });
+    running.push({ userId, userName: `User ${row}` });
+  }
+  for (let index = 0; index < count; index += 1) {
+    const userId = `skip-${index}`;
+    const row = index + 10_002;
+    skippedEntries.set(
+      userId,
+      validatedRow(row, [attrChange('Team', 'dept', 'sales', 'design')]),
+    );
+    live.set(userId, {
+      orgUnitPath: '/Students',
+      primaryEmail: `skip${row}@example.org`,
+      fullName: `Skipped ${row}`,
+      suspended: false,
+      archived: false,
+      customSchemas: { Team: { dept: 'design' } },
+    });
+    skipped.push({ batch: 1, row, reason: 'no-change-needed' });
+  }
+  const world = setupExecute({
+    rows: [
+      { batch: 0, entries: runningEntries },
+      { batch: 1, entries: skippedEntries },
+    ],
+    live,
+  });
+  const pieces = new Map();
+  const baseWrite = world.store.write.bind(world.store);
+  world.store.write = async (path, source, maxBytes) => {
+    const sizes = [];
+    const tracked = (async function* () {
+      if (source instanceof Uint8Array) {
+        sizes.push(source.byteLength);
+        yield source;
+        return;
+      }
+      for await (const chunk of source) {
+        sizes.push(chunk.byteLength);
+        yield chunk;
+      }
+    })();
+    const result = await baseWrite(path, tracked, maxBytes);
+    pieces.set(path, sizes);
+    return result;
+  };
+  const answer = await world.execute();
+  assert.equal(answer.receipt.userCount, 10_000);
+  assert.equal(answer.notRunCount, 10_000);
+  const jobId = answer.receipt.jobId;
+  const expectedUsers = `{"version":1,"notRun":10000,"users":[${running
+    .map((entry) =>
+      JSON.stringify({
+        userId: entry.userId,
+        userName: entry.userName,
+        changes: 1,
+      }),
+    )
+    .join(',')}]}\n`;
+  const expectedNotRun = `{"version":1,"rows":[${skipped
+    .map((entry) => JSON.stringify(entry))
+    .join(',')}]}\n`;
+  for (const [path, expected] of [
+    [importUsersPath(jobId), expectedUsers],
+    [importNotRunPath(jobId), expectedNotRun],
+  ]) {
+    assert.ok(
+      world.store.files.get(path)?.equals(Buffer.from(expected, 'utf8')),
+      `bytes of ${path}`,
+    );
+    const sizes = pieces.get(path) ?? [];
+    const total = Buffer.byteLength(expected, 'utf8');
+    assert.ok(total > 256 * 1024, 'the fixture spans several pieces');
+    assert.ok(
+      sizes.length <= Math.ceil(total / 262_144) + 1,
+      `pieces of ${path}: ${sizes.length} for ${total} bytes`,
+    );
+    for (const size of sizes.slice(0, -1))
+      assert.ok(size >= 262_144, `piece of ${path} has ${size} bytes`);
+  }
+});
+
 test('S5-B8 limits 50,001 users answer 413 and write no file, row, or start', async () => {
   const entries = new Map();
   const live = new Map();
