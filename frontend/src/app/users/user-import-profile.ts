@@ -388,9 +388,7 @@ export function userImportProfile(
         header,
         userEditColumns(categories()?.categories ?? []),
         mode,
-      ) as
-        | { readonly ok: true }
-        | { readonly ok: false; readonly reason: string },
+      ),
     texts: {
       importTitle: USER_IMPORT_TITLE,
       refreshPhase: USER_IMPORT_PHASE_REFRESH,
@@ -409,6 +407,7 @@ export function userImportProfile(
     readReport: readUserImportReport,
     readResults: readUserImportResults,
     requiresFreshDetail: true,
+    rowsReadZeroUnknown: true,
     sendFenceMs: 700,
     uncertainExecute: true,
     reportTabs: USER_IMPORT_REPORT_TABS,
@@ -442,7 +441,7 @@ export function userImportProfile(
         const user = line as UserImportLine;
         return user.headerRow ? '' : (user.primaryEmail ?? '');
       },
-      emailViews: ['proposed', 'rejected', 'warnings'],
+      emailViews: ['proposed', 'rejected', 'warnings', 'failed', 'not-run'],
       role: (line) => {
         const user = line as UserImportLine;
         return user.googleRoleLabel ?? '';
@@ -496,9 +495,6 @@ export function userImportProfile(
         const query = view === 'failed' ? 'failed' : 'all';
         return `/api/jobs/${encodeURIComponent(displayId)}/user-import-rows?view=${query}&page=${page}`;
       },
-      answer: userImportAnswers.report as unknown as AnswerReader<
-        ImportResults<UserExportTypes>
-      >,
       operation: () => null,
       cell: (line) => userResultCell(line as UserImportLine),
       tabs: USER_IMPORT_RESULTS_TABS,

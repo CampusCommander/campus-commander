@@ -422,7 +422,10 @@ const answer = (body: unknown, status = 200) =>
 
 /* ---------- The page ---------- */
 
-function setup(profile: Partial<ExportImportProfile<ItemTypes>> = {}) {
+function setup(
+  profile: Partial<ExportImportProfile<ItemTypes>> = {},
+  more: { resultsPage?: (path: string) => unknown } = {},
+) {
   itemProfile = { ...ITEM_PROFILE, ...profile };
   /** The job that each display ID answers. A case replaces it, as the worker does. */
   const jobs = new Map<string, JobDetail>();
@@ -450,7 +453,8 @@ function setup(profile: Partial<ExportImportProfile<ItemTypes>> = {}) {
       });
     if (path.endsWith('/cancel')) return answer({ plan: plan('cancelled') });
     if (path.endsWith('/execute')) return answer({ plan: plan('executed') });
-    if (path.startsWith('/api/items/changes/')) return answer(page(path));
+    if (path.startsWith('/api/items/changes/'))
+      return answer(more.resultsPage?.(path) ?? page(path));
     if (path.includes('/report?'))
       return answer({
         ...page(path),
@@ -865,6 +869,169 @@ describe('the shared export and import dialog with a made-up grid', () => {
     await grid.settle();
     expect(active()).toEqual([undefined, undefined]);
     expect([grid.store.open(), devices.open()]).toEqual([false, false]);
+  });
+
+  it('keeps the Failed view over a job event and a page turn and follows the results pager (R24)', async () => {
+    const planJob = {
+      ...base(),
+      jobId: uuid('c3'),
+      displayId: 'CHG-011',
+      action: 'apply-user-import',
+      status: 'completed',
+      finishedAt: ago(1),
+      phase: null,
+      progress: {
+        total: 2,
+        succeeded: 0,
+        failed: 2,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 0,
+      },
+    } satisfies JobSummary;
+    const executed = importJob({
+      status: 'completed',
+      finishedAt: ago(1),
+      phase: null,
+      plan: plan('executed'),
+      planJobs: [planJob],
+      executionCounts: {
+        succeeded: 0,
+        failed: 2,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 0,
+        notRun: 0,
+      },
+    });
+    const distinct = (path: string) => {
+      const url = new URL(path, 'http://x');
+      const view = url.searchParams.get('view') ?? '';
+      const pageIndex = Number(url.searchParams.get('page') ?? '0');
+      const names = ['Failed alpha', 'Failed beta'];
+      return {
+        view,
+        page: pageIndex,
+        pageCount: 2,
+        total: 2,
+        lines: [
+          line({
+            itemId: `I-${pageIndex + 1}`,
+            name: names[pageIndex] ?? 'Failed gamma',
+            failed: view === 'failed',
+          }),
+        ],
+      };
+    };
+    const grid = setup(
+      {},
+      {
+        resultsPage: (path) => {
+          const pageIndex = Number(
+            new URL(path, 'http://x').searchParams.get('page') ?? '0',
+          );
+          if (pageIndex > 1) {
+            // A past-end request still names the real page count; the store moves to the last page.
+            return {
+              ...distinct('/x?view=failed&page=1'),
+              page: 1,
+              pageCount: 2,
+              total: 2,
+            };
+          }
+          return distinct(path);
+        },
+      },
+    );
+    grid.jobs.set('IMP-011', executed);
+    grid.store.openJob('IMP-011');
+    await grid.settle();
+    expect(grid.store.step()).toBe('results');
+    await grid.store.setReportView('failed');
+    await grid.settle();
+    const resultCalls = () =>
+      grid
+        .paths()
+        .filter((path) => path.startsWith('/api/items/changes/'))
+        .map((path) => {
+          const url = new URL(path, 'http://x');
+          return `${url.searchParams.get('view')}/${url.searchParams.get('page')}`;
+        });
+    expect(resultCalls().at(-1)).toBe('failed/0');
+    expect(grid.words()).toContain('Failed alpha');
+
+    // A event of the plan job refreshes the same tab and page, not All changes.
+    const detailReads = () =>
+      grid.paths().filter((path) => path === '/api/jobs/IMP-011').length;
+    const beforeEvent = detailReads();
+    (grid.store as unknown as { onEvent: (data: string) => void }).onEvent(
+      JSON.stringify({
+        type: 'job-changed',
+        jobId: planJob.jobId,
+        displayId: 'CHG-011',
+        revision: 2,
+        requestedBy: lee.id,
+      }),
+    );
+    await vi.waitFor(() => expect(detailReads()).toBeGreaterThan(beforeEvent), {
+      timeout: 2000,
+    });
+    await grid.settle();
+    expect(grid.store.step()).toBe('results');
+    expect(grid.store.resultsView()).toBe('failed');
+    expect(grid.store.reportPage()).toBe(0);
+    expect(grid.words()).toContain('Failed alpha');
+
+    // Next follows to the second distinct failed row and keeps the Failed view.
+    const next = (): HTMLButtonElement | null =>
+      grid.element.querySelector<HTMLButtonElement>(
+        'button[aria-label="Next results page"]',
+      );
+    expect(next()?.disabled).toBe(false);
+    next()?.click();
+    await vi.waitFor(() => expect(grid.store.reportPage()).toBe(1), {
+      timeout: 2000,
+    });
+    await grid.settle();
+    expect(grid.store.resultsView()).toBe('failed');
+    expect(resultCalls()).toContain('failed/1');
+    expect(grid.words()).toContain('Failed beta');
+
+    // The same route pages back to the first row.
+    const previous = (): HTMLButtonElement | null =>
+      grid.element.querySelector<HTMLButtonElement>(
+        'button[aria-label="Previous results page"]',
+      );
+    previous()?.click();
+    await vi.waitFor(() => expect(grid.store.reportPage()).toBe(0), {
+      timeout: 2000,
+    });
+    await grid.settle();
+    expect(grid.store.resultsView()).toBe('failed');
+    expect(grid.words()).toContain('Failed alpha');
+
+    // A page past the last page corrects to the last page.
+    (
+      grid.store as unknown as {
+        requestResults: (
+          view: string,
+          page: number,
+          fresh: boolean,
+          queued: boolean,
+        ) => Promise<void>;
+      }
+    ).requestResults('failed', 2, false, true);
+    await vi.waitFor(() => expect(grid.store.reportPage()).toBe(1), {
+      timeout: 2000,
+    });
+    await grid.settle();
+    expect(grid.store.resultsView()).toBe('failed');
+    expect(resultCalls()).toContain('failed/2');
+    expect(grid.words()).toContain('Failed beta');
   });
 
   it('gives each device text the noun of another grid', () => {

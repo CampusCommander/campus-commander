@@ -614,15 +614,55 @@ export class ExportImportDialog {
   protected readonly SELECTED_FILE_LABEL = IMPORT_SELECTED_FILE_LABEL;
   protected readonly HEADER_PASSED_LINE = IMPORT_HEADER_PASSED_LINE;
   protected readonly START_VALIDATION_LABEL = 'Start validation';
-  protected readonly modes = this.profile.imports?.plan.flatList
-    ? [
-        { mode: 'edit' as DeviceImportMode, label: 'Sync changes' },
-        { mode: 'new' as DeviceImportMode, label: 'Sync all rows' },
-      ]
-    : DEVICE_IMPORT_MODES.map((mode) => ({
-        mode,
-        label: DEVICE_IMPORT_MODE_LABELS[mode],
-      }));
+  protected readonly modes = DEVICE_IMPORT_MODES.map((mode) => ({
+    mode,
+    label: DEVICE_IMPORT_MODE_LABELS[mode],
+  }));
+  /** The reason of a blocked send: person, rights, offline, connection, or null. */
+  protected readonly uploadBlocked = computed(() =>
+    this.store.importBlocked('upload'),
+  );
+  protected readonly cancelBlocked = computed(() =>
+    this.store.importBlocked('cancel'),
+  );
+  protected readonly revalidateBlocked = computed(() =>
+    this.store.importBlocked('revalidate'),
+  );
+  protected readonly executeBlocked = computed(() =>
+    this.store.importBlocked('execute'),
+  );
+  /** The reason shown beside the report actions when a lost right or offline blocks them. */
+  protected readonly reportBlocked = computed(
+    () => this.cancelBlocked() ?? this.executeBlocked(),
+  );
+  /** A read or a request in flight keeps every report action disabled. */
+  protected readonly reportBusy = computed(
+    () =>
+      this.store.loading() ||
+      this.store.importReading() ||
+      this.store.reportLoading() ||
+      this.store.resultsLoading() ||
+      this.store.actionBusy() ||
+      this.store.executeBusy(),
+  );
+  protected readonly canCancelImport = computed(
+    () =>
+      this.store.detailFresh() &&
+      !this.reportBusy() &&
+      this.cancelBlocked() === null,
+  );
+  protected readonly canOpenConfirm = computed(
+    () =>
+      this.store.detailFresh() &&
+      !this.reportBusy() &&
+      this.executeBlocked() === null,
+  );
+  protected readonly canRevalidate = computed(
+    () =>
+      this.store.detailFresh() &&
+      !this.reportBusy() &&
+      this.revalidateBlocked() === null,
+  );
   protected readonly mode = this.store.mode;
   protected readonly importFile = this.store.importFile;
   protected readonly importReady = this.store.importReady;
@@ -705,9 +745,16 @@ export class ExportImportDialog {
     ),
   );
   protected readonly importCounters = computed(() => {
+    const job = this.store.job();
     // A run that stopped at the header check read no row, so it shows no counter (state 23).
-    if (this.store.job()?.importSource?.refusalText) return [];
-    return importCounterRows(this.store.job());
+    if (job?.importSource?.refusalText) return [];
+    // In Users, `rowsRead` of 0 means unknown, so both counters stay hidden (states 12, 26).
+    if (
+      this.profile.imports?.rowsReadZeroUnknown &&
+      (job?.importSource?.rowsRead ?? 0) === 0
+    )
+      return [];
+    return importCounterRows(job);
   });
   protected readonly validationRunning = computed(() => {
     const job = this.store.job();
@@ -857,12 +904,19 @@ export class ExportImportDialog {
   protected readonly reportActionError = this.store.actionError;
   protected readonly rejectedHref = this.store.rejectedHref;
   protected readonly detailFresh = this.store.detailFresh;
+  /** A reopened Users import shows only the reading state until its current job read passes. */
+  protected readonly readingImport = computed(
+    () =>
+      this.profile.imports?.requiresFreshDetail === true &&
+      this.store.importReading(),
+  );
   /** The download link needs rows, a current report, and a current job read (scope 3, 5). */
   protected readonly hasRejected = computed(
     () =>
       this.store.detailFresh() &&
       !this.store.reportLoading() &&
       this.store.reportError() === '' &&
+      !this.store.executeScopeChanged() &&
       (this.store.reportCounts()?.rejected ?? 0) > 0,
   );
   protected readonly canDownloadRejected = computed(
@@ -876,19 +930,22 @@ export class ExportImportDialog {
     const expired =
       !!plan && plan.state === 'open' && Date.parse(plan.expiresAt) <= now;
     // Missing report facts are not a successful No changes result (R4).
-    const state = !plan
-      ? counts
-        ? 'no-change'
-        : 'unread'
-      : expired
-        ? 'expired'
-        : plan.state;
+    const sourceExpired = this.store.sourceExpired();
+    const state = sourceExpired
+      ? 'source-expired'
+      : !plan
+        ? counts
+          ? 'no-change'
+          : 'unread'
+        : expired
+          ? 'expired'
+          : plan.state;
     return {
       state,
       chip:
         state === 'open'
           ? PLAN_OPEN_LABEL
-          : state === 'expired'
+          : state === 'expired' || state === 'source-expired'
             ? PLAN_EXPIRED_LABEL
             : state === 'cancelled'
               ? PLAN_CANCELLED_LABEL
@@ -898,7 +955,7 @@ export class ExportImportDialog {
       tone:
         state === 'open'
           ? 'tone-info'
-          : state === 'expired'
+          : state === 'expired' || state === 'source-expired'
             ? 'tone-warning'
             : state === 'cancelled'
               ? 'tone-neutral'
@@ -910,17 +967,19 @@ export class ExportImportDialog {
           ? planExpiresText(plan.expiresAt)
           : state === 'expired' && plan
             ? planExpiredText(plan.expiresAt)
-            : state === 'cancelled' && plan
-              ? planCancelledText(plan)
-              : state === 'unread'
-                ? ''
-                : counts?.rejected
-                  ? nothingCanRunText(counts.rejected)
-                  : this.syncAllRows()
-                    ? SYNC_ALL_ROWS_NO_UPDATE_LINE
-                    : counts
-                      ? noChangeText(counts)
-                      : '',
+            : state === 'source-expired' && plan
+              ? planExpiredText(plan.expiresAt)
+              : state === 'cancelled' && plan
+                ? planCancelledText(plan)
+                : state === 'unread'
+                  ? ''
+                  : counts?.rejected
+                    ? nothingCanRunText(counts.rejected)
+                    : this.syncAllRows()
+                      ? SYNC_ALL_ROWS_NO_UPDATE_LINE
+                      : counts
+                        ? noChangeText(counts)
+                        : '',
     };
   });
   protected readonly executeLabel = computed(() =>
@@ -987,8 +1046,11 @@ export class ExportImportDialog {
       Date.parse(plan.expiresAt) > this.planNow();
     return (
       fresh &&
+      !this.reportBusy() &&
+      !this.store.sourceExpired() &&
       !this.store.executeBusy() &&
       !this.store.executeUncertain() &&
+      this.executeBlocked() === null &&
       unexpired &&
       (!this.needsPhrase() || this.phraseOk())
     );

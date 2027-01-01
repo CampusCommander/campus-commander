@@ -18,6 +18,7 @@ import {
   googleDriveTabListSchema,
   jobDetailSchema,
   jobEventSchema,
+  jobImportPlanSchema,
   jobOperationsPageSchema,
   DEVICE_IMPORT_MODE_DEFAULT,
   type DeviceExportFormat,
@@ -245,12 +246,47 @@ export abstract class ExportImportStore<
     return null;
   }
 
+  /** The current reason that a send is blocked, with no side effect (a grid hook). */
+  importBlocked(
+    kind: 'upload' | 'cancel' | 'revalidate' | 'execute',
+  ): string | null {
+    return this.beforeImportSend(kind);
+  }
+
   /** A refused detail read of an import leaves no rows, link, or plan button. */
   protected importDetailRefused(
     _status: number | null,
     _reason: string | null,
   ): void {
     // Device exports keep the shared refusal.
+  }
+
+  /** Clears the shown rows and facts of a reopened import while keeping its selected tab and page. */
+  protected hideImportView(): void {
+    this.detailFresh.set(false);
+    this.reportLines.set([]);
+    this.reportEntries.set(0);
+    this.reportCounts.set(null);
+    this.plan.set(null);
+    this.acceptedPlan = null;
+    this.reportRefresh.set(null);
+    this.reportChanges.set(null);
+    this.stopResults();
+    this.reportTotals.set({
+      proposed: null,
+      rejected: null,
+      warnings: null,
+      failed: null,
+      'not-run': null,
+    });
+    this.reportPages.set({
+      proposed: 1,
+      rejected: 1,
+      warnings: 1,
+      failed: 1,
+      'not-run': 1,
+    });
+    this.resultUsers.set(null);
   }
 
   /** A failed import detail read removes the rows, the link, and the plan buttons. */
@@ -261,6 +297,29 @@ export abstract class ExportImportStore<
     this.reportCounts.set(null);
     this.plan.set(null);
     this.acceptedPlan = null;
+    // The report of the closed view is stale too: drop its facts, cached pages, and totals.
+    this.reportJob = null;
+    this.reportRevision = null;
+    this.reportRefresh.set(null);
+    this.reportChanges.set(null);
+    this.stopResults();
+    this.reportTotals.set({
+      proposed: null,
+      rejected: null,
+      warnings: null,
+      failed: null,
+      'not-run': null,
+    });
+    this.reportPages.set({
+      proposed: 1,
+      rejected: 1,
+      warnings: 1,
+      failed: 1,
+      'not-run': 1,
+    });
+    this.reportView.set('proposed');
+    this.reportPage.set(0);
+    this.resultUsers.set(null);
   }
 
   /** The send times of the click fence of one import request per click. */
@@ -404,6 +463,10 @@ export abstract class ExportImportStore<
   readonly resultUsers = signal<ChangeRowTotals | null>(null);
   /** A current job read has passed for this open dialog. */
   readonly detailFresh = signal(true);
+  /** An import opened on a retained job reads its detail before any prior screen shows. */
+  readonly importReading = signal(false);
+  /** Validate again found the uploaded file gone; the review offers Import again. */
+  readonly sourceExpired = signal(false);
   readonly reportLoading = signal(false);
   readonly reportError = signal('');
   /** The plan cancel and Validate again requests (states 19 and 20). */
@@ -471,7 +534,12 @@ export abstract class ExportImportStore<
       );
     }
     const file = this.importFile();
-    return file?.check === 'passed' && !this.uploading() && !this.readingFile();
+    return (
+      file?.check === 'passed' &&
+      !this.uploading() &&
+      !this.readingFile() &&
+      !this.uploadPending
+    );
   });
   /** The Drive card is enabled only when the access answer allows it (states 05 and 11). */
   readonly driveImportAvailable = computed(
@@ -555,6 +623,8 @@ export abstract class ExportImportStore<
    * of an earlier attempt never paints the new view (F2).
    */
   private attempt = 0;
+  /** The view lifetime: close, a new import, and a new job end every view update of the old one. */
+  private viewToken = 0;
   /** The one live submit. A late answer of an earlier request never touches this one. */
   private nextRequest = 0;
   private activeRequest: number | null = null;
@@ -1210,6 +1280,7 @@ export abstract class ExportImportStore<
    */
   openImport(): void {
     if (!this.imports()) return;
+    this.viewToken++;
     this.purpose.set('edit');
     this.open.set(true);
     this.helpTopic.set(null);
@@ -1248,6 +1319,7 @@ export abstract class ExportImportStore<
   /** The Activity row of an export or an import opens the dialog at the job's step (behavior 5). */
   openJob(displayId: string): void {
     this.attempt++;
+    this.viewToken++;
     const deferred = !this.open() && !this.opensWhileReading();
     if (!deferred) {
       this.open.set(true);
@@ -1259,7 +1331,10 @@ export abstract class ExportImportStore<
     this.job.set(null);
     this.error.set('');
     this.displayId.set(displayId);
-    if (this.imports()?.requiresFreshDetail) this.detailFresh.set(false);
+    if (this.imports()?.requiresFreshDetail) {
+      this.detailFresh.set(false);
+      this.importReading.set(true);
+    }
     this.loading.set(true);
     // A reentry reconciles the retained results page, even without an IMP revision change (R5).
     this.resultsReconcile = true;
@@ -1270,9 +1345,12 @@ export abstract class ExportImportStore<
   /** Closing keeps the job for the Bulk Actions entry (behavior 6). */
   close(): void {
     this.attempt++;
+    this.viewToken++;
     this.open.set(false);
     this.helpTopic.set(null);
+    this.importReading.set(false);
     this.stop();
+    this.stopResults();
   }
 
   /** Done releases the current entry's job, so its next entry starts a new export (behavior 6). */
@@ -1299,6 +1377,8 @@ export abstract class ExportImportStore<
   importAgain(): void {
     // Import again keeps the Source card of the failed run, with no file chosen (state 13).
     const source = this.importSource();
+    this.viewToken++;
+    this.attempt++;
     this.activeImport.set(null);
     this.reader.stop();
     this.stopFeed();
@@ -1576,13 +1656,15 @@ export abstract class ExportImportStore<
     const entry = this.importEntry;
     const epoch = this.epoch;
     const identity = this.identity;
+    const view = this.viewToken;
     /** The answer belongs to the current principal, entry, and upload. */
     const owned = () => epoch === this.epoch && identity === this.identity;
     const sameUpload = () =>
       owned() && token === this.uploadToken && entry === this.importEntry;
-    /** The dialog still shows this upload, so an answer may change its step. */
+    /** The dialog still shows this upload, in the view lifetime that started it. */
     const showing = () =>
       sameUpload() &&
+      view === this.viewToken &&
       this.open() &&
       this.purpose() === 'edit' &&
       (this.step() === 'validation' || this.step() === 'import');
@@ -1669,13 +1751,15 @@ export abstract class ExportImportStore<
     const entry = this.importEntry;
     const epoch = this.epoch;
     const identity = this.identity;
+    const view = this.viewToken;
     /** The answer belongs to the current principal, entry, and submit. */
     const owned = () => epoch === this.epoch && identity === this.identity;
     const sameSubmit = () =>
       owned() && token === this.uploadToken && entry === this.importEntry;
-    /** The dialog still shows this submit, so an answer may change its step. */
+    /** The dialog still shows this submit, in the view lifetime that started it. */
     const showing = () =>
       sameSubmit() &&
+      view === this.viewToken &&
       this.open() &&
       this.purpose() === 'edit' &&
       (this.step() === 'validation' || this.step() === 'import');
@@ -1882,11 +1966,14 @@ export abstract class ExportImportStore<
     const entry = this.importEntry;
     const epoch = this.epoch;
     const identity = this.identity;
-    /** The answer belongs to the current principal and the report entry on screen. */
+    const view = this.viewToken;
+    /** The answer belongs to the current principal, view, and the report entry on screen. */
     const owned = () =>
       epoch === this.epoch &&
       identity === this.identity &&
       entry === this.importEntry &&
+      view === this.viewToken &&
+      this.open() &&
       this.displayId() === displayId;
     this.actionBusy.set(true);
     this.actionError.set('');
@@ -1950,11 +2037,14 @@ export abstract class ExportImportStore<
     const entry = this.importEntry;
     const epoch = this.epoch;
     const identity = this.identity;
+    const view = this.viewToken;
+    /** The principal and entry of the request; a closed view paints nothing. */
     const owned = () =>
       epoch === this.epoch &&
       identity === this.identity &&
       entry === this.importEntry &&
       this.displayId() === displayId;
+    const viewCurrent = () => owned() && view === this.viewToken && this.open();
     this.actionBusy.set(true);
     this.actionError.set('');
     try {
@@ -1965,10 +2055,17 @@ export abstract class ExportImportStore<
       if (!owned()) return false;
       if (!response.ok) {
         const reason = await refusalReason(response);
+        if (!owned()) return false;
+        if (!viewCurrent()) return false;
         const message =
           imports.texts.revalidateRefusal?.(response.status, reason) ??
           importActionFailureTextFor(response.status, reason);
-        if (owned()) this.actionError.set(message);
+        this.actionError.set(message);
+        if (reason === 'source-expired' || response.status === 410) {
+          this.sourceExpired.set(true);
+          this.step.set('report');
+          this.helpTopic.set(null);
+        }
         return false;
       }
       const receipt = imports.answers.importReceipt.safeParse(
@@ -1976,16 +2073,23 @@ export abstract class ExportImportStore<
       );
       if (!owned()) return false;
       if (!receipt.success) {
-        this.actionError.set(
-          'Campus Commander answered an unexpected import receipt. Try again.',
-        );
+        if (viewCurrent())
+          this.actionError.set(
+            'Campus Commander answered an unexpected import receipt. Try again.',
+          );
         return false;
       }
+      // The new validation belongs to the tab even when the view is closed. Reentry reads it.
+      if (!viewCurrent()) {
+        this.activeImport.set(receipt.data.displayId);
+        return true;
+      }
       this.resetReportFacts();
+      this.sourceExpired.set(false);
       this.accepted(receipt.data, true);
       return true;
     } catch {
-      if (owned())
+      if (owned() && viewCurrent())
         this.actionError.set(
           this.executeScopeChanged()
             ? PLAN_STAYS_OPEN_TEXT
@@ -2017,6 +2121,7 @@ export abstract class ExportImportStore<
     if (
       !this.imports() ||
       plan?.state !== 'open' ||
+      this.sourceExpired() ||
       Date.parse(plan.expiresAt) <= Date.now() ||
       this.executeUncertain() ||
       this.actionBusy() ||
@@ -2048,6 +2153,7 @@ export abstract class ExportImportStore<
       !plan ||
       !displayId ||
       plan.state !== 'open' ||
+      this.sourceExpired() ||
       this.executeBusy() ||
       this.executeUncertain()
     )
@@ -2073,12 +2179,26 @@ export abstract class ExportImportStore<
     const entry = this.importEntry;
     const epoch = this.epoch;
     const identity = this.identity;
-    /** The answer belongs to the current principal and the import entry on screen. */
+    const view = this.viewToken;
+    /** The answer belongs to the current principal and import entry. */
     const owned = () =>
       epoch === this.epoch &&
       identity === this.identity &&
       entry === this.importEntry &&
       this.displayId() === displayId;
+    /** Only the open view that sent this Execute may paint its answer. */
+    const viewCurrent = () => owned() && view === this.viewToken && this.open();
+    /** Reconcile a returned plan (409 plan-conflict, 410 plan-expired). */
+    const reconcilePlan = (raw: unknown): boolean => {
+      const parsed = jobImportPlanSchema.safeParse(raw);
+      if (!parsed.success) return false;
+      this.plan.set(parsed.data);
+      this.acceptedPlan = {
+        planId: parsed.data.planId,
+        revision: parsed.data.revision,
+      };
+      return true;
+    };
     this.executeBusy.set(true);
     this.executeError.set('');
     try {
@@ -2092,8 +2212,10 @@ export abstract class ExportImportStore<
       );
       if (!owned()) return false;
       if (!response.ok) {
-        const reason = await refusalReason(response);
+        const refused = await refusalBody(response);
         if (!owned()) return false;
+        if (!viewCurrent()) return false;
+        const reason = refused.reason;
         if (
           response.status === 409 &&
           (reason === 'scope-changed' ||
@@ -2103,8 +2225,9 @@ export abstract class ExportImportStore<
           // Read the import again first. A lost answer of an earlier Execute can have run the
           // plan, and an executed plan opens its results without Validate again.
           await this.readDetail(null);
-          if (!owned()) return false;
+          if (!owned() || !viewCurrent()) return false;
           if (this.step() === 'results') return false;
+          if (!this.detailFresh()) return false;
           this.executeError.set('');
           this.executeScopeChanged.set(true);
           this.actionError.set(
@@ -2112,6 +2235,30 @@ export abstract class ExportImportStore<
           );
           this.step.set('report');
           this.helpTopic.set(null);
+          return false;
+        }
+        if (reason === 'plan-conflict' || reason === 'plan-expired') {
+          const text = imports.texts.executeRefusal(response.status, reason);
+          const returned = (refused.body as { plan?: unknown } | null)?.plan;
+          this.executeError.set('');
+          this.actionError.set(text);
+          this.step.set('report');
+          this.helpTopic.set(null);
+          if (reconcilePlan(returned)) {
+            const state = this.plan()?.state;
+            if (state === 'executed') {
+              // The plan ran after all: read the job again to open its results.
+              this.requestRead();
+            } else if (state === 'open') {
+              // A newer open plan needs a fresh review before another Execute is offered.
+              this.detailFresh.set(false);
+              this.requestRead();
+            }
+            return false;
+          }
+          // No plan in the answer: read the job before offering another Execute.
+          this.detailFresh.set(false);
+          this.requestRead();
           return false;
         }
         if (imports.uncertainExecute && response.status >= 500) {
@@ -2124,16 +2271,16 @@ export abstract class ExportImportStore<
           this.requestRead();
           return false;
         }
-        if (owned())
-          this.executeError.set(
-            imports.texts.executeRefusal(response.status, reason),
-          );
+        this.executeError.set(
+          imports.texts.executeRefusal(response.status, reason),
+        );
         return false;
       }
       const body: unknown = await response.json().catch(() => null);
       const answer = imports.answers.execute.safeParse(body);
       if (!owned()) return false;
       if (!answer.success) {
+        if (!viewCurrent()) return false;
         if (imports.uncertainExecute) {
           this.executeUncertain.set(true);
           this.executeError.set(imports.texts.executeRefusal(503, null));
@@ -2145,6 +2292,9 @@ export abstract class ExportImportStore<
         );
         return false;
       }
+      // The executed plan belongs to the tab even when the view closed while it waited.
+      this.activeImport.set(displayId);
+      if (!viewCurrent()) return true;
       this.executeUncertain.set(false);
       this.plan.set(answer.data.plan);
       this.step.set('results');
@@ -2165,7 +2315,7 @@ export abstract class ExportImportStore<
       this.requestRead();
       return true;
     } catch {
-      if (owned()) {
+      if (owned() && viewCurrent()) {
         if (imports.uncertainExecute) {
           this.executeUncertain.set(true);
           this.executeError.set(imports.texts.executeRefusal(503, null));
@@ -2331,12 +2481,13 @@ export abstract class ExportImportStore<
     if (this.step() !== 'results') return;
     const displayId = this.reportJob;
     if (!displayId || displayId !== this.displayId()) return;
+    const viewToken = this.viewToken;
     const token = ++this.resultsRequest;
     this.resultsError.set('');
     await this.showReportPage(view, page, true);
-    if (token !== this.resultsRequest) return;
+    if (token !== this.resultsRequest || viewToken !== this.viewToken) return;
     await this.readTabTotals(displayId, true);
-    if (token !== this.resultsRequest) return;
+    if (token !== this.resultsRequest || viewToken !== this.viewToken) return;
     await this.readPageOperations(displayId, token);
   }
 
@@ -2395,8 +2546,10 @@ export abstract class ExportImportStore<
     this.resultsLoading.set(true);
     const found = new Map<string, JobOperation>();
     let failed = false;
+    const view = this.viewToken;
     const current = () =>
       token === this.resultsRequest &&
+      view === this.viewToken &&
       displayId === this.reportJob &&
       displayId === this.displayId();
     await Promise.all(
@@ -2450,6 +2603,7 @@ export abstract class ExportImportStore<
     this.activeImport.set(receipt.displayId);
     if (apply) {
       this.uploadError.set('');
+      this.sourceExpired.set(false);
       this.mode.set(receipt.mode);
       this.importName.set(receipt.name);
       this.displayId.set(receipt.displayId);
@@ -2474,13 +2628,18 @@ export abstract class ExportImportStore<
     const entry = this.importEntry;
     const epoch = this.epoch;
     const identity = this.identity;
-    /** The answer belongs to the current principal and the import entry that asked. */
+    const view = this.viewToken;
+    /** The answer belongs to the current principal, view and the import entry that asked. */
     const owned = () =>
       epoch === this.epoch &&
       identity === this.identity &&
       entry === this.importEntry;
     /** The dialog still shows the import of this stop request. */
-    const showing = () => owned() && this.displayId() === displayId;
+    const showing = () =>
+      owned() &&
+      view === this.viewToken &&
+      this.open() &&
+      this.displayId() === displayId;
     this.actionBusy.set(true);
     this.actionError.set('');
     try {
@@ -2516,9 +2675,11 @@ export abstract class ExportImportStore<
     const displayId = this.reportJob;
     if (!displayId || displayId !== this.displayId()) return;
     const requestId = ++this.reportPageRequest;
-    /** The answer may still write: same job, same request (R4). */
+    const viewLifetime = this.viewToken;
+    /** The answer may still write: same job, same view, same request (R4). */
     const current = () =>
       requestId === this.reportPageRequest &&
+      viewLifetime === this.viewToken &&
       displayId === this.reportJob &&
       displayId === this.displayId();
     this.reportLoading.set(true);
@@ -2538,7 +2699,8 @@ export abstract class ExportImportStore<
       const outcome = await this.fetchReport(displayId, view, page, results);
       if (!current()) return;
       if (outcome.error !== '') {
-        this.reportError.set(outcome.error);
+        // A scope-changed report read shows its one sentence in the action bar, not twice.
+        this.reportError.set(outcome.scopeChanged ? '' : outcome.error);
         // The failed revision is not one that a successor read may trust, so a reentry or
         // a reconnect reads the shown page again (R4).
         if (this.reportJob === displayId) this.reportRevision = null;
@@ -2584,6 +2746,7 @@ export abstract class ExportImportStore<
     results = false,
   ): Promise<void> {
     const requestId = ++this.reportTotalsRequest;
+    const view = this.viewToken;
     const profile = this.imports();
     const views: ImportView[] = results ? ['failed'] : ['rejected', 'warnings'];
     if (
@@ -2593,9 +2756,10 @@ export abstract class ExportImportStore<
       this.reportTotals()['not-run'] === null
     )
       views.push('not-run');
-    for (const view of views) {
-      const outcome = await this.fetchReport(displayId, view, 0, results);
-      if (requestId !== this.reportTotalsRequest) return;
+    for (const requested of views) {
+      const outcome = await this.fetchReport(displayId, requested, 0, results);
+      if (requestId !== this.reportTotalsRequest || view !== this.viewToken)
+        return;
       if (displayId !== this.reportJob || displayId !== this.displayId())
         return;
       if (outcome.error !== '') {
@@ -2633,10 +2797,12 @@ export abstract class ExportImportStore<
     if (!profile) return empty;
     const epoch = this.epoch;
     const entry = this.importEntry;
-    /** A late page of another job, entry, or principal is dropped. */
+    const viewToken = this.viewToken;
+    /** A late page of another job, entry, view, or principal is dropped. */
     const current = () =>
       epoch === this.epoch &&
       entry === this.importEntry &&
+      viewToken === this.viewToken &&
       displayId === this.reportJob &&
       displayId === this.displayId();
     const path = results
@@ -2709,7 +2875,9 @@ export abstract class ExportImportStore<
       } else if (results) {
         outcome = profile.readResults
           ? profile.readResults(body, context)
-          : wrapAnswer(profile.results.answer.safeParse(body));
+          : profile.results.answer
+            ? wrapAnswer(profile.results.answer.safeParse(body))
+            : { success: false as const };
       } else {
         outcome = profile.readReport
           ? profile.readReport(body, context)
@@ -2798,12 +2966,16 @@ export abstract class ExportImportStore<
   private resetImport(): void {
     // Every import state reset invalidates the reads and actions of the entry before it (R2, R3).
     this.importEntry++;
+    this.viewToken++;
+    this.attempt++;
     this.fileCheck++;
     this.uploadToken++;
     this.actionRequest++;
     this.reportPageRequest++;
     this.reportTotalsRequest++;
     this.uploadPending = false;
+    this.importReading.set(false);
+    this.sourceExpired.set(false);
     this.mode.set(DEVICE_IMPORT_MODE_DEFAULT);
     this.importSource.set('upload');
     this.importFile.set(null);
@@ -3098,6 +3270,7 @@ export abstract class ExportImportStore<
       const response = await this.auth.request(path);
       if (!current()) return [];
       if (response.status === 404) {
+        this.importReading.set(false);
         if (this.imports()?.requiresFreshDetail) {
           this.missing();
           this.importDetailRefused(404, null);
@@ -3108,6 +3281,8 @@ export abstract class ExportImportStore<
         const body = await response.json().catch(() => null);
         const reason = reasonOf(body);
         const reasonText = typeof reason === 'string' ? reason : null;
+        if (!current()) return [];
+        this.importReading.set(false);
         this.failed(false);
         this.importDetailRefused(response.status, reasonText);
         return null;
@@ -3117,14 +3292,17 @@ export abstract class ExportImportStore<
       );
       if (!current()) return [];
       if (!detail.success) {
+        this.importReading.set(false);
         this.failed(false);
         this.importDetailRefused(200, null);
         return null;
       }
       if (!this.acceptDetail(detail.data, displayId)) {
+        this.importReading.set(false);
         this.refuseDetail();
         return [];
       }
+      this.importReading.set(false);
       this.detailFresh.set(true);
       this.executeUncertain.set(false);
       if (!this.open() && !this.opensWhileReading()) {
@@ -3134,7 +3312,7 @@ export abstract class ExportImportStore<
       this.job.set(detail.data);
       this.loading.set(false);
       this.error.set('');
-      this.actionError.set('');
+      if (!this.executeScopeChanged()) this.actionError.set('');
       if (detail.data.exportSummary) {
         this.purpose.set(detail.data.exportSummary.purpose);
         // An export opened from Activity stays the entry's own until Done releases it.
@@ -3189,11 +3367,6 @@ export abstract class ExportImportStore<
             } else {
               // The retained results own this job's screen, even when their facts need no read.
               this.step.set('results');
-              if (
-                this.reportView() !== 'proposed' &&
-                this.reportView() !== 'failed'
-              )
-                this.reportView.set('proposed');
               // A child job can change without a change of the IMP revision, and a reopen of
               // the feed or a reentry leaves the shown page stale until it reads again (R5).
               const childChanged = (detail.data.planJobs ?? []).some(
@@ -3243,8 +3416,9 @@ export abstract class ExportImportStore<
                 this.reportCounts() === null &&
                 !this.reportLoading()
               ) {
-                // A report that never loaded is read again on reentry (R4).
-                await this.openImportReport();
+                // A report that never loaded is read again on reentry. The selected tab and
+                // page of the retained report stay (R5).
+                await this.refreshReportFacts();
               }
             }
           } else {
@@ -3269,6 +3443,7 @@ export abstract class ExportImportStore<
       ];
     } catch {
       if (!current()) return [];
+      this.importReading.set(false);
       this.failed(true);
       this.importDetailRefused(null, null);
       return null;
@@ -3425,6 +3600,15 @@ async function refusalReason(response: Response): Promise<string | null> {
   const body: unknown = await response.json().catch(() => null);
   const reason = (body as { reason?: unknown } | null)?.reason;
   return typeof reason === 'string' ? reason : null;
+}
+
+/** The reason and the raw body of one JSON refusal, so a plan route can reconcile its plan. */
+async function refusalBody(
+  response: Response,
+): Promise<{ readonly reason: string | null; readonly body: unknown }> {
+  const body: unknown = await response.json().catch(() => null);
+  const reason = reasonOf(body);
+  return { reason: typeof reason === 'string' ? reason : null, body };
 }
 
 /**

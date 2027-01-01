@@ -301,6 +301,8 @@ export interface ImportProfile<
   ) => AnswerOutcome<ImportResults<T>>;
   /** A grid that shows nothing of an earlier read until its current read passes. */
   readonly requiresFreshDetail?: boolean;
+  /** A grid where `rowsRead` of 0 means unknown, so both validation counters stay hidden. */
+  readonly rowsReadZeroUnknown?: boolean;
   /** The window of one click that sends one import request, in milliseconds. */
   readonly sendFenceMs?: number;
   /** A grid whose lost, invalid, or 5xx Execute blocks another Execute until a read passes. */
@@ -385,7 +387,8 @@ export interface ImportProfile<
       readonly view: ImportView;
       readonly page: number;
     }) => string;
-    readonly answer: AnswerReader<ImportResults<T>>;
+    /** The fallback reader of a grid whose `readResults` tests the view. */
+    readonly answer?: AnswerReader<ImportResults<T>>;
     /** The job operation that holds the outcome facts of a line, or null when no read follows. */
     readonly operation: (
       line: T['line'],

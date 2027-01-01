@@ -13,6 +13,20 @@ import type { UserAttributeColumn } from './user-fields';
 const PERSON = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const TAB = '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10';
 const JOB = '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10';
+const IMPORT_ACTIONS = [
+  'users:read',
+  'users:write',
+  'users:bulk-actions',
+] as const;
+
+Blob.prototype.arrayBuffer = function arrayBuffer(this: Blob) {
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsArrayBuffer(this);
+  });
+};
 
 const grade: UserAttributeColumn = {
   id: 'attr:Student.grade_level',
@@ -94,12 +108,110 @@ function detail(overrides: Partial<JobDetail> = {}): JobDetail {
   return { ...base, ...overrides };
 }
 
+const importPlan = (
+  state: 'open' | 'executed' | 'cancelled' | 'expired' = 'open',
+  expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+) => ({
+  planId: '11111111-1111-4111-8111-111111111111',
+  revision: 1,
+  state,
+  expiresAt,
+  changedBy: null,
+  changedAt: null,
+});
+
+function importDetail(overrides: Partial<JobDetail> = {}): JobDetail {
+  return detail({
+    displayId: 'IMP-001',
+    action: 'validate-user-import',
+    entityType: 'user',
+    exportFile: null,
+    exportSummary: null,
+    importSummary: {
+      mode: 'sync-changes',
+      planState: 'open',
+      proposed: 1,
+      rejected: 0,
+      refusal: null,
+    },
+    importSource: {
+      name: 'users.csv',
+      sourceType: 'csv',
+      sizeBytes: 120,
+      rowsRead: 10,
+      candidateRows: 10,
+      tabTitle: null,
+      refusalText: null,
+    },
+    plan: importPlan(),
+    planJobs: null,
+    executionCounts: null,
+    ...overrides,
+  });
+}
+
+const importReport = (
+  view: string,
+  overrides: Record<string, unknown> = {},
+) => ({
+  jobId: JOB,
+  displayId: 'IMP-001',
+  view,
+  page: 0,
+  pageCount: 1,
+  total: view === 'proposed' ? 1 : 0,
+  rows:
+    view === 'proposed'
+      ? [
+          {
+            row: 2,
+            userId: 'u-1',
+            userName: 'Aaron Whitfield',
+            primaryEmail: 'aaron@example.org',
+            googleRole: null,
+            changes: [
+              { type: 'status', currentValue: 'active', newValue: 'suspended' },
+            ],
+            reasons: [],
+            warnings: [],
+            notRun: null,
+          },
+        ]
+      : [],
+  counts: {
+    rows: 10,
+    unchanged: 9,
+    noChangeNeeded: 0,
+    proposed: 1,
+    rejected: 0,
+  },
+  refresh: { staleUsersRead: 0, oldestObservedAt: null },
+  summary: {
+    changes: 1,
+    attributeChanges: 0,
+    attributeUsers: 0,
+    moves: 0,
+    reactivations: 0,
+    suspensions: 1,
+    googleAdministrators: 0,
+    suspendedAdministrators: 0,
+    suspendedNames: ['Aaron Whitfield'],
+  },
+  plan: importPlan(),
+  ...overrides,
+});
+
 function setup(
   options: {
     count?: number;
     actions?: readonly string[];
     details?: Record<string, JobDetail>;
     submit?: (body: unknown) => Promise<Response> | Response;
+    importDetail?: JobDetail;
+    importReport?: (view: string, page: number) => unknown;
+    importResults?: (view: string) => unknown;
+    importExecute?: () => Response;
+    importRevalidate?: () => Response;
   } = {},
 ) {
   const actions = options.actions ?? [
@@ -140,6 +252,111 @@ function setup(
         { status: 201 },
       );
     }
+    if (path.startsWith('/api/users/imports?')) {
+      const url = new URL(path, 'http://x');
+      return Response.json(
+        {
+          jobId: JOB,
+          displayId: 'IMP-001',
+          status: 'accepted',
+          mode: url.searchParams.get('mode') ?? 'sync-changes',
+          name: url.searchParams.get('name') ?? 'users.csv',
+          sizeBytes: 120,
+        },
+        { status: 201 },
+      );
+    }
+    if (path.startsWith('/api/users/imports/IMP-001/report')) {
+      const url = new URL(path, 'http://x');
+      const view = url.searchParams.get('view') ?? 'proposed';
+      const page = Number(url.searchParams.get('page') ?? '0');
+      return Response.json(
+        options.importReport?.(view, page) ?? importReport(view),
+      );
+    }
+    if (path === '/api/users/imports/IMP-001/cancel')
+      return Response.json({ plan: { ...importPlan(), state: 'cancelled' } });
+    if (path === '/api/users/imports/IMP-001/revalidate') {
+      if (options.importRevalidate) return options.importRevalidate();
+      return Response.json(
+        {
+          jobId: JOB,
+          displayId: 'IMP-001',
+          status: 'accepted',
+          mode: 'sync-changes',
+          name: 'users.csv',
+          sizeBytes: 120,
+        },
+        { status: 201 },
+      );
+    }
+    if (path === '/api/users/imports/IMP-001/execute') {
+      if (options.importExecute) return options.importExecute();
+      return Response.json({
+        plan: { ...importPlan(), state: 'executed' },
+        receipt: {
+          jobId: '22222222-2222-4222-8222-222222222222',
+          displayId: 'CHG-001',
+          action: 'apply-user-import',
+          status: 'accepted',
+          userCount: 1,
+        },
+        notRunCount: 0,
+      });
+    }
+    if (path === '/api/jobs/IMP-001')
+      return Response.json(options.importDetail ?? importDetail());
+    if (path.startsWith('/api/jobs/CHG-001/user-import-rows')) {
+      const view =
+        new URL(path, 'http://x').searchParams.get('view') === 'failed'
+          ? 'failed'
+          : 'all';
+      return Response.json(
+        options.importResults?.(view) ?? {
+          view,
+          page: 0,
+          pageCount: 1,
+          total: 1,
+          rows: [
+            {
+              row: 2,
+              userId: 'u-1',
+              userName: 'Aaron Whitfield',
+              primaryEmail: 'aaron@example.org',
+              outcome: 'succeeded',
+              failureText: null,
+              changes: [
+                {
+                  type: 'status',
+                  currentValue: 'active',
+                  newValue: 'suspended',
+                },
+              ],
+            },
+          ],
+          totals: {
+            users: {
+              all: 1,
+              succeeded: 1,
+              failed: 0,
+              unknown: 0,
+              skipped: 0,
+              cancelled: 0,
+              pending: 0,
+            },
+            changes: {
+              all: 1,
+              succeeded: 1,
+              failed: 0,
+              unknown: 0,
+              skipped: 0,
+              cancelled: 0,
+              pending: 0,
+            },
+          },
+        },
+      );
+    }
     if (path.startsWith('/api/jobs/')) {
       const id = path.split('/').at(-1)!;
       const purpose = id === 'EXP-002' ? 'report' : 'edit';
@@ -178,6 +395,7 @@ function setup(
       selection: null,
     }),
     attributes: signal([grade]),
+    categories: signal(null),
     selectedCount,
     selection: { revision },
     selectionTab: TAB,
@@ -752,5 +970,622 @@ describe('UserExportDialog (behaviors 2 and 6)', () => {
       .trim();
     expect(status).toContain('Job EXP-001 · Completed · Ready');
     expect(panel()?.contains(document.activeElement)).toBe(true);
+  });
+});
+
+describe('UserImportDialog (S5-F3)', () => {
+  const noChecksum =
+    'User ID,Name,Primary email,Current status,New status,Organization unit\r\n' +
+    'u-1,Aaron Whitfield,aaron@example.org,ACTIVE,SUSPENDED,\r\n';
+  const fileOf = (text: string, name = 'users.csv') =>
+    new File([text], name, { type: 'text/csv' });
+  const settle = async (render: () => Promise<void>, times = 4) => {
+    for (let i = 0; i < times; i += 1) await render();
+  };
+  const radioLabels = (panel: HTMLElement | null) =>
+    [...(panel?.querySelectorAll('mat-radio-button') ?? [])].map((radio) => ({
+      label: radio.textContent?.trim(),
+      checked: radio.classList.contains('mat-mdc-radio-checked'),
+      disabled: radio.getAttribute('aria-disabled') === 'true',
+    }));
+
+  it('shows both contract modes with Sync changes selected and rechecks the header on a mode change (guards 1 and 5)', async () => {
+    const { store, render, panel, button, text } = setup({
+      actions: IMPORT_ACTIONS,
+    });
+    store.openImport();
+    await render();
+    expect(panel()?.querySelector('h2')?.textContent?.trim()).toBe(
+      'Import users',
+    );
+    expect(radioLabels(panel())).toEqual([
+      { label: 'Sync changes', checked: true, disabled: false },
+      { label: 'Sync all rows', checked: false, disabled: false },
+    ]);
+    expect(text()).toContain('Choose CSV file');
+    expect(text()).not.toContain('Google Drive');
+    // Without Checksum, Sync changes refuses the file.
+    await store.chooseImportFile(fileOf(noChecksum, 'no-checksum.csv'));
+    await settle(render);
+    expect(panel()?.querySelector('.check-line.bad')?.textContent).toContain(
+      'Checksum',
+    );
+    expect(button('Start validation')?.disabled).toBe(true);
+    // Sync all rows ignores Checksum and accepts the same file.
+    store.setImportMode('sync-all-rows');
+    await settle(render);
+    expect(panel()?.querySelector('.check-line.ok')?.textContent).toContain(
+      'Header check passed.',
+    );
+    expect(button('Start validation')?.disabled).toBe(false);
+    // Choosing Sync changes again rechecks the same file and refuses it again.
+    store.setImportMode('sync-changes');
+    await settle(render);
+    expect(panel()?.querySelector('.check-line.bad')?.textContent).toContain(
+      'Checksum',
+    );
+    expect(button('Start validation')?.disabled).toBe(true);
+  });
+
+  it('sends the raw CSV as text/csv with mode and name alone in the query (acceptance 1)', async () => {
+    const { store, render, button, request } = setup({
+      actions: IMPORT_ACTIONS,
+    });
+    store.openImport();
+    store.setImportMode('sync-all-rows');
+    await render();
+    const file = fileOf(noChecksum, 'users.csv');
+    await store.chooseImportFile(file);
+    await settle(render);
+    button('Start validation')?.click();
+    await settle(render, 6);
+    const calls = request.mock.calls as unknown as [
+      string,
+      unknown?,
+      { raw: File; contentType: string; timeoutMs: number }?,
+    ][];
+    const call = calls.find(([path]) =>
+      String(path).startsWith('/api/users/imports?'),
+    );
+    expect(call?.[0]).toBe(
+      '/api/users/imports?mode=sync-all-rows&name=users.csv',
+    );
+    const options = call?.[2];
+    expect(options).toBeDefined();
+    if (!options) throw new Error('No upload request options.');
+    expect(options.contentType).toBe('text/csv');
+    expect(options.raw).toBe(file);
+    expect(new TextDecoder().decode(await options.raw.arrayBuffer())).toBe(
+      noChecksum,
+    );
+    expect(store.step()).toBe('report');
+  });
+
+  it('binds the contract modes, refuses an oversized file and refuses a refused header (guard 5)', async () => {
+    const { store, render, panel, button } = setup({ actions: IMPORT_ACTIONS });
+    store.openImport();
+    // A header without User ID is refused in both modes.
+    const bad = fileOf(
+      'Name,Primary email\r\nAaron,aaron@example.org\r\n',
+      'bad.csv',
+    );
+    await store.chooseImportFile(bad);
+    await settle(render);
+    expect(panel()?.querySelector('.check-line.bad')).not.toBeNull();
+    store.setImportMode('sync-all-rows');
+    await settle(render);
+    expect(panel()?.querySelector('.check-line.bad')).not.toBeNull();
+    expect(button('Start validation')?.disabled).toBe(true);
+    // A file above 1 GiB is refused without reading or uploading.
+    const huge = fileOf('x');
+    Object.defineProperty(huge, 'size', { value: 1024 ** 3 + 1 });
+    await store.chooseImportFile(huge);
+    await settle(render);
+    expect(panel()?.querySelector('.check-line.bad')?.textContent).toContain(
+      '1 GiB',
+    );
+    expect(button('Start validation')?.disabled).toBe(true);
+  });
+
+  it('hides both counters at rowsRead 0 and shows the mode label when rows are read (guard 21)', async () => {
+    for (const rowsRead of [0, 10] as const) {
+      const { store, render, panel, text } = setup({
+        actions: IMPORT_ACTIONS,
+        importDetail: importDetail({
+          status: 'running',
+          finishedAt: null,
+          plan: null,
+          importSummary: {
+            mode: 'sync-all-rows',
+            planState: null,
+            proposed: 0,
+            rejected: 0,
+            refusal: null,
+          },
+          importSource: {
+            name: 'users.csv',
+            sourceType: 'csv',
+            sizeBytes: 120,
+            rowsRead,
+            candidateRows: rowsRead,
+            tabTitle: null,
+            refusalText: null,
+          },
+        }),
+      });
+      store.openLanding('IMP-001');
+      await settle(render, 6);
+      expect(store.step()).toBe('validation');
+      const counters = panel()?.querySelector('.counters');
+      if (rowsRead === 0) {
+        expect(counters).toBeNull();
+        expect(text()).not.toContain('Rows read');
+      } else {
+        expect(counters?.textContent).toContain('Rows read');
+        expect(counters?.textContent).toContain('Rows to compare');
+      }
+      expect(text()).toContain('Stop validation');
+    }
+  });
+
+  it('disables Execute when the plan passed its hour and opens no confirmation (guard 13)', async () => {
+    const expired = importPlan(
+      'open',
+      new Date(Date.now() - 1000).toISOString(),
+    );
+    const { store, render, panel, button, text } = setup({
+      actions: IMPORT_ACTIONS,
+      importDetail: importDetail({ plan: expired }),
+      importReport: (view) => importReport(view, { plan: expired }),
+    });
+    store.openLanding('IMP-001');
+    await settle(render, 6);
+    expect(store.step()).toBe('report');
+    expect(text()).toContain('Expired');
+    const execute = button('Execute 1 change');
+    expect(execute?.disabled).toBe(true);
+    execute?.click();
+    await render();
+    expect(panel()?.querySelector('.step.confirm')).toBeNull();
+    expect(store.step()).toBe('report');
+  });
+
+  it('requires SUSPEND in upper case and shows the red Execute only with a suspension (guards 13 and 15)', async () => {
+    const suspended = setup({ actions: IMPORT_ACTIONS });
+    suspended.store.openLanding('IMP-001');
+    await settle(suspended.render, 6);
+    suspended.button('Execute 1 change')?.click();
+    await settle(suspended.render);
+    expect(suspended.store.step()).toBe('confirm');
+    const red = suspended.button('Execute 1 change');
+    expect(red?.disabled).toBe(true);
+    expect(red?.className).toContain('destructive');
+    const input = suspended
+      .panel()
+      ?.querySelector<HTMLInputElement>(
+        'input[aria-label="Type SUSPEND to confirm"], input',
+      );
+    expect(input).not.toBeNull();
+    if (!input) throw new Error('No confirm phrase input.');
+    const phrase = input;
+    const type = async (value: string) => {
+      phrase.value = value;
+      phrase.dispatchEvent(new Event('input', { bubbles: true }));
+      await settle(suspended.render);
+    };
+    await type('suspend');
+    expect(suspended.button('Execute 1 change')?.disabled).toBe(true);
+    expect(suspended.text()).toContain('Type SUSPEND in upper case.');
+    await type(' SUSPEND ');
+    expect(suspended.button('Execute 1 change')?.disabled).toBe(false);
+
+    // A move-only plan needs no word, and its confirmation button is not red.
+    const moveReport = importReport('proposed', {
+      rows: [
+        {
+          row: 2,
+          userId: 'u-1',
+          userName: 'Aaron Whitfield',
+          primaryEmail: 'aaron@example.org',
+          googleRole: null,
+          changes: [
+            {
+              type: 'org-unit',
+              currentValue: '/Staff',
+              newValue: '/Staff/District Office',
+            },
+          ],
+          reasons: [],
+          warnings: [],
+          notRun: null,
+        },
+      ],
+      summary: {
+        changes: 1,
+        attributeChanges: 0,
+        attributeUsers: 0,
+        moves: 1,
+        reactivations: 0,
+        suspensions: 0,
+        googleAdministrators: 0,
+        suspendedAdministrators: 0,
+        suspendedNames: [],
+      },
+    });
+    const blue = setup({
+      actions: IMPORT_ACTIONS,
+      importReport: () => moveReport,
+    });
+    blue.store.openLanding('IMP-001');
+    await settle(blue.render, 6);
+    blue.button('Execute 1 change')?.click();
+    await settle(blue.render);
+    expect(blue.store.step()).toBe('confirm');
+    expect(blue.text()).not.toContain('Type SUSPEND to confirm');
+    const confirm = blue.button('Execute 1 change');
+    expect(confirm?.disabled).toBe(false);
+    expect(confirm?.className).not.toContain('destructive');
+  });
+
+  it('offers Import again after 410 source-expired on Validate again (route reasons and controls)', async () => {
+    const expired = importPlan(
+      'open',
+      new Date(Date.now() - 1000).toISOString(),
+    );
+    const { store, render, panel, button, text } = setup({
+      actions: IMPORT_ACTIONS,
+      importDetail: importDetail({ plan: expired }),
+      importReport: (view) => importReport(view, { plan: expired }),
+      importRevalidate: () =>
+        new Response(JSON.stringify({ reason: 'source-expired' }), {
+          status: 410,
+        }),
+    });
+    store.openLanding('IMP-001');
+    await settle(render, 6);
+    expect(button('Validate again')?.disabled).toBe(false);
+    button('Validate again')?.click();
+    await settle(render, 6);
+    expect(text()).toContain(
+      'The uploaded file is no longer available. Import the file again.',
+    );
+    const again = button('Import again');
+    expect(again?.disabled ?? false).toBe(false);
+    again?.click();
+    await settle(render, 4);
+    expect(store.step()).toBe('import');
+    expect(panel()?.querySelector('input[type="file"]')).not.toBeNull();
+  });
+
+  it('disables Execute and shows Validate again after 410 plan-expired on Execute (route reasons and controls)', async () => {
+    const moveReport = importReport('proposed', {
+      rows: [
+        {
+          row: 2,
+          userId: 'u-1',
+          userName: 'Aaron Whitfield',
+          primaryEmail: 'aaron@example.org',
+          googleRole: null,
+          changes: [
+            {
+              type: 'org-unit',
+              currentValue: '/Staff',
+              newValue: '/Staff/District Office',
+            },
+          ],
+          reasons: [],
+          warnings: [],
+          notRun: null,
+        },
+      ],
+      summary: {
+        changes: 1,
+        attributeChanges: 0,
+        attributeUsers: 0,
+        moves: 1,
+        reactivations: 0,
+        suspensions: 0,
+        googleAdministrators: 0,
+        suspendedAdministrators: 0,
+        suspendedNames: [],
+      },
+    });
+    const expired = {
+      ...importPlan('open', new Date(Date.now() - 1000).toISOString()),
+      revision: 2,
+      state: 'expired',
+      changedBy: {
+        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        displayName: 'Ada Admin',
+      },
+      changedAt: new Date().toISOString(),
+    };
+    const { store, render, button, text } = setup({
+      actions: IMPORT_ACTIONS,
+      importReport: () => moveReport,
+      importExecute: () =>
+        new Response(
+          JSON.stringify({ reason: 'plan-expired', plan: expired }),
+          { status: 410 },
+        ),
+    });
+    store.openLanding('IMP-001');
+    await settle(render, 6);
+    button('Execute 1 change')?.click();
+    await settle(render, 4);
+    expect(store.step()).toBe('confirm');
+    const confirm = button('Execute 1 change');
+    expect(confirm?.disabled).toBe(false);
+    confirm?.click();
+    await settle(render, 8);
+    expect(store.step()).toBe('report');
+    expect(text()).toContain('The plan expired. Validate the file again.');
+    expect(button('Execute 1 change')?.disabled).toBe(true);
+    expect(button('Validate again')?.disabled ?? false).toBe(false);
+  });
+
+  it('renders markup in a user name as text (acceptance 3)', async () => {
+    const { store, render, panel } = setup({
+      actions: IMPORT_ACTIONS,
+      importReport: (view) =>
+        importReport(view, {
+          rows: [
+            {
+              row: 2,
+              userId: 'u-1',
+              userName: '<b>Aaron</b>',
+              primaryEmail: 'aaron@example.org',
+              googleRole: null,
+              changes: [
+                {
+                  type: 'status',
+                  currentValue: 'active',
+                  newValue: 'suspended',
+                },
+              ],
+              reasons: [],
+              warnings: [],
+              notRun: null,
+            },
+          ],
+        }),
+    });
+    store.openLanding('IMP-001');
+    await settle(render, 6);
+    const name = panel()?.querySelector('.report-table .nw');
+    expect(name?.textContent?.trim()).toBe('<b>Aaron</b>');
+    expect(name?.querySelector('b')).toBeNull();
+  });
+
+  it('toggles the Not run tab by rows, renders its reasons, and keeps the pager in rows (guard 21)', async () => {
+    const executed = importDetail({
+      status: 'completed',
+      plan: importPlan('executed'),
+      planJobs: [
+        {
+          jobId: '22222222-2222-4222-8222-222222222222',
+          displayId: 'CHG-001',
+          revision: 1,
+          action: 'apply-user-import',
+          status: 'completed',
+          entityType: 'user',
+          scope: { kind: 'rows', deviceCount: 14 },
+          requestedBy: { id: PERSON, displayName: 'Ada Admin' },
+          createdAt: new Date().toISOString(),
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          progress: {
+            total: 14,
+            succeeded: 12,
+            failed: 0,
+            unknown: 0,
+            skipped: 0,
+            expired: 0,
+            cancelled: 0,
+            pending: 0,
+          },
+          phase: null,
+          exportSummary: null,
+          importSummary: null,
+          failure: null,
+          cancelRequest: null,
+        },
+      ],
+      executionCounts: {
+        succeeded: 12,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 0,
+        notRun: 2,
+      },
+    });
+    const notRunReport = importReport('not-run', {
+      total: 2,
+      pageCount: 1,
+      rows: [
+        {
+          row: 3,
+          userId: 'u-2',
+          userName: 'Aiden Murphy',
+          primaryEmail: 'aiden@example.org',
+          googleRole: null,
+          changes: [],
+          reasons: [],
+          warnings: [],
+          notRun: {
+            reason: 'changed-after-validation',
+            text: 'Value changed after validation',
+          },
+        },
+        {
+          row: 4,
+          userId: 'u-3',
+          userName: 'Alex Chen',
+          primaryEmail: 'alex@example.org',
+          googleRole: null,
+          changes: [],
+          reasons: [],
+          warnings: [],
+          notRun: {
+            reason: 'no-change-needed',
+            text: 'Value already matches',
+          },
+        },
+      ],
+      summary: {
+        changes: 14,
+        attributeChanges: 12,
+        attributeUsers: 10,
+        moves: 2,
+        reactivations: 0,
+        suspensions: 0,
+        googleAdministrators: 0,
+        suspendedAdministrators: 0,
+        suspendedNames: [],
+      },
+      plan: importPlan('executed'),
+    });
+    const { store, render, panel, text } = setup({
+      actions: IMPORT_ACTIONS,
+      importDetail: executed,
+      importReport: (view) =>
+        view === 'not-run' ? notRunReport : importReport(view),
+      importResults: (view) => ({
+        view,
+        page: 0,
+        pageCount: 1,
+        total: 1,
+        rows: [
+          {
+            row: 2,
+            userId: 'u-1',
+            userName: 'Aaron Whitfield',
+            primaryEmail: 'aaron@example.org',
+            outcome: 'succeeded',
+            failureText: null,
+            changes: [
+              { type: 'status', currentValue: 'active', newValue: 'suspended' },
+            ],
+          },
+        ],
+        totals: {
+          users: {
+            all: 1,
+            succeeded: 1,
+            failed: 0,
+            unknown: 0,
+            skipped: 0,
+            cancelled: 0,
+            pending: 0,
+          },
+          changes: {
+            all: 1,
+            succeeded: 1,
+            failed: 0,
+            unknown: 0,
+            skipped: 0,
+            cancelled: 0,
+            pending: 0,
+          },
+        },
+      }),
+    });
+    store.openLanding('IMP-001');
+    await settle(render, 8);
+    expect(store.step()).toBe('results');
+    const tabs = () =>
+      [
+        ...(panel()?.querySelectorAll<HTMLButtonElement>(
+          '.report-tabs button',
+        ) ?? []),
+      ].map((tab) => tab.textContent?.replace(/\s+/g, ' ').trim());
+    expect(tabs().some((label) => label?.startsWith('Not run'))).toBe(true);
+    const notRun = [
+      ...(panel()?.querySelectorAll<HTMLButtonElement>('.report-tabs button') ??
+        []),
+    ].find((tab) => tab.textContent?.includes('Not run'))!;
+    notRun.click();
+    await settle(render, 6);
+    expect(store.reportView()).toBe('not-run');
+    expect(text()).toContain('Value changed after validation');
+    expect(text()).toContain('Value already matches');
+    expect(text()).toContain('Rows 1–2 of 2 rows');
+    expect(panel()?.querySelector('.report-table')?.textContent).not.toContain(
+      'All changes',
+    );
+  });
+
+  it('hides Not run when notRun is 0 or no row is in the not-run view (guard 21)', async () => {
+    for (const [notRun, total] of [
+      [0, 0],
+      [1, 0],
+    ] as const) {
+      const executed = importDetail({
+        status: 'completed',
+        plan: importPlan('executed'),
+        planJobs: [
+          {
+            jobId: '22222222-2222-4222-8222-222222222222',
+            displayId: 'CHG-001',
+            revision: 1,
+            action: 'apply-user-import',
+            status: 'completed',
+            entityType: 'user',
+            scope: { kind: 'rows', deviceCount: 1 },
+            requestedBy: { id: PERSON, displayName: 'Ada Admin' },
+            createdAt: new Date().toISOString(),
+            startedAt: new Date().toISOString(),
+            finishedAt: new Date().toISOString(),
+            progress: {
+              total: 1,
+              succeeded: 1,
+              failed: 0,
+              unknown: 0,
+              skipped: 0,
+              expired: 0,
+              cancelled: 0,
+              pending: 0,
+            },
+            phase: null,
+            exportSummary: null,
+            importSummary: null,
+            failure: null,
+            cancelRequest: null,
+          },
+        ],
+        executionCounts: {
+          succeeded: 1,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 0,
+          notRun,
+        },
+      });
+      const { store, render, panel } = setup({
+        actions: IMPORT_ACTIONS,
+        importDetail: executed,
+        importReport: (view) =>
+          view === 'not-run'
+            ? importReport(view, { total, rows: [] })
+            : importReport(view),
+      });
+      store.openLanding('IMP-001');
+      await settle(render, 8);
+      const labels = [
+        ...(panel()?.querySelectorAll<HTMLButtonElement>(
+          '.report-tabs button',
+        ) ?? []),
+      ].map((tab) => tab.textContent?.replace(/\s+/g, ' ').trim());
+      expect(
+        labels.some((label) => label?.startsWith('Not run')),
+        `${notRun}/${total}`,
+      ).toBe(false);
+    }
   });
 });

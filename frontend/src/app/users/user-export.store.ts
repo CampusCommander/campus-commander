@@ -319,8 +319,9 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
   /** The Users page import setup takes the person and connection of the open import. */
   override openImport(): void {
     if (!this.importSnapshot) this.importSnapshot = this.captureImport();
-    // A reopened report shows no row, link or plan button before a current read passes.
-    if (this.activeImport()) this.clearImportView();
+    // A reopened report shows no row, link or plan button before a current read passes. Its
+    // selected tab and page stay, and the current read reconciles that screen (R5).
+    if (this.activeImport()) this.hideImportView();
     super.openImport();
   }
 
@@ -336,8 +337,7 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
 
   /** Before each user import send: person, permission version, the three rights, online, connection. */
   protected override beforeImportSend(kind: string): string | null {
-    const snapshot = this.importSnapshot;
-    if (!snapshot) return '';
+    let snapshot = this.importSnapshot ?? this.captureImport();
     const session = this.account.session();
     if (this.account.interrupted?.() || !session)
       return userImportSessionEndedText();
@@ -348,6 +348,12 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
     if (this.users.offline()) return userImportOfflineText(kind);
     const sync = this.users.sync();
     if (!sync?.customerId) return USER_IMPORT_CONNECT_TEXT;
+    if (!snapshot.customerId) {
+      // The setup opened before the customer read answered. Take the connection now that it
+      // exists, so the person is not blocked by an empty snapshot.
+      snapshot = this.captureImport();
+      this.importSnapshot = snapshot;
+    }
     if (!this.importRightsNow()) return userImportPermissionDeniedText();
     if (
       sync.customerId !== snapshot.customerId ||
@@ -403,7 +409,8 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
     if (detail.entityType !== 'user') return false;
     if (detail.requestedBy.id !== session.identity.id) return false;
     if (detail.importSource?.sourceType !== 'csv') return false;
-    if (!this.importSnapshot) this.importSnapshot = this.captureImport();
+    if (!this.importSnapshot || !this.importSnapshot.customerId)
+      this.importSnapshot = this.captureImport();
     if (this.landingRequest === displayId) this.validLanding.set(displayId);
     return true;
   }

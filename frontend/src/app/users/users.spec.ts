@@ -28,6 +28,11 @@ import { UsersPage } from './users';
 import { UsersStore } from './users.store';
 import { ConnectionStore } from '../google-connection/connection.store';
 import { UserExportStore } from './user-export.store';
+import {
+  USER_IMPORT_CONNECT_TEXT,
+  USER_IMPORT_NEEDS_WRITE,
+  USER_IMPORT_OFFLINE_TEXT,
+} from './user-import-messages';
 import { UserGrid } from './user-grid';
 import { UserAccountBulkDialog } from './user-account-bulk-dialog';
 import {
@@ -3815,6 +3820,7 @@ describe('the direct user export handlers and landing (S5-F2 behaviors 1 and 5)'
   type ExportPage = {
     openExport(): void;
     openReport(): void;
+    openImport(): void;
     exportClosed(): void;
   };
   const page = (fixture: ReturnType<typeof render>) =>
@@ -3999,6 +4005,84 @@ describe('the direct user export handlers and landing (S5-F2 behaviors 1 and 5)'
       }),
     ).toBe(false);
     expect(posts(request)).toHaveLength(0);
+  });
+
+  const menuEntries = () =>
+    [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        '.mat-mdc-menu-panel [mat-menu-item]',
+      ),
+    ].map((item) => ({
+      item,
+      label: item.textContent?.replace(/\s+/g, ' ').trim(),
+    }));
+  it('opens Import only with User Write, online and a connection, on the menu and the handler (guard 1)', async () => {
+    const importActions = ['users:read', 'users:write', 'users:bulk-actions'];
+    const failures: [string, Parameters<typeof setup>[0]][] = [
+      [
+        'missing User Write',
+        { ...base, actions: ['users:read', 'users:bulk-actions'] },
+      ],
+      ['offline', { ...base, actions: importActions, offline: true }],
+      ['no connection', { ...base, actions: importActions, connected: false }],
+      [
+        'no connected customer',
+        { ...base, actions: importActions, sync: null },
+      ],
+      [
+        'missing User Read',
+        { ...base, actions: ['users:write', 'users:bulk-actions'] },
+      ],
+      [
+        'missing User Bulk Actions',
+        { ...base, actions: ['users:read', 'users:write'] },
+      ],
+    ];
+    for (const [name, options] of failures) {
+      TestBed.resetTestingModule();
+      exportSetup(options);
+      const fixture = render();
+      page(fixture).openImport();
+      expect(TestBed.inject(UserExportStore).open(), name).toBe(false);
+      if (
+        name === 'missing User Read' ||
+        name === 'missing User Bulk Actions'
+      ) {
+        expect(button(fixture, 'Bulk Actions'), name).toBeUndefined();
+      } else {
+        const bulk = button(fixture, 'Bulk Actions');
+        if (!bulk) {
+          expect(name).toBe('no connected customer');
+          continue;
+        }
+        bulk.click();
+        fixture.detectChanges();
+        const entry = menuEntries().find((item) =>
+          item.label?.startsWith('Import'),
+        )!;
+        expect(entry, name).toBeTruthy();
+        expect(entry.item.disabled, name).toBe(true);
+        if (name === 'missing User Write')
+          expect(entry.label).toContain(USER_IMPORT_NEEDS_WRITE);
+        if (name === 'offline')
+          expect(entry.label).toContain(USER_IMPORT_OFFLINE_TEXT);
+        if (name === 'no connection' || name === 'no connected customer')
+          expect(entry.label).toContain(USER_IMPORT_CONNECT_TEXT);
+      }
+    }
+    TestBed.resetTestingModule();
+    exportSetup({ ...base, actions: importActions });
+    const fixture = render();
+    const bulk = button(fixture, 'Bulk Actions')!;
+    bulk.click();
+    fixture.detectChanges();
+    const entry = menuEntries().find((item) => item.label === 'Import')!;
+    expect(entry.item.disabled).toBe(false);
+    // The handler independently learns the same eligibility from the live state.
+    page(fixture).openImport();
+    const store = TestBed.inject(UserExportStore);
+    expect(store.open()).toBe(true);
+    expect(store.step()).toBe('import');
   });
 
   it('ignores a non-export ?job= value without a request or dialog', async () => {

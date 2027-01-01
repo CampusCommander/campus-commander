@@ -87,9 +87,19 @@ const attr = (
 describe('user import messages', () => {
   it('uses the approved help topics and rules', () => {
     expect(USER_IMPORT_IMPORT_TOPIC.blocks).toEqual([
+      { kind: 'heading', text: 'Import modes' },
       {
-        kind: 'paragraph',
-        text: 'Checks every row and resets the users to the file. Ignores the Checksum column.',
+        kind: 'terms',
+        rows: [
+          [
+            'Sync changes',
+            'Checks the rows that changed since the export. Needs the Checksum column.',
+          ],
+          [
+            'Sync all rows',
+            'Checks every row and resets the users to the file. Ignores the Checksum column.',
+          ],
+        ],
       },
       { kind: 'heading', text: 'Rules' },
       {
@@ -103,13 +113,15 @@ describe('user import messages', () => {
           'A file holds at most 50,000 rows.',
         ],
       },
-      { kind: 'heading', text: 'New status cell' },
+      { kind: 'heading', text: 'Status codes' },
       {
-        kind: 'terms',
+        kind: 'table',
+        head: ['New status cell', 'Effect'],
         rows: [
           ['ACTIVE', 'Reactivates a suspended user'],
           ['SUSPENDED', 'Suspends an active user'],
         ],
+        code: true,
       },
       { kind: 'paragraph', text: USER_IMPORT_STATUS_RULE_NOTE },
       { kind: 'heading', text: 'Attribute cells' },
@@ -143,21 +155,39 @@ describe('user import messages', () => {
   });
 
   it('writes the review help without the device lines', () => {
-    expect(USER_IMPORT_REVIEW_TOPIC.blocks[0]).toEqual({
-      kind: 'paragraph',
-      text: USER_IMPORT_HELP_REVIEW_PARAGRAPH,
-    });
-    expect(USER_IMPORT_REVIEW_TOPIC.blocks[1]).toEqual({
-      kind: 'paragraph',
-      text: USER_IMPORT_HELP_REVIEW_WORD,
-    });
+    expect(USER_IMPORT_REVIEW_TOPIC.blocks).toEqual([
+      { kind: 'paragraph', text: USER_IMPORT_HELP_REVIEW_PARAGRAPH },
+      { kind: 'heading', text: 'Plan' },
+      {
+        kind: 'list',
+        items: [
+          'A validated plan expires 1 hour after validation. Validate the file again after that.',
+          'Cancel import cancels the plan. Closing the dialog keeps the plan open until it expires.',
+        ],
+      },
+      { kind: 'heading', text: 'Execute' },
+      {
+        kind: 'list',
+        items: [
+          'Execute runs the valid rows only. Rejected rows never run.',
+          'Execute creates one job. It sends all changes of one user together.',
+          'A plan that suspends a user needs the typed word SUSPEND.',
+        ],
+      },
+      { kind: 'heading', text: 'Rejected rows and warnings' },
+      {
+        kind: 'list',
+        items: [
+          'Download rejected rows gives the rejected rows with their reasons. Correct them in the file, then import it again.',
+          'A warning does not block Execute.',
+        ],
+      },
+    ]);
     const texts = JSON.stringify(USER_IMPORT_REVIEW_TOPIC);
     expect(texts).not.toContain('device');
     expect(texts).not.toContain('Device');
     expect(texts).toContain('Nothing reaches Google before Execute.');
-    expect(texts).toContain(
-      'A plan that suspends a user needs the typed word SUSPEND.',
-    );
+    expect(texts).toContain(USER_IMPORT_HELP_REVIEW_WORD);
   });
 
   it('keeps the report and results tabs', () => {
@@ -279,6 +309,14 @@ describe('user import messages', () => {
     expect(
       userImportSuspendHeading(
         summary({
+          suspensions: 3,
+          suspendedNames: ['Aaron Whitfield', 'Aiden Murphy', 'Alex Chen'],
+        }),
+      ),
+    ).toBe('Suspend 3 users: Aaron Whitfield, Aiden Murphy and 1 more');
+    expect(
+      userImportSuspendHeading(
+        summary({
           suspensions: 2,
           suspendedNames: ['Aaron Whitfield', 'Aiden Murphy'],
         }),
@@ -368,7 +406,29 @@ describe('user import messages', () => {
         cancelled: 0,
         pending: 5,
       }),
-    ).toBe('4 of 10 users complete · 5 pending · 1 failed');
+    ).toBe('5 of 10 users complete · 5 pending · 1 failed');
+    expect(
+      userImportBandProgress(running, {
+        all: 10,
+        succeeded: 3,
+        failed: 1,
+        unknown: 0,
+        skipped: 0,
+        cancelled: 0,
+        pending: 6,
+      }),
+    ).toBe('4 of 10 users complete · 6 pending · 1 failed');
+    expect(
+      userImportBandPercent(running, {
+        all: 10,
+        succeeded: 3,
+        failed: 1,
+        unknown: 0,
+        skipped: 0,
+        cancelled: 0,
+        pending: 6,
+      }),
+    ).toBe(40);
     expect(
       userImportBandProgress(running, {
         all: 10,

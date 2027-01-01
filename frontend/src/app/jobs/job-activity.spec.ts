@@ -521,6 +521,91 @@ it('keeps the requester user export on Jobs without User Read coverage', async (
   expect(href).toBe('/jobs/EXP-005');
 });
 
+it('sends the requester user import validation to Users with User Read and keeps apply and other rows on Jobs (guard 23)', async () => {
+  const other = {
+    id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    displayName: 'Other Admin',
+  };
+  const finished = {
+    status: 'completed' as const,
+    finishedAt: '2026-10-19T11:58:00.000Z',
+  };
+  const row = (
+    displayId: string,
+    action: JobSummary['action'],
+    requestedBy = { id: maya, displayName: 'Maya Chen' },
+  ) =>
+    job({
+      displayId,
+      action,
+      entityType: 'user',
+      scope: { kind: 'rows', deviceCount: 3 },
+      requestedBy,
+      ...finished,
+      exportSummary: null,
+      importSummary: {
+        mode: 'sync-changes',
+        planState: 'open',
+        proposed: 1,
+        rejected: 0,
+        refusal: null,
+      },
+    });
+  configure({
+    grants: ['jobs:read', 'users:read'],
+    summary: activity({
+      recent: {
+        count: 4,
+        jobs: [
+          row('IMP-001', 'validate-user-import'),
+          row('IMP-002', 'validate-user-import', other),
+          row('CHG-001', 'apply-user-import'),
+          row('IMP-003', 'validate-user-import', other),
+        ],
+        nextExpiryAt: null,
+      },
+    }),
+  });
+  const fixture = await render();
+  await open(fixture);
+  const hrefs = [...(dialog(fixture)?.querySelectorAll('a.row') ?? [])].map(
+    (entry) => entry.getAttribute('href'),
+  );
+  expect(hrefs).toEqual([
+    '/users?job=IMP-001',
+    '/jobs/IMP-002',
+    '/jobs/CHG-001',
+    '/jobs/IMP-003',
+  ]);
+});
+
+it('keeps the requester user import validation on Jobs without User Read coverage (guard 23)', async () => {
+  configure({
+    grants: ['jobs:read'],
+    summary: activity({
+      recent: {
+        count: 1,
+        jobs: [
+          job({
+            displayId: 'IMP-001',
+            action: 'validate-user-import',
+            entityType: 'user',
+            scope: { kind: 'rows', deviceCount: 3 },
+            status: 'completed',
+            finishedAt: '2026-10-19T11:58:00.000Z',
+          }),
+        ],
+        nextExpiryAt: null,
+      },
+    }),
+  });
+  const fixture = await render();
+  await open(fixture);
+  expect(dialog(fixture)?.querySelector('a.row')?.getAttribute('href')).toBe(
+    '/jobs/IMP-001',
+  );
+});
+
 it('shows a job that only skipped its items as a neutral row, beside a failed job', async () => {
   const none = {
     total: 3,

@@ -30,13 +30,13 @@ const PERSON = {
 const TAB = '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10';
 const IMP_JOB = '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10';
 const CHG_JOB = '22222222-2222-4222-8222-222222222222';
-const plan = (state: 'open' | 'executed') => ({
+const plan = (state: 'open' | 'executed' | 'expired' | 'cancelled') => ({
   planId: '11111111-1111-4111-8111-111111111111',
-  revision: 1,
+  revision: state === 'open' ? 1 : 2,
   state,
-  expiresAt: at(60),
-  changedBy: null,
-  changedAt: null,
+  expiresAt: at(state === 'open' ? 60 : -5),
+  changedBy: state === 'open' ? null : PERSON,
+  changedAt: state === 'open' ? null : at(-1),
 });
 
 const users = [
@@ -129,7 +129,11 @@ const importDetail = (): JobDetail =>
     executionCounts: null,
   });
 
-const reportBody = (view: string) => ({
+const reportBody = (
+  view: string,
+  planState: 'open' | 'expired' = 'open',
+  moveOnly = false,
+) => ({
   jobId: IMP_JOB,
   displayId: 'IMP-001',
   view,
@@ -146,7 +150,17 @@ const reportBody = (view: string) => ({
             primaryEmail: 'aaliyah.brooks@example.org',
             googleRole: null,
             changes: [
-              { type: 'status', currentValue: 'active', newValue: 'suspended' },
+              moveOnly
+                ? {
+                    type: 'org-unit',
+                    currentValue: '/Students/High School',
+                    newValue: '/Staff/District Office',
+                  }
+                : {
+                    type: 'status',
+                    currentValue: 'active',
+                    newValue: 'suspended',
+                  },
             ],
             reasons: [],
             warnings: [],
@@ -166,14 +180,14 @@ const reportBody = (view: string) => ({
     changes: 1,
     attributeChanges: 0,
     attributeUsers: 0,
-    moves: 0,
+    moves: moveOnly ? 1 : 0,
     reactivations: 0,
-    suspensions: 1,
+    suspensions: moveOnly ? 0 : 1,
     googleAdministrators: 0,
     suspendedAdministrators: 0,
-    suspendedNames: ['Aaliyah Brooks'],
+    suspendedNames: moveOnly ? [] : ['Aaliyah Brooks'],
   },
-  plan: plan('open'),
+  plan: plan(planState),
 });
 
 const totals = () => ({
@@ -198,8 +212,21 @@ class ImportCampus {
   uploadPosts: { query: URLSearchParams; body: string | null }[] = [];
   reportReads = 0;
   executePosts = 0;
+  cancelPosts = 0;
+  revalidatePosts = 0;
+  stopPosts = 0;
   resultsReads = 0;
   executed = false;
+  running = false;
+  stopped = false;
+  expired = false;
+  moveOnly = false;
+  uploadRefusal = false;
+  executeRefusal = false;
+  cancelRefusal = false;
+  revalidateRefusal = false;
+  holdExecute: Promise<void> | null = null;
+  executeStarted: (() => void) | null = null;
 
   session = () => ({
     identity: {
@@ -325,19 +352,69 @@ class ImportCampus {
         query: url.searchParams,
         body: request.postData(),
       });
+      if (this.uploadRefusal)
+        return json({ reason: 'connection-required' }, 409);
       return json(
         {
           jobId: IMP_JOB,
           displayId: 'IMP-001',
           status: 'accepted',
-          mode: 'sync-changes',
-          name: 'users.csv',
+          mode: url.searchParams.get('mode') ?? 'sync-changes',
+          name: url.searchParams.get('name') ?? 'users.csv',
           sizeBytes: 134,
         },
         201,
       );
     }
+    if (path === '/api/jobs/IMP-001/cancel' && request.method() === 'POST') {
+      this.stopPosts += 1;
+      this.stopped = true;
+      return json({});
+    }
+    if (path === '/api/users/imports/IMP-001/cancel') {
+      this.cancelPosts += 1;
+      if (this.cancelRefusal) return json({}, 500);
+      return json({ plan: plan('cancelled') });
+    }
     if (path === '/api/jobs/IMP-001') {
+      if (this.expired)
+        return json({
+          ...importDetail(),
+          plan: plan('expired'),
+          importSummary: {
+            ...importDetail().importSummary!,
+            planState: 'expired',
+          },
+        });
+      if (this.running)
+        return json({
+          ...importDetail(),
+          status: this.stopped ? 'cancelled' : 'running',
+          finishedAt: this.stopped ? at(0) : null,
+          plan: null,
+          importSummary: {
+            mode: 'sync-changes',
+            planState: null,
+            proposed: 0,
+            rejected: 0,
+            refusal: null,
+          },
+          importSource: {
+            ...importDetail().importSource!,
+            rowsRead: 10,
+            candidateRows: 10,
+          },
+          progress: {
+            total: 10,
+            succeeded: 0,
+            failed: 0,
+            unknown: 0,
+            skipped: 0,
+            expired: 0,
+            cancelled: this.stopped ? 10 : 0,
+            pending: this.stopped ? 0 : 10,
+          },
+        });
       if (!this.executed) return json(importDetail());
       return json({
         ...importDetail(),
@@ -387,10 +464,36 @@ class ImportCampus {
     }
     if (path.startsWith('/api/users/imports/IMP-001/report')) {
       this.reportReads += 1;
-      return json(reportBody(url.searchParams.get('view') ?? 'proposed'));
+      return json(
+        reportBody(
+          url.searchParams.get('view') ?? 'proposed',
+          this.expired ? 'expired' : 'open',
+          this.moveOnly,
+        ),
+      );
+    }
+    if (path === '/api/users/imports/IMP-001/revalidate') {
+      this.revalidatePosts += 1;
+      if (this.revalidateRefusal)
+        return json({ reason: 'source-expired' }, 410);
+      return json(
+        {
+          jobId: IMP_JOB,
+          displayId: 'IMP-001',
+          status: 'accepted',
+          mode: 'sync-changes',
+          name: 'users.csv',
+          sizeBytes: 134,
+        },
+        201,
+      );
     }
     if (path === '/api/users/imports/IMP-001/execute') {
       this.executePosts += 1;
+      this.executeStarted?.();
+      if (this.holdExecute) await this.holdExecute;
+      if (this.executeRefusal)
+        return json({ reason: 'plan-expired', plan: plan('expired') }, 410);
       this.executed = true;
       return json({
         plan: plan('executed'),
@@ -442,7 +545,11 @@ const dialog = (page: Page) => page.getByRole('dialog');
 const button = (scope: Locator, name: string | RegExp) =>
   scope.locator('.export-actions').getByRole('button', { name });
 
-async function openImport(page: Page, campus = new ImportCampus()) {
+async function openImport(
+  page: Page,
+  campus = new ImportCampus(),
+  keyboard = false,
+) {
   await page.clock.setFixedTime(
     new Date(Date.parse('2026-11-01T14:42:00.000Z')),
   );
@@ -455,7 +562,12 @@ async function openImport(page: Page, campus = new ImportCampus()) {
   ).toBeVisible();
   const bulk = page.getByRole('button', { name: 'Bulk Actions', exact: true });
   await expect(bulk).toBeEnabled();
-  await bulk.click();
+  if (!keyboard) {
+    await bulk.click();
+  } else {
+    await bulk.focus();
+    await page.keyboard.press('Enter');
+  }
   const menu = page.getByRole('menu');
   await expect(menu).toBeVisible();
   await settleMenu(menu);
@@ -468,13 +580,78 @@ async function openImport(page: Page, campus = new ImportCampus()) {
     (name) => name === 'Export' || name === 'Reports' || name === 'Import',
   );
   expect(names).toEqual(['Export', 'Reports', 'Import']);
-  await menu.getByRole('menuitem', { name: 'Import', exact: true }).click();
+  if (!keyboard) {
+    await menu.getByRole('menuitem', { name: 'Import', exact: true }).click();
+  } else {
+    let onImport = false;
+    for (let step = 0; step < 12; step += 1) {
+      const active = await page.evaluate(() =>
+        document.activeElement?.textContent?.trim(),
+      );
+      if (active === 'Import') {
+        onImport = true;
+        break;
+      }
+      await page.keyboard.press('ArrowDown');
+    }
+    if (!onImport) {
+      await page.keyboard.press('Home');
+      for (let step = 0; step < 12; step += 1) {
+        const active = await page.evaluate(() =>
+          document.activeElement?.textContent?.trim(),
+        );
+        if (active === 'Import') {
+          onImport = true;
+          break;
+        }
+        await page.keyboard.press('ArrowDown');
+      }
+    }
+    expect(onImport).toBe(true);
+    await page.keyboard.press('Enter');
+  }
   const panel = dialog(page);
   await expect(panel).toBeVisible();
   await expect(
     panel.getByRole('heading', { name: 'Import users', level: 2 }),
   ).toBeVisible();
   return { campus, panel };
+}
+
+async function centerOf(page: Page, target: Locator) {
+  await target.scrollIntoViewIfNeeded();
+  const box = await target.boundingBox();
+  if (!box) throw new Error('The control has no box.');
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+}
+
+async function doubleClickAt(page: Page, target: Locator) {
+  const center = await centerOf(page, target);
+  await page.mouse.dblclick(center.x, center.y);
+}
+
+async function clickAt(page: Page, target: Locator) {
+  const center = await centerOf(page, target);
+  await page.mouse.click(center.x, center.y);
+}
+
+async function tabTo(page: Page, target: Locator, max = 40) {
+  for (let step = 0; step < max; step += 1) {
+    const focused = await target.evaluate(
+      (element) => element === document.activeElement,
+    );
+    if (focused) return;
+    await page.keyboard.press('Tab');
+  }
+  throw new Error('Keyboard traversal did not reach the target.');
+}
+
+async function chooseFileWithChooser(page: Page, panel: Locator) {
+  const browse = panel.getByRole('button', { name: 'Choose CSV file' });
+  const chooser = page.waitForEvent('filechooser');
+  await browse.click();
+  await (await chooser).setFiles(csvFile);
+  await expect(panel).toContainText('Header check passed.');
 }
 
 const csv =
@@ -501,7 +678,7 @@ async function chooseAndValidate(panel: Locator, campus: ImportCampus) {
     'name',
   ]);
   expect(campus.uploadPosts[0]?.body).toContain('Aaliyah Brooks');
-  await expect(panel).toContainText('Suspend');
+  await expect(panel).toContainText(campus.moveOnly ? 'Move' : 'Suspend');
 }
 
 test('the review click sends no Execute when it opens the confirm step, then typed SUSPEND runs the plan', async ({
@@ -512,7 +689,7 @@ test('the review click sends no Execute when it opens the confirm step, then typ
 
   const reviewExecute = button(panel, /^Execute 1 change/);
   await expect(reviewExecute).toBeEnabled();
-  await reviewExecute.dblclick();
+  await doubleClickAt(page, reviewExecute);
   const confirm = panel.locator('.step.confirm');
   await expect(confirm).toBeVisible();
   await expect(confirm).toContainText('Execute 1 change on 1 user?');
@@ -527,7 +704,7 @@ test('the review click sends no Execute when it opens the confirm step, then typ
   await phrase.fill(' SUSPEND ');
   await expect(confirmButton).toBeEnabled();
   await expect(confirmButton).toHaveClass(/destructive/);
-  await confirmButton.click();
+  await doubleClickAt(page, confirmButton);
   await expect(panel.getByRole('tab', { name: /^All changes/ })).toBeVisible();
   expect(campus.executePosts).toBe(1);
   await expect.poll(() => campus.resultsReads).toBeGreaterThan(0);
@@ -540,35 +717,184 @@ test('the review click sends no Execute when it opens the confirm step, then typ
   expect(closed).toEqual([]);
 });
 
-test('a keyboard-only pass reaches the report and opens confirm on Enter', async ({
+test('a keyboard-only pass uses the chooser, opens confirm on Enter, and ignores held Enter on a move-only plan', async ({
   page,
 }) => {
-  const { campus, panel } = await openImport(page);
+  const campus = new ImportCampus();
+  campus.moveOnly = true;
+  const { panel } = await openImport(page, campus, true);
   await expect(panel.getByRole('dialog')).toHaveCount(0);
-  await panel.locator('input[type="file"]').focus();
-  await panel.locator('input[type="file"]').setInputFiles(csvFile);
+  const browse = panel.getByRole('button', { name: 'Choose CSV file' });
+  await tabTo(page, browse);
+  const chooser = page.waitForEvent('filechooser');
+  await page.keyboard.press('Enter');
+  await (await chooser).setFiles(csvFile);
   await expect(panel).toContainText('Header check passed.');
   const start = button(panel, 'Start validation');
-  await start.focus();
+  await tabTo(page, start);
   await page.keyboard.press('Enter');
   await expect(
     panel.getByRole('tab', { name: /^Proposed changes/ }),
   ).toBeVisible();
   const execute = button(panel, /^Execute 1 change/);
-  await execute.focus();
+  await tabTo(page, execute);
   await page.keyboard.down('Enter');
-  await page.waitForTimeout(250);
-  await page.keyboard.up('Enter');
+  await page.keyboard.down('Enter');
+  await page.keyboard.down('Enter');
   const confirm = panel.locator('.step.confirm');
   await expect(confirm).toBeVisible();
+  await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
   await expect(confirm.getByRole('heading')).toBeFocused();
   expect(campus.executePosts).toBe(0);
-  await panel.getByLabel('Type SUSPEND to confirm').focus();
-  await page.keyboard.type('SUSPEND');
   const confirmButton = button(panel, /^Execute 1 change/);
   await expect(confirmButton).toBeEnabled();
-  await confirmButton.focus();
+  await expect(confirmButton).not.toHaveClass(/destructive/);
+  await tabTo(page, confirmButton);
   await page.keyboard.press('Enter');
   await expect(panel.getByRole('tab', { name: /^All changes/ })).toBeVisible();
   expect(campus.executePosts).toBe(1);
+});
+
+test('running validation shows rows read, Stop validation and Close keeps it running', async ({
+  page,
+}) => {
+  const campus = new ImportCampus();
+  campus.running = true;
+  const { panel } = await openImport(page, campus);
+  await chooseFileWithChooser(page, panel);
+  await button(panel, 'Start validation').click();
+  await expect(button(panel, 'Stop validation')).toBeVisible();
+  await expect(panel).toContainText('Rows read');
+  await expect(panel).toContainText('Edited rows');
+  await expect(panel).toContainText('10');
+  await button(panel, 'Close').click();
+  await expect(dialog(page)).toHaveCount(0);
+  expect(campus.stopPosts).toBe(0);
+  await page.getByRole('button', { name: 'Bulk Actions', exact: true }).click();
+  const menu = page.getByRole('menu');
+  await expect(menu).toBeVisible();
+  await settleMenu(menu);
+  await menu.getByRole('menuitem', { name: 'Import', exact: true }).click();
+  const reopened = dialog(page);
+  await expect(reopened).toBeVisible();
+  await expect(button(reopened, 'Stop validation')).toBeVisible();
+  expect(campus.stopPosts).toBe(0);
+  await button(reopened, 'Stop validation').click();
+  await expect.poll(() => campus.stopPosts).toBe(1);
+});
+
+test('double click Start validation at real coordinates sends one upload on success', async ({
+  page,
+}) => {
+  const { campus, panel } = await openImport(page);
+  await chooseFileWithChooser(page, panel);
+  await doubleClickAt(page, button(panel, 'Start validation'));
+  await expect(
+    panel.getByRole('tab', { name: /^Proposed changes/ }),
+  ).toBeVisible();
+  expect(campus.uploadPosts).toHaveLength(1);
+});
+
+test('double click Start validation after an immediate refusal sends one upload', async ({
+  page,
+}) => {
+  const campus = new ImportCampus();
+  campus.uploadRefusal = true;
+  const { panel } = await openImport(page, campus);
+  await chooseFileWithChooser(page, panel);
+  await doubleClickAt(page, button(panel, 'Start validation'));
+  await expect(panel).toContainText(
+    'Connect Google Workspace before you import users.',
+  );
+  expect(campus.uploadPosts).toHaveLength(1);
+});
+
+test('double click Cancel import after an immediate refusal sends one cancel', async ({
+  page,
+}) => {
+  const { campus, panel } = await openImport(page);
+  await chooseAndValidate(panel, campus);
+  campus.cancelRefusal = true;
+  await doubleClickAt(page, button(panel, 'Cancel import'));
+  await expect(panel.locator('.export-actions [role="alert"]')).toBeVisible();
+  expect(campus.cancelPosts).toBe(1);
+});
+
+test('double click Validate again after an immediate refusal sends one request and offers Import again', async ({
+  page,
+}) => {
+  const campus = new ImportCampus();
+  campus.expired = true;
+  campus.revalidateRefusal = true;
+  const { panel } = await openImport(page, campus);
+  await chooseAndValidate(panel, campus);
+  const again = button(panel, 'Validate again');
+  await expect(again).toBeEnabled();
+  await doubleClickAt(page, again);
+  await expect(panel).toContainText(
+    'The uploaded file is no longer available. Import the file again.',
+  );
+  expect(campus.revalidatePosts).toBe(1);
+  await expect(button(panel, 'Import again')).toBeEnabled();
+});
+
+test('double click Execute in the confirm step after an immediate refusal sends one request', async ({
+  page,
+}) => {
+  const campus = new ImportCampus();
+  campus.executeRefusal = true;
+  const { panel } = await openImport(page, campus);
+  await chooseAndValidate(panel, campus);
+  await button(panel, /^Execute 1 change/).click();
+  const confirm = panel.locator('.step.confirm');
+  await expect(confirm).toBeVisible();
+  await panel.getByLabel('Type SUSPEND to confirm').fill('SUSPEND');
+  const confirmButton = button(panel, /^Execute 1 change/);
+  await expect(confirmButton).toBeEnabled();
+  await doubleClickAt(page, confirmButton);
+  await expect(panel).toContainText(
+    'The plan expired. Validate the file again.',
+  );
+  expect(campus.executePosts).toBe(1);
+  await expect(button(panel, 'Validate again')).toBeEnabled();
+});
+
+test('a held Execute answer after Close does not reopen the dialog or open results', async ({
+  page,
+}) => {
+  const campus = new ImportCampus();
+  let release!: () => void;
+  campus.holdExecute = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started!: () => void;
+  const executeStarted = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  campus.executeStarted = started;
+  const { panel } = await openImport(page, campus);
+  await chooseAndValidate(panel, campus);
+  await button(panel, /^Execute 1 change/).click();
+  await expect(panel.locator('.step.confirm')).toBeVisible();
+  await panel.getByLabel('Type SUSPEND to confirm').fill('SUSPEND');
+  const confirmButton = button(panel, /^Execute 1 change/);
+  await expect(confirmButton).toBeEnabled();
+  const answered = page.waitForResponse((response) =>
+    response.url().includes('/api/users/imports/IMP-001/execute'),
+  );
+  await clickAt(page, confirmButton);
+  await executeStarted;
+  expect(campus.executePosts).toBe(1);
+  await panel
+    .getByRole('button', { name: 'Close', exact: true })
+    .first()
+    .click();
+  await expect(dialog(page)).toHaveCount(0);
+  release();
+  await answered;
+  await page.getByRole('button', { name: 'Bulk Actions', exact: true }).click();
+  await expect(page.getByRole('menu')).toBeVisible();
+  await expect(dialog(page)).toHaveCount(0);
+  expect(campus.resultsReads).toBe(0);
 });

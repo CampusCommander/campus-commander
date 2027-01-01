@@ -2709,12 +2709,12 @@ test.describe('the measures of the spacing review in Move to OU', () => {
     const bulk = await boxOf(bulkButton(page));
     expect(panel.y - bulk.bottom).toBe(4);
     const items = await menu.getByRole('menuitem').all();
-    expect(items).toHaveLength(8);
+    expect(items).toHaveLength(9);
     const boxes = await Promise.all(items.map(boxOf));
     expect(boxes.map(({ height }) => height)).toEqual([
-      48, 48, 48, 48, 48, 48, 48, 48,
+      48, 48, 48, 48, 48, 48, 48, 48, 65.5,
     ]);
-    expect(panel.bottom - boxes[7]!.bottom).toBe(8);
+    expect(panel.bottom - boxes[8]!.bottom).toBe(8);
     await page.keyboard.press('Escape');
     await expect(bulkButton(page)).toBeFocused();
 

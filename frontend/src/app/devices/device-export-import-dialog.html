@@ -23,7 +23,8 @@
         </h2>
         @if (subtitleJob(); as job) {
         <p id="export-dialog-sub" class="export-sub">
-          Job <a [routerLink]="['/jobs', job]">{{ job }}</a> · {{
+          @if (readingImport()) { Job {{ job }} · {{ subtitleStatus() }} } @else
+          { Job <a [routerLink]="['/jobs', job]">{{ job }}</a> · {{
           subtitleStatus() }}@if (wide() && importLineParts(); as line) {<span
             class="job-parts"
           >
@@ -41,9 +42,9 @@
             >
             }
           </span>
-          }
+          } }
         </p>
-        @if (!wide() && importLineParts(); as line) {
+        @if (!readingImport() && !wide() && importLineParts(); as line) {
         <p class="export-sub job-sub">
           <span class="sub-item mode">{{ line.mode }}</span>
           @if (line.name) {
@@ -95,7 +96,14 @@
 
     <div class="export-main">
       <div class="export-body">
-        @switch (step()) { @case ('configure') {
+        @if (readingImport()) {
+        <div
+          class="step"
+          role="status"
+          aria-busy="true"
+          [attr.aria-label]="subtitleStatus()"
+        ></div>
+        } @else { @switch (step()) { @case ('configure') {
         <div class="step configure">
           @if (overLimit()) {
           <div class="action-note error" role="alert">
@@ -583,20 +591,22 @@
           <section class="report-counts" aria-label="Row counts">
             <dl class="count-equation" aria-label="Rows">
               @for (term of countTerms(); track term.label; let first = $first)
-              { @if ($index === 1) {
-              <span class="count-sign" aria-hidden="true">=</span>
-              } @else if (!first) {
-              <span class="count-sign" aria-hidden="true">+</span>
-              }
-              <div
-                class="count-term"
-                [class.tone-success]="term.tone === 'success'"
-                [class.tone-info]="term.tone === 'info'"
-                [class.tone-error]="term.tone === 'error'"
+              {<span class="count-pair"
+                >@if ($index === 1) {
+                <span class="count-sign" aria-hidden="true">=</span>
+                } @else if (!first) {
+                <span class="count-sign" aria-hidden="true">+</span>
+                }
+                <div
+                  class="count-term"
+                  [class.tone-success]="term.tone === 'success'"
+                  [class.tone-info]="term.tone === 'info'"
+                  [class.tone-error]="term.tone === 'error'"
+                >
+                  <dd>{{ term.value }}</dd>
+                  <dt>{{ term.label }}</dt>
+                </div></span
               >
-                <dd>{{ term.value }}</dd>
-                <dt>{{ term.label }}</dt>
-              </div>
               }
             </dl>
             @if (changeLine(); as line) {
@@ -747,7 +757,7 @@
                     </tr>
                     } @for (line of lines(); track $index) { @if (!(view() ===
                     'rejected' && line.groupStart === false)) {
-                    <tr>
+                    <tr [class.is-more]="line.groupStart === false">
                       <td class="col-row" data-label="Row">
                         {{ line.groupStart !== false ? (line.row ?? '') : '' }}
                       </td>
@@ -782,8 +792,9 @@
                           }}</span
                         >
                         } @if (roleText(line); as role) {
-                        <span class="role-chip" [class.admin]="true"
-                          >{{ role }}</span
+                        <span class="role-chip"
+                          ><span class="dot" aria-hidden="true"></span>{{ role
+                          }}</span
                         >
                         } @if (emailUnderName(line); as email) {
                         <span class="user-email">{{ email }}</span>
@@ -841,7 +852,10 @@
                       </td>
                       <td class="col-value" data-label="Current value">
                         <span class="value-cell">
-                          <span class="cut" [title]="cells.current.full"
+                          <span
+                            class="cut current-value"
+                            [class.clear]="cells.current.clear"
+                            [title]="cells.current.full"
                             >{{ cellText(cells.current) }}</span
                           >
                         </span>
@@ -850,7 +864,7 @@
                         <span class="value-cell">
                           <span class="arrow" aria-hidden="true">→</span>
                           <span
-                            class="cut"
+                            class="cut new-value"
                             [class.clear]="cells.next.clear"
                             [title]="cells.next.full"
                             >{{ cellText(cells.next) }}</span
@@ -902,10 +916,6 @@
           </section>
 
           @if (reportError(); as error) {
-          <div class="action-note error" role="alert">
-            <p>{{ error }}</p>
-          </div>
-          } @if (reportActionError(); as error) {
           <div class="action-note error" role="alert">
             <p>{{ error }}</p>
           </div>
@@ -1023,18 +1033,20 @@
                 <dt>{{ changeUnit() }}</dt>
               </div>
               @for (term of resultSum()?.terms; track term.label) {
-              <span class="count-sign" aria-hidden="true"
-                >{{ $first ? '=' : '+' }}</span
+              <span class="count-pair"
+                ><span class="count-sign" aria-hidden="true"
+                  >{{ $first ? '=' : '+' }}</span
+                >
+                <div
+                  class="count-term"
+                  [class.tone-success]="term.tone === 'success'"
+                  [class.tone-warning]="term.tone === 'warning'"
+                  [class.tone-error]="term.tone === 'error'"
+                >
+                  <dd>{{ term.value }}</dd>
+                  <dt>{{ term.label }}</dt>
+                </div></span
               >
-              <div
-                class="count-term"
-                [class.tone-success]="term.tone === 'success'"
-                [class.tone-warning]="term.tone === 'warning'"
-                [class.tone-error]="term.tone === 'error'"
-              >
-                <dd>{{ term.value }}</dd>
-                <dt>{{ term.label }}</dt>
-              </div>
               }
             </dl>
             @if (liveRunning()) {
@@ -1120,7 +1132,7 @@
                 aria-label="Execution results table"
                 tabindex="0"
               >
-                <table class="report-table rv rs">
+                <table class="report-table rs">
                   <caption class="visually-hidden">
                     Results of the changes of job {{ subtitleJob() }}
                   </caption>
@@ -1153,8 +1165,9 @@
                         </div>
                       </td>
                     </tr>
-                    } @for (line of lines(); track $index) {
-                    <tr>
+                    } @for (line of lines(); track $index) { @let result =
+                    resultCell(line);
+                    <tr [class.is-more]="line.groupStart === false">
                       <td class="col-row" data-label="Row">
                         {{ line.groupStart !== false ? (line.row ?? '') : '' }}
                       </td>
@@ -1186,11 +1199,12 @@
                           >{{ profile.imports?.identity.missing(line) ?? ''
                           }}</span
                         >
+                        } @if (emailUnderName(line); as email) {
+                        <span class="user-email">{{ email }}</span>
                         } }
                       </td>
                       @if (line.change; as change) { @let cells =
-                      values(change); @let chip = this.chip(change); @let result
-                      = resultCell(line);
+                      values(change); @let chip = this.chip(change);
                       <td class="col-change" data-label="Change">
                         <span
                           class="change-chip"
@@ -1204,7 +1218,10 @@
                       </td>
                       <td class="col-value" data-label="Current value">
                         <span class="value-cell">
-                          <span class="cut" [title]="cells.current.full"
+                          <span
+                            class="cut current-value"
+                            [class.clear]="cells.current.clear"
+                            [title]="cells.current.full"
                             >{{ cellText(cells.current) }}</span
                           >
                         </span>
@@ -1213,7 +1230,7 @@
                         <span class="value-cell">
                           <span class="arrow" aria-hidden="true">→</span>
                           <span
-                            class="cut"
+                            class="cut new-value"
                             [class.clear]="cells.next.clear"
                             [title]="cells.next.full"
                             >{{ cellText(cells.next) }}</span
@@ -1223,6 +1240,11 @@
                         <span class="value-note">{{ cells.note }}</span>
                         }
                       </td>
+                      } @else {
+                      <td class="col-change"></td>
+                      <td class="col-value"></td>
+                      <td class="col-value"></td>
+                      }
                       <td class="col-result">
                         @if (result.chip.label) {
                         <span
@@ -1247,33 +1269,6 @@
                         <span class="outcome-note">{{ note }}</span>
                         }
                       </td>
-                      } @else {
-                      <td class="col-change"></td>
-                      <td class="col-value"></td>
-                      <td class="col-value"></td>
-                      <td class="col-result">
-                        @if (line.result; as result) {
-                        <span
-                          class="status-chip small"
-                          [class.tone-success]="result.outcomeTone === 'success'"
-                          [class.tone-warning]="result.outcomeTone === 'warning'"
-                          [class.tone-error]="result.outcomeTone === 'error'"
-                          [class.tone-neutral]="result.outcomeTone === 'neutral'"
-                        >
-                          <span class="dot" aria-hidden="true"></span>
-                          {{ result.outcomeLabel }}
-                        </span>
-                        @if (result.note) {
-                        <span
-                          class="outcome-reason"
-                          [class.tone-warning]="
-                            result.noteTone === 'warning'
-                          "
-                          >{{ result.note }}</span
-                        >
-                        } }
-                      </td>
-                      }
                     </tr>
                     }
                   </tbody>
@@ -1320,7 +1315,7 @@
           </div>
           }
         </div>
-        } }
+        } } }
       </div>
       @if (helpOpen() && wide()) {
       <app-device-export-help
@@ -1350,7 +1345,11 @@
       {{ statusAnnouncement() }}
     </p>
     <div class="export-actions">
-      @switch (step()) { @case ('configure') { @if (submitError(); as error) {
+      @if (readingImport()) {
+      <div class="export-state"></div>
+      <button mat-button type="button" (click)="close()">Close</button>
+      } @else { @switch (step()) { @case ('configure') { @if (submitError(); as
+      error) {
       <p class="export-state error" role="alert">{{ error }}</p>
       } @else {
       <span class="export-state"></span>
@@ -1416,12 +1415,16 @@
         >{{ DOWNLOAD_CSV_LABEL }}</a
       >
       } } } @case ('import') {
-      <span class="export-state"></span>
+      <div class="export-state">
+        @if (uploadBlocked(); as reason) {
+        <span class="error" role="alert">{{ reason }}</span>
+        }
+      </div>
       <button mat-button type="button" (click)="close()">Cancel</button>
       <button
         mat-flat-button
         type="button"
-        [disabled]="!importReady()"
+        [disabled]="!importReady() || uploadBlocked() !== null"
         (click)="startValidation()"
       >
         {{ uploading() ? 'Starting the validation…' : START_VALIDATION_LABEL }}
@@ -1474,13 +1477,17 @@
         <span>{{ planView().line }}</span>
         @if (actionError(); as error) {
         <span class="error" role="alert">{{ error }}</span>
+        } @else if ((executeScopeChanged() || planView().state === 'open' ||
+        planView().state === 'expired' || planView().state === 'source-expired')
+        && reportBlocked(); as reason) {
+        <span class="error" role="alert">{{ reason }}</span>
         }
       </div>
       @if (executeScopeChanged()) {
       <button
         mat-stroked-button
         type="button"
-        [disabled]="actionBusy() || !detailFresh()"
+        [disabled]="!canRevalidate()"
         (click)="revalidate()"
       >
         {{ VALIDATE_AGAIN_LABEL }}
@@ -1492,7 +1499,7 @@
       <button
         mat-stroked-button
         type="button"
-        [disabled]="actionBusy() || !detailFresh()"
+        [disabled]="!canCancelImport()"
         (click)="cancelImport()"
       >
         {{ CANCEL_IMPORT_LABEL }}
@@ -1500,7 +1507,7 @@
       <button
         mat-flat-button
         type="button"
-        [disabled]="!detailFresh()"
+        [disabled]="!canOpenConfirm()"
         (click)="openConfirm()"
       >
         {{ executeLabel() }}
@@ -1509,10 +1516,17 @@
       <button
         mat-stroked-button
         type="button"
-        [disabled]="actionBusy() || !detailFresh()"
+        [disabled]="!canRevalidate()"
         (click)="revalidate()"
       >
         {{ VALIDATE_AGAIN_LABEL }}
+      </button>
+      <button mat-flat-button type="button" disabled>
+        {{ executeLabel() }}
+      </button>
+      } @case ('source-expired') {
+      <button mat-stroked-button type="button" (click)="importAgain()">
+        {{ IMPORT_AGAIN_LABEL }}
       </button>
       <button mat-flat-button type="button" disabled>
         {{ executeLabel() }}
@@ -1550,8 +1564,8 @@
         </span>
         }
         <span>{{ planView().line }}</span>
-        @if (executeError()) {
-        <span class="error" role="alert">{{ executeError() }}</span>
+        @if (executeBlocked(); as reason) {
+        <span class="error" role="alert">{{ reason }}</span>
         }
       </div>
       <button
@@ -1580,7 +1594,7 @@
         <span>{{ executedLine() }}</span>
       </div>
       <button mat-flat-button type="button" (click)="done()">Done</button>
-      } }
+      } } }
     </div>
   </section>
 </div>

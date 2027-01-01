@@ -1689,10 +1689,10 @@ test.describe('the measures of the spacing review', () => {
     const items = await menu.getByRole('menuitem').all();
     const boxes = await Promise.all(items.map(boxOf));
     expect(boxes.map(({ height }) => height)).toEqual([
-      48, 48, 48, 48, 48, 48, 48, 48,
+      48, 48, 48, 48, 48, 48, 48, 48, 65.5,
     ]);
     expect(boxes[0].y - panel.y).toBe(8);
-    expect(panel.bottom - boxes[7].bottom).toBe(8);
+    expect(panel.bottom - boxes[8].bottom).toBe(8);
     const labels = await Promise.all(
       items.map((item) => boxOf(item.locator('.mat-mdc-menu-item-text'))),
     );

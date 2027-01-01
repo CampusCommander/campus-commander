@@ -189,6 +189,264 @@ describe('user import profile report', () => {
     expect(out.data.entries).toBe(3);
   });
 
+  it('reads expired, cancelled, unchanged and rejected-only reports', () => {
+    const ada = {
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      displayName: 'Ada Admin',
+    };
+    for (const state of ['expired', 'cancelled'] as const) {
+      const plan = {
+        ...PLAN,
+        revision: 2,
+        state,
+        changedBy: ada,
+        changedAt: '2027-01-01T11:00:00.000+00:00',
+      };
+      const answer = report({
+        total: 1,
+        rows: [
+          rowBase({
+            changes: [
+              { type: 'status', currentValue: 'active', newValue: 'suspended' },
+            ],
+          }),
+        ],
+        counts: {
+          rows: 1,
+          unchanged: 0,
+          noChangeNeeded: 0,
+          proposed: 1,
+          rejected: 0,
+        },
+        summary: summary({
+          changes: 1,
+          suspensions: 1,
+          suspendedNames: ['Aaron Whitfield'],
+        }),
+        plan,
+      });
+      const out = readUserImportReport(answer, {
+        displayId: 'IMP-001',
+        view: 'proposed',
+        page: 0,
+        results: false,
+        jobs: [],
+      });
+      expect(out.success, state).toBe(true);
+      if (!out.success) continue;
+      expect(out.data.plan?.state).toBe(state);
+      expect(out.data.lines).toHaveLength(1);
+    }
+    const unchanged = report({
+      total: 0,
+      counts: {
+        rows: 2,
+        unchanged: 2,
+        noChangeNeeded: 0,
+        proposed: 0,
+        rejected: 0,
+      },
+      summary: summary({ changes: 0 }),
+      plan: null,
+    });
+    const unchangedOut = readUserImportReport(unchanged, {
+      displayId: 'IMP-001',
+      view: 'proposed',
+      page: 0,
+      results: false,
+      jobs: [],
+    });
+    expect(unchangedOut.success).toBe(true);
+    if (unchangedOut.success) {
+      expect(unchangedOut.data.lines).toHaveLength(0);
+      expect(unchangedOut.data.plan).toBeNull();
+      expect(unchangedOut.data.changes.changes).toBe(0);
+    }
+    const rejectedOnly = report({
+      view: 'rejected',
+      total: 1,
+      rows: [
+        rowBase({
+          changes: [],
+          reasons: [
+            {
+              code: 'status-archived',
+              column: 'New status',
+              submittedValue: 'ACTIVE',
+              text: 'This user is archived. Leave New status blank.',
+            },
+          ],
+        }),
+      ],
+      counts: {
+        rows: 1,
+        unchanged: 0,
+        noChangeNeeded: 0,
+        proposed: 0,
+        rejected: 1,
+      },
+      summary: summary({ changes: 0 }),
+      plan: null,
+    });
+    const rejectedOut = readUserImportReport(rejectedOnly, {
+      displayId: 'IMP-001',
+      view: 'rejected',
+      page: 0,
+      results: false,
+      jobs: [],
+    });
+    expect(rejectedOut.success).toBe(true);
+    if (rejectedOut.success) {
+      expect(rejectedOut.data.lines).toHaveLength(1);
+      expect(rejectedOut.data.plan).toBeNull();
+    }
+  });
+
+  it('keeps each change kind alone in its own chip and plan line', () => {
+    const cases = [
+      {
+        name: 'suspend',
+        change: {
+          type: 'status',
+          currentValue: 'active',
+          newValue: 'suspended',
+        },
+        summary: {
+          changes: 1,
+          suspensions: 1,
+          suspendedNames: ['Aaron Whitfield'],
+        },
+        chip: { label: 'Suspend', tone: 'warning' },
+        line: 'Suspend',
+      },
+      {
+        name: 'reactivate',
+        change: {
+          type: 'status',
+          currentValue: 'suspended',
+          newValue: 'active',
+        },
+        summary: { changes: 1, reactivations: 1 },
+        chip: { label: 'Reactivate', tone: 'success' },
+        line: 'Reactivate',
+      },
+      {
+        name: 'move',
+        change: { type: 'org-unit', currentValue: '/', newValue: '/Students' },
+        summary: { changes: 1, moves: 1 },
+        chip: { label: 'Move', tone: 'neutral' },
+        line: 'Move to OU',
+      },
+      {
+        name: 'attribute',
+        change: {
+          type: 'attribute',
+          attribute: 'attr:school.grade',
+          label: 'Grade',
+          currentValue: '3',
+          newValue: '4',
+        },
+        summary: { changes: 1, attributeChanges: 1, attributeUsers: 1 },
+        chip: { label: 'Grade', tone: 'neutral' },
+        line: 'Set attributes',
+      },
+    ] as const;
+    for (const item of cases) {
+      const answer = report({
+        total: 1,
+        rows: [rowBase({ changes: [item.change] })],
+        counts: {
+          rows: 1,
+          unchanged: 0,
+          noChangeNeeded: 0,
+          proposed: 1,
+          rejected: 0,
+        },
+        summary: summary(item.summary),
+        plan: PLAN,
+      });
+      const out = readUserImportReport(answer, {
+        displayId: 'IMP-001',
+        view: 'proposed',
+        page: 0,
+        results: false,
+        jobs: [],
+      });
+      expect(out.success, item.name).toBe(true);
+      if (!out.success) continue;
+      const line = out.data.lines[0] as UserImportLine;
+      const imports = profile().imports!;
+      expect(imports.change.chip(line.change!), item.name).toEqual(item.chip);
+      expect(imports.plan.lines(out.data.changes as never), item.name).toEqual([
+        expect.objectContaining({ action: item.line }),
+      ]);
+      expect(imports.plan.lines(out.data.changes as never)).toHaveLength(1);
+    }
+  });
+
+  it('splits a user with 11 changes across the 10-entry page boundary and repeats identity', () => {
+    const changes = Array.from({ length: 11 }, (_, index) => ({
+      type: 'attribute' as const,
+      attribute: `attr:test.field${index + 1}`,
+      label: `Field ${index + 1}`,
+      currentValue: 'a',
+      newValue: 'b',
+    }));
+    const counts = {
+      rows: 1,
+      unchanged: 0,
+      noChangeNeeded: 0,
+      proposed: 1,
+      rejected: 0,
+    };
+    const changesSummary = summary({
+      changes: 11,
+      attributeChanges: 11,
+      attributeUsers: 1,
+    });
+    const first = report({
+      page: 0,
+      pageCount: 2,
+      total: 11,
+      rows: [rowBase({ changes: changes.slice(0, 10) })],
+      counts,
+      summary: changesSummary,
+      plan: PLAN,
+    });
+    const second = report({
+      page: 1,
+      pageCount: 2,
+      total: 11,
+      rows: [rowBase({ changes: changes.slice(10) })],
+      counts,
+      summary: changesSummary,
+      plan: PLAN,
+    });
+    const context = {
+      displayId: 'IMP-001',
+      view: 'proposed' as const,
+      results: false,
+      jobs: [],
+    };
+    const firstOut = readUserImportReport(first, { ...context, page: 0 });
+    const secondOut = readUserImportReport(second, { ...context, page: 1 });
+    expect(firstOut.success).toBe(true);
+    expect(secondOut.success).toBe(true);
+    if (!firstOut.success || !secondOut.success) return;
+    expect(firstOut.data.entries).toBe(10);
+    expect(firstOut.data.lines).toHaveLength(10);
+    expect(firstOut.data.pageCount).toBe(2);
+    expect(firstOut.data.total).toBe(11);
+    expect(secondOut.data.entries).toBe(1);
+    const line = secondOut.data.lines[0] as UserImportLine;
+    expect(line.groupStart).toBe(true);
+    expect(line.row).toBe(2);
+    expect(line.userName).toBe('Aaron Whitfield');
+    expect(line.primaryEmail).toBe('aaron@example.org');
+    expect(profile().imports!.identity.name(line)).toBe('Aaron Whitfield');
+    expect(profile().imports!.identity.email!(line)).toBe('aaron@example.org');
+  });
+
   it('repeats the row, the name and the email on the next page', () => {
     const answer = report({
       page: 1,

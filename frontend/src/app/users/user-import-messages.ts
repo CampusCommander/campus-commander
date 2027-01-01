@@ -100,7 +100,7 @@ export const USER_IMPORT_EXECUTE_JOB_LINE = USER_IMPORT_CONFIRM_JOB_LINE;
 export const USER_IMPORT_UPLOAD_REFUSAL_TEXT =
   'Campus Commander did not confirm the upload. Check Jobs before you import the file again.';
 export const USER_IMPORT_SUSPEND_SENTENCE =
-  'Suspended users cannot sign in to Google, and new email does not reach their data. Google does not delete their data.';
+  'Suspended users cannot sign in to Google, and new email does not reach them. Google does not delete their data.';
 export const USER_IMPORT_NO_REFRESH_LINE = 'No user needed a refresh.';
 
 export const USER_IMPORT_EDIT_MODES_LINE =
@@ -325,14 +325,27 @@ export const USER_IMPORT_HELP_ATTRIBUTE_RULES = USER_IMPORT_ATTRIBUTE_RULES;
 export const USER_IMPORT_HELP_ATTRIBUTE_RULES_NOTE = 'Info type';
 export const USER_IMPORT_HELP_MODES_LINE = USER_IMPORT_EDIT_MODES_LINE;
 
+export const USER_IMPORT_HELP_MODES: readonly (readonly [string, string])[] =
+  Object.freeze([
+    [
+      'Sync changes',
+      'Checks the rows that changed since the export. Needs the Checksum column.',
+    ],
+    [
+      'Sync all rows',
+      'Checks every row and resets the users to the file. Ignores the Checksum column.',
+    ],
+  ]);
+
 /** The Import help topic (approved 11). */
 export const USER_IMPORT_IMPORT_TOPIC: HelpTopic = Object.freeze({
   id: 'import' as ExportHelpTopic,
   label: 'Import',
   blocks: [
+    { kind: 'heading', text: 'Import modes' },
     {
-      kind: 'paragraph',
-      text: USER_IMPORT_EDIT_MODES_LINE,
+      kind: 'terms',
+      rows: USER_IMPORT_HELP_MODES,
     },
     { kind: 'heading', text: 'Rules' },
     {
@@ -346,10 +359,12 @@ export const USER_IMPORT_IMPORT_TOPIC: HelpTopic = Object.freeze({
         USER_IMPORT_HELP_ROW_LIMIT,
       ],
     },
-    { kind: 'heading', text: 'New status cell' },
+    { kind: 'heading', text: 'Status codes' },
     {
-      kind: 'terms',
+      kind: 'table',
+      head: ['New status cell', 'Effect'],
       rows: USER_IMPORT_STATUS_RULES,
+      code: true,
     },
     { kind: 'paragraph', text: USER_IMPORT_STATUS_RULE_NOTE },
     { kind: 'heading', text: 'Attribute cells' },
@@ -367,7 +382,6 @@ export const USER_IMPORT_REVIEW_TOPIC: HelpTopic = Object.freeze({
   label: 'Review',
   blocks: [
     { kind: 'paragraph', text: USER_IMPORT_HELP_REVIEW_PARAGRAPH },
-    { kind: 'paragraph', text: USER_IMPORT_HELP_REVIEW_WORD },
     {
       kind: 'heading',
       text: 'Plan',
@@ -385,6 +399,15 @@ export const USER_IMPORT_REVIEW_TOPIC: HelpTopic = Object.freeze({
       items: [
         'Execute runs the valid rows only. Rejected rows never run.',
         USER_IMPORT_CONFIRM_JOB_LINE,
+        USER_IMPORT_HELP_REVIEW_WORD,
+      ],
+    },
+    { kind: 'heading', text: 'Rejected rows and warnings' },
+    {
+      kind: 'list',
+      items: [
+        'Download rejected rows gives the rejected rows with their reasons. Correct them in the file, then import it again.',
+        'A warning does not block Execute.',
       ],
     },
   ] satisfies readonly HelpBlock[],
@@ -567,8 +590,9 @@ export function userImportBandProgress(
     if (terms.length === 0) return `${userImportCount(USER_NOUN, all)}`;
     return `${userImportCount(USER_NOUN, all)}: ${terms.join(' · ')}`;
   }
+  const settled = Math.max(0, all - users.pending);
   const terms: string[] = [
-    `${users.succeeded.toLocaleString('en-US')} of ${all.toLocaleString('en-US')} users complete`,
+    `${settled.toLocaleString('en-US')} of ${all.toLocaleString('en-US')} users complete`,
   ];
   if (users.pending > 0)
     terms.push(`${users.pending.toLocaleString('en-US')} pending`);

@@ -236,7 +236,7 @@ export class UsersPage implements OnInit, OnDestroy {
     return null;
   });
   protected readonly importDisabled = computed(
-    () => this.importNote() !== null,
+    () => !this.canImportMenu() || this.importNote() !== null,
   );
   /** The ?job= value that opened the dialog, so a repeat does not reopen it. */
   private openedJob: string | null = null;

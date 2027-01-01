@@ -2023,6 +2023,11 @@ describe('import send guard (S5-F3 scope 4)', () => {
     }[] = [
       { name: 'offline', mutate: (g) => g.offline.set(true) },
       {
+        name: 'users:read',
+        mutate: (g) =>
+          setRights(g, ['users:write', 'users:bulk-actions', 'users:export']),
+      },
+      {
         name: 'users:write',
         mutate: (g) =>
           setRights(g, ['users:read', 'users:bulk-actions', 'users:export']),
@@ -2204,6 +2209,420 @@ describe('own user import detail (S5-F3 scope 5)', () => {
     await flush();
     expect(grid.store.detailFresh()).toBe(true);
     expect(grid.store.reportLines().length).toBeGreaterThan(0);
+  });
+
+  it('keeps one pending upload across close, reopen and page exit (guard 3)', async () => {
+    const pending = deferred<Response>();
+    let uploads = 0;
+    const grid = setup({
+      actions: IMPORT_ACTIONS,
+      respond: (path, body) => {
+        if (
+          path.startsWith('/api/users/imports?') ||
+          path === '/api/users/imports'
+        ) {
+          uploads += 1;
+          return pending.promise;
+        }
+        return importResponder()(path, body);
+      },
+    });
+    grid.store.openImport();
+    await grid.store.chooseImportFile(importFile());
+    await flush();
+    const first = grid.store.startValidation();
+    expect(grid.store.uploading()).toBe(true);
+    expect(uploads).toBe(1);
+    grid.store.close();
+    grid.store.openImport();
+    expect(grid.store.open()).toBe(true);
+    expect(grid.store.step()).toBe('validation');
+    expect(await grid.store.startValidation()).toBe(false);
+    expect(uploads).toBe(1);
+    grid.store.leaveView();
+    grid.store.openImport();
+    expect(await grid.store.startValidation()).toBe(false);
+    expect(uploads).toBe(1);
+    grid.store.close();
+    pending.resolve(
+      Response.json(
+        {
+          jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+          displayId: 'IMP-001',
+          status: 'accepted',
+          mode: 'sync-changes',
+          name: 'users.csv',
+          sizeBytes: 120,
+        },
+        { status: 201 },
+      ),
+    );
+    expect(await first).toBe(true);
+    await flush();
+    expect(grid.store.uploading()).toBe(false);
+    expect(grid.store.open()).toBe(false);
+    expect(grid.store.activeImport()).toBe('IMP-001');
+    expect(callsTo(grid.request, '/api/jobs/IMP-001')).toHaveLength(0);
+    grid.store.openImport();
+    await flush();
+    await flush();
+    expect(grid.store.open()).toBe(true);
+    expect(grid.store.step()).toBe('report');
+    expect(grid.store.reportLines().length).toBeGreaterThan(0);
+  });
+
+  it('takes the connection of the first job read when the setup opened before sync', async () => {
+    const grid = setup({ actions: IMPORT_ACTIONS, respond: importResponder() });
+    grid.users.sync.set(null);
+    grid.store.openImport();
+    await grid.store.chooseImportFile(importFile());
+    await flush();
+    expect(await grid.store.startValidation()).toBe(false);
+    expect(callsTo(grid.request, '/api/users/imports')).toHaveLength(0);
+    grid.users.sync.set({ customerId: 'C0123', generation: 1 });
+    expect(await grid.store.startValidation()).toBe(true);
+    expect(callsTo(grid.request, '/api/users/imports')).toHaveLength(1);
+  });
+
+  it('refuses a detail of another person as the requester, not this tab', async () => {
+    const other = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const grid = setup({
+      actions: IMPORT_ACTIONS,
+      respond: importResponder((path) => {
+        if (path === '/api/jobs/IMP-001')
+          return Response.json(
+            importDetail({
+              requestedBy: { id: other, displayName: 'Other Admin' },
+            }),
+          );
+        return undefined;
+      }),
+    });
+    grid.store.openLanding('IMP-001');
+    await flush();
+    await flush();
+    expect(grid.store.open()).toBe(false);
+    expect(grid.store.reportLines()).toEqual([]);
+    expect(grid.store.plan()).toBeNull();
+  });
+
+  it('ignores a late job read, cancel, repeat and Execute after the view closes (guard 8)', async () => {
+    // A held job read after close paints nothing.
+    const heldRead = deferred<Response>();
+    const grid = setup({
+      actions: IMPORT_ACTIONS,
+      respond: (path, body) => {
+        if (path === '/api/jobs/IMP-001') return heldRead.promise;
+        return importResponder()(path, body);
+      },
+    });
+    grid.store.openLanding('IMP-001');
+    grid.store.close();
+    heldRead.resolve(Response.json(importDetail()));
+    await flush();
+    await flush();
+    expect(grid.store.open()).toBe(false);
+    expect(grid.store.reportLines()).toEqual([]);
+    expect(grid.store.plan()).toBeNull();
+
+    // Each held action answer after close paints nothing and keeps its tab receipt only.
+    for (const kind of ['cancel', 'revalidate', 'execute'] as const) {
+      const held = deferred<Response>();
+      const g = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (path, body) => {
+          if (path.endsWith(`/${kind}`)) return held.promise;
+          return importResponder()(path, body);
+        },
+      });
+      g.store.openLanding('IMP-001');
+      await flush();
+      await flush();
+      expect(g.store.step()).toBe('report');
+      g.store.typedPhrase.set('SUSPEND');
+      const pending =
+        kind === 'cancel'
+          ? g.store.cancelImport()
+          : kind === 'revalidate'
+            ? g.store.revalidate()
+            : g.store.execute();
+      await flush();
+      g.store.close();
+      if (kind === 'cancel')
+        held.resolve(
+          Response.json({ plan: { ...IMPORT_PLAN(), state: 'cancelled' } }),
+        );
+      else if (kind === 'revalidate')
+        held.resolve(
+          Response.json(
+            {
+              jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+              displayId: 'IMP-001',
+              status: 'accepted',
+              mode: 'sync-changes',
+              name: 'users.csv',
+              sizeBytes: 120,
+            },
+            { status: 201 },
+          ),
+        );
+      else
+        held.resolve(
+          Response.json({
+            plan: { ...IMPORT_PLAN(), state: 'executed' },
+            receipt: {
+              jobId: '22222222-2222-4222-8222-222222222222',
+              displayId: 'CHG-001',
+              action: 'apply-user-import',
+              status: 'accepted',
+              userCount: 1,
+            },
+            notRunCount: 0,
+          }),
+        );
+      await pending;
+      await flush();
+      await flush();
+      expect(g.store.open(), kind).toBe(false);
+      expect(g.store.step(), kind).not.toBe('results');
+      expect(g.store.step(), kind).not.toBe('validation');
+      if (kind === 'cancel') expect(g.store.plan()?.state).toBe('open');
+    }
+  });
+
+  it('applies no response of the first person after the signed-in person changes', async () => {
+    const grid = await openImportPlan();
+    const held = deferred<Response>();
+    grid.request.mockImplementation(async (path: string) => {
+      if (path.endsWith('/execute')) return held.promise;
+      return importResponder()(path);
+    });
+    grid.store.typedPhrase.set('SUSPEND');
+    const pending = grid.store.execute();
+    await flush();
+    grid.session.update((session) => ({
+      ...session,
+      identity: {
+        ...session.identity,
+        id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      },
+    }));
+    TestBed.flushEffects();
+    held.resolve(
+      Response.json({
+        plan: { ...IMPORT_PLAN(), state: 'executed' },
+        receipt: {
+          jobId: '22222222-2222-4222-8222-222222222222',
+          displayId: 'CHG-001',
+          action: 'apply-user-import',
+          status: 'accepted',
+          userCount: 1,
+        },
+        notRunCount: 0,
+      }),
+    );
+    await pending;
+    await flush();
+    await flush();
+    expect(grid.store.open()).toBe(false);
+    expect(grid.store.activeImport()).toBeNull();
+    expect(grid.store.step()).not.toBe('results');
+  });
+
+  it('clears rows on 403, 404 and scope-changed, keeps rows on a network fault, and disables plan actions (guard 10)', async () => {
+    for (const failure of ['403', '404', 'scope', 'network'] as const) {
+      let mode: typeof failure | 'ok' = 'ok';
+      const grid = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (path, body) => {
+          if (path === '/api/jobs/IMP-001' && mode !== 'ok') {
+            if (mode === '403')
+              return Response.json({ reason: 'forbidden' }, { status: 403 });
+            if (mode === '404')
+              return Response.json({ reason: 'not-found' }, { status: 404 });
+            if (mode === 'scope')
+              return Response.json(
+                { reason: 'scope-changed' },
+                { status: 409 },
+              );
+            throw new Error('network down');
+          }
+          return importResponder()(path, body);
+        },
+      });
+      grid.store.openLanding('IMP-001');
+      await flush();
+      await flush();
+      expect(grid.store.reportLines().length).toBeGreaterThan(0);
+      mode = failure;
+      grid.store.openJob('IMP-001');
+      await flush();
+      await flush();
+      expect(grid.store.detailFresh(), failure).toBe(false);
+      if (failure === 'network') {
+        expect(grid.store.reportLines().length, failure).toBeGreaterThan(0);
+        expect(grid.store.error(), failure).not.toBe('');
+      } else {
+        expect(grid.store.plan(), failure).toBeNull();
+        expect(grid.store.reportLines(), failure).toEqual([]);
+      }
+    }
+  });
+
+  it('shows Validate again after scope-changed or category-changed and revalidate after source-expired', async () => {
+    for (const kind of ['scope', 'category'] as const) {
+      const grid = setup({
+        actions: IMPORT_ACTIONS,
+        respond: importResponder((path) => {
+          if (!path.endsWith('/execute')) return undefined;
+          return kind === 'scope'
+            ? Response.json({ reason: 'scope-changed' }, { status: 409 })
+            : Response.json({ reason: 'category-changed' }, { status: 409 });
+        }),
+      });
+      grid.store.openLanding('IMP-001');
+      await flush();
+      await flush();
+      grid.store.typedPhrase.set('SUSPEND');
+      expect(await grid.store.execute()).toBe(false);
+      await flush();
+      await flush();
+      expect(grid.store.executeScopeChanged(), kind).toBe(true);
+      expect(grid.store.actionError(), kind).not.toBe('');
+      expect(grid.store.executeError(), kind).toBe('');
+      expect(grid.store.detailFresh(), kind).toBe(true);
+    }
+    const grid = setup({
+      actions: IMPORT_ACTIONS,
+      respond: importResponder((path) => {
+        if (path.endsWith('/revalidate'))
+          return Response.json({ reason: 'source-expired' }, { status: 410 });
+        return undefined;
+      }),
+    });
+    grid.store.openLanding('IMP-001');
+    await flush();
+    await flush();
+    expect(await grid.store.revalidate()).toBe(false);
+    expect(grid.store.sourceExpired()).toBe(true);
+    expect(grid.store.actionError()).not.toBe('');
+    expect(grid.store.step()).toBe('report');
+  });
+
+  it('reconciles Execute refusals from plan-conflict and waits for a held read before results', async () => {
+    for (const kind of [
+      'conflict-open',
+      'conflict-executed',
+      'expired',
+    ] as const) {
+      const held = deferred<Response>();
+      let holdRead = false;
+      let detailReads = 0;
+      const grid = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (path, body) => {
+          if (path === '/api/jobs/IMP-001') {
+            detailReads += 1;
+            if (holdRead) return held.promise;
+            return Response.json(importDetail());
+          }
+          if (path.endsWith('/execute')) {
+            if (kind === 'expired')
+              return Response.json(
+                {
+                  reason: 'plan-expired',
+                  plan: { ...IMPORT_PLAN(), state: 'expired' },
+                },
+                { status: 410 },
+              );
+            return Response.json(
+              {
+                reason: 'plan-conflict',
+                plan: {
+                  ...IMPORT_PLAN(),
+                  revision: 2,
+                  state: kind === 'conflict-executed' ? 'executed' : 'open',
+                },
+              },
+              { status: 409 },
+            );
+          }
+          return importResponder()(path, body);
+        },
+      });
+      grid.store.openLanding('IMP-001');
+      await flush();
+      await flush();
+      grid.store.typedPhrase.set('SUSPEND');
+      holdRead = kind === 'conflict-executed';
+      const before = detailReads;
+      expect(await grid.store.execute()).toBe(false);
+      await flush();
+      await flush();
+      if (kind === 'conflict-executed') {
+        expect(detailReads).toBeGreaterThan(before);
+        // The plan can have run; Execute stays unavailable until the current read passes.
+        expect(grid.store.executeUncertain()).toBe(false);
+        expect(grid.store.plan()?.state).toBe('executed');
+        held.resolve(
+          Response.json(
+            importDetail({
+              status: 'completed',
+              plan: { ...IMPORT_PLAN(), revision: 2, state: 'executed' },
+              planJobs: [
+                {
+                  jobId: '22222222-2222-4222-8222-222222222222',
+                  displayId: 'CHG-001',
+                  revision: 1,
+                  action: 'apply-user-import',
+                  status: 'completed',
+                  entityType: 'user',
+                  scope: { kind: 'rows', deviceCount: 1 },
+                  requestedBy: { id: PERSON, displayName: 'Ada Admin' },
+                  createdAt: new Date().toISOString(),
+                  startedAt: new Date().toISOString(),
+                  finishedAt: new Date().toISOString(),
+                  progress: {
+                    total: 1,
+                    succeeded: 1,
+                    failed: 0,
+                    unknown: 0,
+                    skipped: 0,
+                    expired: 0,
+                    cancelled: 0,
+                    pending: 0,
+                  },
+                  phase: null,
+                  exportSummary: null,
+                  importSummary: null,
+                  failure: null,
+                  cancelRequest: null,
+                },
+              ],
+              executionCounts: {
+                succeeded: 1,
+                failed: 0,
+                unknown: 0,
+                skipped: 0,
+                expired: 0,
+                cancelled: 0,
+                pending: 0,
+                notRun: 0,
+              },
+            }),
+          ),
+        );
+        await flush();
+        await flush();
+        expect(grid.store.step()).toBe('results');
+      } else if (kind === 'conflict-open') {
+        expect(grid.store.plan()?.state).toBe('open');
+        expect(grid.store.detailFresh()).toBe(true);
+      } else {
+        expect(grid.store.plan()?.state).toBe('expired');
+        expect(grid.store.actionError()).not.toBe('');
+      }
+    }
   });
 
   it('reads the job again and holds Execute uncertain after a 503, invalid answer or lost answer', async () => {
