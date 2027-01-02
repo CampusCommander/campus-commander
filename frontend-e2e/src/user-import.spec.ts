@@ -868,8 +868,10 @@ test('a keyboard-only pass uses the chooser, opens confirm on Enter, and ignores
   const { panel } = await openImport(page, campus, true);
   await expect(panel.getByRole('dialog')).toHaveCount(0);
   const browse = panel.getByRole('button', { name: 'Choose CSV file' });
-  await tabTo(page, browse);
+  // Listen before the traversal: the browser turns interception on asynchronously, and an
+  // Enter directly after the request opens the native chooser unseen.
   const chooser = page.waitForEvent('filechooser');
+  await tabTo(page, browse);
   await page.keyboard.press('Enter');
   await (await chooser).setFiles(csvFile);
   await expect(panel).toContainText('Header check passed.');
