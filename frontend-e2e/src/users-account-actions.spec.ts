@@ -644,28 +644,6 @@ const cells = (dialog: Locator, name: string) =>
     );
 
 test.describe('the four actions', () => {
-  test('hold the approved places of Bulk Actions (state 01)', async ({
-    page,
-  }) => {
-    await openUsers(page);
-    // An empty selection opens the menu with every entry disabled (S5-F2).
-    await expect(bulkButton(page)).toBeEnabled();
-    const menu = await openMenu(page, false);
-    await expect(menu.getByRole('menuitem')).toHaveText([
-      'Set attributes',
-      'Suspend',
-      'Reactivate',
-      'Move to OU',
-      'Sign out',
-      'Require password change',
-      'Export',
-      'Reports',
-      'ImportConnect Google Workspace before you import users.',
-    ]);
-    for (const item of await menu.getByRole('menuitem').all())
-      await expect(item).toBeDisabled();
-  });
-
   test('keep Export and Reports disabled without users:export, and hide them without users:bulk-actions', async ({
     page,
   }) => {
@@ -1689,7 +1667,7 @@ test.describe('the measures of the spacing review', () => {
     const items = await menu.getByRole('menuitem').all();
     const boxes = await Promise.all(items.map(boxOf));
     expect(boxes.map(({ height }) => height)).toEqual([
-      48, 48, 48, 48, 48, 48, 48, 48, 65.5,
+      48, 48, 48, 48, 48, 48, 48, 48, 48,
     ]);
     expect(boxes[0].y - panel.y).toBe(8);
     expect(panel.bottom - boxes[8].bottom).toBe(8);

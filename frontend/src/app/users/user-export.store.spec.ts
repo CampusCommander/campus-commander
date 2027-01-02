@@ -3,7 +3,6 @@ import { TestBed } from '@angular/core/testing';
 import { jobDetailSchema, type JobDetail } from '@campus/application-contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthStore } from '../auth.store';
-import { ConnectionStore } from '../google-connection/connection.store';
 import {
   USER_EXPORT_CONNECTION_CHANGED_TEXT,
   USER_EXPORT_OFFLINE_EXPORT_TEXT,
@@ -250,7 +249,6 @@ function setup(
     selection: { revision: selectionRevision },
     selectionTab: TAB,
   };
-  const connection = signal({ customerId: 'C0123', generation: 1 });
   TestBed.resetTestingModule();
   TestBed.configureTestingModule({
     providers: [
@@ -262,7 +260,6 @@ function setup(
         provide: AuthStore,
         useValue: { session, metadata, interrupted, request },
       },
-      { provide: ConnectionStore, useValue: { connection } },
     ],
   });
   const store = TestBed.inject(UserExportStore);
@@ -285,7 +282,6 @@ function setup(
     selectedCount,
     selectionRevision,
     users,
-    connection,
   };
 }
 
@@ -513,7 +509,7 @@ describe('open and send coverage (behavior 1)', () => {
     },
   );
 
-  it('sends no POST after a permission version or connection change', async () => {
+  it('sends no POST after a permission version change', async () => {
     const version = setup();
     version.store.openExport(48);
     version.session.set({
@@ -531,24 +527,6 @@ describe('open and send coverage (behavior 1)', () => {
       ),
     ).toBe(false);
     expect(version.request).not.toHaveBeenCalled();
-
-    const connection = setup();
-    connection.store.openExport(48);
-    connection.connection.set({ customerId: 'C0123', generation: 2 });
-    expect(
-      await connection.store.submit(
-        connection.store.profile.exportRequest(source(), {
-          purpose: 'edit',
-          format: 'csv',
-          schedule: null,
-          columns: [],
-        }),
-      ),
-    ).toBe(false);
-    expect(connection.request).not.toHaveBeenCalled();
-    expect(connection.store.submitError()).toBe(
-      USER_EXPORT_CONNECTION_CHANGED_TEXT,
-    );
   });
 
   it.each(['edit', 'report'] as const)(
@@ -2295,7 +2273,7 @@ const setRights = (
 };
 
 describe('import send guard (S5-F3 scope 4)', () => {
-  it('blocks each import send for every guard term, coverage loss and connection-key change', async () => {
+  it('blocks each import send for every guard term and coverage loss', async () => {
     const terms: {
       name: string;
       mutate: (grid: ReturnType<typeof setup>) => void;
@@ -2391,11 +2369,6 @@ describe('import send guard (S5-F3 scope 4)', () => {
         name: 'connection generation',
         mutate: (g) =>
           g.users.sync.update((s) => (s ? { ...s, generation: 2 } : s)),
-        expected: 'The Google connection changed. Import the file again.',
-      },
-      {
-        name: 'connection key',
-        mutate: (g) => g.connection.set({ customerId: 'C0123', generation: 9 }),
         expected: 'The Google connection changed. Import the file again.',
       },
       {

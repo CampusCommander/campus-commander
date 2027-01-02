@@ -1,4 +1,4 @@
-import { Injectable, Injector, inject, signal } from '@angular/core';
+import { Injectable, inject, signal } from '@angular/core';
 import {
   USER_EXPORT_USER_LIMIT,
   USER_REPORT_COLUMN_LIMIT,
@@ -14,7 +14,6 @@ import { AuthStore } from '../auth.store';
 import { covered } from '../access-scope/asset-coverage';
 import { ExportImportStore } from '../devices/device-export-import.store';
 import type { ExportImportProfile } from '../devices/export-import-profile';
-import { ConnectionStore } from '../google-connection/connection.store';
 import {
   USER_EXPORT_CATEGORY_CHANGED_TEXT,
   USER_EXPORT_CONNECTION_CHANGED_TEXT,
@@ -44,7 +43,6 @@ interface ExportSetupSnapshot {
   readonly permissionVersion: number;
   readonly customerId: string;
   readonly generation: number;
-  readonly connectionKey: string | null;
   readonly selectionRevision: number;
   readonly selectionCount: number;
   readonly tabId: string;
@@ -78,7 +76,6 @@ const attributeSignatureOf = (
 @Injectable({ providedIn: 'root' })
 export class UserExportStore extends ExportImportStore<UserExportTypes> {
   private readonly users = inject(UsersStore);
-  private readonly injector = inject(Injector);
   private readonly account = inject(AuthStore);
   private readonly userProfile = userExportProfile(
     () => this.users.attributes(),
@@ -90,7 +87,6 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
     readonly permissionVersion: number;
     readonly customerId: string;
     readonly generation: number;
-    readonly connectionKey: string | null;
   } | null = null;
 
   /** The values of the setup step when the dialog opened. */
@@ -260,8 +256,6 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
       (sync?.generation ?? -1) !== setup.generation
     )
       return USER_EXPORT_CONNECTION_CHANGED_TEXT;
-    if (this.connectionKey() !== setup.connectionKey)
-      return USER_EXPORT_CONNECTION_CHANGED_TEXT;
     if (
       this.users.selectionTab !== setup.tabId ||
       this.users.selection.revision() !== setup.selectionRevision ||
@@ -357,8 +351,7 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
     if (!this.importRightsNow()) return userImportPermissionDeniedText();
     if (
       sync.customerId !== snapshot.customerId ||
-      sync.generation !== snapshot.generation ||
-      this.connectionKey() !== snapshot.connectionKey
+      sync.generation !== snapshot.generation
     )
       return USER_IMPORT_CONNECTION_CHANGED_TEXT;
     return null;
@@ -420,7 +413,6 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
     permissionVersion: number;
     customerId: string;
     generation: number;
-    connectionKey: string | null;
   } {
     const session = this.account.session();
     return {
@@ -428,7 +420,6 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
       permissionVersion: session?.identity.permissionVersion ?? 0,
       customerId: this.users.sync()?.customerId ?? '',
       generation: this.users.sync()?.generation ?? -1,
-      connectionKey: this.connectionKey(),
     };
   }
 
@@ -512,7 +503,6 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
       permissionVersion: session?.identity.permissionVersion ?? 0,
       customerId: this.users.sync()?.customerId ?? '',
       generation: this.users.sync()?.generation ?? -1,
-      connectionKey: this.connectionKey(),
       selectionRevision: this.users.selection.revision(),
       selectionCount: this.users.selectedCount(),
       tabId: this.users.selectionTab,
@@ -526,13 +516,6 @@ export class UserExportStore extends ExportImportStore<UserExportTypes> {
 
   private sourceSort(): { readonly field: string; readonly direction: string } {
     return this.users.view().sort;
-  }
-
-  private connectionKey(): string | null {
-    const connection = this.injector.get(ConnectionStore).connection();
-    return connection
-      ? `${connection.customerId}:${connection.generation}`
-      : null;
   }
 
   private expectedPurpose(displayId: string): JobExportPurpose | null {

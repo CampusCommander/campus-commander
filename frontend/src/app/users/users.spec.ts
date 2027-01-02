@@ -26,7 +26,6 @@ import { AuthStore } from '../auth.store';
 import { AccessMeStore } from '../access-scope/access-me.store';
 import { UsersPage } from './users';
 import { UsersStore } from './users.store';
-import { ConnectionStore } from '../google-connection/connection.store';
 import { UserExportStore } from './user-export.store';
 import {
   USER_IMPORT_CONNECT_TEXT,
@@ -157,8 +156,6 @@ function setup(options: {
   /** The coverage of `users:read`, and whether the person holds the whole domain (S1-F3a). */
   scoped?: boolean;
   fullSync?: boolean;
-  /** Whether the customer holds a Google connection (S5-F3). */
-  connected?: boolean;
 }) {
   const sync = signal(options.sync);
   const predicates = signal<UserPredicate[]>(options.predicates ?? []);
@@ -276,13 +273,6 @@ function setup(options: {
       provideRouter([{ path: 'users', children: [] }]),
       { provide: UsersStore, useValue: store },
       { provide: UserGrid, useClass: GridStub },
-      {
-        provide: ConnectionStore,
-        useValue: {
-          connection: () =>
-            options.connected === false ? null : { id: 'example-connection' },
-        },
-      },
       {
         provide: AccessMeStore,
         useValue: { ensure: vi.fn(), names: signal<string[]>([]) },
@@ -4024,7 +4014,6 @@ describe('the direct user export handlers and landing (S5-F2 behaviors 1 and 5)'
         { ...base, actions: ['users:read', 'users:bulk-actions'] },
       ],
       ['offline', { ...base, actions: importActions, offline: true }],
-      ['no connection', { ...base, actions: importActions, connected: false }],
       [
         'no connected customer',
         { ...base, actions: importActions, sync: null },
@@ -4066,7 +4055,7 @@ describe('the direct user export handlers and landing (S5-F2 behaviors 1 and 5)'
           expect(entry.label).toContain(USER_IMPORT_NEEDS_WRITE);
         if (name === 'offline')
           expect(entry.label).toContain(USER_IMPORT_OFFLINE_TEXT);
-        if (name === 'no connection' || name === 'no connected customer')
+        if (name === 'no connected customer')
           expect(entry.label).toContain(USER_IMPORT_CONNECT_TEXT);
       }
     }
