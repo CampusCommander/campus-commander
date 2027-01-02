@@ -13,6 +13,7 @@ import { sessionNeedsRenewal } from './review-session.mjs';
 import { qualifyUserAccountsOnMock } from './user-account-mock.mjs';
 import { qualifyPasswordSearchOnMock } from './user-password-search-mock.mjs';
 import { qualifyUserExportOnMock } from './user-export-mock.mjs';
+import { qualifyUserImportOnMock } from './user-import-mock.mjs';
 import {
   DEVICE_WRITE_ACCESS_DENIED_MESSAGE,
   deviceOrgUnitTreeMessage,
@@ -2233,6 +2234,18 @@ async function runAdminSdkMockIntegration({
     session,
     groupRoleUserIds,
   });
+  const importResults = await qualifyUserImportOnMock({
+    mock,
+    migrator,
+    customer,
+    call,
+    headers,
+    session,
+    control,
+    containers,
+    apiLog,
+    groupRoleUserIds,
+  });
   process.stdout.write(`Session renewals before expiry: ${earlyRenewals}\n`);
 
   const quota = await mock.quota();
@@ -2370,6 +2383,7 @@ async function runAdminSdkMockIntegration({
     ...accountResults,
     ...resetResults,
     ...exportResults,
+    ...importResults,
     ...writeResults,
   ];
 }
