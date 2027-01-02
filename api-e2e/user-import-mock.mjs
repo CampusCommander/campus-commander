@@ -499,6 +499,9 @@ export async function qualifyUserImportOnMock({
 
     // The fault counter counts one PATCH for each of three running users, one PUT for the
     // cleared user, and no write for the other four users.
+    // The stock mock matches faults by route method only, so these counters prove the PATCH
+    // and PUT attempt totals but cannot attribute an attempt to a user. The final mock and
+    // cache reads below prove which users changed; no counter proves one attempt per recipient.
     faults = await control(`${domain}/faults`);
     const remaining = (id) =>
       faults.filter((fault) => fault.id === id).map((fault) => fault.remaining);
@@ -534,6 +537,7 @@ export async function qualifyUserImportOnMock({
       [uAll, { orgUnitPath: latePath }],
       [uSame, {}],
       [uBad, {}],
+      [uUnknown, {}],
       [uClear, {}],
     ];
     for (const [entry, change] of checks)
