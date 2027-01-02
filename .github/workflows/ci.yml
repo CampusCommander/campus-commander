@@ -259,17 +259,39 @@ jobs:
       - run: npm exec nx run api-e2e:all-docker-integration
         env:
           NX_NO_CLOUD: 'true'
-      - name: Admin SDK mock integration
-        run: npm exec nx run api-e2e:admin-sdk-mock-integration
-        env:
-          NX_NO_CLOUD: 'true'
-          CC_Q1_ATTACKS: '1'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: phase-2-docker-application-evidence
           path: dist/phase-2-evidence/
           if-no-files-found: warn
+
+  mock-integration:
+    if: inputs.phase3Release == '' && inputs.phase3Only != true && (github.event_name == 'schedule' || inputs.full == true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [application, device-writes, reconcile-waits]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: docker/setup-docker-action@77e84dbf09b47d1e29270283c22f16145aa85ca1 # v5
+        with:
+          version: v29.7.2
+          daemon-config: |
+            {"features":{"containerd-snapshotter":true}}
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: 24.19.0
+          cache: npm
+      - run: npm ci
+      - name: Admin SDK mock integration (${{ matrix.part }})
+        run: npm exec nx run api-e2e:admin-sdk-mock-integration
+        env:
+          NX_NO_CLOUD: 'true'
+          CC_Q1_ATTACKS: '1'
+          CC_MOCK_PART: ${{ matrix.part }}
 
   application-restore-integration:
     if: inputs.phase3Release == '' && inputs.phase3Only != true && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.phase3Restore == true))
