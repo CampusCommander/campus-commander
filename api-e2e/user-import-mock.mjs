@@ -51,7 +51,11 @@ export async function qualifyUserImportOnMock({
       raw,
       timeout: 40_000,
     });
-    assert.equal(answer.status, status, `${method} ${path}: ${answer.text}`);
+    assert.equal(
+      answer.status,
+      status,
+      `${method} ${path} answered ${answer.status}.`,
+    );
     return answer;
   };
   const json = async (method, path, options) =>
@@ -76,7 +80,11 @@ export async function qualifyUserImportOnMock({
       token: await mockToken(mock, scope),
       body,
     });
-    assert.equal(answer.status, 200, answer.text);
+    assert.equal(
+      answer.status,
+      200,
+      `The mock Google ${method} answered ${answer.status}.`,
+    );
     return JSON.parse(answer.text);
   };
   // A basic user read omits the custom values. The full projection returns them.
@@ -93,10 +101,30 @@ export async function qualifyUserImportOnMock({
   };
   const homeroomOf = (user) =>
     String(user.custom_schemas?.StudentInfo?.Homeroom ?? '');
-  const keys = (map) => [...map.keys()].sort();
   const readCsv = (text) => {
     const reader = C.createCsvReader();
     return [...reader.push(text), ...reader.end()];
+  };
+  const userNumberOf = (entry) => entry.row - 1;
+  const expectChanges = (actual, wanted, number, place) => {
+    assert.equal(
+      actual.length,
+      wanted.length,
+      `Field changes count of user ${number} in the ${place} differs.`,
+    );
+    wanted.forEach((change, changeIndex) => {
+      const got = actual[changeIndex] ?? {};
+      assert.equal(
+        Object.keys(got).length,
+        Object.keys(change).length,
+        `Field count of change ${changeIndex + 1} of user ${number} in the ${place} differs.`,
+      );
+      for (const [field, value] of Object.entries(change))
+        assert.ok(
+          got[field] === value,
+          `Field ${field} of change ${changeIndex + 1} of user ${number} in the ${place} differs.`,
+        );
+    });
   };
 
   // Earlier checks change users at both ends of the ID order and the grade 6 to 8 rows.
@@ -169,7 +197,11 @@ export async function qualifyUserImportOnMock({
   const [header, ...fileRows] = readCsv(exportFile.text);
   assert.equal(fileRows.length, 8, 'The edit file holds eight rows.');
   const matched = C.matchUserEditHeaders(header.cells, columns);
-  assert.equal(matched.ok, true, JSON.stringify(matched));
+  assert.equal(
+    matched.ok,
+    true,
+    'The edit file headers do not match the edit columns.',
+  );
   const fixed = new Map(
     matched.match.columns.map(({ key, index }) => [key, index]),
   );
@@ -191,19 +223,31 @@ export async function qualifyUserImportOnMock({
       C.userEditUnguardCell(cell, kindAt[index]),
     ),
   }));
-  const userIdOf = (cells) => {
-    const answer = C.userEditUserIdAnswer(cells[col('userId')]);
-    assert.equal(answer.answer, 'user');
+  const userIdOf = (entry) => {
+    const answer = C.userEditUserIdAnswer(entry.cells[col('userId')]);
+    assert.equal(
+      answer.answer,
+      'user',
+      `Field userId of user ${userNumberOf(entry)} in the edit file is malformed.`,
+    );
     return answer.userId;
   };
-  const recordById = new Map(
-    rows.map((entry) => [userIdOf(entry.cells), entry]),
-  );
-  assert.deepEqual([...recordById.keys()].sort(), [...ids].sort());
+  const recordById = new Map(rows.map((entry) => [userIdOf(entry), entry]));
   const byUser = chosen.map((user) => ({
     user,
     entry: recordById.get(user.user_id),
   }));
+  assert.equal(
+    recordById.size,
+    ids.length,
+    'The edit file holds one row per chosen user.',
+  );
+  byUser.forEach((item, index) =>
+    assert.ok(
+      item.entry !== undefined,
+      `Field userId of user ${index + 1} in the edit file is missing.`,
+    ),
+  );
   const [uStatus, uMove, uAttr, uAll, uSame, uBad, uUnknown, uClear] = byUser;
   const movePath = unitFor(uMove.user);
   const allPath = unitFor(uAll.user);
@@ -241,9 +285,17 @@ export async function qualifyUserImportOnMock({
       },
     ),
   );
-  assert.deepEqual(
-    [upload.mode, upload.name, upload.sizeBytes],
-    ['sync-changes', 'users-import.csv', Buffer.byteLength(uploadText)],
+  assert.ok(
+    upload.mode === 'sync-changes',
+    'Field mode of the upload answer differs.',
+  );
+  assert.ok(
+    upload.name === 'users-import.csv',
+    'Field name of the upload answer differs.',
+  );
+  assert.ok(
+    upload.sizeBytes === Buffer.byteLength(uploadText),
+    'Field sizeBytes of the upload answer differs.',
   );
   const validationJob = await ended(upload.displayId, 'The validation');
   assert.equal(validationJob.status, 'completed');
@@ -272,9 +324,18 @@ export async function qualifyUserImportOnMock({
     ],
     [7, 3, 3, 2, 2, 0],
   );
-  assert.deepEqual(
-    s.suspendedNames.slice().sort(),
-    [uStatus.user.full_name, uAll.user.full_name].sort(),
+  assert.equal(
+    s.suspendedNames.length,
+    2,
+    'Field suspendedNames holds another count.',
+  );
+  assert.ok(
+    s.suspendedNames.includes(uStatus.user.full_name),
+    `Field suspendedNames of user ${userNumberOf(uStatus.entry)} differs.`,
+  );
+  assert.ok(
+    s.suspendedNames.includes(uAll.user.full_name),
+    `Field suspendedNames of user ${userNumberOf(uAll.entry)} differs.`,
   );
   const plan = proposed.plan;
   assert.ok(plan, 'The validation opens a plan.');
@@ -310,12 +371,25 @@ export async function qualifyUserImportOnMock({
     [uClear.user.user_id, [attrChange(uClear.user, null)]],
   ]);
   const proposedBy = new Map(proposed.rows.map((row) => [row.userId, row]));
-  assert.deepEqual(keys(proposedBy), keys(expected));
   const entryOf = new Map(byUser.map((u) => [u.user.user_id, u.entry]));
+  assert.equal(
+    proposedBy.size,
+    expected.size,
+    'The proposed view holds another user count.',
+  );
   for (const [userId, changes] of expected) {
+    const entry = entryOf.get(userId);
     const row = proposedBy.get(userId);
-    assert.equal(row.row, entryOf.get(userId).row, `${userId} row`);
-    assert.deepEqual(row.changes, changes, `Changes of ${userId}`);
+    const number = userNumberOf(entry);
+    assert.ok(
+      row !== undefined,
+      `Field rows is missing user ${number} in the proposed view.`,
+    );
+    assert.ok(
+      row.row === entry.row,
+      `Field row of user ${number} in the proposed view differs.`,
+    );
+    expectChanges(row.changes, changes, number, 'proposed view');
   }
 
   // The rejected view and file hold the two rejected rows alone.
@@ -326,23 +400,62 @@ export async function qualifyUserImportOnMock({
   const badReason = C.userEditNewStatusAnswer('PAUSED').reason;
   const unknownReason = C.USER_IMPORT_REJECTION_TEXTS['user-unknown'];
   const rejectedBy = new Map(rejectedView.rows.map((row) => [row.userId, row]));
-  assert.deepEqual(keys(rejectedBy), [uBad.user.user_id, UNKNOWN].sort());
-  const expectRejected = (userId, entry, reason) => {
-    const row = rejectedBy.get(userId);
-    assert.equal(row.row, entry.row, `${userId} rejected row`);
-    assert.deepEqual(
-      [row.userName, row.primaryEmail],
-      [entry.cells[col('name')], entry.cells[col('primaryEmail')]],
+  assert.equal(
+    rejectedBy.size,
+    2,
+    'The rejected view holds another user count.',
+  );
+  assert.ok(
+    rejectedBy.has(uBad.user.user_id),
+    `Field rows is missing user ${userNumberOf(uBad.entry)} in the rejected view.`,
+  );
+  assert.ok(
+    rejectedBy.has(UNKNOWN),
+    'Field rows is missing the unknown ID in the rejected view.',
+  );
+  const expectRejected = (rowKey, item, reason) => {
+    const number = userNumberOf(item.entry);
+    const row = rejectedBy.get(rowKey);
+    assert.ok(
+      row !== undefined,
+      `Field rows is missing user ${number} in the rejected view.`,
     );
-    assert.deepEqual(row.reasons, [reason], `Reasons of ${userId}`);
+    assert.ok(
+      row.row === item.entry.row,
+      `Field row of user ${number} in the rejected view differs.`,
+    );
+    assert.ok(
+      row.userName === item.entry.cells[col('name')],
+      `Field userName of user ${number} in the rejected view differs.`,
+    );
+    assert.ok(
+      row.primaryEmail === item.entry.cells[col('primaryEmail')],
+      `Field primaryEmail of user ${number} in the rejected view differs.`,
+    );
+    assert.equal(
+      row.reasons.length,
+      1,
+      `Field reasons count of user ${number} in the rejected view differs.`,
+    );
+    const got = row.reasons[0] ?? {};
+    assert.equal(
+      Object.keys(got).length,
+      Object.keys(reason).length,
+      `Field reason keys of user ${number} in the rejected view differ.`,
+    );
+    for (const [field, value] of Object.entries(reason))
+      assert.ok(
+        got[field] === value,
+        `Field ${field} of user ${number} in the rejected view differs.`,
+      );
   };
-  expectRejected(uBad.user.user_id, uBad.entry, {
+  expectRejected(uBad.user.user_id, uBad, {
     code: 'status-invalid',
     column: 'New status',
     submittedValue: 'PAUSED',
     text: badReason,
   });
-  expectRejected(UNKNOWN, uUnknown.entry, {
+  expectRejected(UNKNOWN, uUnknown, {
     code: 'user-unknown',
     column: 'User ID',
     submittedValue: `ID-${UNKNOWN}`,
@@ -354,23 +467,47 @@ export async function qualifyUserImportOnMock({
     `attachment; filename="user-import-${displayId}-rejected.csv"`,
   );
   const rejectedRecords = readCsv(rejectedFile.text);
-  assert.deepEqual(
-    rejectedRecords[0].cells,
-    C.userEditHeaders(categories, ['Row', 'Reason']),
-  );
   assert.equal(rejectedRecords.length, 3, 'The rejected file holds two rows.');
+  const rejectedHeader = rejectedRecords[0].cells;
+  const expectedHeader = C.userEditHeaders(categories, ['Row', 'Reason']);
+  assert.equal(
+    rejectedHeader.length,
+    expectedHeader.length,
+    'The rejected file header holds another column count.',
+  );
+  expectedHeader.forEach((want, index) =>
+    assert.ok(
+      rejectedHeader[index] === want,
+      `Field header column ${index + 1} of the rejected file differs.`,
+    ),
+  );
   const rejectedKinds = [...kindAt, 'text', 'text'];
-  const rejectedCells = rejectedRecords
-    .slice(1)
-    .map((r) =>
-      r.cells.map((c, i) => C.userEditUnguardCell(c, rejectedKinds[i])),
+  const rejectedFields = [...keyAt, 'Row', 'Reason'];
+  const rejectedEntries =
+    uUnknown.entry.row < uBad.entry.row ? [uUnknown, uBad] : [uBad, uUnknown];
+  rejectedEntries.forEach((item, offset) => {
+    const record = rejectedRecords[offset + 1];
+    const cells = record.cells.map((cell, index) =>
+      C.userEditUnguardCell(cell, rejectedKinds[index]),
     );
-  const expectedRejected = [
-    [...uBad.entry.cells, String(uBad.entry.row), badReason],
-    [...uUnknown.entry.cells, String(uUnknown.entry.row), unknownReason],
-  ];
-  if (uUnknown.entry.row < uBad.entry.row) expectedRejected.reverse();
-  assert.deepEqual(rejectedCells, expectedRejected);
+    const expectedCells = [
+      ...item.entry.cells,
+      String(item.entry.row),
+      item === uBad ? badReason : unknownReason,
+    ];
+    const number = userNumberOf(item.entry);
+    assert.equal(
+      cells.length,
+      expectedCells.length,
+      `Field count of user ${number} in the rejected file differs.`,
+    );
+    expectedCells.forEach((want, index) =>
+      assert.ok(
+        cells[index] === want,
+        `Field ${rejectedFields[index] ?? index + 1} of user ${number} in the rejected file differs.`,
+      ),
+    );
+  });
   results.push(
     'S5-Q2 the eight-row import validates to counts 8/1/0/5/2 and the rejected file holds the two rejected rows: pass',
   );
@@ -383,7 +520,10 @@ export async function qualifyUserImportOnMock({
     typedPhrase: 'WRONG PHRASE',
   };
   const wrong = await api('POST', `${imp}/execute`, { body, status: 422 });
-  assert.equal(JSON.parse(wrong.text).reason, 'phrase-mismatch', wrong.text);
+  assert.ok(
+    JSON.parse(wrong.text).reason === 'phrase-mismatch',
+    'The wrong phrase answer names another reason.',
+  );
   assert.equal(
     await changeJobs(),
     jobsBefore,
@@ -415,8 +555,15 @@ export async function qualifyUserImportOnMock({
     assert.ok(Date.now() < refreshDeadline, 'The refresh job did not end.');
     await delay(500);
   }
-  assert.equal(refreshJob.status, 'completed', JSON.stringify(refreshJob));
-  assert.equal((await cachedUser(uAll.user.user_id)).orgUnitPath, latePath);
+  assert.equal(
+    refreshJob.status,
+    'completed',
+    'The refresh job did not complete.',
+  );
+  assert.ok(
+    (await cachedUser(uAll.user.user_id)).orgUnitPath === latePath,
+    `Field orgUnitPath of user ${userNumberOf(uAll.entry)} in the cache differs.`,
+  );
 
   // 5. Execute with the phrase and repeat the same call. The hang faults count the writes.
   let faults;
@@ -424,16 +571,16 @@ export async function qualifyUserImportOnMock({
     control(`${domain}/faults`, { method: 'POST', body: rule });
   const hangFault = (m, c) =>
     addFault({ kind: 'hang', method: m, ms: 1, count: c });
-  const { id: hangPatch } = await hangFault('directory.users.patch', HANG);
-  const { id: hangPut } = await hangFault('directory.users.update', HANG);
-  const { id: refusePut } = await addFault({
-    kind: 'status',
-    method: 'directory.users.update',
-    status: 403,
-    reason: 'forbidden',
-    count: 1,
-  });
   try {
+    const { id: hangPatch } = await hangFault('directory.users.patch', HANG);
+    const { id: hangPut } = await hangFault('directory.users.update', HANG);
+    const { id: refusePut } = await addFault({
+      kind: 'status',
+      method: 'directory.users.update',
+      status: 403,
+      reason: 'forbidden',
+      count: 1,
+    });
     const phraseBody = { ...body, typedPhrase: C.USER_IMPORT_CONFIRM_PHRASE };
     const executed = C.userImportExecuteAnswerSchema.parse(
       await json('POST', `${imp}/execute`, { body: phraseBody }),
@@ -470,32 +617,65 @@ export async function qualifyUserImportOnMock({
     assert.deepEqual(outcomes.totals, { users: totals, changes: totals });
     assert.equal(outcomes.total, 4);
     const changeBy = new Map(outcomes.rows.map((row) => [row.userId, row]));
-    assert.deepEqual(
-      keys(changeBy),
-      [uStatus, uMove, uAttr, uClear].map((e) => e.user.user_id).sort(),
+    const changedItems = [uStatus, uMove, uAttr, uClear];
+    assert.equal(
+      changeBy.size,
+      changedItems.length,
+      'The change rows hold another user count.',
     );
     const refusedText = C.userAccountFailureText('permission-denied');
     const ok = ['succeeded', null];
     const expectedOutcomes = new Map([
-      [uStatus.user.user_id, ok],
-      [uMove.user.user_id, ok],
-      [uAttr.user.user_id, ok],
-      [uClear.user.user_id, ['failed', refusedText]],
+      [uStatus, ok],
+      [uMove, ok],
+      [uAttr, ok],
+      [uClear, ['failed', refusedText]],
     ]);
-    for (const [userId, outcome] of expectedOutcomes) {
-      const row = changeBy.get(userId);
-      assert.deepEqual([row.outcome, row.failureText], outcome);
-      assert.deepEqual(row.changes, expected.get(userId), `Executed ${userId}`);
+    for (const [item, outcome] of expectedOutcomes) {
+      const number = userNumberOf(item.entry);
+      const row = changeBy.get(item.user.user_id);
+      assert.ok(
+        row !== undefined,
+        `Field rows is missing user ${number} in the change rows.`,
+      );
+      assert.ok(
+        row.outcome === outcome[0],
+        `Field outcome of user ${number} in the change rows differs.`,
+      );
+      assert.ok(
+        row.failureText === outcome[1],
+        `Field failureText of user ${number} in the change rows differs.`,
+      );
+      expectChanges(
+        row.changes,
+        expected.get(item.user.user_id),
+        number,
+        'change rows',
+      );
     }
     const notRun = C.userImportReportSchema.parse(
       await json('GET', `${reportPath}?view=not-run&page=0`),
     );
     assert.equal(notRun.total, 1);
     assert.equal(notRun.rows.length, 1);
-    assert.equal(notRun.rows[0].userId, uAll.user.user_id);
-    assert.equal(notRun.rows[0].row, uAll.entry.row);
-    assert.equal(notRun.rows[0].notRun?.reason, 'changed-after-validation');
-    assert.deepEqual(notRun.rows[0].changes, expected.get(uAll.user.user_id));
+    assert.ok(
+      notRun.rows[0].userId === uAll.user.user_id,
+      `Field userId of user ${userNumberOf(uAll.entry)} in the not-run view differs.`,
+    );
+    assert.ok(
+      notRun.rows[0].row === uAll.entry.row,
+      `Field row of user ${userNumberOf(uAll.entry)} in the not-run view differs.`,
+    );
+    assert.ok(
+      notRun.rows[0].notRun?.reason === 'changed-after-validation',
+      `Field notRun reason of user ${userNumberOf(uAll.entry)} in the not-run view differs.`,
+    );
+    expectChanges(
+      notRun.rows[0].changes,
+      expected.get(uAll.user.user_id),
+      userNumberOf(uAll.entry),
+      'not-run view',
+    );
 
     // The fault counter counts one PATCH for each of three running users, one PUT for the
     // cleared user, and no write for the other four users.
@@ -515,12 +695,21 @@ export async function qualifyUserImportOnMock({
       orgUnitPath: user.orgUnitPath,
       homeroom: String(user.customSchemas?.StudentInfo?.Homeroom ?? ''),
     });
-    const expectUser = async (entry, want) => {
-      const userId = entry.user.user_id;
-      const inMock = await googleUser(userId);
-      const inCache = await cachedUser(userId);
-      assert.deepEqual(state(inMock), want, `${userId} in the mock`);
-      assert.deepEqual(state(inCache), want, `${userId} in the cache`);
+    const expectUser = async (item, want) => {
+      const number = userNumberOf(item.entry);
+      const userId = item.user.user_id;
+      const inMock = state(await googleUser(userId));
+      const inCache = state(await cachedUser(userId));
+      for (const [field, value] of Object.entries(want)) {
+        assert.ok(
+          inMock[field] === value,
+          `Field ${field} of user ${number} in the mock differs.`,
+        );
+        assert.ok(
+          inCache[field] === value,
+          `Field ${field} of user ${number} in the cache differs.`,
+        );
+      }
     };
     const own = (entry) => entry.user.org_unit_path;
     const old = (entry) => homeroomOf(entry.user);
