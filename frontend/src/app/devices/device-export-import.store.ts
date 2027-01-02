@@ -307,7 +307,7 @@ export abstract class ExportImportStore<
     this.reportClearSeq++;
     this.reportState.set('reading');
     this.reportError.set('');
-    this.reportTotalsError.set('');
+    this.clearReportTotalsError();
     this.reportLines.set([]);
     this.reportEntries.set(0);
     this.reportCounts.set(null);
@@ -339,7 +339,7 @@ export abstract class ExportImportStore<
     this.reportClearSeq++;
     this.reportState.set('refused');
     this.reportError.set('');
-    this.reportTotalsError.set('');
+    this.clearReportTotalsError();
     this.resultsError.set('');
     this.actionError.set('');
     this.reportLines.set([]);
@@ -558,6 +558,8 @@ export abstract class ExportImportStore<
   readonly reportError = signal('');
   /** The failed tab count read of the current cycle; a count that failed is never current. */
   readonly reportTotalsError = signal('');
+  /** The view whose tab count read failed, so that view's recovery clears the error (3317). */
+  private reportTotalsErrorView: ImportView | null = null;
   /** The plan cancel and Validate again requests (states 19 and 20). */
   readonly actionBusy = signal(false);
   readonly actionError = signal('');
@@ -702,6 +704,14 @@ export abstract class ExportImportStore<
     string,
     Map<ImportView, Map<number, ImportResults<T>>>
   >();
+  /**
+   * The arrival order of accepted report and result pages of a job (R93, findings 3332 and
+   * 3333). A cached page older than a newer answer is read again, and an older page never
+   * restores older job-wide user totals.
+   */
+  private pageSeq = 0;
+  private readonly answerSeq = new WeakMap<object, number>();
+  private readonly newestPageSeq = new Map<string, number>();
   /** Increments on another person. A late answer is dropped. */
   private epoch = 0;
   private identity: string | null = null;
@@ -1512,7 +1522,7 @@ export abstract class ExportImportStore<
     this.reportTotalsRequest++;
     this.reportRefusalSeq++;
     this.reportState.set('refused');
-    this.reportTotalsError.set('');
+    this.clearReportTotalsError();
     // The latest refusal owns the screen: earlier action notices and recovery states leave.
     this.sourceExpired.set(false);
     this.cache.delete(displayId);
@@ -2922,7 +2932,7 @@ export abstract class ExportImportStore<
     // successful answer returns it to ready (R93, finding 3315).
     this.reportState.set('reading');
     this.reportError.set('');
-    this.reportTotalsError.set('');
+    this.clearReportTotalsError();
     this.clearRevalidation();
     await this.showReportPage(view, page, true);
     if (token !== this.resultsRequest || viewToken !== this.viewToken) return;
@@ -3129,7 +3139,12 @@ export abstract class ExportImportStore<
     this.reportLoading.set(true);
     try {
       const cached = this.cache.get(displayId)?.get(view)?.get(page);
-      if (cached) {
+      const cachedStale =
+        cached !== undefined &&
+        this.step() === 'results' &&
+        (this.answerSeq.get(cached) ?? 0) <
+          (this.newestPageSeq.get(displayId) ?? 0);
+      if (cached && !cachedStale) {
         if (!current()) return;
         // A cached page owns the facts of its own answer. Showing it again restores the counts,
         // the change line, the plan, and the pager, and clears the error of the page that it
@@ -3137,7 +3152,7 @@ export abstract class ExportImportStore<
         this.reportError.set('');
         if (this.reportJob === displayId && this.job()?.displayId === displayId)
           this.reportRevision = this.job()!.revision;
-        this.applyReport(cached, true);
+        this.applyReport(cached, true, true);
         return;
       }
       const outcome = await this.fetchReport(displayId, view, page, results);
@@ -3246,6 +3261,12 @@ export abstract class ExportImportStore<
     }
   }
 
+  /** Clears the one failed tab count notice and the view that produced it. */
+  private clearReportTotalsError(): void {
+    this.reportTotalsError.set('');
+    this.reportTotalsErrorView = null;
+  }
+
   /**
    * A tab count read failed (finding 3325). Its view's count is unknown, so the old count
    * leaves. For the shown results page that read is the page's own read: its count and user
@@ -3265,8 +3286,13 @@ export abstract class ExportImportStore<
       if (this.reportError() === '') this.reportError.set(outcome.error);
       return;
     }
-    if (this.reportTotalsError() === '' && this.reportError() === '')
+    // Not run holds no job-wide user totals, so a failed Failed count read leaves none current.
+    if (results && view === 'failed' && this.reportView() === 'not-run')
+      this.resultUsers.set(null);
+    if (this.reportTotalsError() === '' && this.reportError() === '') {
       this.reportTotalsError.set(outcome.error);
+      this.reportTotalsErrorView = view;
+    }
   }
 
   /** A newer revision of the same job refreshes the facts of the page on screen (R4). */
@@ -3279,7 +3305,7 @@ export abstract class ExportImportStore<
     // answer arrives, so no refusal or stale page carries into it (R93).
     this.reportState.set('reading');
     this.reportError.set('');
-    this.reportTotalsError.set('');
+    this.clearReportTotalsError();
     const view = this.reportView();
     const page = this.reportPage();
     this.cache.delete(displayId);
@@ -3404,11 +3430,27 @@ export abstract class ExportImportStore<
     }
   }
 
-  private applyReport(answer: ImportResults<T>, show: boolean): void {
+  private applyReport(
+    answer: ImportResults<T>,
+    show: boolean,
+    cached = false,
+  ): void {
     const displayId = this.reportJob;
     if (!displayId || displayId !== this.displayId()) return;
     // A refused report stays cleared for the rest of its cycle (R93).
     if (this.reportState() === 'refused') return;
+    if (!cached) {
+      // A fresh answer is the newest current response of this job. Its job-wide user totals
+      // apply whichever tab is shown and whether or not this answer paints a page (finding
+      // 3332). A cached page never restores older totals (finding 3333).
+      const seq = ++this.pageSeq;
+      this.answerSeq.set(answer, seq);
+      this.newestPageSeq.set(displayId, seq);
+      if (answer.users !== undefined) this.resultUsers.set(answer.users);
+      // A recovered tab count read clears the error of that view (finding 3317).
+      if (this.reportTotalsErrorView === answer.view)
+        this.clearReportTotalsError();
+    }
     const pages =
       this.cache.get(displayId) ??
       new Map<ImportView, Map<number, ImportResults<T>>>();
@@ -3445,7 +3487,6 @@ export abstract class ExportImportStore<
     this.reportPage.set(answer.page);
     this.reportLines.set(answer.lines);
     this.reportEntries.set(answer.entries ?? answer.lines.length);
-    if (answer.users !== undefined) this.resultUsers.set(answer.users);
     // The shown answer becomes the desired page, unless a newer choice is already queued (R4).
     if (this.step() === 'results' && !this.resultsQueued) {
       this.resultsDesired = {
@@ -3534,10 +3575,12 @@ export abstract class ExportImportStore<
     this.actionBusy.set(false);
     this.actionError.set('');
     this.cache.clear();
+    this.newestPageSeq.clear();
   }
 
   /** The facts and the page of a report, without touching the job that owns them. */
   private resetReportFacts(): void {
+    if (this.reportJob !== null) this.newestPageSeq.delete(this.reportJob);
     this.reportJob = null;
     this.reportRevision = null;
     this.acceptedPlan = null;
@@ -3574,7 +3617,7 @@ export abstract class ExportImportStore<
     this.executeUncertain.set(false);
     this.reportLoading.set(false);
     this.reportError.set('');
-    this.reportTotalsError.set('');
+    this.clearReportTotalsError();
   }
 
   /** Drop the job and its reads when fresh Import setup replaces them (R5). */

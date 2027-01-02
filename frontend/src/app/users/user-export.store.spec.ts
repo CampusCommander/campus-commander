@@ -5288,8 +5288,38 @@ describe('own user import detail (S5-F3 scope 5)', () => {
       expect(grid.store.resultUsers()).toEqual(
         outcomeCount(14, { succeeded: 11, failed: 2, unknown: 1 }),
       );
+      // Finding 3333: returning to the cached All changes page after the Failed read showed
+      // the finished job reads it again. It restores no pending rows and no older totals.
+      const beforeAll = callsTo(grid.request, 'user-import-rows').length;
+      await grid.store.setReportView('proposed');
+      await until(
+        () =>
+          grid.store.reportView() === 'proposed' &&
+          grid.store.reportState() === 'ready' &&
+          grid.store.reportLines().length === 10,
+      );
+      for (let i = 0; i < 6; i += 1) await flush();
+      expect(callsTo(grid.request, 'user-import-rows').length).toBeGreaterThan(
+        beforeAll,
+      );
+      expect(
+        grid.store.reportLines().map((line) => line.result?.outcomeLabel ?? ''),
+      ).not.toContain('Pending');
+      expect(
+        grid.store
+          .reportLines()
+          .filter((line) => line.result?.outcomeLabel === 'Failed'),
+      ).toHaveLength(2);
+      expect(
+        grid.store
+          .reportLines()
+          .filter((line) => line.result?.outcomeLabel === 'Unknown'),
+      ).toHaveLength(1);
+      expect(grid.store.reportTotals().proposed).toBe(14);
+      expect(grid.store.resultUsers()).toEqual(
+        outcomeCount(14, { succeeded: 11, failed: 2, unknown: 1 }),
+      );
     }
-
     // Finding 3325: a failed Failed count read never leaves an earlier zero beside new
     // outcomes; the shown page keeps readable rows and the next read recovers.
     {

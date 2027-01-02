@@ -975,6 +975,7 @@ export class ExportImportDialog {
       this.store.detailFresh() &&
       this.store.reportState() === 'ready' &&
       !this.store.reportLoading() &&
+      this.store.reportTotalsError() === '' &&
       !this.store.scopeRefused() &&
       (this.store.reportCounts()?.rejected ?? 0) > 0,
   );

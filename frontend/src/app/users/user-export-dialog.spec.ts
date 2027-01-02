@@ -2543,25 +2543,137 @@ describe('UserImportDialog (S5-F3)', () => {
     ).toHaveLength(0);
   });
 
-  it('keeps the selected Not run tab, reasons and row pager across a held late detail (finding 5)', async () => {
-    const executed = executedImportDetail(importPlan('executed'), 2);
+  it('keeps the selected Not run tab, reasons, row pager and current user totals across a held late detail (findings 5 and 3332)', async () => {
+    const pendingUsers = {
+      all: 10,
+      succeeded: 0,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      cancelled: 0,
+      pending: 10,
+    };
+    const pendingChanges = {
+      ...pendingUsers,
+      all: 14,
+      pending: 14,
+    };
+    const finishedUsers = {
+      all: 10,
+      succeeded: 8,
+      failed: 1,
+      unknown: 1,
+      skipped: 0,
+      cancelled: 0,
+      pending: 0,
+    };
+    const pendingAll = {
+      view: 'all',
+      page: 0,
+      pageCount: 2,
+      total: 14,
+      rows: resultsAllRows.map((row) => ({
+        ...row,
+        outcome: 'pending',
+        failureText: null,
+      })),
+      totals: { users: pendingUsers, changes: pendingChanges },
+    };
+    const emptyFailed = {
+      view: 'failed',
+      page: 0,
+      pageCount: 1,
+      total: 0,
+      rows: [],
+      totals: { users: pendingUsers, changes: pendingChanges },
+    };
+    const finishedAll = {
+      view: 'all',
+      page: 0,
+      pageCount: 2,
+      total: 14,
+      rows: resultsAllRows,
+      totals: {
+        users: finishedUsers,
+        changes: resultsOutcomeCounts,
+      },
+    };
+    const finishedFailed = {
+      view: 'failed',
+      page: 0,
+      pageCount: 1,
+      total: 3,
+      rows: resultsAllRows.filter((row) =>
+        ['failed', 'unknown'].includes(row.outcome),
+      ),
+      totals: {
+        users: finishedUsers,
+        changes: resultsOutcomeCounts,
+      },
+    };
+    const runningDetail = (): JobDetail => {
+      const base = executedImportDetail(importPlan('executed'), 2);
+      return {
+        ...base,
+        revision: 4,
+        status: 'running',
+        finishedAt: null,
+        executionCounts: {
+          succeeded: 0,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 14,
+          notRun: 2,
+        },
+        planJobs: (base.planJobs ?? []).map((job) => ({
+          ...job,
+          status: 'running',
+          finishedAt: null,
+          progress: {
+            ...job.progress,
+            total: 14,
+            succeeded: 0,
+            failed: 0,
+            unknown: 0,
+            pending: 14,
+          },
+        })),
+      };
+    };
+    let finished = false;
     let holdDetail = false;
     let releaseDetail: (value: Response) => void = () => undefined;
     const { store, render, panel, text } = setup({
       actions: IMPORT_ACTIONS,
-      importDetail: executed,
       importReport: (view) =>
         view === 'not-run' ? notRunRowsReport() : importReport(view),
+      importResults: (view) =>
+        finished
+          ? view === 'failed'
+            ? finishedFailed
+            : finishedAll
+          : view === 'failed'
+            ? emptyFailed
+            : pendingAll,
       respond: (path) => {
-        if (path === '/api/jobs/IMP-001' && holdDetail)
-          return new Promise<Response>((resolve) => {
-            releaseDetail = resolve;
-          });
+        if (path === '/api/jobs/IMP-001') {
+          if (holdDetail)
+            return new Promise<Response>((resolve) => {
+              releaseDetail = resolve;
+            });
+          return Response.json(
+            finished ? executedResultsAt(5, 1) : runningDetail(),
+          );
+        }
         return undefined;
       },
     });
     store.openLanding('IMP-001');
-    await settle(render, 8);
+    await settle(render, 12);
+    await settle(render, 6);
     expect(store.step()).toBe('results');
     const findNotRun = () =>
       [
@@ -2570,23 +2682,30 @@ describe('UserImportDialog (S5-F3)', () => {
         ) ?? []),
       ].find((tab) => tab.textContent?.includes('Not run'));
     expect(findNotRun()).toBeTruthy();
+    findNotRun()?.click();
+    await settle(render, 8);
+    expect(store.reportView()).toBe('not-run');
+    expect(text()).toContain('0 of 10 users complete · 10 pending');
     holdDetail = true;
     vi.useFakeTimers();
-    emitJob(store, executed.revision + 1);
+    emitJob(store, 5);
     await vi.advanceTimersByTimeAsync(250);
     vi.useRealTimers();
     await settle(render, 3);
-    findNotRun()?.click();
-    await settle(render, 3);
-    releaseDetail(
-      Response.json(executedImportDetail(importPlan('executed'), 2)),
-    );
-    await settle(render, 10);
+    expect(store.reportView()).toBe('not-run');
+    finished = true;
+    releaseDetail(Response.json(executedResultsAt(5, 1)));
+    await settle(render, 12);
+    await settle(render, 8);
     expect(store.reportView()).toBe('not-run');
     expect(text()).toContain('Value changed after validation');
     expect(text()).toContain('Value already matches');
     expect(text()).toContain('Rows 1–2 of 2 rows');
     expect(findNotRun()?.className).toContain('mdc-tab--active');
+    // Finding 3332: the finished Failed page supplies the current job-wide user totals,
+    // although the Not run page has none. The band shows them and no pending count.
+    expect(text()).toContain('10 users: 8 succeeded · 1 failed · 1 unknown');
+    expect(text()).not.toContain('10 pending');
   });
 
   it('reconciles Cancel and Execute outcomes in the rendered dialog after reentry (finding 1)', async () => {

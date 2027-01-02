@@ -257,16 +257,6 @@ const totals = () => ({
   pending: 0,
 });
 
-const zeroTotals = () => ({
-  all: 0,
-  succeeded: 0,
-  failed: 0,
-  unknown: 0,
-  skipped: 0,
-  cancelled: 0,
-  pending: 0,
-});
-
 class ImportCampus {
   grants = [
     'users:read',
@@ -635,7 +625,9 @@ class ImportCampus {
           pageCount: 1,
           total: 0,
           rows: [],
-          totals: { users: zeroTotals(), changes: zeroTotals() },
+          // The global totals of the job match the All changes answer; an empty Failed page
+          // is not a job with zero users and zero changes (finding 3333).
+          totals: { users: totals(), changes: totals() },
         });
       return json({
         view,
