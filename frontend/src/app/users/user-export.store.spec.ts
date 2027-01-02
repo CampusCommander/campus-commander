@@ -2586,61 +2586,26 @@ describe('own user import detail (S5-F3 scope 5)', () => {
     expect(grid.store.reportLines().length).toBeGreaterThan(0);
   });
 
-  it('keeps a stop without an execution and sends the cancel again on the job read that shows the execution (R97)', async () => {
-    const fake = new FakeSource();
-    const pending = deferred<Response>();
-    let detail = importDetail({
-      status: 'accepted',
-      startedAt: null,
-      finishedAt: null,
-      importSummary: null,
-      plan: null,
-      progress: {
-        total: 0,
-        succeeded: 0,
-        failed: 0,
-        unknown: 0,
-        skipped: 0,
-        expired: 0,
-        cancelled: 0,
-        pending: 0,
-      },
-    });
-    let cancels = 0;
-    const grid = setup({
-      actions: IMPORT_ACTIONS,
-      respond: (path, body) => {
-        if (
-          path.startsWith('/api/users/imports?') ||
-          path === '/api/users/imports'
-        )
-          return pending.promise;
-        if (path === '/api/jobs/IMP-001/cancel') {
-          cancels += 1;
-          // The real server answers nothing-to-stop until an execution row exists.
-          if (cancels === 1)
-            return Response.json(
-              { reason: 'nothing-to-stop' },
-              { status: 409 },
-            );
-          return Response.json({
-            outcome: 'requested',
-            executionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
-          });
-        }
-        if (path === '/api/jobs/IMP-001') return Response.json(detail);
-        return importResponder()(path, body);
-      },
-    });
-    grid.store.eventSource = () => fake as never;
-    grid.store.openImport();
-    await grid.store.chooseImportFile(importFile());
-    await flush();
-    const first = grid.store.startValidation();
-    expect(await grid.store.stopValidation()).toBe(true);
-    expect(grid.store.stopRequested()).toBe(true);
-    expect(cancels).toBe(0);
-    pending.resolve(
+  it('keeps a stop without an execution and resends the cancel on the job read that shows the execution (R97)', async () => {
+    const queued = () =>
+      importDetail({
+        status: 'accepted',
+        startedAt: null,
+        finishedAt: null,
+        importSummary: null,
+        plan: null,
+        progress: {
+          total: 0,
+          succeeded: 0,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 0,
+        },
+      });
+    const receipt = () =>
       Response.json(
         {
           jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
@@ -2651,32 +2616,113 @@ describe('own user import detail (S5-F3 scope 5)', () => {
           sizeBytes: 120,
         },
         { status: 201 },
-      ),
-    );
-    expect(await first).toBe(true);
+      );
+    const open = () => {
+      const detail = { value: queued() };
+      const pending = deferred<Response>();
+      let cancels = 0;
+      const grid = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (path, body) => {
+          if (
+            path.startsWith('/api/users/imports?') ||
+            path === '/api/users/imports'
+          )
+            return pending.promise;
+          if (path === '/api/jobs/IMP-001/cancel') {
+            cancels += 1;
+            // The real server answers nothing-to-stop until an execution row exists.
+            if (cancels === 1)
+              return Response.json(
+                { reason: 'nothing-to-stop' },
+                { status: 409 },
+              );
+            return Response.json({
+              outcome: 'requested',
+              executionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            });
+          }
+          if (path === '/api/jobs/IMP-001') return Response.json(detail.value);
+          return importResponder()(path, body);
+        },
+      });
+      // The shared feed is already open, as on the Users page when the dialog opens (R97).
+      const run = {
+        grid,
+        detail,
+        pending,
+        fake: null as FakeSource | null,
+        cancels: () => cancels,
+      };
+      grid.store.eventSource = () => {
+        const fake = new FakeSource();
+        const add = fake.addEventListener.bind(fake);
+        fake.addEventListener = (name, listener) => {
+          add(name, listener);
+          if (name === 'open') listener(new Event('open'));
+        };
+        run.fake = fake;
+        return fake as never;
+      };
+      return run;
+    };
+
+    // No job event arrives: the refusal asks for one read, and that read sees the execution.
+    const firstRun = open();
+    firstRun.grid.store.openImport();
+    await firstRun.grid.store.chooseImportFile(importFile());
+    await flush();
+    const firstUpload = firstRun.grid.store.startValidation();
+    expect(await firstRun.grid.store.stopValidation()).toBe(true);
+    expect(firstRun.grid.store.stopRequested()).toBe(true);
+    expect(firstRun.cancels()).toBe(0);
+    firstRun.pending.resolve(receipt());
+    expect(await firstUpload).toBe(true);
     await flush();
     await flush();
-    expect(cancels).toBe(1);
-    // No execution row yet: the wish waits with no error and no timer.
-    expect(grid.store.stopRequested()).toBe(true);
-    expect(grid.store.actionError()).toBe('');
-    expect(grid.store.step()).toBe('validation');
-    // Close and reopen keep the wish for the same upload (R97).
-    grid.store.close();
-    grid.store.openImport();
-    await flush();
-    await flush();
-    expect(cancels).toBe(1);
-    expect(grid.store.stopRequested()).toBe(true);
-    // A job event leads to a read that shows the execution exists.
-    detail = importDetail({ status: 'running' });
-    fake.emit('job-changed', importPlanEvent(5));
+    expect(firstRun.cancels()).toBe(1);
+    // No execution row yet: the wish waits with no error.
+    expect(firstRun.grid.store.stopRequested()).toBe(true);
+    expect(firstRun.grid.store.actionError()).toBe('');
+    expect(firstRun.grid.store.step()).toBe('validation');
+    firstRun.detail.value = importDetail({ status: 'running' });
     await new Promise((resolve) => setTimeout(resolve, 320));
     await flush();
     await flush();
-    expect(cancels).toBe(2);
-    expect(grid.store.stopRequested()).toBe(false);
-    expect(grid.store.actionError()).toBe('');
+    expect(firstRun.cancels()).toBe(2);
+    expect(firstRun.grid.store.stopRequested()).toBe(false);
+    expect(firstRun.grid.store.actionError()).toBe('');
+    firstRun.grid.store.close();
+
+    // Close and reopen keep the wish for the same upload, and a job event leads to the
+    // read that shows the execution and resends the cancel (R97).
+    const secondRun = open();
+    secondRun.grid.store.openImport();
+    await secondRun.grid.store.chooseImportFile(importFile());
+    await flush();
+    const secondUpload = secondRun.grid.store.startValidation();
+    expect(await secondRun.grid.store.stopValidation()).toBe(true);
+    secondRun.pending.resolve(receipt());
+    expect(await secondUpload).toBe(true);
+    await flush();
+    await flush();
+    expect(secondRun.cancels()).toBe(1);
+    secondRun.grid.store.close();
+    secondRun.grid.store.openImport();
+    await flush();
+    await flush();
+    expect(secondRun.grid.store.stopRequested()).toBe(true);
+    expect(secondRun.grid.store.actionError()).toBe('');
+    expect(secondRun.cancels()).toBe(1);
+    secondRun.detail.value = importDetail({ status: 'running' });
+    secondRun.fake?.emit('job-changed', importPlanEvent(5));
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    await flush();
+    await flush();
+    expect(secondRun.cancels()).toBe(2);
+    expect(secondRun.grid.store.stopRequested()).toBe(false);
+    expect(secondRun.grid.store.actionError()).toBe('');
+    secondRun.grid.store.close();
   });
 
   it('takes the connection of the first job read when the setup opened before sync', async () => {

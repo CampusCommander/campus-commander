@@ -732,6 +732,8 @@ export abstract class ExportImportStore<
   private activeRequest: number | null = null;
   /** The job whose execution the kept stop waits for; null before its upload receipt. */
   private stopJob: string | null = null;
+  /** The kept stop asked the reader for one debounced read after a nothing-to-stop refusal (R97, R98). */
+  private stopRefusalRead = false;
   /** The held start of this person and purpose, so a reopened setup resumes it (F4). */
   private pendingStart: {
     readonly requestId: number;
@@ -2175,6 +2177,7 @@ export abstract class ExportImportStore<
     if (this.stopRequested()) return false;
     this.stopRequested.set(true);
     this.stopJob = this.displayId();
+    this.stopRefusalRead = false;
     if (!this.displayId()) return true;
     return this.cancelJob();
   }
@@ -2183,6 +2186,7 @@ export abstract class ExportImportStore<
   private clearStop(): void {
     this.stopRequested.set(false);
     this.stopJob = null;
+    this.stopRefusalRead = false;
   }
 
   /** One read of each view and page that the report shows (states 13 to 15 and 18 to 22). */
@@ -3097,7 +3101,8 @@ export abstract class ExportImportStore<
 
   /**
    * A kept stop sends the cancel again when a job read shows that the execution exists (R97).
-   * A finished job or another job ends the wish. No timer polls.
+   * One debounced job read follows each nothing-to-stop refusal; no timer polls (R98).
+   * A finished job or another job ends the wish.
    */
   private resumeStop(job: JobDetail): void {
     if (!this.stopRequested() || this.stopJob !== job.displayId) return;
@@ -3109,6 +3114,7 @@ export abstract class ExportImportStore<
     if (job.action !== this.imports()?.actions.validate) return;
     // A job with status accepted holds no execution row yet (R97).
     if (job.status === 'accepted') return;
+    if (this.actionBusy()) return;
     void this.cancelJob(job.displayId);
   }
 
@@ -3142,8 +3148,16 @@ export abstract class ExportImportStore<
         const reason = await refusalReason(response);
         if (!owned()) return false;
         // A job without an execution keeps the wish, shows no error, and waits for a job read
-        // that shows the execution (R97).
-        if (reason === 'nothing-to-stop') return false;
+        // that shows the execution (R97). The receipt read clears the stream-open invalidation,
+        // so ask the reader for one debounced read after this refusal (R98). A read that still
+        // shows accepted sends no cancel and asks for no further read.
+        if (reason === 'nothing-to-stop') {
+          if (this.stopJob === displayId && !this.stopRefusalRead) {
+            this.stopRefusalRead = true;
+            this.reader.invalidate();
+          }
+          return false;
+        }
         // Another refusal ends the wish and shows its present sentence.
         if (this.stopJob === displayId) this.clearStop();
         if (showing())
