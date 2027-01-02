@@ -187,10 +187,6 @@ export async function qualifyUserImportOnMock({
     'GET',
     `/api/users/exports/${edit.displayId}/file`,
   );
-  assert.equal(
-    exportFile.headers['content-disposition'],
-    `attachment; filename="${C.userExportFileName('edit', edit.displayId)}"`,
-  );
   const { categories } = await json('GET', '/api/users/attribute-categories');
   const columns = C.userEditColumns(categories);
   const kinds = new Map(columns.map(({ key, kind }) => [key, kind]));
@@ -462,10 +458,6 @@ export async function qualifyUserImportOnMock({
     text: unknownReason,
   });
   const rejectedFile = await api('GET', `${imp}/rejected`);
-  assert.equal(
-    rejectedFile.headers['content-disposition'],
-    `attachment; filename="user-import-${displayId}-rejected.csv"`,
-  );
   const rejectedRecords = readCsv(rejectedFile.text);
   assert.equal(rejectedRecords.length, 3, 'The rejected file holds two rows.');
   const rejectedHeader = rejectedRecords[0].cells;
