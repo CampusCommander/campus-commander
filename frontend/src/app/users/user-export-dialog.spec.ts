@@ -4280,6 +4280,7 @@ describe('UserImportDialog (S5-F3)', () => {
       const label = `${item.reason} ${item.code}`;
       let phase: 'rows' | 'refusePage' | 'throwPage' = 'rows';
       let detailRevision = 4;
+      let interrupt: () => void = () => undefined;
       const dialog = setup({
         actions: IMPORT_ACTIONS,
         importReport: (view, page) => {
@@ -4305,7 +4306,9 @@ describe('UserImportDialog (S5-F3)', () => {
             const view = url.searchParams.get('view') ?? 'proposed';
             const page = Number(url.searchParams.get('page') ?? '0');
             if (view === 'proposed' && page === 1)
-              return Promise.reject(new Error('offline')) as never;
+              return new Promise<Response>((_, reject) => {
+                interrupt = () => reject(new Error('offline'));
+              });
           }
           return undefined;
         },
@@ -4351,6 +4354,15 @@ describe('UserImportDialog (S5-F3)', () => {
       // hides Download until a successful read, and keeps the requirement.
       phase = 'throwPage';
       nextButton()?.click();
+      await settle(dialog.render, 10);
+      // While the next page loads, the pager still names the ten rows on screen.
+      expect(dialog.store.reportState(), label).toBe('reading');
+      expect(dialog.store.reportLines(), label).toHaveLength(10);
+      expect(
+        dialog.panel()?.querySelector('.pager-text')?.textContent?.trim(),
+        label,
+      ).toBe('Rows 1–10 of 14 proposed changes');
+      interrupt();
       await settle(dialog.render, 10);
       await settle(dialog.render, 4);
       expect(dialog.store.reportState(), label).toBe('failed');

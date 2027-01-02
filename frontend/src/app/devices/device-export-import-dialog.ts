@@ -861,14 +861,21 @@ export class ExportImportDialog {
   protected readonly VALIDATE_AGAIN_LABEL = VALIDATE_AGAIN_LABEL;
   protected readonly view = this.store.reportView;
   protected readonly lines = this.store.reportLines;
+  /**
+   * The pager names the rows on screen, so it stays while the next page loads. Without a
+   * successful read, no rows is never a zero pager (R93, finding 3315).
+   */
+  private readonly pagerShown = computed(() => {
+    const state = this.store.reportState();
+    return (
+      state === 'ready' ||
+      (state !== 'refused' && this.store.reportEntries() > 0)
+    );
+  });
   protected readonly pagerText = computed(() => {
     const view = this.store.reportView();
-    const state = this.store.reportState();
     const total = this.store.reportTotals()[view];
-    // A failed or refused read is never a zero pager (R93, finding 3315).
-    if (total === null || total === undefined) return '';
-    if (state === 'refused' || state === 'reading') return '';
-    if (state === 'failed' && this.store.reportEntries() === 0) return '';
+    if (total === null || total === undefined || !this.pagerShown()) return '';
     const page = this.store.reportPage();
     const shown = this.store.reportEntries();
     const custom = this.profile.imports?.reportPager;
@@ -1192,12 +1199,8 @@ export class ExportImportDialog {
   });
   protected readonly resultPagerText = computed(() => {
     const view = this.store.reportView();
-    const state = this.store.reportState();
     const total = this.store.reportTotals()[view];
-    // A failed or refused read is never a zero pager (R93, finding 3315).
-    if (total === null || total === undefined) return '';
-    if (state === 'refused' || state === 'reading') return '';
-    if (state === 'failed' && this.store.reportEntries() === 0) return '';
+    if (total === null || total === undefined || !this.pagerShown()) return '';
     const page = this.store.reportPage();
     const shown = this.store.reportEntries();
     const custom = this.profile.imports?.results.pager;
