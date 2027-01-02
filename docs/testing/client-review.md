@@ -67,6 +67,8 @@ It exits 0 on success, so CI can run it.
 Set `CC_MOCK_PART` to `application`, `device-writes`, or `reconcile-waits` to run one part.
 The `mock-integration` CI job runs the three parts in a matrix.
 An unset `CC_MOCK_PART` runs every step in order, as local and Forgejo runs do.
+Set `CC_Q1_ATTACKS=1` with an unset `CC_MOCK_PART` to include the Q1B attacks.
+`device-writes` and `reconcile-waits` refuse a `CC_Q1_ATTACKS_ONLY` selector that names no attack of that part.
 Any other value fails at once.
 
 ### Update device completion checks
