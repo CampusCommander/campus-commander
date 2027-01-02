@@ -7,6 +7,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { MOCK_SCOPES, mockExitedError } from './admin-sdk-mock-fixture.mjs';
 import { GOOGLE_SETUP_SCOPES } from '../libs/application-contracts/src/lib/google-capabilities.ts';
+import {
+  assertPartSelector,
+  parseAttackOnly,
+  parseMockPart,
+} from './mock-integration-parts.mjs';
 import { qualifyDeviceWritesOnMock } from './device-write-mock.mjs';
 import { qualifyDeviceWriteScopeOnMock } from './device-write-scope-mock.mjs';
 import { sessionNeedsRenewal } from './review-session.mjs';
@@ -27,6 +32,9 @@ const batteryHealth = {
 };
 /** The mock reports at most this many rows per query in this flow. */
 const queryLimit = 100;
+/** The write scope the device write jobs request. */
+const writeScope =
+  'https://www.googleapis.com/auth/admin.directory.device.chromeos';
 
 /** The full sync timeout. The scale run records an unfinished sync as a finding. */
 function syncTimeoutMs() {
@@ -247,48 +255,13 @@ async function qualifyWriteAccessProvider(mock) {
 }
 
 /**
- * Drive the review environment through the same API endpoints as the UI:
- * connect the mock credential, run Refresh all, and check the published devices
- * against the mock's own count and telemetry.
- *
- * Every failure path consults the mock watch before the caller tears the
- * environment down. A stopped mock explains the run, whatever request failed
- * first, so a request error never hides the container log.
+ * Run the shared setup that each part calls: sign-in, connection, schedule
+ * seed, long Asset tag write, device refresh, and hierarchy refresh.
  */
-export async function qualifyAdminSdkMockIntegration(options) {
-  const { watch } = options;
-  try {
-    return await runAdminSdkMockIntegration(options);
-  } catch (error) {
-    const log = watch?.exitedLog?.() ?? null;
-    throw log === null ? error : mockExitedError(log, error);
-  }
-}
-
-async function runAdminSdkMockIntegration({
-  mock,
-  watch,
-  request,
-  ca,
-  publicOrigin,
-  redis,
-  customer,
-  migrator,
-  artifactsRoot,
-  kestra,
-  docker,
-  restartApi,
-  restartWorker,
-  redisName,
-  connectRedis,
-  restartRedis,
-  baseCommit,
-  groupRoleUserIds,
-  runDirectory,
-  containers,
-  apiLog,
-  readRedis,
-}) {
+async function setupMockIntegration(options) {
+  const { mock, watch, request, ca, publicOrigin, migrator } = options;
+  // The shared loader resolves the extensionless TypeScript imports of the test contracts.
+  await import('../libs/application-contracts/test-register.mjs');
   // Every step below depends on the running mock. A stopped container fails
   // this flow with the mock log instead of a later connection error.
   const check = () => watch?.assertRunning();
@@ -493,9 +466,7 @@ async function runAdminSdkMockIntegration({
   for (;;) {
     const response = await call('/api/devices/sync');
     if (response.status === 401) {
-      // The idle window slides on every request. A restart re-signs in.
-      cookie = await reviewSignIn({ request, ca, publicOrigin });
-      active = await session();
+      await signInAgain();
       continue;
     }
     assert.equal(response.status, 200, response.text);
@@ -558,6 +529,101 @@ async function runAdminSdkMockIntegration({
   ).page;
   assert.equal(page.total, counts.devices);
   assert.equal(page.matching, counts.devices);
+
+  return {
+    results: [
+      `the mock credential connects with the mock administrator and customer ${mock.customerId}: pass`,
+      'the Google connection confirm seeds the two system sync schedules: pass',
+      `Refresh all publishes ${state.deviceCount} devices in ${syncSeconds.toFixed(1)} seconds: pass`,
+    ],
+    call,
+    headers,
+    session,
+    signInAgain,
+    earlyRenewals: () => earlyRenewals,
+    state,
+    counts,
+    syncSeconds,
+    page,
+    deviceHierarchy,
+    hierarchy,
+    longAssetTag,
+    longTagDevice,
+  };
+}
+
+/**
+ * Drive the review environment through the same API endpoints as the UI:
+ * connect the mock credential, run Refresh all, and check the published devices
+ * against the mock's own count and telemetry.
+ *
+ * Every failure path consults the mock watch before the caller tears the
+ * environment down. A stopped mock explains the run, whatever request failed
+ * first, so a request error never hides the container log.
+ */
+export async function qualifyAdminSdkMockIntegration(options) {
+  const { watch } = options;
+  try {
+    return await runAdminSdkMockIntegration(options);
+  } catch (error) {
+    const log = watch?.exitedLog?.() ?? null;
+    throw log === null ? error : mockExitedError(log, error);
+  }
+}
+
+async function runAdminSdkMockIntegration(options) {
+  const {
+    mock,
+    watch,
+    request,
+    ca,
+    publicOrigin,
+    redis,
+    customer,
+    migrator,
+    artifactsRoot,
+    kestra,
+    docker,
+    restartApi,
+    restartWorker,
+    redisName,
+    connectRedis,
+    restartRedis,
+    baseCommit,
+    groupRoleUserIds,
+    runDirectory,
+    containers,
+    apiLog,
+    readRedis,
+  } = options;
+  const part = parseMockPart();
+  assertPartSelector(part, parseAttackOnly());
+  const setup = await setupMockIntegration(options);
+  const {
+    results: setupResults,
+    call,
+    headers,
+    session,
+    signInAgain,
+    earlyRenewals,
+    state,
+    counts,
+    syncSeconds,
+    page,
+    deviceHierarchy,
+    hierarchy,
+    longAssetTag,
+    longTagDevice,
+  } = setup;
+
+  if (part === 'device-writes') {
+    const results = await runMockDeviceWrites(options, setup);
+    results.push(await runMockAttacks(options, 'device-writes'));
+    return [...setupResults, ...results];
+  }
+  if (part === 'reconcile-waits') {
+    return [...setupResults, await runMockAttacks(options, 'reconcile-waits')];
+  }
 
   // FS1b: the Fleet Status device counts, and the T4 grid equality on the mock (T9, L2).
   const {
@@ -932,8 +998,7 @@ async function runAdminSdkMockIntegration({
   for (;;) {
     const response = await call('/api/users/sync');
     if (response.status === 401) {
-      cookie = await reviewSignIn({ request, ca, publicOrigin });
-      active = await session();
+      await signInAgain();
       continue;
     }
     assert.equal(response.status, 200, response.text);
@@ -1740,8 +1805,6 @@ async function runAdminSdkMockIntegration({
   // B6: the write scope, its check, and the write-access projection.
   // Every Google call in this block goes to the mock. The scope removal, the
   // delegation grant, and the list fault use the mock control API.
-  const writeScope =
-    'https://www.googleapis.com/auth/admin.directory.device.chromeos';
   const control = async (path, { method = 'GET', body } = {}) => {
     const response = await fetch(`${mock.controlUrl}${path}`, {
       method,
@@ -2233,7 +2296,7 @@ async function runAdminSdkMockIntegration({
     session,
     groupRoleUserIds,
   });
-  process.stdout.write(`Session renewals before expiry: ${earlyRenewals}\n`);
+  process.stdout.write(`Session renewals before expiry: ${earlyRenewals()}\n`);
 
   const quota = await mock.quota();
   const record = {
@@ -2259,6 +2322,37 @@ async function runAdminSdkMockIntegration({
   process.stdout.write(
     `Mock quota buckets after the sync: ${JSON.stringify(quota.buckets.map(({ api, projectId, subject, snapshot }) => ({ api, projectId, subject, count: snapshot.count, limit: snapshot.limit })))}\n`,
   );
+  const applicationResults = [
+    `the published count equals the mock count and a device battery class matches the mock telemetry: pass`,
+    `Refresh Users publishes ${usersState.userCount} users: pass`,
+    `the Fleet Status user total equals userCount, and every link's grid count equals its count: pass`,
+    `Grade level filters ${gradePage.matching} users with the C1 attribute ID: pass`,
+    `Refresh Selected starts one job, claims every user, and refreshes ${refreshed.selected} users: pass`,
+    'a fully claimed Refresh Selected answers 200 and starts no job: pass',
+    'the category read lists StudentInfo with GradeLevel: pass',
+    ...categoryResults,
+    ...valueResults,
+    'Refresh all lists a device whose Asset tag holds 1,024 characters: pass',
+    'the write scope check lists one device for the mock administrator and sends no write: pass',
+    'the provider probe mints one write-scope token and sends one GET with maxResults=1 to the mock: pass',
+    'removing the write scope denies access, and a delegation grant through the mock control restores granted: pass',
+    'a revoked delegation denies access, and a 403 on the list reads unavailable with permission-denied: pass',
+    ...refreshResults,
+    ...accountResults,
+    ...resetResults,
+    ...exportResults,
+  ];
+  if (part === 'application') return [...setupResults, ...applicationResults];
+  const writeResults = await runMockDeviceWrites(options, setup);
+  if (process.env.CC_Q1_ATTACKS === '1')
+    writeResults.push(await runMockAttacks(options, null));
+  return [...setupResults, ...applicationResults, ...writeResults];
+}
+
+async function runMockDeviceWrites(options, setup) {
+  const { migrator, mock, kestra, customer, redis, request, ca, publicOrigin } =
+    options;
+  const { call, headers, session } = setup;
   const writeResults = await qualifyDeviceWritesOnMock({
     migrator,
     mock,
@@ -2282,94 +2376,83 @@ async function runAdminSdkMockIntegration({
       writeScope,
     })),
   );
-  // Q1b: the adversarial attacks run after the P2 checks in the same fresh installation.
-  if (process.env.CC_Q1_ATTACKS === '1') {
-    const { runDeviceWriteAttacks } = await import(
-      './device-write-attacks.mjs'
+  return writeResults;
+}
+
+async function runMockAttacks(options, part) {
+  const {
+    docker,
+    mock,
+    kestra,
+    migrator,
+    artifactsRoot,
+    redis,
+    request,
+    ca,
+    publicOrigin,
+    customer,
+    restartApi,
+    restartWorker,
+    redisName,
+    connectRedis,
+    restartRedis,
+    baseCommit,
+  } = options;
+  const { runDeviceWriteAttacks } = await import('./device-write-attacks.mjs');
+  const summary = await runDeviceWriteAttacks({
+    docker,
+    mock,
+    kestra,
+    migrator,
+    artifactsRoot,
+    redis,
+    request,
+    ca,
+    publicOrigin,
+    customer,
+    restartApi,
+    restartWorker,
+    redisName,
+    kestraName: kestra.kestraName,
+    workerName: kestra.workerName,
+    connectRedis,
+    restartRedis,
+    baseCommit,
+    part,
+  });
+  const failed = summary.results.filter((result) => result.status === 'fail');
+  const unverified = summary.results.filter(
+    (result) => result.status === 'unverified',
+  );
+  const observed = summary.results.filter(
+    (result) => result.status === 'observed',
+  );
+  const line = `Q1b attacks: ${summary.results.length} ran, ${failed.length} with a failed check${
+    failed.length === 0
+      ? ''
+      : ` (${failed.map((result) => result.id).join(', ')})`
+  }, ${unverified.length} with no check${
+    unverified.length === 0
+      ? ''
+      : ` (${unverified.map((result) => result.id).join(', ')})`
+  }, ${observed.length} observations only${
+    observed.length === 0
+      ? ''
+      : ` (${observed.map((result) => result.id).join(', ')})`
+  }: ${failed.length === 0 ? 'pass' : 'fail'}`;
+  if (failed.length > 0) {
+    const detail = failed
+      .map((result) => {
+        const labels = result.checks
+          .filter((check) => !check.pass)
+          .map((check) => check.label);
+        return `${result.id}: ${labels.join('; ')}`;
+      })
+      .join(' | ');
+    const ids = failed.map((result) => result.id).join(', ');
+    throw new Error(
+      `Q1b attacks reported failed checks (${ids}): ${detail}. The complete record is dist/q1b/attacks.json.`,
     );
-    const summary = await runDeviceWriteAttacks({
-      docker,
-      mock,
-      kestra,
-      migrator,
-      artifactsRoot,
-      redis,
-      request,
-      ca,
-      publicOrigin,
-      customer,
-      restartApi,
-      restartWorker,
-      redisName,
-      kestraName: kestra.kestraName,
-      workerName: kestra.workerName,
-      connectRedis,
-      restartRedis,
-      baseCommit,
-    });
-    const failed = summary.results.filter((result) => result.status === 'fail');
-    const unverified = summary.results.filter(
-      (result) => result.status === 'unverified',
-    );
-    const observed = summary.results.filter(
-      (result) => result.status === 'observed',
-    );
-    writeResults.push(
-      `Q1b attacks: ${summary.results.length} ran, ${failed.length} with a failed check${
-        failed.length === 0
-          ? ''
-          : ` (${failed.map((result) => result.id).join(', ')})`
-      }, ${unverified.length} with no check${
-        unverified.length === 0
-          ? ''
-          : ` (${unverified.map((result) => result.id).join(', ')})`
-      }, ${observed.length} observations only${
-        observed.length === 0
-          ? ''
-          : ` (${observed.map((result) => result.id).join(', ')})`
-      }: ${failed.length === 0 ? 'pass' : 'fail'}`,
-    );
-    // R2: a genuine failed check must fail the test. The complete result record
-    // stays in dist/q1b/attacks.json, and the ruling-authorized S8 and S9
-    // outcomes are classified by the results themselves: S8 carries its revised
-    // end state, and S9's closed window reads unverified, which is not a fail.
-    if (failed.length > 0) {
-      const detail = failed
-        .map((result) => {
-          const labels = result.checks
-            .filter((check) => !check.pass)
-            .map((check) => check.label);
-          return `${result.id}: ${labels.join('; ')}`;
-        })
-        .join(' | ');
-      const ids = failed.map((result) => result.id).join(', ');
-      throw new Error(
-        `Q1b attacks reported failed checks (${ids}): ${detail}. The complete record is dist/q1b/attacks.json.`,
-      );
-    }
   }
-  return [
-    `the mock credential connects with the mock administrator and customer ${mock.customerId}: pass`,
-    'the Google connection confirm seeds the two system sync schedules: pass',
-    `Refresh all publishes ${state.deviceCount} devices in ${syncSeconds.toFixed(1)} seconds: pass`,
-    `the published count equals the mock count and a device battery class matches the mock telemetry: pass`,
-    `Refresh Users publishes ${usersState.userCount} users: pass`,
-    `the Fleet Status user total equals userCount, and every link's grid count equals its count: pass`,
-    `Grade level filters ${gradePage.matching} users with the C1 attribute ID: pass`,
-    `Refresh Selected starts one job, claims every user, and refreshes ${refreshed.selected} users: pass`,
-    'a fully claimed Refresh Selected answers 200 and starts no job: pass',
-    'the category read lists StudentInfo with GradeLevel: pass',
-    ...categoryResults,
-    ...valueResults,
-    'Refresh all lists a device whose Asset tag holds 1,024 characters: pass',
-    'the write scope check lists one device for the mock administrator and sends no write: pass',
-    'the provider probe mints one write-scope token and sends one GET with maxResults=1 to the mock: pass',
-    'removing the write scope denies access, and a delegation grant through the mock control restores granted: pass',
-    'a revoked delegation denies access, and a 403 on the list reads unavailable with permission-denied: pass',
-    ...refreshResults,
-    ...accountResults,
-    ...resetResults,
-    ...exportResults,
-    ...writeResults,
-  ];
+  return line;
 }
