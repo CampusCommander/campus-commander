@@ -4951,7 +4951,7 @@ describe('own user import detail (S5-F3 scope 5)', () => {
     expect(grid.store.reportTotals()['not-run']).toBe(2);
   });
 
-  it('recovers a refused results page on a fresh current read and keeps the selected tab (finding 3)', async () => {
+  it('recovers a refused results page on a fresh current read, keeps the selected tab, and restores the All changes count (finding 3, R97 repair 3)', async () => {
     const until = async (check: () => boolean) => {
       for (let i = 0; i < 40; i += 1) {
         if (check()) return;
@@ -4960,15 +4960,22 @@ describe('own user import detail (S5-F3 scope 5)', () => {
     };
     type Refused = 'all' | 'failed' | 'not-run' | null;
     const cases: readonly {
-      selected: 'all' | 'not-run';
+      selected: 'all' | 'failed' | 'not-run';
       refuse: Refused;
       code: 403 | 404;
     }[] = [
       { selected: 'all', refuse: 'all', code: 404 },
       { selected: 'all', refuse: 'failed', code: 404 },
+      { selected: 'failed', refuse: 'failed', code: 403 },
       { selected: 'not-run', refuse: 'failed', code: 403 },
       { selected: 'not-run', refuse: 'not-run', code: 404 },
     ];
+    const viewOf = (selected: 'all' | 'failed' | 'not-run') =>
+      selected === 'not-run'
+        ? 'not-run'
+        : selected === 'failed'
+          ? 'failed'
+          : 'proposed';
     for (const item of cases) {
       const fake = new FakeSource();
       let refuse: Refused = null;
@@ -5036,6 +5043,12 @@ describe('own user import detail (S5-F3 scope 5)', () => {
         expect(grid.store.reportView(), item.selected).toBe('not-run');
         expect(grid.store.reportLines(), item.selected).toHaveLength(2);
       }
+      if (item.selected === 'failed') {
+        await grid.store.setReportView('failed');
+        await flush();
+        expect(grid.store.reportView(), item.selected).toBe('failed');
+        expect(grid.store.reportLines(), item.selected).toHaveLength(3);
+      }
       refuse = item.refuse;
       detailRevision = 5;
       chgRevision = 2;
@@ -5049,6 +5062,7 @@ describe('own user import detail (S5-F3 scope 5)', () => {
       const label = `${item.selected} ${item.refuse} ${item.code}`;
       expect(grid.store.step(), label).toBe('results');
       expect(grid.store.reportLines(), label).toEqual([]);
+      expect(grid.store.reportTotals().proposed, label).toBeNull();
       expect(grid.store.reportTotals().failed, label).toBeNull();
       expect(grid.store.reportTotals()['not-run'], label).toBeNull();
       expect(grid.store.reportError(), label).toBe(
@@ -5057,9 +5071,7 @@ describe('own user import detail (S5-F3 scope 5)', () => {
           : 'The import state is unavailable.',
       );
       expect(grid.store.plan()?.state, label).toBe('executed');
-      expect(grid.store.reportView(), label).toBe(
-        item.selected === 'not-run' ? 'not-run' : 'proposed',
-      );
+      expect(grid.store.reportView(), label).toBe(viewOf(item.selected));
       // A fresh current job read recovers the refused page; the chosen tab and page stay.
       const rowsBefore = callsTo(grid.request, 'user-import-rows').length;
       const notRunBefore = callsTo(grid.request, '/report?view=not-run').length;
@@ -5073,18 +5085,19 @@ describe('own user import detail (S5-F3 scope 5)', () => {
         () =>
           !grid.store.reportUnavailable() &&
           grid.store.reportLines().length > 0 &&
+          grid.store.reportTotals().proposed !== null &&
           grid.store.reportTotals().failed !== null &&
           grid.store.reportTotals()['not-run'] !== null,
       );
       expect(grid.store.reportError(), label).toBe('');
       expect(grid.store.reportLines(), label).toHaveLength(
-        item.selected === 'not-run' ? 2 : 10,
+        item.selected === 'not-run' ? 2 : item.selected === 'failed' ? 3 : 10,
       );
+      // The All changes count returns without opening that tab.
+      expect(grid.store.reportTotals().proposed, label).toBe(14);
       expect(grid.store.reportTotals().failed, label).toBe(3);
       expect(grid.store.reportTotals()['not-run'], label).toBe(2);
-      expect(grid.store.reportView(), label).toBe(
-        item.selected === 'not-run' ? 'not-run' : 'proposed',
-      );
+      expect(grid.store.reportView(), label).toBe(viewOf(item.selected));
       expect(
         callsTo(grid.request, 'user-import-rows').length,
         label,

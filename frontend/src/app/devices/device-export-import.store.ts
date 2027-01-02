@@ -3259,7 +3259,8 @@ export abstract class ExportImportStore<
 
   /**
    * The count pills of the report step or of the results tabs (states 13 to 15, 17b, and 18 to
-   * 22). A results read asks for the Failed pill only, because All changes is the page on screen.
+   * 22). A results read asks for the Failed pill, and for the All changes pill when its count
+   * is missing, so a recovery on another tab restores it (R97).
    */
   private async readTabTotals(
     displayId: string,
@@ -3276,6 +3277,8 @@ export abstract class ExportImportStore<
     )
       return;
     const views: ImportView[] = results ? ['failed'] : ['rejected', 'warnings'];
+    if (results && this.reportTotals().proposed === null)
+      views.push('proposed');
     if (
       results &&
       profile?.results.hasNotRun &&
