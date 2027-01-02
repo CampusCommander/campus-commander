@@ -660,6 +660,7 @@ test.describe('the four actions', () => {
       'Require password change',
       'Export',
       'Reports',
+      'ImportConnect Google Workspace before you import users.',
     ]);
     for (const item of await menu.getByRole('menuitem').all())
       await expect(item).toBeDisabled();
@@ -676,12 +677,13 @@ test.describe('the four actions', () => {
     await expect(menu.getByRole('menuitem')).toHaveText([
       'ExportRequires User Export',
       'ReportsRequires User Export',
+      'ImportRequires User Write',
     ]);
     for (const item of await menu.getByRole('menuitem').all()) {
       await expect(item).toBeDisabled();
       await expect(item).toHaveAttribute(
         'aria-describedby',
-        /bulk-(export|report)-reason/,
+        /bulk-(export|report|import)-reason/,
       );
     }
 
@@ -1687,10 +1689,10 @@ test.describe('the measures of the spacing review', () => {
     const items = await menu.getByRole('menuitem').all();
     const boxes = await Promise.all(items.map(boxOf));
     expect(boxes.map(({ height }) => height)).toEqual([
-      48, 48, 48, 48, 48, 48, 48, 48,
+      48, 48, 48, 48, 48, 48, 48, 48, 65.5,
     ]);
     expect(boxes[0].y - panel.y).toBe(8);
-    expect(panel.bottom - boxes[7].bottom).toBe(8);
+    expect(panel.bottom - boxes[8].bottom).toBe(8);
     const labels = await Promise.all(
       items.map((item) => boxOf(item.locator('.mat-mdc-menu-item-text'))),
     );

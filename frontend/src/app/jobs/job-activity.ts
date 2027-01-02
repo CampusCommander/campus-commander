@@ -120,7 +120,11 @@ export class JobActivity {
       job.action === 'validate-device-import'
     )
       return 'devices';
-    if (job.action === 'export-users' && covered(this.auth, 'users:read'))
+    if (
+      (job.action === 'export-users' ||
+        job.action === 'validate-user-import') &&
+      covered(this.auth, 'users:read')
+    )
       return 'users';
     return null;
   }

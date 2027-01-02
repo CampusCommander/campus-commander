@@ -295,6 +295,24 @@
             >
             }
           </button>
+          @if (canImportMenu()) {
+          <button
+            mat-menu-item
+            type="button"
+            [disabled]="importDisabled()"
+            [attr.aria-describedby]="
+              importNote() ? 'bulk-import-reason' : null
+            "
+            (click)="openImport()"
+          >
+            <span class="user-menu-label">Import</span>
+            @if (importNote(); as note) {
+            <span class="user-menu-support" id="bulk-import-reason"
+              >{{ note.text }}</span
+            >
+            }
+          </button>
+          }
         </mat-menu>
         }
       </div>

@@ -54,6 +54,13 @@ import {
 } from './user-attribute-bulk-dialog';
 import { UserAccountBulkDialog } from './user-account-bulk-dialog';
 import { UserExportDialog } from './user-export-dialog';
+import type { UpdateDeviceNote } from '../devices/device-update-messages';
+import { ConnectionStore } from '../google-connection/connection.store';
+import {
+  USER_IMPORT_CONNECT_TEXT,
+  USER_IMPORT_NEEDS_WRITE,
+  USER_IMPORT_OFFLINE_TEXT,
+} from './user-import-messages';
 import { UserExportStore } from './user-export.store';
 import {
   USER_EXPORT_ENTRY_LABEL,
@@ -211,6 +218,26 @@ export class UsersPage implements OnInit, OnDestroy {
   );
   /** The user Export and Reports dialog of this tab. */
   private readonly userExport = inject(UserExportStore);
+  private readonly connections = inject(ConnectionStore);
+  /** Import stands in the Bulk Actions menu after Reports (S5-F3, state 01). */
+  protected readonly canImportMenu = computed(
+    () =>
+      this.coveredHere('users:read') && this.coveredHere('users:bulk-actions'),
+  );
+  /** The disabled reason of Import: User Write, offline, then the Google connection. */
+  protected readonly importNote = computed<UpdateDeviceNote | null>(() => {
+    if (!this.canImportMenu()) return null;
+    if (!this.coveredHere('users:write'))
+      return { text: USER_IMPORT_NEEDS_WRITE, actions: [], error: false };
+    if (this.store.offline())
+      return { text: USER_IMPORT_OFFLINE_TEXT, actions: [], error: false };
+    if (!this.sync()?.customerId || !this.connections.connection())
+      return { text: USER_IMPORT_CONNECT_TEXT, actions: [], error: false };
+    return null;
+  });
+  protected readonly importDisabled = computed(
+    () => !this.canImportMenu() || this.importNote() !== null,
+  );
   /** The ?job= value that opened the dialog, so a repeat does not reopen it. */
   private openedJob: string | null = null;
   /** Drops ?job= after a valid export landing closes (S5-F2). */
@@ -1082,6 +1109,12 @@ export class UsersPage implements OnInit, OnDestroy {
     )
       return;
     this.userExport.openExport(this.selectedCount(), this.reportColumns());
+  }
+
+  /** Import opens the user import setup. It needs no grid selection (S5-F3). */
+  protected openImport(): void {
+    if (this.importDisabled()) return;
+    this.userExport.openImport();
   }
 
   /** Reports opens the report setup with the visible grid columns. */

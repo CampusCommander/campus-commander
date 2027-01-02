@@ -228,6 +228,8 @@ export function operationOfLine(
 export interface ResultCellView {
   readonly chip: { readonly label: string; readonly tone: OutcomeTone };
   readonly failure: string;
+  /** The tone of the failure sentence: an Unknown reason carries the warning color. */
+  readonly failureTone?: 'warning';
   readonly notes: readonly string[];
 }
 

@@ -14,6 +14,7 @@ import type {
   JobSummary,
 } from '@campus/application-contracts';
 import type { ExportHelpTopic } from './device-export-messages';
+import type { OutcomeTone } from '../jobs/job-detail-fields';
 import type {
   ImportFailureView,
   ReportChangeChip,
@@ -44,6 +45,30 @@ export interface ImportLine {
   readonly submittedValue: string | null;
   readonly reason: string | null;
   readonly change: unknown;
+  /** The result chip and note of a results line (a grid may narrow this shape). */
+  readonly result?: ResultLineView | null;
+  /** The first line of a record on this page; other lines leave its identity cells blank. */
+  readonly groupStart?: boolean;
+}
+
+/** The results cell facts that a profile keeps on its line type. */
+export interface ResultLineView {
+  readonly outcomeLabel: string;
+  readonly outcomeTone: OutcomeTone;
+  readonly note: string | null;
+  readonly noteTone: OutcomeTone;
+  readonly first: boolean;
+}
+
+/** The user totals of a change rows page (the band counts users from them). */
+export interface ChangeRowTotals {
+  readonly all: number;
+  readonly succeeded: number;
+  readonly failed: number;
+  readonly unknown: number;
+  readonly skipped: number;
+  readonly cancelled: number;
+  readonly pending: number;
 }
 
 /** The types that one grid gives to the shared store and the shared dialog. */
@@ -103,13 +128,37 @@ export interface PlanAnswer {
   readonly plan: JobImportPlan;
 }
 
+/** A report view name: the four built views and the user report's `not-run` view. */
+export type ImportView = DeviceImportReportView | 'not-run';
+
+/** The views of the results table: All changes, Failed, and the optional Not run tab. */
+export type ResultsTabKey = 'proposed' | 'failed' | 'not-run';
+
+/** The answer facts that a profile reader tests before a value reaches the screen. */
+export interface ReportContext {
+  readonly displayId: string;
+  readonly view: ImportView;
+  readonly page: number;
+  readonly results: boolean;
+  readonly jobs: readonly JobSummary[];
+}
+
+/** The outcome of a contract parse and profile transform. */
+export type AnswerOutcome<A> =
+  | { readonly success: true; readonly data: A }
+  | { readonly success: false };
+
 /** One page of lines. */
 export interface ImportPage<T extends ExportImportTypes> {
-  readonly view: DeviceImportReportView;
+  readonly view: ImportView;
   readonly page: number;
   readonly pageCount: number;
   readonly total: number;
   readonly lines: readonly T['line'][];
+  /** The entries of the page (not its lines) that the pager counts. */
+  readonly entries?: number;
+  /** The user totals of a change rows page (user import results band). */
+  readonly users?: ChangeRowTotals;
 }
 
 /** One page of the report, with the facts of the validation that produced its lines. */
@@ -208,6 +257,8 @@ export interface ImportProfile<
     header: readonly string[],
     mode: DeviceImportMode,
   ) => { readonly ok: true } | { readonly ok: false; readonly reason: string };
+  /** Whether the setup labels the upload drop zone Source without the Drive cards. */
+  readonly sourceLabel?: boolean;
 
   readonly texts: {
     readonly importTitle: string;
@@ -220,7 +271,56 @@ export interface ImportProfile<
     readonly uploadRefusal: (status: number, reason: string | null) => string;
     readonly validationFailure: (job: JobDetail | null) => ImportFailureView;
     readonly executeRefusal: (status: number, reason: string | null) => string;
+    /** An upload answer that is lost or does not parse. */
+    readonly uploadUnconfirmed?: string;
+    /** A refused report read, or null for the built sentence. */
+    readonly reportRefusal?: (
+      status: number,
+      reason: string | null,
+    ) => string | null;
+    /** A refused Validate again, or null for the built sentence. */
+    readonly revalidateRefusal?: (
+      status: number,
+      reason: string | null,
+    ) => string | null;
+    /** The failed job read sentence of a grid (default: the export one). */
+    readonly stateUnavailable?: string;
+    /** The network fault sentence of a job read of a grid. */
+    readonly stateUnreachable?: string;
   };
+
+  /** A reader that also tests the requested display ID and view. */
+  readonly readReport?: (
+    answer: unknown,
+    context: ReportContext,
+  ) => AnswerOutcome<ImportReport<T>>;
+  /** A reader of a results page that also tests the requested view. */
+  readonly readResults?: (
+    answer: unknown,
+    context: ReportContext,
+  ) => AnswerOutcome<ImportResults<T>>;
+  /** A grid that shows nothing of an earlier read until its current read passes. */
+  readonly requiresFreshDetail?: boolean;
+  /** A grid where `rowsRead` of 0 means unknown, so both validation counters stay hidden. */
+  readonly rowsReadZeroUnknown?: boolean;
+  /** The window of one click that sends one import request, in milliseconds. */
+  readonly sendFenceMs?: number;
+  /** A grid whose lost, invalid, or 5xx Execute blocks another Execute until a read passes. */
+  readonly uncertainExecute?: boolean;
+  /** The tabs of the report step, in order. Defaults to the device tabs. */
+  readonly reportTabs?: readonly {
+    readonly view: ImportView;
+    readonly label: string;
+  }[];
+  /** The pager text of the report step. Defaults to the device pager. */
+  readonly reportPager?: (
+    view: ImportView,
+    page: number,
+    shown: number,
+    total: number,
+  ) => string;
+  /** The empty line of a report view. Defaults to the device line. */
+  readonly reportEmpty?: (view: ImportView) => string;
 
   /** The record cell of a line: its title, its link, and its name. */
   readonly identity: {
@@ -233,6 +333,14 @@ export interface ImportProfile<
     readonly name: (line: T['line']) => string;
     /** The text of a line without a stored record. */
     readonly missing: (line: T['line']) => string;
+    /** The email cell of the proposed changes table, when the grid shows one. */
+    readonly emailColumn?: string;
+    /** The email of a line, shown beside the name on a narrow screen. */
+    readonly email?: (line: T['line']) => string;
+    /** The grid email column views. Defaults to `proposed`. */
+    readonly emailViews?: readonly ImportView[];
+    /** The role chip under the name in Proposed changes and Warnings. */
+    readonly role?: (line: T['line']) => string;
   };
   readonly change: {
     readonly chip: (change: ChangeOf<T>) => ReportChangeChip;
@@ -252,11 +360,17 @@ export interface ImportProfile<
     readonly summary: (changes: T['changes']) => string;
     /** The sentence about the job that Execute creates. */
     readonly job: (changes: T['changes']) => string;
+    /** The warning line under the change line (state 13), or the empty string. */
+    readonly notice?: (changes: T['changes']) => string;
     readonly lines: (changes: T['changes']) => readonly PlanLine[];
     readonly oneWay: (
       changes: T['changes'],
       lines: readonly T['line'][],
     ) => readonly OneWayWarning[];
+    /** One bordered list of change kinds, without a numbered dot. */
+    readonly flatList?: boolean;
+    /** The warning block layout of the user confirm step. */
+    readonly blockOneWay?: boolean;
   };
   /** The word that a person types before Execute runs a plan with a one-way change. */
   readonly typedWord: {
@@ -270,10 +384,11 @@ export interface ImportProfile<
     readonly path: (page: {
       readonly displayId: string;
       readonly jobs: readonly JobSummary[];
-      readonly view: DeviceImportReportView;
+      readonly view: ImportView;
       readonly page: number;
     }) => string;
-    readonly answer: AnswerReader<ImportResults<T>>;
+    /** The fallback reader of a grid whose `readResults` tests the view. */
+    readonly answer?: AnswerReader<ImportResults<T>>;
     /** The job operation that holds the outcome facts of a line, or null when no read follows. */
     readonly operation: (
       line: T['line'],
@@ -283,6 +398,44 @@ export interface ImportProfile<
       jobs: readonly JobSummary[],
       operations: ReadonlyMap<string, JobOperation>,
     ) => ResultCellView;
+    /** The tabs of the results table, in order. Defaults to All changes and Failed. */
+    readonly tabs?: readonly {
+      readonly view: ResultsTabKey;
+      readonly label: string;
+    }[];
+    /** The grid has a Not run tab, read from the validation report when notRun > 0. */
+    readonly hasNotRun?: boolean;
+    /** The Not run view: its path and its answer reader. */
+    readonly notRun?: {
+      readonly path: (page: {
+        readonly displayId: string;
+        readonly jobs: readonly JobSummary[];
+        readonly page: number;
+      }) => string;
+      readonly answer: (
+        answer: unknown,
+        context: ReportContext,
+      ) => AnswerOutcome<ImportResults<T>>;
+    };
+    /** The pager text of the results table. Defaults to the device pager. */
+    readonly pager?: (
+      view: ResultsTabKey,
+      page: number,
+      shown: number,
+      total: number,
+    ) => string;
+    /** The band row progress text, for a grid whose band counts another unit. */
+    readonly bandProgress?: (
+      job: JobSummary,
+      users: ChangeRowTotals | null,
+    ) => string;
+    /** The band row percent, for a grid whose band counts another unit. */
+    readonly bandPercent?: (
+      job: JobSummary,
+      users: ChangeRowTotals | null,
+    ) => number | null;
+    /** A grid that stops an Execute check after category-changed like scope-changed. */
+    readonly checkAgainOnCategoryChanged?: boolean;
   };
 }
 

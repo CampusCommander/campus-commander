@@ -170,19 +170,30 @@ describe('user export texts (S5-F2 section 5)', () => {
     expect(userExportFailureText(null)).not.toContain('example.org');
   });
 
-  it('offers only the Export and Reports help topics with the approved text', () => {
+  it('offers the Export, Reports, Import and Review help topics with the approved text', () => {
     expect(USER_EXPORT_HELP_TOPICS.map((topic) => topic.id)).toEqual([
       'export',
       'report',
+      'import',
+      'review',
     ]);
     expect(USER_EXPORT_HELP_TOPICS.map((topic) => topic.label)).toEqual([
       'Export',
       'Reports',
+      'Import',
+      'Review',
     ]);
     const text = JSON.stringify(USER_EXPORT_HELP_TOPICS);
     expect(text).toContain('Export writes one row per selected user.');
-    expect(text).toContain('Export and import help'.split(' and ')[0]);
-    expect(text).not.toContain('Import');
+    expect(text).toContain('Edit the file, then import it.');
+    expect(text).toContain(
+      'The Import topic lists the status codes and the forms of the attribute cells.',
+    );
+    expect(text).toContain('Import changes existing users only.');
+    expect(text).toContain(
+      'A plan that suspends a user needs the typed word SUSPEND.',
+    );
+    expect(text).toContain('Nothing reaches Google before Execute.');
     expect(text).not.toContain('Drive');
     expect(text).not.toContain('Sheet');
     expect(text).not.toContain('schedule');
