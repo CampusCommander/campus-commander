@@ -64,6 +64,12 @@ The battery column shows the classes that the mock reports.
 `npm exec nx run api-e2e:admin-sdk-mock-integration` runs the same flow without a browser.
 It connects the mock credential, runs Refresh Devices, compares the device count and one battery class with the mock, and removes the containers.
 It exits 0 on success, so CI can run it.
+Set `CC_MOCK_PART` to `application`, `device-writes`, or `reconcile-waits` to run one part.
+The `mock-integration` CI job runs the three parts in a matrix.
+An unset `CC_MOCK_PART` runs every step in order, as local and Forgejo runs do.
+Set `CC_Q1_ATTACKS=1` with an unset `CC_MOCK_PART` to include the Q1B attacks.
+`device-writes` and `reconcile-waits` refuse a `CC_Q1_ATTACKS_ONLY` selector that names no attack of that part.
+Any other value fails at once.
 
 ### Update device completion checks
 

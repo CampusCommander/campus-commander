@@ -346,7 +346,54 @@ await store.close();await pool.end();`;
     targetCompose('up', '-d', '--wait', '--wait-timeout', '180');
     const after = inspectApplication(targetCompose);
     if (phase3) {
-      assert.deepEqual(after.principals, before.principals);
+      const beforeById = new Map(
+        before.principals.map((principal) => [principal.id, principal]),
+      );
+      const afterById = new Map(
+        after.principals.map((principal) => [principal.id, principal]),
+      );
+      assert.equal(
+        afterById.size,
+        after.principals.length,
+        'The restored principals hold no duplicate id.',
+      );
+      for (const principal of before.principals) {
+        assert.ok(
+          afterById.has(principal.id),
+          `The restore lost principal ${principal.subject}.`,
+        );
+        assert.deepEqual(
+          afterById.get(principal.id),
+          principal,
+          `The restore changed principal ${principal.subject}.`,
+        );
+      }
+      const added = after.principals.filter(
+        (principal) => !beforeById.has(principal.id),
+      );
+      const reserved = added.filter(
+        (principal) =>
+          principal.issuer === 'campus-commander' &&
+          principal.subject === 'reserved-campus-commander',
+      );
+      assert.equal(
+        reserved.length,
+        added.length,
+        `The restore added a principal other than the reserved one: ${JSON.stringify(added)}`,
+      );
+      assert.ok(
+        added.length <= 1,
+        'The restore added more than one reserved principal.',
+      );
+      for (const principal of added)
+        assert.deepEqual(
+          {
+            enabled: principal.enabled,
+            permissions: principal.permissions,
+          },
+          { enabled: false, permissions: [] },
+          'The reserved principal is enabled or holds permissions.',
+        );
       assert.equal(after.artifactId, before.artifactId);
       assert.equal(after.sha256, before.sha256);
       const oldEventIds = new Set(before.events.map((event) => event.id));

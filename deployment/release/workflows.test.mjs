@@ -103,6 +103,7 @@ test('pull requests and focused authorization runs avoid duplicate qualification
     'browser',
     'application-auth-integration',
     'application-docker-integration',
+    'mock-integration',
   ])
     assert.equal(ci.jobs[name].if, fullGate, name);
   assert.equal(
@@ -178,8 +179,32 @@ test('CI shards the browser suite and splits application integration without los
   ]);
   assert.deepEqual(targets('application-docker-integration'), [
     'npm exec nx run api-e2e:all-docker-integration',
+  ]);
+  assert.deepEqual(targets('mock-integration'), [
     'npm exec nx run api-e2e:admin-sdk-mock-integration',
   ]);
+  assert.equal(ci.jobs['mock-integration']['timeout-minutes'], 45);
+  assert.deepEqual(ci.jobs['mock-integration'].strategy, {
+    'fail-fast': false,
+    matrix: { part: ['application', 'device-writes', 'reconcile-waits'] },
+  });
+  const mockStep = ci.jobs['mock-integration'].steps.find(
+    (step) => step.run === 'npm exec nx run api-e2e:admin-sdk-mock-integration',
+  );
+  assert.equal(mockStep.env.CC_MOCK_PART, '${{ matrix.part }}');
+  assert.equal(mockStep.env.CC_Q1_ATTACKS, '1');
+  assert.ok(
+    !commands('mock-integration').some((run) =>
+      run.startsWith('npm exec nx run-many -- -t image'),
+    ),
+    'mock-integration builds no application images',
+  );
+  assert.ok(
+    !commands('mock-integration').some((run) =>
+      run.includes('playwright install'),
+    ),
+    'mock-integration installs no browser',
+  );
   assert.deepEqual(targets('application-restore-integration'), [
     'npm exec nx run api-e2e:phase3-restore-integration',
   ]);
