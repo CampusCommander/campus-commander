@@ -863,9 +863,14 @@ export class ExportImportDialog {
   protected readonly lines = this.store.reportLines;
   protected readonly pagerText = computed(() => {
     const view = this.store.reportView();
+    const state = this.store.reportState();
+    const total = this.store.reportTotals()[view];
+    // A failed or refused read is never a zero pager (R93, finding 3315).
+    if (total === null || total === undefined) return '';
+    if (state === 'refused' || state === 'reading') return '';
+    if (state === 'failed' && this.store.reportEntries() === 0) return '';
     const page = this.store.reportPage();
     const shown = this.store.reportEntries();
-    const total = this.store.reportTotals()[view] ?? 0;
     const custom = this.profile.imports?.reportPager;
     return custom
       ? custom(view, page, shown, total)
@@ -906,23 +911,66 @@ export class ExportImportDialog {
   protected readonly reportError = this.store.reportError;
   /** A report refusal cleared the table; no row, count or tab is usable until a fresh read. */
   protected readonly reportUnavailable = this.store.reportUnavailable;
+  /** Only a successful read with zero rows shows an empty sentence (R93, finding 3315). */
+  protected readonly reportReady = computed(
+    () => this.store.reportState() === 'ready',
+  );
+  protected readonly reportState = this.store.reportState;
   protected readonly reportActionError = this.store.actionError;
   protected readonly rejectedHref = this.store.rejectedHref;
   protected readonly detailFresh = this.store.detailFresh;
+  /** One current notice of the report step, derived from the current read state (R93). */
+  protected readonly reportNotice = computed(() => {
+    const state = this.store.reportState();
+    const readError = this.store.reportError();
+    const detailError = this.store.error();
+    if (state === 'failed' || state === 'refused')
+      return (
+        readError ||
+        detailError ||
+        this.store.actionError() ||
+        this.store.executeError()
+      );
+    const action = this.store.actionError() || this.store.executeError();
+    if (detailError !== '') return detailError;
+    if (readError !== '') return readError;
+    if (action !== '') return action;
+    const planState = this.planView().state;
+    if (
+      (this.store.executeScopeChanged() ||
+        planState === 'open' ||
+        planState === 'expired' ||
+        planState === 'source-expired') &&
+      this.reportBlocked() !== null
+    )
+      return this.reportBlocked() ?? '';
+    return '';
+  });
+  /** One current notice of the results step, derived from the current read state (R93). */
+  protected readonly resultsNotice = computed(() => {
+    const state = this.store.reportState();
+    const readError = this.store.reportError();
+    const detailError = this.store.error();
+    const opsError = this.store.resultsError();
+    if (state === 'failed' || state === 'refused')
+      return readError || detailError || opsError;
+    if (detailError !== '') return detailError;
+    if (readError !== '') return readError;
+    return opsError;
+  });
   /** A reopened Users import shows only the reading state until its current job read passes. */
   protected readonly readingImport = computed(
     () =>
       this.profile.imports?.requiresFreshDetail === true &&
       this.store.importReading(),
   );
-  /** The download link needs rows, a current report, and a current job read (scope 3, 5). */
+  /** The download link needs rows, a ready read, and a current job read (scope 3, 5, R93). */
   protected readonly hasRejected = computed(
     () =>
       this.store.detailFresh() &&
+      this.store.reportState() === 'ready' &&
       !this.store.reportLoading() &&
-      !this.store.reportUnavailable() &&
       !this.store.scopeRefused() &&
-      this.store.reportError() === '' &&
       (this.store.reportCounts()?.rejected ?? 0) > 0,
   );
   protected readonly canDownloadRejected = computed(
@@ -1138,9 +1186,14 @@ export class ExportImportDialog {
   });
   protected readonly resultPagerText = computed(() => {
     const view = this.store.reportView();
+    const state = this.store.reportState();
+    const total = this.store.reportTotals()[view];
+    // A failed or refused read is never a zero pager (R93, finding 3315).
+    if (total === null || total === undefined) return '';
+    if (state === 'refused' || state === 'reading') return '';
+    if (state === 'failed' && this.store.reportEntries() === 0) return '';
     const page = this.store.reportPage();
     const shown = this.store.reportEntries();
-    const total = this.store.reportTotals()[view] ?? 0;
     const custom = this.profile.imports?.results.pager;
     return custom
       ? custom(view as 'proposed' | 'failed' | 'not-run', page, shown, total)

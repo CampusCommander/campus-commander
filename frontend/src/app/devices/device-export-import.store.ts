@@ -156,6 +156,18 @@ interface ReportRead<T extends ExportImportTypes> {
   readonly scopeChanged?: boolean;
 }
 
+/** The state of the current report or results read (R93). */
+export type ImportReadState = 'reading' | 'ready' | 'failed' | 'refused';
+
+/** The plan that needs a new validation before Execute, bound to its ID and revision (R93). */
+export interface ImportRevalidation {
+  readonly displayId: string;
+  readonly planId: string | null;
+  readonly revision: number | null;
+  readonly accessScope: boolean;
+  readonly message: string;
+}
+
 /** An import action answer that only a detail read begun after it can reconcile. */
 interface ImportOutcomeGate {
   readonly displayId: string;
@@ -293,7 +305,8 @@ export abstract class ExportImportStore<
   protected hideImportView(): void {
     this.detailFresh.set(false);
     this.reportClearSeq++;
-    this.releaseReportRefusal();
+    this.reportState.set('reading');
+    this.reportError.set('');
     this.reportLines.set([]);
     this.reportEntries.set(0);
     this.reportCounts.set(null);
@@ -323,7 +336,10 @@ export abstract class ExportImportStore<
   protected clearImportView(): void {
     this.detailFresh.set(false);
     this.reportClearSeq++;
-    this.releaseReportRefusal();
+    this.reportState.set('refused');
+    this.reportError.set('');
+    this.resultsError.set('');
+    this.actionError.set('');
     this.reportLines.set([]);
     this.reportEntries.set(0);
     this.reportCounts.set(null);
@@ -517,12 +533,19 @@ export abstract class ExportImportStore<
   } | null = null;
   /** Bumped when a report refusal clears the report, so older answers may not paint. */
   private reportClearSeq = 0;
-  /** The report whose rows a refusal cleared, until a new report read opens. */
-  private reportRefused: string | null = null;
-  /** A report refusal cleared the shown report, so its table and tabs stay unavailable. */
-  readonly reportUnavailable = signal(false);
+  /** The state of the current report or results read (R93, findings 3315 to 3317). */
+  readonly reportState = signal<ImportReadState>('reading');
+  /** A refused read clears the table, so no row, count, or tab is usable until a read passes. */
+  readonly reportUnavailable = computed(() => this.reportState() === 'refused');
+  /**
+   * The need to validate again before Execute (R93). It binds to the plan ID and revision,
+   * and only a new validation or an executed plan clears it.
+   */
+  readonly revalidation = signal<ImportRevalidation | null>(null);
   /** A scope-changed refusal hides the rejected-row download until a new validation. */
-  readonly scopeRefused = signal(false);
+  readonly scopeRefused = computed(
+    () => this.revalidation()?.accessScope === true,
+  );
   /** Counts report refusals, so an outcome recorded before a refusal cannot restore it. */
   private reportRefusalSeq = 0;
   private detailReadSeq = 0;
@@ -535,10 +558,10 @@ export abstract class ExportImportStore<
   readonly actionBusy = signal(false);
   readonly actionError = signal('');
   /**
-   * An Execute answered `scope-changed`. The review shows Validate again and the disabled
-   * Execute until a new validation or another import ends this state (state 19).
+   * An Execute answered `scope-changed` or `category-changed`. The review shows Validate
+   * again and the disabled Execute until a new validation or an executed plan ends it (R93).
    */
-  readonly executeScopeChanged = signal(false);
+  readonly executeScopeChanged = computed(() => this.revalidation() !== null);
   /** An Execute answer proved nothing: Execute waits for a current job read. */
   readonly executeUncertain = signal(false);
 
@@ -1375,8 +1398,13 @@ export abstract class ExportImportStore<
     if (gate.uncertain && !settling) this.executeUncertain.set(true);
     if (gate.sourceExpired) this.sourceExpired.set(true);
     if (gate.scopeChanged) {
-      this.executeScopeChanged.set(true);
-      this.scopeRefused.set(gate.accessScope === true);
+      const existing = this.revalidation();
+      if (existing === null || existing.displayId !== gate.displayId)
+        this.requireRevalidation(
+          this.plan(),
+          gate.accessScope === true,
+          gate.actionError,
+        );
     }
     if (gate.actionError !== '') this.actionError.set(gate.actionError);
     if (gate.toReport) {
@@ -1398,23 +1426,88 @@ export abstract class ExportImportStore<
     this.acceptedPlan = { planId: plan.planId, revision: plan.revision };
   }
 
-  /** A fresh report cycle releases the current refusal, so its answers may paint again. */
-  private releaseReportRefusal(): void {
-    this.reportRefused = null;
-    this.reportUnavailable.set(false);
+  /** Records that this plan needs a new validation before Execute, bound to its identity (R93). */
+  private requireRevalidation(
+    plan: JobImportPlan | null,
+    accessScope: boolean,
+    message: string,
+  ): void {
+    const displayId = this.displayId();
+    if (!displayId) return;
+    this.revalidation.set({
+      displayId,
+      planId: plan?.planId ?? null,
+      revision: plan?.revision ?? null,
+      accessScope,
+      message,
+    });
+    if (message !== '') this.actionError.set(message);
+  }
+
+  /** A new validation or an executed plan clears the need to validate again (R93). */
+  private clearRevalidation(): void {
+    const record = this.revalidation();
+    if (record === null) return;
+    this.revalidation.set(null);
+    if (this.actionError() === record.message) this.actionError.set('');
+  }
+
+  /**
+   * Applies the recorded need to validate again to the readable facts of the shown plan (R93).
+   * The same plan keeps it and restores its notice. Another plan is a new validation and ends
+   * it. A later readable report never clears the same plan's requirement.
+   */
+  private settleRevalidation(plan: JobImportPlan | null): void {
+    const record = this.revalidation();
+    if (record === null) return;
+    if (record.displayId !== this.displayId()) {
+      this.clearRevalidation();
+      return;
+    }
+    if (
+      plan === null ||
+      plan.state === 'executed' ||
+      plan.state === 'cancelled'
+    ) {
+      this.clearRevalidation();
+      return;
+    }
+    if (record.planId === null) {
+      this.revalidation.set({
+        ...record,
+        planId: plan.planId,
+        revision: plan.revision,
+      });
+    } else if (
+      plan.planId !== record.planId ||
+      plan.revision !== record.revision
+    ) {
+      this.clearRevalidation();
+      return;
+    }
+    const settled = this.revalidation();
+    if (settled !== null && settled.message !== '')
+      this.actionError.set(settled.message);
+  }
+
+  /** While a read is not ready, the read error owns the one notice (R93). */
+  private clearRequirementNotice(): void {
+    const record = this.revalidation();
+    if (record !== null && this.actionError() === record.message)
+      this.actionError.set('');
   }
 
   /**
    * A report read refused the rows of the current report. Every cached and pending page of
-   * that report leaves, and only one current notice and recovery stays (guard 10).
+   * that report leaves, the read state is refused, and one current notice stays (R93, guard 10).
    */
   private applyReportRefusal(outcome: ReportRead<T>, displayId: string): void {
+    const priorPlan = this.plan();
     this.reportClearSeq++;
     this.reportPageRequest++;
     this.reportTotalsRequest++;
     this.reportRefusalSeq++;
-    this.reportRefused = displayId;
-    this.reportUnavailable.set(true);
+    this.reportState.set('refused');
     // The latest refusal owns the screen: earlier action notices and recovery states leave.
     this.sourceExpired.set(false);
     this.cache.delete(displayId);
@@ -1450,14 +1543,13 @@ export abstract class ExportImportStore<
     });
     if (outcome.scopeChanged && this.step() !== 'results') {
       this.reportError.set('');
-      this.executeScopeChanged.set(true);
-      this.scopeRefused.set(true);
-      this.actionError.set(
+      this.requireRevalidation(
+        priorPlan,
+        true,
         this.imports()?.texts.executeRefusal(409, 'scope-changed') ?? '',
       );
     } else {
-      this.executeScopeChanged.set(false);
-      this.scopeRefused.set(false);
+      if (this.step() === 'results') this.clearRevalidation();
       this.actionError.set('');
       this.reportError.set(
         outcome.error !== ''
@@ -1533,6 +1625,9 @@ export abstract class ExportImportStore<
     this.job.set(null);
     this.error.set('');
     this.displayId.set(displayId);
+    const requirement = this.revalidation();
+    if (requirement !== null && requirement.displayId !== displayId)
+      this.clearRevalidation();
     if (this.imports()?.requiresFreshDetail) {
       this.detailFresh.set(false);
       this.importReading.set(true);
@@ -1882,6 +1977,7 @@ export abstract class ExportImportStore<
     this.step.set('validation');
     // The report of the entry before this upload is not this upload's report (R4).
     this.resetReportFacts();
+    this.clearRevalidation();
     try {
       const response = await this.auth.request(
         importUploadPathFor(imports.routes.imports, this.mode(), chosen.name),
@@ -1977,6 +2073,7 @@ export abstract class ExportImportStore<
     this.step.set('validation');
     // The report of the entry before this submit is not this submit's report (R4).
     this.resetReportFacts();
+    this.clearRevalidation();
     try {
       const session = await this.driveToken();
       if (!sameSubmit()) return false;
@@ -2089,6 +2186,7 @@ export abstract class ExportImportStore<
     this.step.set('results');
     this.helpTopic.set(null);
     this.resetReportFacts();
+    this.clearRevalidation();
     this.reportJob = displayId;
     this.reportRevision = detail.revision;
     // The executed plan names the results line even when the first page read fails.
@@ -2106,6 +2204,7 @@ export abstract class ExportImportStore<
 
   /** A tab of the report step or of the results table (states 14, 15, and 17b). */
   async setReportView(view: ImportView): Promise<void> {
+    if (this.reportUnavailable()) return;
     if (view === this.reportView()) return;
     const imports = this.imports();
     if (this.step() === 'results') {
@@ -2126,6 +2225,7 @@ export abstract class ExportImportStore<
   }
 
   async nextReportPage(): Promise<void> {
+    if (this.reportUnavailable()) return;
     const pages = this.reportPages()[this.reportView()];
     if (this.reportPage() + 1 >= pages) return;
     if (this.step() === 'results') {
@@ -2141,6 +2241,7 @@ export abstract class ExportImportStore<
   }
 
   async previousReportPage(): Promise<void> {
+    if (this.reportUnavailable()) return;
     if (this.reportPage() === 0) return;
     if (this.step() === 'results') {
       await this.requestResults(
@@ -2359,6 +2460,7 @@ export abstract class ExportImportStore<
       }
       // The new validation belongs to the tab even when the view is closed. Reentry reads it.
       this.activeImport.set(receipt.data.displayId);
+      this.clearRevalidation();
       if (!this.showsImport(displayId)) return true;
       this.resetReportFacts();
       this.sourceExpired.set(false);
@@ -2523,6 +2625,7 @@ export abstract class ExportImportStore<
           const text = imports.texts.executeRefusal(response.status, reason);
           this.activeImport.set(displayId);
           this.executeError.set('');
+          this.requireRevalidation(plan, reason === 'scope-changed', text);
           this.recordImportOutcome({
             displayId,
             kind: 'execute',
@@ -2598,6 +2701,7 @@ export abstract class ExportImportStore<
       }
       // The executed plan belongs to the tab even when the view closed while it waited.
       this.activeImport.set(displayId);
+      this.clearRevalidation();
       if (viewCurrent()) {
         this.executeUncertain.set(false);
         this.plan.set(answer.data.plan);
@@ -2812,10 +2916,11 @@ export abstract class ExportImportStore<
     const viewToken = this.viewToken;
     const token = ++this.resultsRequest;
     this.resultsError.set('');
-    // A newer current read releases a refused results page and reads fresh facts (finding 3).
-    this.releaseReportRefusal();
-    this.executeScopeChanged.set(false);
-    this.scopeRefused.set(false);
+    // A fresh cycle may retry a refused results page: the read state is reading, and only a
+    // successful answer returns it to ready (R93, finding 3315).
+    this.reportState.set('reading');
+    this.reportError.set('');
+    this.clearRevalidation();
     await this.showReportPage(view, page, true);
     if (token !== this.resultsRequest || viewToken !== this.viewToken) return;
     await this.readTabTotals(displayId, true);
@@ -3006,7 +3111,6 @@ export abstract class ExportImportStore<
   ): Promise<void> {
     const displayId = this.reportJob;
     if (!displayId || displayId !== this.displayId()) return;
-    if (this.reportRefused === displayId) return;
     const requestId = ++this.reportPageRequest;
     const viewLifetime = this.viewToken;
     const clearSeq = this.reportClearSeq;
@@ -3017,7 +3121,8 @@ export abstract class ExportImportStore<
       displayId === this.reportJob &&
       displayId === this.displayId() &&
       clearSeq === this.reportClearSeq &&
-      this.reportRefused !== displayId;
+      this.reportState() !== 'refused';
+    this.reportState.set('reading');
     this.reportLoading.set(true);
     try {
       const cached = this.cache.get(displayId)?.get(view)?.get(page);
@@ -3035,32 +3140,15 @@ export abstract class ExportImportStore<
       const outcome = await this.fetchReport(displayId, view, page, results);
       if (!current()) return;
       if (outcome.error !== '') {
-        // The failed revision is not one that a successor read may trust, so a reentry or
-        // a reconnect reads the shown page again (R4).
-        if (this.reportJob === displayId) this.reportRevision = null;
         if (outcome.clearRows) {
           this.applyReportRefusal(outcome, displayId);
           return;
         }
-        // A scope-changed report read shows its one sentence in the action bar, not twice.
-        if (outcome.scopeChanged) {
-          if (this.step() !== 'results') {
-            this.reportError.set('');
-            this.executeScopeChanged.set(true);
-            this.scopeRefused.set(true);
-            this.actionError.set(
-              this.imports()?.texts.executeRefusal(409, 'scope-changed') ?? '',
-            );
-          } else {
-            this.reportError.set(outcome.error);
-          }
-        } else if (!this.executeScopeChanged()) {
-          this.reportError.set(outcome.error);
-        }
+        this.failReportRead(outcome, displayId);
         return;
       }
       if (!outcome.report) return;
-      if (this.reportRefused === displayId) return;
+      if (this.reportState() === 'refused') return;
       // A page past the last page moves to the last page (design section 8). The report step
       // keeps its own answer instead, so a stale pager never reads a different page.
       const last = outcome.report.pageCount - 1;
@@ -3079,6 +3167,36 @@ export abstract class ExportImportStore<
   }
 
   /**
+   * A failed read shows its one current sentence and is never a successful empty page (R93,
+   * finding 3315). A network fault keeps the rows that were readable; a scope-changed read
+   * asks for Validate again (finding 3316).
+   */
+  private failReportRead(outcome: ReportRead<T>, displayId: string): void {
+    // The failed revision is not one that a successor read may trust, so a reentry or
+    // a reconnect reads the shown page again (R4).
+    if (this.reportJob === displayId) this.reportRevision = null;
+    if (outcome.scopeChanged) {
+      if (this.step() !== 'results') {
+        this.reportState.set('failed');
+        this.reportError.set('');
+        this.requireRevalidation(
+          this.plan(),
+          true,
+          this.imports()?.texts.executeRefusal(409, 'scope-changed') ?? '',
+        );
+        return;
+      }
+      this.clearRequirementNotice();
+      this.reportState.set('failed');
+      this.reportError.set(outcome.error);
+      return;
+    }
+    this.clearRequirementNotice();
+    this.reportState.set('failed');
+    this.reportError.set(outcome.error);
+  }
+
+  /**
    * The count pills of the report step or of the results tabs (states 13 to 15, 17b, and 18 to
    * 22). A results read asks for the Failed pill only, because All changes is the page on screen.
    */
@@ -3091,7 +3209,7 @@ export abstract class ExportImportStore<
     const clearSeq = this.reportClearSeq;
     const profile = this.imports();
     if (
-      this.reportRefused === displayId ||
+      this.reportState() === 'refused' ||
       displayId !== this.reportJob ||
       displayId !== this.displayId()
     )
@@ -3114,7 +3232,7 @@ export abstract class ExportImportStore<
         return;
       if (displayId !== this.reportJob || displayId !== this.displayId())
         return;
-      if (this.reportRefused === displayId) return;
+      if (this.reportState() === 'refused') return;
       if (outcome.error !== '') {
         // A refusal clears the whole current report, including its shown page and pending
         // pages. A tab total never replaces the shown page's error, and its success never
@@ -3125,26 +3243,28 @@ export abstract class ExportImportStore<
         }
         if (outcome.scopeChanged) {
           if (this.step() !== 'results') {
+            this.reportState.set('failed');
             this.reportError.set('');
-            this.executeScopeChanged.set(true);
-            this.scopeRefused.set(true);
-            this.actionError.set(
+            this.requireRevalidation(
+              this.plan(),
+              true,
               this.imports()?.texts.executeRefusal(409, 'scope-changed') ?? '',
             );
           } else {
+            this.clearRequirementNotice();
+            this.reportState.set('failed');
             this.reportError.set(outcome.error);
           }
           continue;
         }
-        if (
-          !this.pageShown() &&
-          this.reportError() === '' &&
-          !this.executeScopeChanged()
-        )
+        if (!this.pageShown() && this.reportError() === '') {
+          this.clearRequirementNotice();
+          this.reportState.set('failed');
           this.reportError.set(outcome.error);
+        }
         continue;
       }
-      if (outcome.report && this.reportRefused !== displayId)
+      if (outcome.report && this.reportState() !== 'refused')
         this.applyReport(outcome.report, false);
     }
   }
@@ -3155,9 +3275,10 @@ export abstract class ExportImportStore<
     if (!displayId || displayId !== this.displayId()) return;
     // The uploaded file is gone; Import again is the only recovery, so no report read replaces it.
     if (this.sourceExpired()) return;
-    // A fresh cycle retries the report, including after an Execute refusal, so the person
-    // keeps usable tabs on a readable report and the refusal clears when unreadable (finding 4).
-    this.releaseReportRefusal();
+    // A fresh cycle reads the shown page and tabs again; the state is reading until an
+    // answer arrives, so no refusal or stale page carries into it (R93).
+    this.reportState.set('reading');
+    this.reportError.set('');
     const view = this.reportView();
     const page = this.reportPage();
     this.cache.delete(displayId);
@@ -3285,8 +3406,8 @@ export abstract class ExportImportStore<
   private applyReport(answer: ImportResults<T>, show: boolean): void {
     const displayId = this.reportJob;
     if (!displayId || displayId !== this.displayId()) return;
-    // A refused report keeps its cleared table until a fresh cycle recovers.
-    if (this.reportRefused === displayId) return;
+    // A refused report stays cleared for the rest of its cycle (R93).
+    if (this.reportState() === 'refused') return;
     const pages =
       this.cache.get(displayId) ??
       new Map<ImportView, Map<number, ImportResults<T>>>();
@@ -3303,6 +3424,10 @@ export abstract class ExportImportStore<
       [answer.view]: answer.pageCount,
     }));
     if (!show) return;
+    // The shown page is a successful read, so its rows, pager, tabs, and Download derive
+    // from the ready state (R93).
+    this.reportState.set('ready');
+    this.reportError.set('');
     // Only the shown page names the report facts, so a tab total read never replaces them.
     // A results page of a route apart from the report names none. Its plan is that of the job.
     if ('counts' in answer) this.applyFacts(answer);
@@ -3344,6 +3469,9 @@ export abstract class ExportImportStore<
         ? { planId: incoming.planId, revision: incoming.revision }
         : null;
     }
+    // A readable report of the same plan keeps (and never clears) the need to validate
+    // again; its notice returns now that the read is ready (R93, finding 3316).
+    if (this.step() !== 'results') this.settleRevalidation(this.plan());
   }
 
   private resetImport(): void {
@@ -3379,14 +3507,12 @@ export abstract class ExportImportStore<
     this.typedPhrase.set('');
     this.executeBusy.set(false);
     this.executeError.set('');
-    this.executeScopeChanged.set(false);
-    this.scopeRefused.set(false);
+    this.clearRevalidation();
     this.executeUncertain.set(false);
     this.outcomeGate = null;
     this.outcomePendingId.set(null);
     this.reopenConfirm = null;
     this.reportClearSeq++;
-    this.releaseReportRefusal();
     this.detailStale.set(false);
     this.planJobs.set([]);
     this.executionCounts.set(null);
@@ -3398,8 +3524,6 @@ export abstract class ExportImportStore<
     this.resetReportFacts();
     this.actionBusy.set(false);
     this.actionError.set('');
-    this.executeScopeChanged.set(false);
-    this.scopeRefused.set(false);
     this.cache.clear();
   }
 
@@ -3409,7 +3533,7 @@ export abstract class ExportImportStore<
     this.reportRevision = null;
     this.acceptedPlan = null;
     this.reportClearSeq++;
-    this.releaseReportRefusal();
+    this.reportState.set('reading');
     this.reportCounts.set(null);
     this.reportRefresh.set(null);
     this.reportChanges.set(null);
@@ -3441,8 +3565,6 @@ export abstract class ExportImportStore<
     this.executeUncertain.set(false);
     this.reportLoading.set(false);
     this.reportError.set('');
-    this.executeScopeChanged.set(false);
-    this.scopeRefused.set(false);
   }
 
   /** Drop the job and its reads when fresh Import setup replaces them (R5). */
@@ -3771,6 +3893,7 @@ export abstract class ExportImportStore<
             // The results step carries its own facts; a report refusal or plan notice of the
             // review step must not linger there.
             this.actionError.set('');
+            this.clearRevalidation();
             if (
               this.reportJob !== detail.data.displayId ||
               priorStep !== 'results'
@@ -3838,7 +3961,9 @@ export abstract class ExportImportStore<
             }
           } else {
             // A running, failed, or cancelled successor is not the report that the dialog
-            // showed before. Its facts leave with the job that produced them (R4).
+            // showed before. Its facts leave with the job that produced them (R4), and a new
+            // validation ends the need to validate the earlier plan again (R93).
+            this.clearRevalidation();
             if (this.reportJob !== null || this.step() === 'report')
               this.resetReportFacts();
             this.step.set('validation');

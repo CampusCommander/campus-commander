@@ -583,11 +583,7 @@
         </div>
         } @case ('report') {
         <div class="step report">
-          @if (loadError(); as error) {
-          <div class="action-note error" role="alert">
-            <p>{{ error }}</p>
-          </div>
-          } @if (counts(); as rowCounts) {
+          @if (counts(); as rowCounts) {
           <section class="report-counts" aria-label="Row counts">
             <dl class="count-equation" aria-label="Rows">
               @for (term of countTerms(); track term.label; let first = $first)
@@ -738,7 +734,7 @@
                     } }
                   </thead>
                   <tbody>
-                    @if (lines().length === 0 && counts()) {
+                    @if (lines().length === 0 && counts() && reportReady()) {
                     <tr class="message-row">
                       <td
                         [attr.colspan]="
@@ -915,12 +911,6 @@
               </span>
             </div>
           </section>
-
-          @if (reportError(); as error) {
-          <div class="action-note error" role="alert">
-            <p>{{ error }}</p>
-          </div>
-          }
         </div>
         } @case ('confirm') {
         <div class="step confirm">
@@ -1018,7 +1008,7 @@
         </div>
         } @case ('results') {
         <div class="step results">
-          @if (loadError(); as error) {
+          @if (resultsNotice(); as error) {
           <div class="action-note error" role="alert">
             <p>{{ error }}</p>
           </div>
@@ -1160,7 +1150,7 @@
                   </thead>
                   <tbody>
                     @if (lines().length === 0 && !reportLoading() &&
-                    !reportUnavailable()) {
+                    reportReady()) {
                     <tr class="message-row">
                       <td colspan="6">
                         <div role="status">
@@ -1307,16 +1297,6 @@
               </span>
             </div>
           </section>
-
-          @if (reportError(); as error) {
-          <div class="action-note error" role="alert">
-            <p>{{ error }}</p>
-          </div>
-          } @if (resultsError(); as error) {
-          <div class="action-note error" role="alert">
-            <p>{{ error }}</p>
-          </div>
-          }
         </div>
         } } }
       </div>
@@ -1478,14 +1458,8 @@
         </span>
         }
         <span>{{ planView().line }}</span>
-        @if (actionError(); as error) {
+        @if (reportNotice(); as error) {
         <span class="error" role="alert">{{ error }}</span>
-        } @else if (executeError(); as error) {
-        <span class="error" role="alert">{{ error }}</span>
-        } @else if ((executeScopeChanged() || planView().state === 'open' ||
-        planView().state === 'expired' || planView().state === 'source-expired')
-        && reportBlocked(); as reason) {
-        <span class="error" role="alert">{{ reason }}</span>
         }
       </div>
       @if (executeScopeChanged() && planView().state !== 'source-expired') {

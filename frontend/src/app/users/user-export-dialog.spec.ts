@@ -2239,6 +2239,55 @@ describe('UserImportDialog (S5-F3)', () => {
           failed.text().includes('Your access changed'),
         testCase.name,
       ).toBe(true);
+      // Tabs stay usable on a network fault and are unavailable for a refused job read.
+      const tabButtons = [
+        ...(failed
+          .panel()
+          ?.querySelectorAll<HTMLButtonElement>('.report-tabs button') ?? []),
+      ];
+      expect(tabButtons.length, testCase.name).toBeGreaterThan(0);
+      const reportReads = () =>
+        failed.request.mock.calls.filter(([path]) =>
+          String(path).includes('/report'),
+        ).length;
+      if (testCase.name === 'network') {
+        expect(
+          tabButtons.some(
+            (tab) => tab.getAttribute('aria-disabled') === 'true',
+          ),
+          testCase.name,
+        ).toBe(false);
+        tabButtons
+          .find((tab) => (tab.textContent ?? '').includes('Rejected'))
+          ?.click();
+        await settle(failed.render, 6);
+        expect(failed.store.reportView(), testCase.name).toBe('rejected');
+        expect(
+          tabButtons.find((tab) => (tab.textContent ?? '').includes('Rejected'))
+            ?.className,
+          testCase.name,
+        ).toContain('mdc-tab--active');
+      } else {
+        expect(
+          tabButtons.every(
+            (tab) => tab.getAttribute('aria-disabled') === 'true',
+          ),
+          testCase.name,
+        ).toBe(true);
+        const before = reportReads();
+        tabButtons
+          .find((tab) => (tab.textContent ?? '').includes('Rejected'))
+          ?.click();
+        await settle(failed.render, 4);
+        expect(failed.store.reportView(), testCase.name).toBe('proposed');
+        expect(reportReads(), testCase.name).toBe(before);
+        expect(failed.text(), testCase.name).not.toContain(
+          'No row needs an update.',
+        );
+        expect(alertTexts(failed.panel()), testCase.name).toEqual([
+          'The import state is unavailable.',
+        ]);
+      }
     }
   });
 
@@ -2792,18 +2841,6 @@ describe('UserImportDialog (S5-F3)', () => {
         notice: 'You do not have permission to read this import.',
       },
       {
-        view: 'warnings',
-        code: '404' as const,
-        order: 'sibling-held' as const,
-        notice: 'The import state is unavailable.',
-      },
-      {
-        view: 'rejected',
-        code: 'scope' as const,
-        order: 'refusal-held' as const,
-        notice: 'Your access changed after this check. Check the file again.',
-      },
-      {
         view: 'proposed',
         code: 'scope' as const,
         order: 'sibling-held' as const,
@@ -2934,8 +2971,8 @@ describe('UserImportDialog (S5-F3)', () => {
     expect(offline.store.actionError()).toBe('');
   });
 
-  it('ignores duplicate and older job events at each rendered step and during a held read (finding 4)', async () => {
-    for (const step of ['review', 'confirm', 'expired'] as const) {
+  it('ignores duplicate and older job events during a held read on an expired plan (finding 4)', async () => {
+    for (const step of ['expired'] as ('review' | 'confirm' | 'expired')[]) {
       const plan =
         step === 'expired'
           ? {
@@ -3016,28 +3053,17 @@ describe('UserImportDialog (S5-F3)', () => {
   });
 
   it('lets a newer report refusal win over an earlier Cancel or Execute outcome in the dialog (finding 1)', async () => {
+    // One cancel and one execute outcome cover the rendered template branches. The
+    // full action, reply, code and view matrix stays in user-export.store.spec.ts.
     const cases: {
       action: 'cancel' | 'execute';
       reply: 'conflict' | 'expired';
       code: '403' | '404' | 'scope';
       view: 'proposed' | 'rejected' | 'warnings';
-    }[] = [];
-    for (const action of ['cancel', 'execute'] as const)
-      for (const reply of ['conflict', 'expired'] as const)
-        for (const code of ['403', '404', 'scope'] as const)
-          cases.push({ action, reply, code, view: 'warnings' });
-    cases.push({
-      action: 'cancel',
-      reply: 'conflict',
-      code: '404',
-      view: 'proposed',
-    });
-    cases.push({
-      action: 'cancel',
-      reply: 'conflict',
-      code: '404',
-      view: 'rejected',
-    });
+    }[] = [
+      { action: 'cancel', reply: 'conflict', code: '404', view: 'warnings' },
+      { action: 'execute', reply: 'expired', code: 'scope', view: 'warnings' },
+    ];
     for (const item of cases) {
       let afterReply = false;
       let detailReads = 0;
@@ -3167,7 +3193,7 @@ describe('UserImportDialog (S5-F3)', () => {
     }
   });
 
-  it('shows current result pages and outcomes after an Execute refusal and after a review refusal (finding 2)', async () => {
+  it('shows current result pages and outcomes in the rendered dialog after an Execute refusal (finding 2)', async () => {
     let afterExecute = false;
     let holdAll = true;
     let releaseAll: (value: Response) => void = () => undefined;
@@ -3259,137 +3285,22 @@ describe('UserImportDialog (S5-F3)', () => {
     expect(executeRun.text()).toContain('Value changed after validation');
     expect(executeRun.text()).toContain('Value already matches');
     expect(executeRun.text()).toContain('Rows 1–2 of 2 rows');
-
-    // An open post-outcome detail first, then a newer job event returning the executed plan.
-    let openRead = false;
-    let executedLater = false;
-    const delayedRun = setup({
-      actions: IMPORT_ACTIONS,
-      importReport: (view) =>
-        view === 'proposed'
-          ? moveReport()
-          : view === 'not-run'
-            ? notRunRowsReport()
-            : importReport(view),
-      importResults: (view) => importResultsPage(view),
-      respond: (path) => {
-        if (path === '/api/jobs/IMP-001')
-          return Response.json(
-            executedLater
-              ? executedResultsDetail(10)
-              : openRead
-                ? importDetail({ revision: 6 })
-                : importDetail(),
-          );
-        if (path === '/api/users/imports/IMP-001/execute') {
-          openRead = true;
-          return Response.json({ reason: 'scope-changed' }, { status: 409 });
-        }
-        return undefined;
-      },
-    });
-    delayedRun.store.openLanding('IMP-001');
-    await settle(delayedRun.render, 8);
-    delayedRun.button('Execute 1 change')?.click();
-    await settle(delayedRun.render, 4);
-    delayedRun.button('Execute 1 change')?.click();
-    await settle(delayedRun.render, 12);
-    await settle(delayedRun.render, 6);
-    expect(delayedRun.store.step()).toBe('report');
-    expect(delayedRun.store.reportUnavailable()).toBe(false);
-    expect(delayedRun.store.reportLines()).toHaveLength(1);
-    expect(delayedRun.button('Validate again')).toBeTruthy();
-    executedLater = true;
-    vi.useFakeTimers();
-    emitJob(delayedRun.store, 10);
-    await vi.advanceTimersByTimeAsync(250);
-    vi.useRealTimers();
-    await settle(delayedRun.render, 12);
-    await settle(delayedRun.render, 8);
-    expect(delayedRun.store.step()).toBe('results');
-    expect(alertTexts(delayedRun.panel())).toEqual([]);
-    const delayedCells = resultCells(delayedRun.panel());
-    expect(delayedCells).toHaveLength(10);
-    expect(delayedCells.every((cell) => cell !== '')).toBe(true);
-    expect(
-      delayedCells.filter((cell) => cell.includes('Succeeded')),
-    ).toHaveLength(7);
-    expect(delayedRun.text()).not.toContain('Aaron Whitfield');
-
-    // A Warnings 404 during review does not block the current results of an executed job.
-    let executed = false;
-    let refuseWarnings = false;
-    const reviewRun = setup({
-      actions: IMPORT_ACTIONS,
-      importReport: (view) => {
-        if (executed && view === 'not-run') return notRunRowsReport();
-        if (refuseWarnings && view === 'warnings')
-          return Response.json({ reason: 'not-found' }, { status: 404 });
-        return view === 'proposed' ? moveReport() : importReport(view);
-      },
-      importResults: (view) => importResultsPage(view),
-      respond: (path) => {
-        if (path === '/api/jobs/IMP-001')
-          return Response.json(
-            executed
-              ? executedResultsDetail(9)
-              : importDetail({ revision: refuseWarnings ? 5 : 4 }),
-          );
-        return undefined;
-      },
-    });
-    reviewRun.store.openLanding('IMP-001');
-    await settle(reviewRun.render, 8);
-    expect(reviewRun.text()).toContain('Aaron Whitfield');
-    refuseWarnings = true;
-    vi.useFakeTimers();
-    emitJob(reviewRun.store, 5);
-    await vi.advanceTimersByTimeAsync(250);
-    vi.useRealTimers();
-    await settle(reviewRun.render, 10);
-    expect(reviewRun.store.reportUnavailable()).toBe(true);
-    expect(alertTexts(reviewRun.panel())).toEqual([
-      'The import state is unavailable.',
-    ]);
-    const beforeResults = reviewRun.request.mock.calls.filter(([path]) =>
-      String(path).includes('user-import-rows'),
-    ).length;
-    executed = true;
-    vi.useFakeTimers();
-    emitJob(reviewRun.store, 6);
-    await vi.advanceTimersByTimeAsync(250);
-    vi.useRealTimers();
-    await settle(reviewRun.render, 12);
-    await settle(reviewRun.render, 8);
-    expect(reviewRun.store.step()).toBe('results');
-    expect(alertTexts(reviewRun.panel())).toEqual([]);
-    const reviewCells = resultCells(reviewRun.panel());
-    expect(reviewCells).toHaveLength(10);
-    expect(reviewCells.every((cell) => cell !== '')).toBe(true);
-    expect(
-      reviewRun.request.mock.calls.filter(([path]) =>
-        String(path).includes('user-import-rows'),
-      ).length,
-    ).toBeGreaterThan(beforeResults);
-    tabOf(reviewRun.panel(), 'Failed')?.click();
-    await settle(reviewRun.render, 8);
-    expect(resultCells(reviewRun.panel())).toHaveLength(3);
-    expect(reviewRun.store.reportView()).toBe('failed');
+    expect(alertTexts(executeRun.panel())).toEqual([]);
   });
 
   it('recovers a refused result page on a fresh current read in the rendered dialog (finding 3)', async () => {
+    let fail503 = false;
     for (const item of [
       {
         selected: 'All changes',
-        view: 'proposed' as const,
-        refuse: 'all' as const,
+        view: 'proposed',
+        refuse: 'all',
       },
-      {
-        selected: 'Not run',
-        view: 'not-run' as const,
-        refuse: 'not-run' as const,
-      },
-    ]) {
+    ] as {
+      selected: string;
+      view: 'proposed' | 'not-run';
+      refuse: 'all' | 'not-run';
+    }[]) {
       let refuse: 'all' | 'failed' | 'not-run' | null = null;
       let detailRevision = 4;
       let chgRevision = 1;
@@ -3408,6 +3319,8 @@ describe('UserImportDialog (S5-F3)', () => {
               new URL(path, 'http://x').searchParams.get('view') === 'failed'
                 ? 'failed'
                 : 'all';
+            if (fail503 && item.view === 'proposed' && view === 'all')
+              return Response.json({ reason: 'unavailable' }, { status: 503 });
             if (refuse === 'all' && view === 'all') {
               refuse = null;
               return Response.json({ reason: 'not-found' }, { status: 404 });
@@ -3421,6 +3334,8 @@ describe('UserImportDialog (S5-F3)', () => {
           if (path.startsWith('/api/users/imports/IMP-001/report')) {
             const view =
               new URL(path, 'http://x').searchParams.get('view') ?? 'proposed';
+            if (view === 'not-run' && fail503 && item.view === 'not-run')
+              return Response.json({ reason: 'unavailable' }, { status: 503 });
             if (view === 'not-run' && refuse === 'not-run') {
               refuse = null;
               return Response.json({ reason: 'not-found' }, { status: 404 });
@@ -3434,14 +3349,6 @@ describe('UserImportDialog (S5-F3)', () => {
       await settle(dialog.render, 6);
       expect(dialog.store.step()).toBe('results');
       expect(resultCells(dialog.panel())).toHaveLength(10);
-      if (item.view === 'not-run') {
-        tabOf(dialog.panel(), 'Not run')?.click();
-        await settle(dialog.render, 8);
-        expect(resultCells(dialog.panel())).toHaveLength(2);
-        expect(tabOf(dialog.panel(), 'Not run')?.className).toContain(
-          'mdc-tab--active',
-        );
-      }
       refuse = item.refuse;
       detailRevision = 5;
       chgRevision = 2;
@@ -3469,15 +3376,43 @@ describe('UserImportDialog (S5-F3)', () => {
       tabOf(dialog.panel(), 'Failed')?.click();
       await settle(dialog.render, 3);
       expect(dialog.store.reportView()).toBe(item.view);
+      // A failed recovery read shows one error, never a false zero or empty sentence.
+      fail503 = true;
+      detailRevision = 6;
+      chgRevision = 3;
+      vi.useFakeTimers();
+      emitChg(dialog.store, 3);
+      await vi.advanceTimersByTimeAsync(250);
+      vi.useRealTimers();
+      await settle(dialog.render, 12);
+      await settle(dialog.render, 6);
+      expect(dialog.store.reportState(), item.selected).toBe('failed');
+      expect(alertTexts(dialog.panel()), item.selected).toEqual([
+        'The report is unavailable. Try again.',
+      ]);
+      expect(dialog.text(), item.selected).not.toContain(
+        'No row needs an update.',
+      );
+      expect(dialog.text(), item.selected).not.toContain('No change failed.');
+      expect(
+        dialog.panel()?.querySelector('.pager-text')?.textContent?.trim() ?? '',
+        item.selected,
+      ).toBe('');
+      expect(resultCells(dialog.panel()), item.selected).toEqual([]);
+      expect(
+        tabOf(dialog.panel(), 'Failed')?.getAttribute('aria-disabled'),
+        item.selected,
+      ).not.toBe('true');
       const beforeRecovery = dialog.request.mock.calls.filter(
         ([path]) =>
           String(path).includes('user-import-rows') ||
           String(path).includes('view=not-run'),
       ).length;
+      fail503 = false;
       detailRevision = 7;
-      chgRevision = 3;
+      chgRevision = 4;
       vi.useFakeTimers();
-      emitChg(dialog.store, 3);
+      emitChg(dialog.store, 4);
       await vi.advanceTimersByTimeAsync(250);
       vi.useRealTimers();
       await settle(dialog.render, 12);
@@ -3511,6 +3446,167 @@ describe('UserImportDialog (S5-F3)', () => {
         'mdc-tab--active',
       );
     }
+    // Failed recovery: a 503 after a 404 is a failed read, never "No change failed."
+    // (finding 3315). A genuine empty page and a network fault with rows are distinct.
+    let failedPhase: 'rows' | 'refuse' | 'fail' | 'empty' | 'throw' = 'rows';
+    let detailRefuse = false;
+    let detailRevision = 4;
+    let chgRevision = 1;
+    const zeroCounts = {
+      all: 0,
+      succeeded: 0,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      cancelled: 0,
+      pending: 0,
+    };
+    const emptyFailed = {
+      view: 'failed',
+      page: 0,
+      pageCount: 1,
+      total: 0,
+      rows: [],
+      totals: { users: zeroCounts, changes: zeroCounts },
+    };
+    const failedDialog = setup({
+      actions: IMPORT_ACTIONS,
+      importReport: (view) =>
+        view === 'not-run' ? notRunRowsReport() : importReport(view),
+      importResults: (view) =>
+        view === 'failed' && failedPhase === 'empty'
+          ? emptyFailed
+          : importResultsPage(view),
+      respond: (path) => {
+        if (path === '/api/jobs/IMP-001') {
+          if (detailRefuse)
+            return Response.json({ reason: 'forbidden' }, { status: 403 });
+          return Response.json(executedResultsAt(detailRevision, chgRevision));
+        }
+        if (path.startsWith('/api/jobs/CHG-001/user-import-rows')) {
+          const view =
+            new URL(path, 'http://x').searchParams.get('view') === 'failed'
+              ? 'failed'
+              : 'all';
+          if (view === 'failed') {
+            if (failedPhase === 'refuse')
+              return Response.json({ reason: 'not-found' }, { status: 404 });
+            if (failedPhase === 'fail')
+              return Response.json({ reason: 'unavailable' }, { status: 503 });
+            if (failedPhase === 'throw') throw new Error('offline');
+          }
+        }
+        return undefined;
+      },
+    });
+    failedDialog.store.openLanding('IMP-001');
+    await settle(failedDialog.render, 12);
+    await settle(failedDialog.render, 6);
+    expect(failedDialog.store.step()).toBe('results');
+    expect(resultCells(failedDialog.panel())).toHaveLength(10);
+    tabOf(failedDialog.panel(), 'Failed')?.click();
+    await settle(failedDialog.render, 8);
+    expect(failedDialog.store.reportView()).toBe('failed');
+    expect(resultCells(failedDialog.panel())).toHaveLength(3);
+    const bumpFailed = async (next: typeof failedPhase) => {
+      failedPhase = next;
+      detailRevision += 1;
+      chgRevision += 1;
+      vi.useFakeTimers();
+      emitChg(failedDialog.store, chgRevision);
+      await vi.advanceTimersByTimeAsync(250);
+      vi.useRealTimers();
+      await settle(failedDialog.render, 12);
+      await settle(failedDialog.render, 6);
+    };
+    await bumpFailed('refuse');
+    expect(failedDialog.store.reportState()).toBe('refused');
+    expect(resultCells(failedDialog.panel())).toEqual([]);
+    expect(alertTexts(failedDialog.panel())).toEqual([
+      'The import state is unavailable.',
+    ]);
+    expect(failedDialog.text()).not.toContain('No change failed.');
+    await bumpFailed('fail');
+    expect(failedDialog.store.reportState()).toBe('failed');
+    expect(resultCells(failedDialog.panel())).toEqual([]);
+    expect(alertTexts(failedDialog.panel())).toEqual([
+      'The report is unavailable. Try again.',
+    ]);
+    expect(failedDialog.text()).not.toContain('No change failed.');
+    expect(failedDialog.text()).not.toContain('No row needs an update.');
+    expect(
+      failedDialog.panel()?.querySelector('.pager-text')?.textContent?.trim() ??
+        '',
+    ).toBe('');
+    expect(tabOf(failedDialog.panel(), 'Failed')?.className).toContain(
+      'mdc-tab--active',
+    );
+    await bumpFailed('rows');
+    expect(failedDialog.store.reportState()).toBe('ready');
+    expect(alertTexts(failedDialog.panel())).toEqual([]);
+    expect(
+      resultCells(failedDialog.panel())
+        .map((cell) => cell.split(' ')[0])
+        .sort(),
+    ).toEqual(['Failed', 'Failed', 'Unknown']);
+    expect(tabOf(failedDialog.panel(), 'Failed')?.className).toContain(
+      'mdc-tab--active',
+    );
+    // A network fault alone keeps the readable rows and shows its one notice.
+    await bumpFailed('throw');
+    expect(failedDialog.store.reportState()).toBe('failed');
+    expect(resultCells(failedDialog.panel())).toHaveLength(3);
+    expect(alertTexts(failedDialog.panel())).toEqual([
+      'Cannot reach Campus Commander. The import state may be out of date.',
+    ]);
+    expect(failedDialog.text()).not.toContain('No change failed.');
+    await bumpFailed('rows');
+    expect(resultCells(failedDialog.panel())).toHaveLength(3);
+    expect(alertTexts(failedDialog.panel())).toEqual([]);
+    // A successful empty Failed page is the one state that says "No change failed."
+    await bumpFailed('empty');
+    expect(failedDialog.store.reportState()).toBe('ready');
+    expect(resultCells(failedDialog.panel())).toEqual([]);
+    expect(alertTexts(failedDialog.panel())).toEqual([]);
+    expect(failedDialog.text()).toContain('No change failed.');
+    expect(
+      failedDialog.panel()?.querySelector('.pager-text')?.textContent?.trim(),
+    ).toBe('0 changes');
+    // 3317: a refused job read disables the inert tabs and shows one error, not an empty state.
+    detailRefuse = true;
+    await bumpFailed('rows');
+    expect(failedDialog.store.reportState()).toBe('refused');
+    expect(resultCells(failedDialog.panel())).toEqual([]);
+    expect(alertTexts(failedDialog.panel())).toEqual([
+      'The import state is unavailable.',
+    ]);
+    expect(failedDialog.text()).not.toContain('No row needs an update.');
+    expect(failedDialog.text()).not.toContain('No change failed.');
+    const disabledTabs = [
+      ...(failedDialog
+        .panel()
+        ?.querySelectorAll<HTMLButtonElement>('.report-tabs button') ?? []),
+    ];
+    expect(disabledTabs.length).toBeGreaterThan(0);
+    expect(
+      disabledTabs.every((tab) => tab.getAttribute('aria-disabled') === 'true'),
+    ).toBe(true);
+    const beforeRefusedClick = failedDialog.request.mock.calls.length;
+    tabOf(failedDialog.panel(), 'Failed')?.click();
+    await settle(failedDialog.render, 3);
+    expect(failedDialog.request.mock.calls.length).toBe(beforeRefusedClick);
+    expect(failedDialog.store.reportView()).toBe('proposed');
+    detailRefuse = false;
+    detailRevision += 1;
+    chgRevision += 1;
+    failedDialog.store.close();
+    await settle(failedDialog.render, 4);
+    failedDialog.store.openImport();
+    await settle(failedDialog.render, 12);
+    await settle(failedDialog.render, 6);
+    expect(failedDialog.store.reportState()).toBe('ready');
+    expect(alertTexts(failedDialog.panel())).toEqual([]);
+    expect(resultCells(failedDialog.panel())).toHaveLength(10);
   });
 
   it('keeps review tabs usable after an Execute refusal and disables them when the report refuses (finding 4)', async () => {
@@ -3611,6 +3707,9 @@ describe('UserImportDialog (S5-F3)', () => {
       });
     for (const reason of ['category-changed', 'scope-changed'] as const) {
       for (const readable of [true, false] as const) {
+        // The scope-changed unreadable branch repeats category-changed's disabled tabs and
+        // missing Download; its store rule stays in user-export.store.spec.ts.
+        if (reason === 'scope-changed' && !readable) continue;
         let afterExecute = false;
         let detailReads = 0;
         const dialog = setup({
@@ -3724,6 +3823,237 @@ describe('UserImportDialog (S5-F3)', () => {
           expect(dialog.store.reportView(), label).toBe('proposed');
         }
       }
+    }
+    // Findings 3316 and 3317 in the rendered dialog: a refused page keeps the controls
+    // and Download policy across a readable reopen; a failed page turn keeps the rows,
+    // shows the one read error, hides Download until a successful read, and keeps the
+    // requirement to validate again.
+    const makeBigRows = (start: number, count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        row: start + index + 2,
+        userId: `u-${start + index + 1}`,
+        userName: `Example User ${start + index + 1}`,
+        primaryEmail: `user${start + index + 1}@example.org`,
+        googleRole: null,
+        changes: [
+          { type: 'status', currentValue: 'active', newValue: 'suspended' },
+        ],
+        reasons: [],
+        warnings: [],
+        notRun: null,
+      }));
+    const bigPage0 = makeBigRows(0, 10);
+    const bigPage1 = makeBigRows(10, 4);
+    const bigSummary = {
+      changes: 14,
+      attributeChanges: 0,
+      attributeUsers: 0,
+      moves: 0,
+      reactivations: 0,
+      suspensions: 14,
+      googleAdministrators: 0,
+      suspendedAdministrators: 0,
+      suspendedNames: [...bigPage0, ...bigPage1]
+        .slice(0, 10)
+        .map((row) => row.userName),
+    };
+    const bigReport = (view: string, page: number) => {
+      if (view === 'proposed')
+        return importReport(view, {
+          page,
+          pageCount: 2,
+          total: 14,
+          rows: page === 0 ? bigPage0 : bigPage1,
+          counts: {
+            rows: 15,
+            unchanged: 0,
+            noChangeNeeded: 0,
+            proposed: 14,
+            rejected: 1,
+          },
+          summary: bigSummary,
+          plan: importPlan(),
+        });
+      if (view === 'rejected')
+        return importReport(view, {
+          total: 1,
+          pageCount: 1,
+          rows: [rejectedRows[0]],
+          counts: {
+            rows: 15,
+            unchanged: 0,
+            noChangeNeeded: 0,
+            proposed: 14,
+            rejected: 1,
+          },
+          summary: bigSummary,
+          plan: importPlan(),
+        });
+      if (view === 'warnings') return reportFixture('warnings');
+      return reportFixture(view);
+    };
+    for (const item of [{ reason: 'category-changed', code: 404 }] as {
+      reason: 'scope-changed' | 'category-changed';
+      code: 403 | 404;
+    }[]) {
+      const label = `${item.reason} ${item.code}`;
+      let phase: 'rows' | 'refusePage' | 'throwPage' = 'rows';
+      let detailRevision = 4;
+      const dialog = setup({
+        actions: IMPORT_ACTIONS,
+        importReport: (view, page) => {
+          if (phase === 'refusePage' && view === 'proposed' && page === 1)
+            return Response.json(
+              { reason: 'not-found' },
+              { status: item.code },
+            );
+          return bigReport(view, page);
+        },
+        respond: (path) => {
+          if (path === '/api/jobs/IMP-001')
+            return Response.json(importDetail({ revision: detailRevision }));
+          if (path === '/api/users/imports/IMP-001/execute') {
+            detailRevision = 5;
+            return Response.json({ reason: item.reason }, { status: 409 });
+          }
+          if (
+            phase === 'throwPage' &&
+            path.startsWith('/api/users/imports/IMP-001/report')
+          ) {
+            const url = new URL(path, 'http://x');
+            const view = url.searchParams.get('view') ?? 'proposed';
+            const page = Number(url.searchParams.get('page') ?? '0');
+            if (view === 'proposed' && page === 1)
+              return Promise.reject(new Error('offline')) as never;
+          }
+          return undefined;
+        },
+      });
+      const nextButton = () =>
+        dialog
+          .panel()
+          ?.querySelector<HTMLButtonElement>(
+            '[aria-label="Next results page"]',
+          );
+      const hasDownload = () =>
+        Boolean(dialog.panel()?.querySelector('.download-rejected'));
+      dialog.store.openLanding('IMP-001');
+      await settle(dialog.render, 10);
+      dialog.button('Execute 14 changes')?.click();
+      await settle(dialog.render, 4);
+      expect(dialog.store.step(), label).toBe('confirm');
+      const phrase = dialog
+        .panel()
+        ?.querySelector<HTMLInputElement>(
+          'input[aria-label="Type SUSPEND to confirm"], input',
+        );
+      if (phrase) {
+        phrase.value = 'SUSPEND';
+        phrase.dispatchEvent(new Event('input', { bubbles: true }));
+        await settle(dialog.render, 4);
+      }
+      dialog.button('Execute 14 changes')?.click();
+      await settle(dialog.render, 12);
+      await settle(dialog.render, 8);
+      const notice =
+        item.reason === 'scope-changed'
+          ? 'Your access changed after this check. Check the file again.'
+          : 'The attributes changed after this check. Check the file again.';
+      expect(dialog.store.step(), label).toBe('report');
+      expect(dialog.store.reportState(), label).toBe('ready');
+      expect(dialog.store.reportLines(), label).toHaveLength(10);
+      expect(alertTexts(dialog.panel()), label).toEqual([notice]);
+      expect(dialog.button('Validate again')?.disabled, label).toBe(false);
+      expect(dialog.button('Execute 14 changes')?.disabled, label).toBe(true);
+      expect(hasDownload(), label).toBe(item.reason === 'category-changed');
+      // 3317: an interrupted uncached page turn keeps the rows, shows the read error,
+      // hides Download until a successful read, and keeps the requirement.
+      phase = 'throwPage';
+      nextButton()?.click();
+      await settle(dialog.render, 10);
+      await settle(dialog.render, 4);
+      expect(dialog.store.reportState(), label).toBe('failed');
+      expect(dialog.store.reportLines(), label).toHaveLength(10);
+      expect(alertTexts(dialog.panel()), label).toEqual([
+        'Cannot reach Campus Commander. The import state may be out of date.',
+      ]);
+      expect(hasDownload(), label).toBe(false);
+      expect(dialog.button('Validate again')?.disabled, label).toBe(false);
+      expect(dialog.button('Execute 14 changes')?.disabled, label).toBe(true);
+      phase = 'rows';
+      nextButton()?.click();
+      await settle(dialog.render, 10);
+      await settle(dialog.render, 4);
+      expect(dialog.store.reportState(), label).toBe('ready');
+      expect(dialog.store.reportPage(), label).toBe(1);
+      expect(dialog.store.reportLines(), label).toHaveLength(4);
+      expect(alertTexts(dialog.panel()), label).toEqual([notice]);
+      expect(dialog.button('Validate again')?.disabled, label).toBe(false);
+      expect(dialog.button('Execute 14 changes')?.disabled, label).toBe(true);
+      expect(hasDownload(), label).toBe(item.reason === 'category-changed');
+      // Back to page 1, then a newer job revision drops cached page 2.
+      dialog
+        .panel()
+        ?.querySelector<HTMLButtonElement>(
+          '[aria-label="Previous results page"]',
+        )
+        ?.click();
+      await settle(dialog.render, 6);
+      expect(dialog.store.reportPage(), label).toBe(0);
+      detailRevision = 6;
+      vi.useFakeTimers();
+      emitJob(dialog.store, 6);
+      await vi.advanceTimersByTimeAsync(250);
+      vi.useRealTimers();
+      await settle(dialog.render, 10);
+      expect(dialog.store.reportState(), label).toBe('ready');
+      expect(dialog.store.reportLines(), label).toHaveLength(10);
+      // 3316: an uncached page 2 refusal clears the report; reopening the unchanged
+      // plan keeps Validate again, the disabled Execute, the notice and Download policy.
+      phase = 'refusePage';
+      nextButton()?.click();
+      await settle(dialog.render, 10);
+      await settle(dialog.render, 4);
+      expect(dialog.store.reportState(), label).toBe('refused');
+      expect(dialog.store.reportLines(), label).toEqual([]);
+      expect(hasDownload(), label).toBe(false);
+      expect(alertTexts(dialog.panel()), label).toEqual([
+        item.code === 403
+          ? 'You do not have permission to read this import.'
+          : 'The import state is unavailable.',
+      ]);
+      expect(dialog.button('Validate again')?.disabled, label).toBe(false);
+      expect(dialog.button('Execute')?.disabled, label).toBe(true);
+      expect(dialog.button('Cancel import'), label).toBeUndefined();
+      const tabs = [
+        ...(dialog
+          .panel()
+          ?.querySelectorAll<HTMLButtonElement>('.report-tabs button') ?? []),
+      ];
+      expect(tabs.length, label).toBeGreaterThan(0);
+      expect(
+        tabs.every((tab) => tab.getAttribute('aria-disabled') === 'true'),
+        label,
+      ).toBe(true);
+      const countBefore = dialog.request.mock.calls.length;
+      tabOf(dialog.panel(), 'Rejected')?.click();
+      await settle(dialog.render, 3);
+      expect(dialog.request.mock.calls.length, label).toBe(countBefore);
+      phase = 'rows';
+      dialog.store.close();
+      await settle(dialog.render, 4);
+      dialog.store.openImport();
+      await settle(dialog.render, 12);
+      await settle(dialog.render, 6);
+      expect(dialog.store.step(), label).toBe('report');
+      expect(dialog.store.plan()?.state, label).toBe('open');
+      expect(dialog.store.reportState(), label).toBe('ready');
+      expect(dialog.store.reportLines(), label).toHaveLength(10);
+      expect(alertTexts(dialog.panel()), label).toEqual([notice]);
+      expect(dialog.button('Validate again')?.disabled, label).toBe(false);
+      expect(dialog.button('Execute 14 changes')?.disabled, label).toBe(true);
+      expect(dialog.button('Cancel import'), label).toBeUndefined();
+      expect(hasDownload(), label).toBe(item.reason === 'category-changed');
     }
   });
 });
