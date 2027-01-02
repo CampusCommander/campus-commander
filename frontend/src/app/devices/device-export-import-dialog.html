@@ -1439,7 +1439,7 @@
       <button
         mat-stroked-button
         type="button"
-        [disabled]="actionBusy()"
+        [disabled]="actionBusy() || stopRequested()"
         (click)="stopValidation()"
       >
         {{ STOP_VALIDATION_LABEL }}

@@ -2586,6 +2586,99 @@ describe('own user import detail (S5-F3 scope 5)', () => {
     expect(grid.store.reportLines().length).toBeGreaterThan(0);
   });
 
+  it('keeps a stop without an execution and sends the cancel again on the job read that shows the execution (R97)', async () => {
+    const fake = new FakeSource();
+    const pending = deferred<Response>();
+    let detail = importDetail({
+      status: 'accepted',
+      startedAt: null,
+      finishedAt: null,
+      importSummary: null,
+      plan: null,
+      progress: {
+        total: 0,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 0,
+      },
+    });
+    let cancels = 0;
+    const grid = setup({
+      actions: IMPORT_ACTIONS,
+      respond: (path, body) => {
+        if (
+          path.startsWith('/api/users/imports?') ||
+          path === '/api/users/imports'
+        )
+          return pending.promise;
+        if (path === '/api/jobs/IMP-001/cancel') {
+          cancels += 1;
+          // The real server answers nothing-to-stop until an execution row exists.
+          if (cancels === 1)
+            return Response.json(
+              { reason: 'nothing-to-stop' },
+              { status: 409 },
+            );
+          return Response.json({
+            outcome: 'requested',
+            executionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+          });
+        }
+        if (path === '/api/jobs/IMP-001') return Response.json(detail);
+        return importResponder()(path, body);
+      },
+    });
+    grid.store.eventSource = () => fake as never;
+    grid.store.openImport();
+    await grid.store.chooseImportFile(importFile());
+    await flush();
+    const first = grid.store.startValidation();
+    expect(await grid.store.stopValidation()).toBe(true);
+    expect(grid.store.stopRequested()).toBe(true);
+    expect(cancels).toBe(0);
+    pending.resolve(
+      Response.json(
+        {
+          jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+          displayId: 'IMP-001',
+          status: 'accepted',
+          mode: 'sync-changes',
+          name: 'users.csv',
+          sizeBytes: 120,
+        },
+        { status: 201 },
+      ),
+    );
+    expect(await first).toBe(true);
+    await flush();
+    await flush();
+    expect(cancels).toBe(1);
+    // No execution row yet: the wish waits with no error and no timer.
+    expect(grid.store.stopRequested()).toBe(true);
+    expect(grid.store.actionError()).toBe('');
+    expect(grid.store.step()).toBe('validation');
+    // Close and reopen keep the wish for the same upload (R97).
+    grid.store.close();
+    grid.store.openImport();
+    await flush();
+    await flush();
+    expect(cancels).toBe(1);
+    expect(grid.store.stopRequested()).toBe(true);
+    // A job event leads to a read that shows the execution exists.
+    detail = importDetail({ status: 'running' });
+    fake.emit('job-changed', importPlanEvent(5));
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    await flush();
+    await flush();
+    expect(cancels).toBe(2);
+    expect(grid.store.stopRequested()).toBe(false);
+    expect(grid.store.actionError()).toBe('');
+  });
+
   it('takes the connection of the first job read when the setup opened before sync', async () => {
     const grid = setup({ actions: IMPORT_ACTIONS, respond: importResponder() });
     grid.users.sync.set(null);

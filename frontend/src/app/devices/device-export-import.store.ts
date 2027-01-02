@@ -480,7 +480,10 @@ export abstract class ExportImportStore<
   /** The upload of states 09 and 12. */
   readonly uploading = signal(false);
   readonly uploadError = signal('');
-  /** The person asked to stop before the receipt arrived (design section 9, td:760). */
+  /**
+   * The person asked to stop the validation of this entry (design section 9, td:760). The wish
+   * waits while the job has no execution and sends the cancel again on a job read (R97).
+   */
   readonly stopRequested = signal(false);
   /** The mode and file name of the job, for the subtitle of a 480 px step (state 12). */
   readonly importName = signal('');
@@ -727,6 +730,8 @@ export abstract class ExportImportStore<
   /** The one live submit. A late answer of an earlier request never touches this one. */
   private nextRequest = 0;
   private activeRequest: number | null = null;
+  /** The job whose execution the kept stop waits for; null before its upload receipt. */
+  private stopJob: string | null = null;
   /** The held start of this person and purpose, so a reopened setup resumes it (F4). */
   private pendingStart: {
     readonly requestId: number;
@@ -1627,6 +1632,14 @@ export abstract class ExportImportStore<
 
   /** The Activity row of an export or an import opens the dialog at the job's step (behavior 5). */
   openJob(displayId: string): void {
+    // A stop wish bound to one job ends when the dialog opens another job (R97). An unbound
+    // wish still waits for the receipt of its pending upload (R3).
+    if (
+      this.stopRequested() &&
+      this.stopJob !== null &&
+      this.stopJob !== displayId
+    )
+      this.clearStop();
     this.attempt++;
     this.viewToken++;
     const deferred = !this.open() && !this.opensWhileReading();
@@ -1883,7 +1896,7 @@ export abstract class ExportImportStore<
     this.chosenFile = file;
     this.importError.set('');
     this.uploadError.set('');
-    this.stopRequested.set(false);
+    this.clearStop();
     this.readingFile.set(true);
     const base: ImportFileState = {
       file,
@@ -1979,7 +1992,7 @@ export abstract class ExportImportStore<
     this.activeRequest = requestId;
     this.uploading.set(true);
     this.uploadError.set('');
-    this.stopRequested.set(false);
+    this.clearStop();
     this.actionError.set('');
     this.displayId.set(null);
     this.job.set(null);
@@ -2075,7 +2088,7 @@ export abstract class ExportImportStore<
     this.activeRequest = requestId;
     this.uploading.set(true);
     this.uploadError.set('');
-    this.stopRequested.set(false);
+    this.clearStop();
     this.actionError.set('');
     this.displayId.set(null);
     this.job.set(null);
@@ -2154,12 +2167,21 @@ export abstract class ExportImportStore<
 
   /**
    * Stop validation sends `POST /api/jobs/{displayId}/cancel` (design section 9). A stop before
-   * the receipt cancels the job when its ID arrives (design section 9, td:760).
+   * the receipt cancels the job when its ID arrives, and a stop that meets a job without an
+   * execution waits for the next job read (design section 9, td:760, R97).
    */
   async stopValidation(): Promise<boolean> {
+    if (this.stopRequested()) return false;
     this.stopRequested.set(true);
+    this.stopJob = this.displayId();
     if (!this.displayId()) return true;
     return this.cancelJob();
+  }
+
+  /** Ends a stop wish, its target job included. */
+  private clearStop(): void {
+    this.stopRequested.set(false);
+    this.stopJob = null;
   }
 
   /** One read of each view and page that the report shows (states 13 to 15 and 18 to 22). */
@@ -3067,9 +3089,26 @@ export abstract class ExportImportStore<
     // The person asked to stop before the job existed (design section 9, td:760). The intent
     // survives a close, so the job that this upload created is the one that it cancels.
     if (this.stopRequested()) {
-      this.stopRequested.set(false);
+      this.stopJob = receipt.displayId;
       void this.cancelJob(receipt.displayId);
     }
+  }
+
+  /**
+   * A kept stop sends the cancel again when a job read shows that the execution exists (R97).
+   * A finished job or another job ends the wish. No timer polls.
+   */
+  private resumeStop(job: JobDetail): void {
+    if (!this.stopRequested() || this.stopJob !== job.displayId) return;
+    if (job.displayId !== this.displayId()) return;
+    if (finished(job)) {
+      this.clearStop();
+      return;
+    }
+    if (job.action !== this.imports()?.actions.validate) return;
+    // A job with status accepted holds no execution row yet (R97).
+    if (job.status === 'accepted') return;
+    void this.cancelJob(job.displayId);
   }
 
   private async cancelJob(displayId = this.displayId()): Promise<boolean> {
@@ -3099,10 +3138,20 @@ export abstract class ExportImportStore<
       );
       if (!owned()) return false;
       if (!response.ok) {
-        const message = await importActionFailureText(response);
-        if (showing()) this.actionError.set(message);
+        const reason = await refusalReason(response);
+        if (!owned()) return false;
+        // A job without an execution keeps the wish, shows no error, and waits for a job read
+        // that shows the execution (R97).
+        if (reason === 'nothing-to-stop') return false;
+        // Another refusal ends the wish and shows its present sentence.
+        if (this.stopJob === displayId) this.clearStop();
+        if (showing())
+          this.actionError.set(
+            importActionFailureTextFor(response.status, reason),
+          );
         return false;
       }
+      if (this.stopJob === displayId) this.clearStop();
       if (showing()) this.requestRead();
       return true;
     } catch {
@@ -3552,7 +3601,7 @@ export abstract class ExportImportStore<
     this.readingFile.set(false);
     this.uploading.set(false);
     this.uploadError.set('');
-    this.stopRequested.set(false);
+    this.clearStop();
     this.importName.set('');
     this.typedPhrase.set('');
     this.executeBusy.set(false);
@@ -3894,6 +3943,7 @@ export abstract class ExportImportStore<
         if (!this.isImportStep()) this.step.set('monitor');
       }
       this.job.set(detail.data);
+      this.resumeStop(detail.data);
       this.loading.set(false);
       this.error.set('');
       if (!this.executeScopeChanged() && !gateApplies) this.actionError.set('');
@@ -4238,17 +4288,10 @@ async function refusalBody(
 }
 
 /**
- * The refusal of a stop, a plan cancel, or Validate again (design sections 6 and 7). The route
- * answers one of the four cancel refusals, or the plan refusals of Execute.
+ * The refusal sentence of a stop, a plan cancel, or Validate again (design sections 6 and 7), by
+ * status and reason, with no response left to read. The route answers one of the four cancel
+ * refusals, or the plan refusals of Execute.
  */
-async function importActionFailureText(response: Response): Promise<string> {
-  return importActionFailureTextFor(
-    response.status,
-    await refusalReason(response),
-  );
-}
-
-/** The refusal sentence of an import action by status and reason, with no response left to read. */
 function importActionFailureTextFor(
   status: number,
   reason: string | null,

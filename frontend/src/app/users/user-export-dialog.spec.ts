@@ -2483,6 +2483,7 @@ describe('UserImportDialog (S5-F3)', () => {
       request.mock.calls.filter(([path]) => String(path).endsWith('/cancel')),
     ).toHaveLength(0);
     expect(store.stopRequested()).toBe(true);
+    expect(button('Stop validation')?.disabled).toBe(true);
     holdUpload = false;
     releaseUpload(
       Response.json(
