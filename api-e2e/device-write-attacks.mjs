@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import https from 'node:https';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { attackRunsInPart } from './mock-integration-parts.mjs';
 
 /**
  * Card B10h: the adversarial attacks of the device-write slice on admin-sdk-mock, moved to the job
@@ -1095,6 +1096,7 @@ export async function runDeviceWriteAttacks(options) {
     connectRedis,
     restartRedis,
     artifactsRoot,
+    part = null,
   } = options;
   const faults = createMock({ mock });
   const kestraApi = createKestra({ kestra });
@@ -1201,6 +1203,7 @@ export async function runDeviceWriteAttacks(options) {
   const results = [];
   const runAttack = async (id, title, body) => {
     if (only.length > 0 && !only.includes(id)) return null;
+    if (part !== null && !attackRunsInPart(id, part)) return null;
     const rec = recorder(id, title);
     const startedAt = Date.now();
     await faults.clearFaults().catch(() => undefined);

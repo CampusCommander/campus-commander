@@ -25,8 +25,61 @@ import {
   s9ForbiddenBatchBesideSuccess,
   workerStepInvocations,
 } from './device-write-attacks.mjs';
+import {
+  MOCK_PARTS,
+  attackRunsInPart,
+  parseMockPart,
+} from './mock-integration-parts.mjs';
 
 const customer = 'C0123456';
+
+test('the mock part routes each known attack to one part and refuses an unknown part', () => {
+  const known = [
+    'S3',
+    'S4',
+    'S5',
+    'S7',
+    'S8',
+    'S9',
+    'S10.1',
+    'S10.2',
+    'S10.3',
+    'S11',
+    'S12.id-list',
+    'S12.all',
+    'S13.refresh',
+    'S13.n',
+    'S14',
+    'S15.1',
+    'S15.2',
+    'S15.3',
+    'S16',
+    'S17',
+  ];
+  for (const id of known) {
+    const parts = MOCK_PARTS.filter((part) => attackRunsInPart(id, part));
+    assert.deepEqual(
+      parts,
+      [id.startsWith('S13.') ? 'reconcile-waits' : 'device-writes'],
+      id,
+    );
+  }
+  assert.deepEqual(
+    MOCK_PARTS.filter((part) => attackRunsInPart('S99', part)),
+    ['device-writes'],
+  );
+  const savedPart = process.env.CC_MOCK_PART;
+  delete process.env.CC_MOCK_PART;
+  try {
+    assert.equal(parseMockPart(undefined), null);
+    for (const part of MOCK_PARTS) assert.equal(parseMockPart(part), part);
+    assert.throws(() => parseMockPart('device-write'), /CC_MOCK_PART/);
+    assert.throws(() => parseMockPart(''), /CC_MOCK_PART/);
+  } finally {
+    if (savedPart === undefined) delete process.env.CC_MOCK_PART;
+    else process.env.CC_MOCK_PART = savedPart;
+  }
+});
 
 /** A stand-in migrator: records every query and answers the scripted rows. */
 const fakeMigrator = (rows = () => []) => {
