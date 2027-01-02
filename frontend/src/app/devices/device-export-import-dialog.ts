@@ -675,6 +675,7 @@ export class ExportImportDialog {
   protected readonly uploading = this.store.uploading;
   protected readonly actionError = this.store.actionError;
   protected readonly actionBusy = this.store.actionBusy;
+  protected readonly stopRequested = this.store.stopRequested;
   /** The facts of a chosen file: the size and the columns of its header (states 09 and 10). */
   protected readonly importFacts = computed(() => {
     const file = this.store.importFile();

@@ -927,7 +927,7 @@ test('reproduces UM state 01: the users grid', async ({ page }) => {
   });
 });
 
-test('opens Bulk Actions with every entry disabled and no note when no user is selected (N1)', async ({
+test('opens Bulk Actions with only Import enabled and no note when no user is selected (N1)', async ({
   page,
 }) => {
   await openUsers(page);
@@ -939,8 +939,10 @@ test('opens Bulk Actions with every entry disabled and no note when no user is s
   await expect(menu).toBeVisible();
   await settleMenu(menu);
   for (const item of await menu.getByRole('menuitem').all()) {
-    await expect(item).toBeDisabled();
-    if ((await item.textContent())?.includes('Import')) continue;
+    // Import needs a file and no selection.
+    if ((await item.textContent())?.trim() === 'Import')
+      await expect(item).toBeEnabled();
+    else await expect(item).toBeDisabled();
     expect(await item.getAttribute('aria-describedby')).toBeNull();
   }
   await page.keyboard.press('Escape');

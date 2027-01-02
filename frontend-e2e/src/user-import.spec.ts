@@ -15,6 +15,7 @@ import {
 } from '@campus/application-contracts';
 import { installLiveStreams, liveStreams } from './live-streams';
 import { settleMenu } from './menu-settling';
+import { textContrast } from './ui-contrast';
 
 test.use({
   viewport: { width: 1440, height: 900 },
@@ -258,13 +259,7 @@ const totals = () => ({
 });
 
 class ImportCampus {
-  grants = [
-    'users:read',
-    'users:write',
-    'users:bulk-actions',
-    'users:export',
-    'connection:read',
-  ];
+  grants = ['users:read', 'users:write', 'users:bulk-actions', 'users:export'];
   paths: string[] = [];
   uploadPosts: { query: URLSearchParams; body: string | null }[] = [];
   reportReads = 0;
@@ -277,7 +272,7 @@ class ImportCampus {
   resultsReads = 0;
   revision = 4;
   person = PERSON;
-  theme: 'light' | 'dark' = 'light';
+  theme: 'light' | 'dark' | 'system' = 'light';
   activityRecent: ReturnType<typeof importSummaryOf>[] = [];
   executed = false;
   running = false;
@@ -389,29 +384,9 @@ class ImportCampus {
     if (path === '/api/users/selection')
       return json({ selection: this.selection() });
     if (path === '/api/customer') return json({ customer: null });
+    // No user right includes the Google connection, so the server refuses this read.
     if (path === '/api/google-connection')
-      return json({
-        connection: {
-          customerId: 'C0123456',
-          generation: 1,
-          clientId: '123456789',
-          subject: 'admin@example.org',
-          observedAt: at(-5),
-          confirmedAt: at(-5),
-          observation: {
-            customerId: 'C0123456',
-            primaryDomain: 'example.org',
-            domains: [
-              {
-                name: 'example.org',
-                primary: true,
-                verified: true,
-                aliases: [],
-              },
-            ],
-          },
-        },
-      });
+      return json({ reason: 'forbidden' }, 403);
     if (path === '/api/google-connection/health') return json({ health: null });
     if (path === '/api/jobs/activity')
       return json({
@@ -669,11 +644,12 @@ async function openImport(
   campus = new ImportCampus(),
   keyboard = false,
   scheme: 'light' | 'dark' = 'light',
+  motion: 'reduce' | 'no-preference' = 'reduce',
 ) {
   await page.clock.setFixedTime(
     new Date(Date.parse('2026-11-01T14:42:00.000Z')),
   );
-  await page.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
+  await page.emulateMedia({ colorScheme: scheme, reducedMotion: motion });
   await installLiveStreams(page);
   await page.route('**/api/**', (route) => campus.answer(route));
   await page.goto('/users');
@@ -691,7 +667,6 @@ async function openImport(
   const menu = page.getByRole('menu');
   await expect(menu).toBeVisible();
   await settleMenu(menu);
-  expect(campus.paths).toContain('/api/google-connection');
   const names = (
     await menu
       .getByRole('menuitem')
@@ -1327,4 +1302,49 @@ test('a 14-change review and its results keep rows and eye links operable at 144
     );
     expect(resultHit, scheme).toBe(true);
   }
+});
+
+test('the report and results tab labels keep 4.5:1 contrast at once when the system theme turns dark (R97)', async ({
+  page,
+}) => {
+  const campus = new ImportCampus();
+  campus.longReport = true;
+  campus.theme = 'system';
+  const { panel } = await openImport(
+    page,
+    campus,
+    false,
+    'light',
+    'no-preference',
+  );
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'system');
+  await chooseAndValidate(panel, campus);
+  const reportTabs = panel.locator('.report-tabs .mdc-tab__text-label');
+  await expect(reportTabs.first()).toBeVisible();
+  // The system color scheme turns dark while the dialog shows the review tabs.
+  await page.emulateMedia({ colorScheme: 'dark' });
+  for (let index = 0; index < (await reportTabs.count()); index += 1)
+    expect(
+      await textContrast(reportTabs.nth(index)),
+      `report tab ${index}`,
+    ).toBeGreaterThanOrEqual(4.5);
+  const execute = button(panel, /^Execute 14 changes/);
+  await expect(execute).toBeEnabled();
+  await execute.click();
+  await expect(panel.locator('.step.confirm')).toBeVisible();
+  await panel.getByLabel('Type SUSPEND to confirm').fill('SUSPEND');
+  await button(panel, /^Execute 14 changes/).click();
+  await expect(panel.getByRole('tab', { name: /^All changes/ })).toBeVisible();
+  await expect.poll(() => campus.resultsReads).toBeGreaterThan(0);
+  const resultTabs = panel.locator('.report-tabs .mdc-tab__text-label');
+  await expect(resultTabs.first()).toBeVisible();
+  // Return to the light theme, let the labels settle, then turn dark again at once.
+  await page.emulateMedia({ colorScheme: 'light' });
+  await expect.poll(() => textContrast(resultTabs.first())).toBeGreaterThan(10);
+  await page.emulateMedia({ colorScheme: 'dark' });
+  for (let index = 0; index < (await resultTabs.count()); index += 1)
+    expect(
+      await textContrast(resultTabs.nth(index)),
+      `results tab ${index}`,
+    ).toBeGreaterThanOrEqual(4.5);
 });

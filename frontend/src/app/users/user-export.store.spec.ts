@@ -3,7 +3,6 @@ import { TestBed } from '@angular/core/testing';
 import { jobDetailSchema, type JobDetail } from '@campus/application-contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthStore } from '../auth.store';
-import { ConnectionStore } from '../google-connection/connection.store';
 import {
   USER_EXPORT_CONNECTION_CHANGED_TEXT,
   USER_EXPORT_OFFLINE_EXPORT_TEXT,
@@ -250,7 +249,6 @@ function setup(
     selection: { revision: selectionRevision },
     selectionTab: TAB,
   };
-  const connection = signal({ customerId: 'C0123', generation: 1 });
   TestBed.resetTestingModule();
   TestBed.configureTestingModule({
     providers: [
@@ -262,7 +260,6 @@ function setup(
         provide: AuthStore,
         useValue: { session, metadata, interrupted, request },
       },
-      { provide: ConnectionStore, useValue: { connection } },
     ],
   });
   const store = TestBed.inject(UserExportStore);
@@ -285,7 +282,6 @@ function setup(
     selectedCount,
     selectionRevision,
     users,
-    connection,
   };
 }
 
@@ -513,7 +509,7 @@ describe('open and send coverage (behavior 1)', () => {
     },
   );
 
-  it('sends no POST after a permission version or connection change', async () => {
+  it('sends no POST after a permission version change', async () => {
     const version = setup();
     version.store.openExport(48);
     version.session.set({
@@ -531,24 +527,6 @@ describe('open and send coverage (behavior 1)', () => {
       ),
     ).toBe(false);
     expect(version.request).not.toHaveBeenCalled();
-
-    const connection = setup();
-    connection.store.openExport(48);
-    connection.connection.set({ customerId: 'C0123', generation: 2 });
-    expect(
-      await connection.store.submit(
-        connection.store.profile.exportRequest(source(), {
-          purpose: 'edit',
-          format: 'csv',
-          schedule: null,
-          columns: [],
-        }),
-      ),
-    ).toBe(false);
-    expect(connection.request).not.toHaveBeenCalled();
-    expect(connection.store.submitError()).toBe(
-      USER_EXPORT_CONNECTION_CHANGED_TEXT,
-    );
   });
 
   it.each(['edit', 'report'] as const)(
@@ -2295,7 +2273,7 @@ const setRights = (
 };
 
 describe('import send guard (S5-F3 scope 4)', () => {
-  it('blocks each import send for every guard term, coverage loss and connection-key change', async () => {
+  it('blocks each import send for every guard term and coverage loss', async () => {
     const terms: {
       name: string;
       mutate: (grid: ReturnType<typeof setup>) => void;
@@ -2391,11 +2369,6 @@ describe('import send guard (S5-F3 scope 4)', () => {
         name: 'connection generation',
         mutate: (g) =>
           g.users.sync.update((s) => (s ? { ...s, generation: 2 } : s)),
-        expected: 'The Google connection changed. Import the file again.',
-      },
-      {
-        name: 'connection key',
-        mutate: (g) => g.connection.set({ customerId: 'C0123', generation: 9 }),
         expected: 'The Google connection changed. Import the file again.',
       },
       {
@@ -2611,6 +2584,145 @@ describe('own user import detail (S5-F3 scope 5)', () => {
     expect(grid.store.open()).toBe(true);
     expect(grid.store.step()).toBe('report');
     expect(grid.store.reportLines().length).toBeGreaterThan(0);
+  });
+
+  it('keeps a stop without an execution and resends the cancel on the job read that shows the execution (R97)', async () => {
+    const queued = () =>
+      importDetail({
+        status: 'accepted',
+        startedAt: null,
+        finishedAt: null,
+        importSummary: null,
+        plan: null,
+        progress: {
+          total: 0,
+          succeeded: 0,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 0,
+        },
+      });
+    const receipt = () =>
+      Response.json(
+        {
+          jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+          displayId: 'IMP-001',
+          status: 'accepted',
+          mode: 'sync-changes',
+          name: 'users.csv',
+          sizeBytes: 120,
+        },
+        { status: 201 },
+      );
+    const open = () => {
+      const detail = { value: queued() };
+      const pending = deferred<Response>();
+      let cancels = 0;
+      const grid = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (path, body) => {
+          if (
+            path.startsWith('/api/users/imports?') ||
+            path === '/api/users/imports'
+          )
+            return pending.promise;
+          if (path === '/api/jobs/IMP-001/cancel') {
+            cancels += 1;
+            // The real server answers nothing-to-stop until an execution row exists.
+            if (cancels === 1)
+              return Response.json(
+                { reason: 'nothing-to-stop' },
+                { status: 409 },
+              );
+            return Response.json({
+              outcome: 'requested',
+              executionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            });
+          }
+          if (path === '/api/jobs/IMP-001') return Response.json(detail.value);
+          return importResponder()(path, body);
+        },
+      });
+      // The shared feed is already open, as on the Users page when the dialog opens (R97).
+      const run = {
+        grid,
+        detail,
+        pending,
+        fake: null as FakeSource | null,
+        cancels: () => cancels,
+      };
+      grid.store.eventSource = () => {
+        const fake = new FakeSource();
+        const add = fake.addEventListener.bind(fake);
+        fake.addEventListener = (name, listener) => {
+          add(name, listener);
+          if (name === 'open') listener(new Event('open'));
+        };
+        run.fake = fake;
+        return fake as never;
+      };
+      return run;
+    };
+
+    // No job event arrives: the refusal asks for one read, and that read sees the execution.
+    const firstRun = open();
+    firstRun.grid.store.openImport();
+    await firstRun.grid.store.chooseImportFile(importFile());
+    await flush();
+    const firstUpload = firstRun.grid.store.startValidation();
+    expect(await firstRun.grid.store.stopValidation()).toBe(true);
+    expect(firstRun.grid.store.stopRequested()).toBe(true);
+    expect(firstRun.cancels()).toBe(0);
+    firstRun.pending.resolve(receipt());
+    expect(await firstUpload).toBe(true);
+    await flush();
+    await flush();
+    expect(firstRun.cancels()).toBe(1);
+    // No execution row yet: the wish waits with no error.
+    expect(firstRun.grid.store.stopRequested()).toBe(true);
+    expect(firstRun.grid.store.actionError()).toBe('');
+    expect(firstRun.grid.store.step()).toBe('validation');
+    firstRun.detail.value = importDetail({ status: 'running' });
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    await flush();
+    await flush();
+    expect(firstRun.cancels()).toBe(2);
+    expect(firstRun.grid.store.stopRequested()).toBe(false);
+    expect(firstRun.grid.store.actionError()).toBe('');
+    firstRun.grid.store.close();
+
+    // Close and reopen keep the wish for the same upload, and a job event leads to the
+    // read that shows the execution and resends the cancel (R97).
+    const secondRun = open();
+    secondRun.grid.store.openImport();
+    await secondRun.grid.store.chooseImportFile(importFile());
+    await flush();
+    const secondUpload = secondRun.grid.store.startValidation();
+    expect(await secondRun.grid.store.stopValidation()).toBe(true);
+    secondRun.pending.resolve(receipt());
+    expect(await secondUpload).toBe(true);
+    await flush();
+    await flush();
+    expect(secondRun.cancels()).toBe(1);
+    secondRun.grid.store.close();
+    secondRun.grid.store.openImport();
+    await flush();
+    await flush();
+    expect(secondRun.grid.store.stopRequested()).toBe(true);
+    expect(secondRun.grid.store.actionError()).toBe('');
+    expect(secondRun.cancels()).toBe(1);
+    secondRun.detail.value = importDetail({ status: 'running' });
+    secondRun.fake?.emit('job-changed', importPlanEvent(5));
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    await flush();
+    await flush();
+    expect(secondRun.cancels()).toBe(2);
+    expect(secondRun.grid.store.stopRequested()).toBe(false);
+    expect(secondRun.grid.store.actionError()).toBe('');
+    secondRun.grid.store.close();
   });
 
   it('takes the connection of the first job read when the setup opened before sync', async () => {
@@ -4885,7 +4997,7 @@ describe('own user import detail (S5-F3 scope 5)', () => {
     expect(grid.store.reportTotals()['not-run']).toBe(2);
   });
 
-  it('recovers a refused results page on a fresh current read and keeps the selected tab (finding 3)', async () => {
+  it('recovers a refused results page on a fresh current read, keeps the selected tab and user band, and restores the All changes count (finding 3, R97 repairs 3 and 4)', async () => {
     const until = async (check: () => boolean) => {
       for (let i = 0; i < 40; i += 1) {
         if (check()) return;
@@ -4894,15 +5006,27 @@ describe('own user import detail (S5-F3 scope 5)', () => {
     };
     type Refused = 'all' | 'failed' | 'not-run' | null;
     const cases: readonly {
-      selected: 'all' | 'not-run';
+      selected: 'all' | 'failed' | 'not-run';
       refuse: Refused;
       code: 403 | 404;
     }[] = [
       { selected: 'all', refuse: 'all', code: 404 },
       { selected: 'all', refuse: 'failed', code: 404 },
+      { selected: 'failed', refuse: 'failed', code: 403 },
       { selected: 'not-run', refuse: 'failed', code: 403 },
       { selected: 'not-run', refuse: 'not-run', code: 404 },
     ];
+    const userTotals = outcomeCount(14, {
+      succeeded: 11,
+      failed: 2,
+      unknown: 1,
+    });
+    const viewOf = (selected: 'all' | 'failed' | 'not-run') =>
+      selected === 'not-run'
+        ? 'not-run'
+        : selected === 'failed'
+          ? 'failed'
+          : 'proposed';
     for (const item of cases) {
       const fake = new FakeSource();
       let refuse: Refused = null;
@@ -4970,6 +5094,12 @@ describe('own user import detail (S5-F3 scope 5)', () => {
         expect(grid.store.reportView(), item.selected).toBe('not-run');
         expect(grid.store.reportLines(), item.selected).toHaveLength(2);
       }
+      if (item.selected === 'failed') {
+        await grid.store.setReportView('failed');
+        await flush();
+        expect(grid.store.reportView(), item.selected).toBe('failed');
+        expect(grid.store.reportLines(), item.selected).toHaveLength(3);
+      }
       refuse = item.refuse;
       detailRevision = 5;
       chgRevision = 2;
@@ -4983,17 +5113,18 @@ describe('own user import detail (S5-F3 scope 5)', () => {
       const label = `${item.selected} ${item.refuse} ${item.code}`;
       expect(grid.store.step(), label).toBe('results');
       expect(grid.store.reportLines(), label).toEqual([]);
+      expect(grid.store.reportTotals().proposed, label).toBeNull();
       expect(grid.store.reportTotals().failed, label).toBeNull();
       expect(grid.store.reportTotals()['not-run'], label).toBeNull();
+      // The running band counts users in each state, not the job's change counts.
+      expect(grid.store.resultUsers(), label).toEqual(userTotals);
       expect(grid.store.reportError(), label).toBe(
         item.code === 403
           ? 'You do not have permission to read this import.'
           : 'The import state is unavailable.',
       );
       expect(grid.store.plan()?.state, label).toBe('executed');
-      expect(grid.store.reportView(), label).toBe(
-        item.selected === 'not-run' ? 'not-run' : 'proposed',
-      );
+      expect(grid.store.reportView(), label).toBe(viewOf(item.selected));
       // A fresh current job read recovers the refused page; the chosen tab and page stay.
       const rowsBefore = callsTo(grid.request, 'user-import-rows').length;
       const notRunBefore = callsTo(grid.request, '/report?view=not-run').length;
@@ -5007,18 +5138,21 @@ describe('own user import detail (S5-F3 scope 5)', () => {
         () =>
           !grid.store.reportUnavailable() &&
           grid.store.reportLines().length > 0 &&
+          grid.store.reportTotals().proposed !== null &&
           grid.store.reportTotals().failed !== null &&
-          grid.store.reportTotals()['not-run'] !== null,
+          grid.store.reportTotals()['not-run'] !== null &&
+          grid.store.resultUsers() !== null,
       );
       expect(grid.store.reportError(), label).toBe('');
       expect(grid.store.reportLines(), label).toHaveLength(
-        item.selected === 'not-run' ? 2 : 10,
+        item.selected === 'not-run' ? 2 : item.selected === 'failed' ? 3 : 10,
       );
+      // The All changes count returns without opening that tab.
+      expect(grid.store.reportTotals().proposed, label).toBe(14);
       expect(grid.store.reportTotals().failed, label).toBe(3);
       expect(grid.store.reportTotals()['not-run'], label).toBe(2);
-      expect(grid.store.reportView(), label).toBe(
-        item.selected === 'not-run' ? 'not-run' : 'proposed',
-      );
+      expect(grid.store.resultUsers(), label).toEqual(userTotals);
+      expect(grid.store.reportView(), label).toBe(viewOf(item.selected));
       expect(
         callsTo(grid.request, 'user-import-rows').length,
         label,

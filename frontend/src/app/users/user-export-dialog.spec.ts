@@ -4,7 +4,6 @@ import { provideRouter } from '@angular/router';
 import { jobDetailSchema, type JobDetail } from '@campus/application-contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthStore } from '../auth.store';
-import { ConnectionStore } from '../google-connection/connection.store';
 import { UserExportDialog } from './user-export-dialog';
 import { UserExportStore } from './user-export.store';
 import { UsersStore } from './users.store';
@@ -420,12 +419,6 @@ function setup(
       {
         provide: AuthStore,
         useValue: { session, metadata, interrupted, request },
-      },
-      {
-        provide: ConnectionStore,
-        useValue: {
-          connection: signal({ customerId: 'C0123', generation: 1 }),
-        },
       },
     ],
   });
@@ -2490,6 +2483,7 @@ describe('UserImportDialog (S5-F3)', () => {
       request.mock.calls.filter(([path]) => String(path).endsWith('/cancel')),
     ).toHaveLength(0);
     expect(store.stopRequested()).toBe(true);
+    expect(button('Stop validation')?.disabled).toBe(true);
     holdUpload = false;
     releaseUpload(
       Response.json(
