@@ -4951,7 +4951,7 @@ describe('own user import detail (S5-F3 scope 5)', () => {
     expect(grid.store.reportTotals()['not-run']).toBe(2);
   });
 
-  it('recovers a refused results page on a fresh current read, keeps the selected tab, and restores the All changes count (finding 3, R97 repair 3)', async () => {
+  it('recovers a refused results page on a fresh current read, keeps the selected tab and user band, and restores the All changes count (finding 3, R97 repairs 3 and 4)', async () => {
     const until = async (check: () => boolean) => {
       for (let i = 0; i < 40; i += 1) {
         if (check()) return;
@@ -4970,6 +4970,11 @@ describe('own user import detail (S5-F3 scope 5)', () => {
       { selected: 'not-run', refuse: 'failed', code: 403 },
       { selected: 'not-run', refuse: 'not-run', code: 404 },
     ];
+    const userTotals = outcomeCount(14, {
+      succeeded: 11,
+      failed: 2,
+      unknown: 1,
+    });
     const viewOf = (selected: 'all' | 'failed' | 'not-run') =>
       selected === 'not-run'
         ? 'not-run'
@@ -5065,6 +5070,8 @@ describe('own user import detail (S5-F3 scope 5)', () => {
       expect(grid.store.reportTotals().proposed, label).toBeNull();
       expect(grid.store.reportTotals().failed, label).toBeNull();
       expect(grid.store.reportTotals()['not-run'], label).toBeNull();
+      // The running band counts users in each state, not the job's change counts.
+      expect(grid.store.resultUsers(), label).toEqual(userTotals);
       expect(grid.store.reportError(), label).toBe(
         item.code === 403
           ? 'You do not have permission to read this import.'
@@ -5087,7 +5094,8 @@ describe('own user import detail (S5-F3 scope 5)', () => {
           grid.store.reportLines().length > 0 &&
           grid.store.reportTotals().proposed !== null &&
           grid.store.reportTotals().failed !== null &&
-          grid.store.reportTotals()['not-run'] !== null,
+          grid.store.reportTotals()['not-run'] !== null &&
+          grid.store.resultUsers() !== null,
       );
       expect(grid.store.reportError(), label).toBe('');
       expect(grid.store.reportLines(), label).toHaveLength(
@@ -5097,6 +5105,7 @@ describe('own user import detail (S5-F3 scope 5)', () => {
       expect(grid.store.reportTotals().proposed, label).toBe(14);
       expect(grid.store.reportTotals().failed, label).toBe(3);
       expect(grid.store.reportTotals()['not-run'], label).toBe(2);
+      expect(grid.store.resultUsers(), label).toEqual(userTotals);
       expect(grid.store.reportView(), label).toBe(viewOf(item.selected));
       expect(
         callsTo(grid.request, 'user-import-rows').length,

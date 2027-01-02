@@ -1535,14 +1535,15 @@ export abstract class ExportImportStore<
     this.reportLines.set([]);
     this.reportEntries.set(0);
     // The review facts leave with a refused report; an executed plan stays for its results.
+    // The job-wide user totals stay for the results band, which counts users in each state.
     if (this.step() !== 'results') {
       this.reportCounts.set(null);
       this.reportRefresh.set(null);
       this.reportChanges.set(null);
       this.plan.set(null);
       this.acceptedPlan = null;
+      this.resultUsers.set(null);
     }
-    this.resultUsers.set(null);
     this.reportRevision = null;
     this.stopResults();
     this.resultOps.set(new Map());
