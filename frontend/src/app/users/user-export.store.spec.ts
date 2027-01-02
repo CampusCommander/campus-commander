@@ -2100,6 +2100,41 @@ const executedResultsDetail = (
   });
 };
 
+/** A running executed import whose change job has all 14 changes pending. */
+const runningResultsDetail = (revision: number, chgRevision: number) => {
+  const base = executedResultsDetail(revision, chgRevision, {
+    status: 'running',
+    finishedAt: null,
+    executionCounts: {
+      succeeded: 0,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 14,
+      notRun: 0,
+    },
+  });
+  return executedResultsDetail(revision, chgRevision, {
+    ...base,
+    planJobs: (base.planJobs ?? []).map((job) => ({
+      ...job,
+      status: 'running',
+      finishedAt: null,
+      revision: chgRevision,
+      progress: {
+        ...job.progress,
+        total: 14,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+        pending: 14,
+      },
+    })),
+  });
+};
+
 /** The Not run page of a change job: two rows with their contract reasons. */
 const userNotRunReport = () =>
   importReport({
@@ -4125,6 +4160,21 @@ describe('own user import detail (S5-F3 scope 5)', () => {
         },
       }));
       TestBed.flushEffects();
+      if (kind === 'execute') {
+        // The original ordering (3327): open the second person's import before the first
+        // person's held Execute receipt returns.
+        grid.store.openLanding('IMP-001');
+        await flush();
+        expect(grid.store.open(), kind).toBe(false);
+        grid.store.openLanding('IMP-002');
+        await flush();
+        await flush();
+        expect(grid.store.open(), kind).toBe(true);
+        expect(grid.store.displayId(), kind).toBe('IMP-002');
+        expect(grid.store.activeImport(), kind).toBe('IMP-002');
+        expect(grid.store.step(), kind).toBe('report');
+        expect(grid.store.plan()?.state, kind).toBe('open');
+      }
       if (kind === 'upload')
         held.resolve(
           Response.json(
@@ -4161,11 +4211,13 @@ describe('own user import detail (S5-F3 scope 5)', () => {
       else held.resolve(executedAnswer());
       if (pending) await pending;
       for (let i = 0; i < 4; i += 1) await flush();
-      expect(grid.store.open(), kind).toBe(false);
-      expect(grid.store.activeImport(), `${kind} reset`).toBeNull();
-      grid.store.openLanding('IMP-002');
-      await flush();
-      await flush();
+      if (kind !== 'execute') {
+        expect(grid.store.open(), kind).toBe(false);
+        expect(grid.store.activeImport(), `${kind} reset`).toBeNull();
+        grid.store.openLanding('IMP-002');
+        await flush();
+        await flush();
+      }
       expect(grid.store.open(), kind).toBe(true);
       expect(grid.store.displayId(), kind).toBe('IMP-002');
       expect(grid.store.activeImport(), kind).toBe('IMP-002');
@@ -5154,6 +5206,225 @@ describe('own user import detail (S5-F3 scope 5)', () => {
       expect(grid.store.reportLines(), label).toHaveLength(item.expected);
       expect(grid.store.reportTotals()[item.view], label).toBe(item.total);
     }
+
+    // Finding 3324: a cached empty Failed page of a running job gains the finished outcomes
+    // on the Failed tab click, without another job event.
+    {
+      const fake = new FakeSource();
+      let finished = false;
+      const pending = outcomeCount(14, { succeeded: 0, pending: 14 });
+      const emptyFailed = {
+        view: 'failed',
+        page: 0,
+        pageCount: 1,
+        total: 0,
+        rows: [],
+        totals: { users: pending, changes: pending },
+      };
+      const pendingAll = {
+        view: 'all',
+        page: 0,
+        pageCount: 2,
+        total: 14,
+        rows: USER_RESULT_ROWS.map((row) => ({
+          ...row,
+          outcome: 'pending',
+          failureText: null,
+        })),
+        totals: { users: pending, changes: pending },
+      };
+      const grid = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (pathName, body) => {
+          if (pathName === '/api/jobs/IMP-001')
+            return Response.json(
+              finished
+                ? executedResultsDetail(4, 1)
+                : runningResultsDetail(4, 1),
+            );
+          if (pathName.startsWith('/api/jobs/CHG-001/user-import-rows')) {
+            const view =
+              new URL(pathName, 'http://x').searchParams.get('view') ===
+              'failed'
+                ? 'failed'
+                : 'all';
+            if (view === 'failed')
+              return Response.json(
+                finished ? userResultsPage('failed') : emptyFailed,
+              );
+            return Response.json(
+              finished ? userResultsPage('all') : pendingAll,
+            );
+          }
+          return importResponder()(pathName, body);
+        },
+      });
+      grid.store.eventSource = () => fake as never;
+      grid.store.openLanding('IMP-001');
+      await until(
+        () =>
+          grid.store.step() === 'results' &&
+          grid.store.reportLines().length === 10 &&
+          grid.store.reportTotals().failed === 0,
+      );
+      const before = callsTo(grid.request, 'user-import-rows').length;
+      finished = true;
+      await grid.store.setReportView('failed');
+      await until(() => grid.store.reportLines().length === 3);
+      await flush();
+      expect(callsTo(grid.request, 'user-import-rows').length - before).toBe(1);
+      expect(grid.store.reportView()).toBe('failed');
+      expect(grid.store.reportState()).toBe('ready');
+      expect(grid.store.reportError()).toBe('');
+      expect(grid.store.reportTotalsError()).toBe('');
+      expect(grid.store.reportTotals().failed).toBe(3);
+      expect(grid.store.reportEntries()).toBe(3);
+      expect(
+        grid.store
+          .reportLines()
+          .map((line) => line.result?.outcomeLabel)
+          .sort(),
+      ).toEqual(['Failed', 'Failed', 'Unknown']);
+      expect(grid.store.resultUsers()).toEqual(
+        outcomeCount(14, { succeeded: 11, failed: 2, unknown: 1 }),
+      );
+    }
+
+    // Finding 3325: a failed Failed count read never leaves an earlier zero beside new
+    // outcomes; the shown page keeps readable rows and the next read recovers.
+    {
+      const fake = new FakeSource();
+      let finished = false;
+      let failedMode: 'rows' | 'fail' = 'rows';
+      let detailRevision = 4;
+      let chgRevision = 1;
+      const pending = outcomeCount(14, { succeeded: 0, pending: 14 });
+      const emptyFailed = {
+        view: 'failed',
+        page: 0,
+        pageCount: 1,
+        total: 0,
+        rows: [],
+        totals: { users: pending, changes: pending },
+      };
+      const pendingAll = {
+        view: 'all',
+        page: 0,
+        pageCount: 2,
+        total: 14,
+        rows: USER_RESULT_ROWS.map((row) => ({
+          ...row,
+          outcome: 'pending',
+          failureText: null,
+        })),
+        totals: { users: pending, changes: pending },
+      };
+      const grid = setup({
+        actions: IMPORT_ACTIONS,
+        respond: (pathName, body) => {
+          if (pathName === '/api/jobs/IMP-001')
+            return Response.json(
+              finished
+                ? executedResultsDetail(detailRevision, chgRevision)
+                : runningResultsDetail(detailRevision, chgRevision),
+            );
+          if (pathName.startsWith('/api/jobs/CHG-001/user-import-rows')) {
+            const view =
+              new URL(pathName, 'http://x').searchParams.get('view') ===
+              'failed'
+                ? 'failed'
+                : 'all';
+            if (view === 'failed') {
+              if (failedMode === 'fail')
+                return Response.json(
+                  { reason: 'unavailable' },
+                  { status: 503 },
+                );
+              return Response.json(
+                finished ? userResultsPage('failed') : emptyFailed,
+              );
+            }
+            return Response.json(
+              finished ? userResultsPage('all') : pendingAll,
+            );
+          }
+          return importResponder()(pathName, body);
+        },
+      });
+      const bump = async () => {
+        detailRevision += 1;
+        chgRevision += 1;
+        vi.useFakeTimers();
+        fake.emit('job-changed', chgPlanEvent(chgRevision));
+        await vi.advanceTimersByTimeAsync(250);
+        vi.useRealTimers();
+        await until(
+          () =>
+            grid.store.reportState() !== 'reading' &&
+            !grid.store.reportLoading(),
+        );
+        for (let i = 0; i < 8; i += 1) await flush();
+      };
+      grid.store.eventSource = () => fake as never;
+      grid.store.openLanding('IMP-001');
+      await until(
+        () =>
+          grid.store.step() === 'results' &&
+          grid.store.reportLines().length === 10 &&
+          grid.store.reportTotals().failed === 0,
+      );
+      // All changes is current with the finished outcomes while the Failed count read fails.
+      finished = true;
+      failedMode = 'fail';
+      await bump();
+      expect(grid.store.reportState()).toBe('ready');
+      expect(grid.store.reportView()).toBe('proposed');
+      expect(grid.store.reportError()).toBe('');
+      expect(grid.store.reportTotalsError()).toBe(
+        'The report is unavailable. Try again.',
+      );
+      expect(grid.store.reportTotals().proposed).toBe(14);
+      expect(grid.store.reportTotals().failed).toBeNull();
+      expect(
+        grid.store.reportLines().map((line) => line.result?.outcomeLabel ?? ''),
+      ).toContain('Failed');
+      expect(
+        grid.store.reportLines().map((line) => line.result?.outcomeLabel ?? ''),
+      ).toContain('Unknown');
+      expect(grid.store.resultUsers()).toEqual(
+        outcomeCount(14, { succeeded: 11, failed: 2, unknown: 1 }),
+      );
+      // Failed selected: its own failed read keeps the readable rows and drops the count
+      // and user band of the finished answer before it.
+      failedMode = 'rows';
+      await grid.store.setReportView('failed');
+      await until(
+        () =>
+          grid.store.reportView() === 'failed' &&
+          grid.store.reportLines().length === 3 &&
+          grid.store.reportTotals().failed === 3,
+      );
+      failedMode = 'fail';
+      await bump();
+      expect(grid.store.reportState()).toBe('failed');
+      expect(grid.store.reportLines()).toHaveLength(3);
+      expect(grid.store.reportTotals().failed).toBeNull();
+      expect(grid.store.resultUsers()).toBeNull();
+      expect(grid.store.reportError()).toBe(
+        'The report is unavailable. Try again.',
+      );
+      expect(grid.store.reportTotalsError()).toBe('');
+      // A later successful read restores the count, the user band and the ready state.
+      failedMode = 'rows';
+      await bump();
+      expect(grid.store.reportState()).toBe('ready');
+      expect(grid.store.reportTotals().failed).toBe(3);
+      expect(grid.store.reportError()).toBe('');
+      expect(grid.store.reportTotalsError()).toBe('');
+      expect(grid.store.resultUsers()).toEqual(
+        outcomeCount(14, { succeeded: 11, failed: 2, unknown: 1 }),
+      );
+    }
   });
 
   it('keeps readable review tabs after an Execute refusal and clears them when the report refuses (finding 4)', async () => {
@@ -5413,6 +5684,7 @@ describe('own user import detail (S5-F3 scope 5)', () => {
             detailReads += 1;
             return Response.json(importDetail({ revision: detailRevision }));
           }
+          if (pathName === '/api/jobs/EXP-001') return Response.json(userJob());
           if (pathName === '/api/users/imports/IMP-001/execute') {
             detailRevision += 1;
             return Response.json({ reason: item.reason }, { status: 409 });
@@ -5530,6 +5802,13 @@ describe('own user import detail (S5-F3 scope 5)', () => {
       );
       await grid.store.setReportView('rejected');
       expect(grid.store.reportView(), label).toBe('proposed');
+      grid.store.close();
+      // Finding 3326: an unrelated export view of the same person is not a new validation.
+      grid.store.openJob('EXP-001');
+      await until(() => grid.store.step() === 'file' && !grid.store.loading());
+      for (let i = 0; i < 4; i += 1) await flush();
+      expect(grid.store.displayId(), label).toBe('EXP-001');
+      expect(grid.store.step(), label).toBe('file');
       grid.store.close();
       phase = 'rows';
       const readsBefore = detailReads;

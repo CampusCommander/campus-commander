@@ -307,6 +307,7 @@ export abstract class ExportImportStore<
     this.reportClearSeq++;
     this.reportState.set('reading');
     this.reportError.set('');
+    this.reportTotalsError.set('');
     this.reportLines.set([]);
     this.reportEntries.set(0);
     this.reportCounts.set(null);
@@ -338,6 +339,7 @@ export abstract class ExportImportStore<
     this.reportClearSeq++;
     this.reportState.set('refused');
     this.reportError.set('');
+    this.reportTotalsError.set('');
     this.resultsError.set('');
     this.actionError.set('');
     this.reportLines.set([]);
@@ -554,6 +556,8 @@ export abstract class ExportImportStore<
   readonly sourceExpired = signal(false);
   readonly reportLoading = signal(false);
   readonly reportError = signal('');
+  /** The failed tab count read of the current cycle; a count that failed is never current. */
+  readonly reportTotalsError = signal('');
   /** The plan cancel and Validate again requests (states 19 and 20). */
   readonly actionBusy = signal(false);
   readonly actionError = signal('');
@@ -1508,6 +1512,7 @@ export abstract class ExportImportStore<
     this.reportTotalsRequest++;
     this.reportRefusalSeq++;
     this.reportState.set('refused');
+    this.reportTotalsError.set('');
     // The latest refusal owns the screen: earlier action notices and recovery states leave.
     this.sourceExpired.set(false);
     this.cache.delete(displayId);
@@ -1625,9 +1630,6 @@ export abstract class ExportImportStore<
     this.job.set(null);
     this.error.set('');
     this.displayId.set(displayId);
-    const requirement = this.revalidation();
-    if (requirement !== null && requirement.displayId !== displayId)
-      this.clearRevalidation();
     if (this.imports()?.requiresFreshDetail) {
       this.detailFresh.set(false);
       this.importReading.set(true);
@@ -2920,6 +2922,7 @@ export abstract class ExportImportStore<
     // successful answer returns it to ready (R93, finding 3315).
     this.reportState.set('reading');
     this.reportError.set('');
+    this.reportTotalsError.set('');
     this.clearRevalidation();
     await this.showReportPage(view, page, true);
     if (token !== this.resultsRequest || viewToken !== this.viewToken) return;
@@ -3144,7 +3147,7 @@ export abstract class ExportImportStore<
           this.applyReportRefusal(outcome, displayId);
           return;
         }
-        this.failReportRead(outcome, displayId);
+        this.failReportRead(outcome, displayId, view, page);
         return;
       }
       if (!outcome.report) return;
@@ -3168,28 +3171,22 @@ export abstract class ExportImportStore<
 
   /**
    * A failed read shows its one current sentence and is never a successful empty page (R93,
-   * finding 3315). A network fault keeps the rows that were readable; a scope-changed read
-   * asks for Validate again (finding 3316).
+   * finding 3315). A network fault keeps the rows that were readable. When the shown page is
+   * the one that failed, its count and user band leave too: an older count is never current
+   * beside a newer failure (finding 3325).
    */
-  private failReportRead(outcome: ReportRead<T>, displayId: string): void {
+  private failReportRead(
+    outcome: ReportRead<T>,
+    displayId: string,
+    view: ImportView,
+    page: number,
+  ): void {
     // The failed revision is not one that a successor read may trust, so a reentry or
     // a reconnect reads the shown page again (R4).
     if (this.reportJob === displayId) this.reportRevision = null;
-    if (outcome.scopeChanged) {
-      if (this.step() !== 'results') {
-        this.reportState.set('failed');
-        this.reportError.set('');
-        this.requireRevalidation(
-          this.plan(),
-          true,
-          this.imports()?.texts.executeRefusal(409, 'scope-changed') ?? '',
-        );
-        return;
-      }
-      this.clearRequirementNotice();
-      this.reportState.set('failed');
-      this.reportError.set(outcome.error);
-      return;
+    if (view === this.reportView() && page === this.reportPage()) {
+      this.reportTotals.update((totals) => ({ ...totals, [view]: null }));
+      this.resultUsers.set(null);
     }
     this.clearRequirementNotice();
     this.reportState.set('failed');
@@ -3235,38 +3232,41 @@ export abstract class ExportImportStore<
       if (this.reportState() === 'refused') return;
       if (outcome.error !== '') {
         // A refusal clears the whole current report, including its shown page and pending
-        // pages. A tab total never replaces the shown page's error, and its success never
-        // clears one (R4). A missing report never reads as a successful result.
+        // pages. A failed count leaves the view's old count off screen and keeps readable rows
+        // (finding 3325). A missing report never reads as a successful result.
         if (outcome.clearRows) {
           this.applyReportRefusal(outcome, displayId);
           return;
         }
-        if (outcome.scopeChanged) {
-          if (this.step() !== 'results') {
-            this.reportState.set('failed');
-            this.reportError.set('');
-            this.requireRevalidation(
-              this.plan(),
-              true,
-              this.imports()?.texts.executeRefusal(409, 'scope-changed') ?? '',
-            );
-          } else {
-            this.clearRequirementNotice();
-            this.reportState.set('failed');
-            this.reportError.set(outcome.error);
-          }
-          continue;
-        }
-        if (!this.pageShown() && this.reportError() === '') {
-          this.clearRequirementNotice();
-          this.reportState.set('failed');
-          this.reportError.set(outcome.error);
-        }
+        this.failTotalsRead(outcome, requested, results);
         continue;
       }
       if (outcome.report && this.reportState() !== 'refused')
         this.applyReport(outcome.report, false);
     }
+  }
+
+  /**
+   * A tab count read failed (finding 3325). Its view's count is unknown, so the old count
+   * leaves. For the shown results page that read is the page's own read: its count and user
+   * band leave too, the readable rows stay, and the failed state shows the one notice. A count
+   * beside another readable page keeps that page ready and shows the notice while it lasts.
+   */
+  private failTotalsRead(
+    outcome: ReportRead<T>,
+    view: ImportView,
+    results: boolean,
+  ): void {
+    this.reportTotals.update((totals) => ({ ...totals, [view]: null }));
+    if (results && view === this.reportView() && this.reportPage() === 0) {
+      this.resultUsers.set(null);
+      this.clearRequirementNotice();
+      this.reportState.set('failed');
+      if (this.reportError() === '') this.reportError.set(outcome.error);
+      return;
+    }
+    if (this.reportTotalsError() === '' && this.reportError() === '')
+      this.reportTotalsError.set(outcome.error);
   }
 
   /** A newer revision of the same job refreshes the facts of the page on screen (R4). */
@@ -3279,6 +3279,7 @@ export abstract class ExportImportStore<
     // answer arrives, so no refusal or stale page carries into it (R93).
     this.reportState.set('reading');
     this.reportError.set('');
+    this.reportTotalsError.set('');
     const view = this.reportView();
     const page = this.reportPage();
     this.cache.delete(displayId);
@@ -3423,7 +3424,15 @@ export abstract class ExportImportStore<
       ...counts,
       [answer.view]: answer.pageCount,
     }));
-    if (!show) return;
+    if (!show) {
+      // A tab count read of the shown view and page is the latest applicable answer for that
+      // page: keep the shown rows, count, pager and user band consistent with it (finding 3324).
+      if (
+        answer.view !== this.reportView() ||
+        answer.page !== this.reportPage()
+      )
+        return;
+    }
     // The shown page is a successful read, so its rows, pager, tabs, and Download derive
     // from the ready state (R93).
     this.reportState.set('ready');
@@ -3565,6 +3574,7 @@ export abstract class ExportImportStore<
     this.executeUncertain.set(false);
     this.reportLoading.set(false);
     this.reportError.set('');
+    this.reportTotalsError.set('');
   }
 
   /** Drop the job and its reads when fresh Import setup replaces them (R5). */

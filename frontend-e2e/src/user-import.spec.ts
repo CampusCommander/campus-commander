@@ -208,6 +208,12 @@ const reportBody = (
             },
           ]
       : [];
+  const proposed = long ? 14 : 1;
+  const suspendedNames = moveOnly
+    ? []
+    : long
+      ? Array.from({ length: 5 }, (_, index) => `Example User ${index + 1}`)
+      : ['Aaliyah Brooks'];
   return {
     jobId: IMP_JOB,
     displayId: 'IMP-001',
@@ -220,26 +226,22 @@ const reportBody = (
       rows: long ? 60 : 1,
       unchanged: long ? 46 : 0,
       noChangeNeeded: 0,
-      proposed: long ? 14 : rows.length,
+      proposed,
       rejected: 0,
     },
     refresh: long
       ? { staleUsersRead: 4, oldestObservedAt: at(-30) }
       : { staleUsersRead: 0, oldestObservedAt: null },
     summary: {
-      changes: long ? 14 : rows.length,
+      changes: proposed,
       attributeChanges: 0,
       attributeUsers: 0,
       moves: moveOnly ? 1 : 0,
       reactivations: 0,
-      suspensions: moveOnly ? 0 : long ? 14 : rows.length,
+      suspensions: moveOnly ? 0 : proposed,
       googleAdministrators: long ? 2 : 0,
       suspendedAdministrators: long ? 1 : 0,
-      suspendedNames: moveOnly
-        ? []
-        : long
-          ? Array.from({ length: 5 }, (_, index) => `Example User ${index + 1}`)
-          : rows.slice(0, 5).map((row) => row.userName),
+      suspendedNames,
     },
     plan: plan(planState),
   };
@@ -248,6 +250,16 @@ const reportBody = (
 const totals = () => ({
   all: 1,
   succeeded: 1,
+  failed: 0,
+  unknown: 0,
+  skipped: 0,
+  cancelled: 0,
+  pending: 0,
+});
+
+const zeroTotals = () => ({
+  all: 0,
+  succeeded: 0,
   failed: 0,
   unknown: 0,
   skipped: 0,
@@ -616,6 +628,15 @@ class ImportCampus {
     if (path.startsWith('/api/jobs/CHG-001/user-import-rows')) {
       this.resultsReads += 1;
       const view = url.searchParams.get('view') === 'failed' ? 'failed' : 'all';
+      if (view === 'failed')
+        return json({
+          view,
+          page: 0,
+          pageCount: 1,
+          total: 0,
+          rows: [],
+          totals: { users: zeroTotals(), changes: zeroTotals() },
+        });
       return json({
         view,
         page: 0,

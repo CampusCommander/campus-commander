@@ -1515,7 +1515,8 @@ describe('UserImportDialog (S5-F3)', () => {
     });
     const blue = setup({
       actions: IMPORT_ACTIONS,
-      importReport: () => moveReport,
+      importReport: (view) =>
+        view === 'proposed' ? moveReport : importReport(view),
     });
     blue.store.openLanding('IMP-001');
     await settle(blue.render, 6);
@@ -1603,7 +1604,8 @@ describe('UserImportDialog (S5-F3)', () => {
     };
     const { store, render, button, text } = setup({
       actions: IMPORT_ACTIONS,
-      importReport: () => moveReport,
+      importReport: (view) =>
+        view === 'proposed' ? moveReport : importReport(view),
       importExecute: () =>
         new Response(
           JSON.stringify({ reason: 'plan-expired', plan: expired }),
@@ -2666,7 +2668,8 @@ describe('UserImportDialog (S5-F3)', () => {
     let execReads = 0;
     const execute = setup({
       actions: IMPORT_ACTIONS,
-      importReport: () => moveReport(),
+      importReport: (view) =>
+        view === 'proposed' ? moveReport() : importReport(view),
       respond: (path) => {
         if (path === '/api/users/imports/IMP-001/execute')
           return new Promise<Response>((resolve) => {
@@ -2945,7 +2948,8 @@ describe('UserImportDialog (S5-F3)', () => {
     let refreshing = false;
     const offline = setup({
       actions: IMPORT_ACTIONS,
-      importReport: () => moveReport(),
+      importReport: (view) =>
+        view === 'proposed' ? moveReport() : importReport(view),
       respond: (path) => {
         if (path === '/api/jobs/IMP-001' && refreshing)
           return Response.json(importDetail({ revision: 5 }));
@@ -3452,9 +3456,9 @@ describe('UserImportDialog (S5-F3)', () => {
     let detailRefuse = false;
     let detailRevision = 4;
     let chgRevision = 1;
-    const zeroCounts = {
-      all: 0,
-      succeeded: 0,
+    const emptyCounts = {
+      all: 14,
+      succeeded: 14,
       failed: 0,
       unknown: 0,
       skipped: 0,
@@ -3467,7 +3471,29 @@ describe('UserImportDialog (S5-F3)', () => {
       pageCount: 1,
       total: 0,
       rows: [],
-      totals: { users: zeroCounts, changes: zeroCounts },
+      totals: { users: emptyCounts, changes: emptyCounts },
+    };
+    const resultDetail = (
+      revision: number,
+      changeRevision: number,
+      counts: { succeeded: number; failed: number; unknown: number },
+    ): JobDetail => {
+      const base = executedResultsAt(revision, changeRevision);
+      return {
+        ...base,
+        executionCounts: {
+          ...counts,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 0,
+          notRun: 2,
+        },
+        planJobs: (base.planJobs ?? []).map((job) => ({
+          ...job,
+          progress: { ...job.progress, total: 14, ...counts, pending: 0 },
+        })),
+      };
     };
     const failedDialog = setup({
       actions: IMPORT_ACTIONS,
@@ -3481,7 +3507,15 @@ describe('UserImportDialog (S5-F3)', () => {
         if (path === '/api/jobs/IMP-001') {
           if (detailRefuse)
             return Response.json({ reason: 'forbidden' }, { status: 403 });
-          return Response.json(executedResultsAt(detailRevision, chgRevision));
+          return Response.json(
+            resultDetail(
+              detailRevision,
+              chgRevision,
+              failedPhase === 'empty'
+                ? { succeeded: 14, failed: 0, unknown: 0 }
+                : { succeeded: 11, failed: 2, unknown: 1 },
+            ),
+          );
         }
         if (path.startsWith('/api/jobs/CHG-001/user-import-rows')) {
           const view =
@@ -3541,6 +3575,11 @@ describe('UserImportDialog (S5-F3)', () => {
     expect(tabOf(failedDialog.panel(), 'Failed')?.className).toContain(
       'mdc-tab--active',
     );
+    expect(
+      (tabOf(failedDialog.panel(), 'Failed')?.textContent ?? '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    ).toBe('Failed');
     await bumpFailed('rows');
     expect(failedDialog.store.reportState()).toBe('ready');
     expect(alertTexts(failedDialog.panel())).toEqual([]);
@@ -3552,6 +3591,11 @@ describe('UserImportDialog (S5-F3)', () => {
     expect(tabOf(failedDialog.panel(), 'Failed')?.className).toContain(
       'mdc-tab--active',
     );
+    expect(
+      (tabOf(failedDialog.panel(), 'Failed')?.textContent ?? '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    ).toBe('Failed 3');
     // A network fault alone keeps the readable rows and shows its one notice.
     await bumpFailed('throw');
     expect(failedDialog.store.reportState()).toBe('failed');
@@ -3607,6 +3651,224 @@ describe('UserImportDialog (S5-F3)', () => {
     expect(failedDialog.store.reportState()).toBe('ready');
     expect(alertTexts(failedDialog.panel())).toEqual([]);
     expect(resultCells(failedDialog.panel())).toHaveLength(10);
+
+    // Findings 3324 and 3325: consistent running and finished answers. A genuinely empty
+    // Failed page gains outcomes on the Failed tab click before the next event, and a failed
+    // Failed count read never leaves the earlier zero beside the new outcomes.
+    const pendingCounts = {
+      all: 14,
+      succeeded: 0,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      cancelled: 0,
+      pending: 14,
+    };
+    const emptyFailedRunning = {
+      view: 'failed',
+      page: 0,
+      pageCount: 1,
+      total: 0,
+      rows: [],
+      totals: { users: pendingCounts, changes: pendingCounts },
+    };
+    const pendingAll = {
+      view: 'all',
+      page: 0,
+      pageCount: 2,
+      total: 14,
+      rows: resultsAllRows.map((row) => ({
+        ...row,
+        outcome: 'pending',
+        failureText: null,
+      })),
+      totals: { users: pendingCounts, changes: pendingCounts },
+    };
+    const resultsDetailAt = (
+      revision: number,
+      changeRevision: number,
+      state: 'running' | 'finished',
+    ): JobDetail => {
+      const base = executedResultsAt(revision, changeRevision);
+      const finished = state === 'finished';
+      return {
+        ...base,
+        status: finished ? 'completed' : 'running',
+        finishedAt: finished ? base.finishedAt : null,
+        executionCounts: finished
+          ? {
+              succeeded: 11,
+              failed: 2,
+              unknown: 1,
+              skipped: 0,
+              expired: 0,
+              cancelled: 0,
+              pending: 0,
+              notRun: 0,
+            }
+          : {
+              succeeded: 0,
+              failed: 0,
+              unknown: 0,
+              skipped: 0,
+              expired: 0,
+              cancelled: 0,
+              pending: 14,
+              notRun: 0,
+            },
+        planJobs: (base.planJobs ?? []).map((job) => ({
+          ...job,
+          status: finished ? 'completed' : 'running',
+          finishedAt: finished ? job.finishedAt : null,
+          progress: finished
+            ? {
+                ...job.progress,
+                total: 14,
+                succeeded: 11,
+                failed: 2,
+                unknown: 1,
+                pending: 0,
+              }
+            : {
+                ...job.progress,
+                total: 14,
+                succeeded: 0,
+                failed: 0,
+                unknown: 0,
+                pending: 14,
+              },
+        })),
+      };
+    };
+    // Finding 3324: the running job shows All changes 14 pending and Failed 0. It finishes
+    // before the next event; the Failed tab click makes one read and shows the 3 outcomes.
+    let grewFinished = false;
+    const grew = setup({
+      actions: IMPORT_ACTIONS,
+      importReport: (view) => importReport(view),
+      importResults: (view) => {
+        if (view === 'failed')
+          return grewFinished
+            ? importResultsPage('failed')
+            : emptyFailedRunning;
+        return grewFinished ? importResultsPage('all') : pendingAll;
+      },
+      respond: (path) => {
+        if (path === '/api/jobs/IMP-001')
+          return Response.json(
+            resultsDetailAt(4, 1, grewFinished ? 'finished' : 'running'),
+          );
+        return undefined;
+      },
+    });
+    grew.store.openLanding('IMP-001');
+    await settle(grew.render, 12);
+    await settle(grew.render, 6);
+    expect(grew.store.step()).toBe('results');
+    expect(resultCells(grew.panel())).toHaveLength(10);
+    expect(
+      (tabOf(grew.panel(), 'Failed')?.textContent ?? '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    ).toBe('Failed 0');
+    grewFinished = true;
+    tabOf(grew.panel(), 'Failed')?.click();
+    await settle(grew.render, 8);
+    const grewCells = resultCells(grew.panel());
+    expect(grewCells).toHaveLength(3);
+    expect(grewCells.map((cell) => cell.split(' ')[0]).sort()).toEqual([
+      'Failed',
+      'Failed',
+      'Unknown',
+    ]);
+    expect(tabOf(grew.panel(), 'Failed')?.className).toContain(
+      'mdc-tab--active',
+    );
+    expect(
+      (tabOf(grew.panel(), 'Failed')?.textContent ?? '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    ).toBe('Failed 3');
+    expect(
+      grew.panel()?.querySelector('.pager-text')?.textContent?.trim(),
+    ).toBe('Rows 1–3 of 3 changes');
+    expect(grew.text()).not.toContain('No change failed.');
+    expect(alertTexts(grew.panel())).toEqual([]);
+    // Finding 3325: All changes stays selected with the finished outcomes while the Failed
+    // count read returns 503. No earlier Failed 0 stays and one notice shows.
+    let staleFinished = false;
+    let staleCountFail = false;
+    let staleDetailRevision = 4;
+    let staleChgRevision = 1;
+    const stale = setup({
+      actions: IMPORT_ACTIONS,
+      importReport: (view) => importReport(view),
+      importResults: (view) => {
+        if (view === 'failed')
+          return staleFinished
+            ? importResultsPage('failed')
+            : emptyFailedRunning;
+        return staleFinished ? importResultsPage('all') : pendingAll;
+      },
+      respond: (path) => {
+        if (path === '/api/jobs/IMP-001')
+          return Response.json(
+            resultsDetailAt(
+              staleDetailRevision,
+              staleChgRevision,
+              staleFinished ? 'finished' : 'running',
+            ),
+          );
+        if (
+          staleCountFail &&
+          path.includes('user-import-rows') &&
+          path.includes('view=failed')
+        )
+          return Response.json({ reason: 'unavailable' }, { status: 503 });
+        return undefined;
+      },
+    });
+    stale.store.openLanding('IMP-001');
+    await settle(stale.render, 12);
+    await settle(stale.render, 6);
+    expect(tabOf(stale.panel(), 'All changes')?.className).toContain(
+      'mdc-tab--active',
+    );
+    staleFinished = true;
+    staleCountFail = true;
+    staleDetailRevision = 5;
+    staleChgRevision = 2;
+    vi.useFakeTimers();
+    emitChg(stale.store, staleChgRevision);
+    await vi.advanceTimersByTimeAsync(250);
+    vi.useRealTimers();
+    await settle(stale.render, 12);
+    await settle(stale.render, 6);
+    expect(tabOf(stale.panel(), 'All changes')?.className).toContain(
+      'mdc-tab--active',
+    );
+    const staleCells = resultCells(stale.panel());
+    expect(staleCells).toHaveLength(10);
+    expect(staleCells.filter((cell) => cell.startsWith('Failed'))).toHaveLength(
+      2,
+    );
+    expect(
+      staleCells.filter((cell) => cell.startsWith('Unknown')),
+    ).toHaveLength(1);
+    expect(
+      staleCells.filter((cell) => cell.startsWith('Succeeded')),
+    ).toHaveLength(7);
+    expect(
+      (tabOf(stale.panel(), 'Failed')?.textContent ?? '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    ).toBe('Failed');
+    expect(
+      stale.panel()?.querySelector('.pager-text')?.textContent?.trim(),
+    ).toBe('Rows 1–10 of 14 changes');
+    expect(alertTexts(stale.panel())).toEqual([
+      'The report is unavailable. Try again.',
+    ]);
   });
 
   it('keeps review tabs usable after an Execute refusal and disables them when the report refuses (finding 4)', async () => {
@@ -4040,7 +4302,13 @@ describe('UserImportDialog (S5-F3)', () => {
       await settle(dialog.render, 3);
       expect(dialog.request.mock.calls.length, label).toBe(countBefore);
       phase = 'rows';
-      dialog.store.close();
+      // Finding 3326: an unrelated export view of the same person is not a new validation.
+      dialog.store.openJob('EXP-001');
+      await settle(dialog.render, 10);
+      await settle(dialog.render, 4);
+      expect(dialog.store.displayId(), label).toBe('EXP-001');
+      expect(dialog.store.step(), label).toBe('file');
+      dialog.store.leaveView();
       await settle(dialog.render, 4);
       dialog.store.openImport();
       await settle(dialog.render, 12);

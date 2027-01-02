@@ -923,10 +923,12 @@ export class ExportImportDialog {
   protected readonly reportNotice = computed(() => {
     const state = this.store.reportState();
     const readError = this.store.reportError();
+    const totalsError = this.store.reportTotalsError();
     const detailError = this.store.error();
     if (state === 'failed' || state === 'refused')
       return (
         readError ||
+        totalsError ||
         detailError ||
         this.store.actionError() ||
         this.store.executeError()
@@ -934,6 +936,7 @@ export class ExportImportDialog {
     const action = this.store.actionError() || this.store.executeError();
     if (detailError !== '') return detailError;
     if (readError !== '') return readError;
+    if (totalsError !== '') return totalsError;
     if (action !== '') return action;
     const planState = this.planView().state;
     if (
@@ -950,12 +953,14 @@ export class ExportImportDialog {
   protected readonly resultsNotice = computed(() => {
     const state = this.store.reportState();
     const readError = this.store.reportError();
+    const totalsError = this.store.reportTotalsError();
     const detailError = this.store.error();
     const opsError = this.store.resultsError();
     if (state === 'failed' || state === 'refused')
-      return readError || detailError || opsError;
+      return readError || totalsError || detailError || opsError;
     if (detailError !== '') return detailError;
     if (readError !== '') return readError;
+    if (totalsError !== '') return totalsError;
     return opsError;
   });
   /** A reopened Users import shows only the reading state until its current job read passes. */
