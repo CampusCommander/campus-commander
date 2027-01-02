@@ -258,6 +258,22 @@ p {
   outline: 2px solid var(--cc-text-link);
   outline-offset: 2px;
 }
+/* R97: the report tabs of the import windows, Set attributes, account actions and the category
+   editor follow the theme at once with the existing text token. Material's label color transition
+   (150 ms, plus 100 ms on the active tab) leaves dark labels on the dark surface when the system
+   color scheme changes. */
+.report-tabs {
+  --mat-tab-active-label-text-color: var(--cc-text-primary);
+  --mat-tab-inactive-label-text-color: var(--cc-text-primary);
+  --mat-tab-active-hover-label-text-color: var(--cc-text-primary);
+  --mat-tab-inactive-hover-label-text-color: var(--cc-text-primary);
+  --mat-tab-active-focus-label-text-color: var(--cc-text-primary);
+  --mat-tab-inactive-focus-label-text-color: var(--cc-text-primary);
+}
+.report-tabs .mdc-tab__text-label {
+  color: var(--cc-text-primary);
+  transition: none;
+}
 /* S5-F2 F8: at narrow widths the help pane replaces the step and stays inside the shell. */
 @media (max-width: 1031px) {
   .picker-wrap.picker-wrap .export-dialog.has-help:not(.is-wide) {
