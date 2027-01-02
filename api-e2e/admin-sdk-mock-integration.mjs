@@ -7,7 +7,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { MOCK_SCOPES, mockExitedError } from './admin-sdk-mock-fixture.mjs';
 import { GOOGLE_SETUP_SCOPES } from '../libs/application-contracts/src/lib/google-capabilities.ts';
-import { parseMockPart } from './mock-integration-parts.mjs';
+import {
+  assertPartSelector,
+  parseAttackOnly,
+  parseMockPart,
+} from './mock-integration-parts.mjs';
 import { qualifyDeviceWritesOnMock } from './device-write-mock.mjs';
 import { qualifyDeviceWriteScopeOnMock } from './device-write-scope-mock.mjs';
 import { sessionNeedsRenewal } from './review-session.mjs';
@@ -593,6 +597,7 @@ async function runAdminSdkMockIntegration(options) {
     readRedis,
   } = options;
   const part = parseMockPart();
+  assertPartSelector(part, parseAttackOnly());
   const setup = await setupMockIntegration(options);
   const {
     results: setupResults,

@@ -4,7 +4,11 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import https from 'node:https';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { attackRunsInPart } from './mock-integration-parts.mjs';
+import {
+  attackSelectedInPart,
+  parseAttackOnly,
+  selectPartAttacks,
+} from './mock-integration-parts.mjs';
 
 /**
  * Card B10h: the adversarial attacks of the device-write slice on admin-sdk-mock, moved to the job
@@ -1201,9 +1205,10 @@ export async function runDeviceWriteAttacks(options) {
 
   const nothingToVerify = [];
   const results = [];
+  const registered = [];
   const runAttack = async (id, title, body) => {
-    if (only.length > 0 && !only.includes(id)) return null;
-    if (part !== null && !attackRunsInPart(id, part)) return null;
+    registered.push(id);
+    if (!attackSelectedInPart(id, part, only)) return null;
     const rec = recorder(id, title);
     const startedAt = Date.now();
     await faults.clearFaults().catch(() => undefined);
@@ -1253,10 +1258,7 @@ export async function runDeviceWriteAttacks(options) {
     return rec.result();
   };
 
-  const only = String(process.env.CC_Q1_ATTACKS_ONLY ?? '')
-    .split(',')
-    .map((value) => value.trim())
-    .filter(Boolean);
+  const only = parseAttackOnly();
 
   const identities = ['administrator', 'review-recipient', 'review-observer'];
 
@@ -1290,6 +1292,8 @@ export async function runDeviceWriteAttacks(options) {
       trackStream,
       identities,
       only,
+      part,
+      registered,
     });
   } finally {
     // The subscribers hold open sockets. Without this close the process never
@@ -1356,6 +1360,8 @@ async function runCatalog(context) {
     trackClient,
     trackStream,
     only,
+    part,
+    registered,
     mock,
     customer,
     redis,
@@ -4148,6 +4154,8 @@ async function runCatalog(context) {
   // ---------------------------------------------------------------------------
   // Scope item 18: the hand-off file.
   // ---------------------------------------------------------------------------
+  // An explicit Q1B part must select at least one attack, or it checks nothing.
+  selectPartAttacks(registered, part, only);
   const summary = {
     baseCommit: context.baseCommit ?? null,
     customer,

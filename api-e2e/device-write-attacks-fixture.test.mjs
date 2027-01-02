@@ -27,8 +27,11 @@ import {
 } from './device-write-attacks.mjs';
 import {
   MOCK_PARTS,
+  assertPartSelector,
   attackRunsInPart,
+  parseAttackOnly,
   parseMockPart,
+  selectPartAttacks,
 } from './mock-integration-parts.mjs';
 
 const customer = 'C0123456';
@@ -68,6 +71,71 @@ test('the mock part routes each known attack to one part and refuses an unknown 
     MOCK_PARTS.filter((part) => attackRunsInPart('S99', part)),
     ['device-writes'],
   );
+  const selected = (part, only) => selectPartAttacks(known, part, only);
+  assert.deepEqual(selected('device-writes', []), [
+    'S3',
+    'S4',
+    'S5',
+    'S7',
+    'S8',
+    'S9',
+    'S10.1',
+    'S10.2',
+    'S10.3',
+    'S11',
+    'S12.id-list',
+    'S12.all',
+    'S14',
+    'S15.1',
+    'S15.2',
+    'S15.3',
+    'S16',
+    'S17',
+  ]);
+  assert.deepEqual(selected('reconcile-waits', []), ['S13.refresh', 'S13.n']);
+  assert.deepEqual(selected('reconcile-waits', ['S13.n']), ['S13.n']);
+  assert.deepEqual(selected('reconcile-waits', ['S13.n', 'S3']), ['S13.n']);
+  assert.deepEqual(selected('device-writes', ['S3']), ['S3']);
+  assert.deepEqual(selected('device-writes', ['S3', 'S13.refresh']), ['S3']);
+  assert.deepEqual(selected(null, ['S3']), ['S3']);
+  assert.deepEqual(selected(null, ['S99']), []);
+  for (const [part, only] of [
+    ['reconcile-waits', ['S3']],
+    ['reconcile-waits', ['S3', 'S14']],
+    ['reconcile-waits', ['S99']],
+    ['device-writes', ['S13.refresh']],
+    ['device-writes', ['S13.refresh', 'S13.n']],
+  ]) {
+    assert.throws(
+      () => selected(part, only),
+      new RegExp(`CC_MOCK_PART=${part} selects no Q1B attack`),
+      `${part} refuses the empty selection ${only.join(',')}`,
+    );
+    assert.throws(
+      () => assertPartSelector(part, only),
+      new RegExp(`CC_MOCK_PART=${part} selects no Q1B attack`),
+      `${part} refuses the selector ${only.join(',')} before setup`,
+    );
+  }
+  assert.throws(
+    () => selectPartAttacks(['S3', 'S14'], 'reconcile-waits', []),
+    /CC_MOCK_PART=reconcile-waits selects no Q1B attack/,
+  );
+  for (const [part, only] of [
+    ['reconcile-waits', ['S13.refresh']],
+    ['reconcile-waits', ['S13.n', 'S3']],
+    ['device-writes', ['S3']],
+    ['device-writes', ['S3', 'S13.n']],
+    [null, ['S99']],
+    ['reconcile-waits', []],
+  ]) {
+    assert.doesNotThrow(
+      () => assertPartSelector(part, only),
+      `${part} allows the selection ${only.join(',')}`,
+    );
+  }
+  assert.deepEqual(parseAttackOnly(' S3 , S13.n ,'), ['S3', 'S13.n']);
+  assert.deepEqual(parseAttackOnly(''), []);
   const savedPart = process.env.CC_MOCK_PART;
   delete process.env.CC_MOCK_PART;
   try {
